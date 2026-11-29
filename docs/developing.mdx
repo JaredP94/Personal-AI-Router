@@ -247,15 +247,21 @@ checkout SHA (the merge SHA for a PR), the PR head SHA, the runner environment,
 and either raw Go test JSON or installer inventory and checksums. Selected
 broker and engine tests must emit one `run` and one `pass` per expected case;
 skips or missing results fail the job. The engine fixtures cover owned job
-cleanup, command-daemon breakaway, stdin EOF, and hidden-console downloader
-cancellation without an external engine.
+cleanup, stdin EOF, and hidden-console downloader cancellation. Both default
+and customized production command-mode starts use a fixture CLI that queries
+its immediate Windows job: the CLI is the sole member, and its own daemon
+still serves after the job closes. This does not inspect other jobs or prove
+that a real vendor app behaves like the fixture.
 
 A separate job builds the unsigned **standalone services** NSIS reference
-installer, runs silent install and uninstall, and checks the files, registry
-entry, shortcut and firewall rule inventory on the VM. It uploads diagnostics,
-not executables. Neither job validates real vendor apps, interactive console or
-GUI behavior, the Electron installer, upgrade/rollback, signing, or a released
-Windows asset. Do not run the installer smoke script on a developer machine.
+installer and runs silent install and uninstall. It checks installed files,
+registry and shortcut, and compares the VM's Windows Firewall persistent store
+with an independent rule inventory: enabled inbound allow, LocalSubnet scope,
+and the expected executable, protocol and ports. That is an installed-policy
+check, not a network reachability test. It uploads diagnostics, not executables.
+Neither job validates interactive console or GUI behavior, the Electron
+installer, upgrade/rollback, signing, or a released Windows asset. Do not run
+the installer smoke script on a developer machine.
 
 ## Where to Read Next
 

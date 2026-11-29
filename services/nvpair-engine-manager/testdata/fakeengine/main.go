@@ -81,6 +81,9 @@ func filePresent(path string) bool {
 	return err == nil
 }
 
+// Only the Windows fixture has a Job Object to report.
+var writeJobWitness func(path string, daemonPID int) error
+
 func main() {
 	// Registration is test-only and precedes every subcommand, including
 	// detached download children. It also follows copies of this executable.
@@ -249,14 +252,22 @@ func main() {
 			// Model a control CLI that starts a long-lived daemon without
 			// inheriting the CLI's stdio. Leave it for the job (or its test
 			// owner) to clean up after the CLI exits.
-			if len(os.Args) != 4 {
+			if len(os.Args) != 4 && (len(os.Args) != 5 || writeJobWitness == nil) {
 				os.Exit(2)
 			}
 			child := exec.Command(os.Args[0], "persistent-host", os.Args[2], os.Args[3])
 			if err := child.Start(); err != nil {
 				os.Exit(2)
 			}
+			daemonPID := child.Process.Pid
 			_ = child.Process.Release()
+			if len(os.Args) == 5 {
+				if err := writeJobWitness(os.Args[4], daemonPID); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(2)
+				}
+				return
+			}
 			deadline := time.Now().Add(15 * time.Second)
 			for !filePresent(os.Args[2] + "-exit-cli") {
 				if time.Now().After(deadline) {

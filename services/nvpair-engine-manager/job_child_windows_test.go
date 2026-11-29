@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,72 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+// Test the production executor's mode selection (not just the job primitive)
+// with both command launch wrappers and without any injected process hooks.
+func TestWindowsCommandStartJobOwnership(t *testing.T) {
+	for _, name := range []string{"default-launch", "private-launch"} {
+		t.Run(name, func(t *testing.T) {
+			bin := fakeEngineForTest(t)
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "server")
+			reportPath := filepath.Join(dir, "immediate-job.json")
+			port, err := freePort()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			m := testEngineManifest(bin)
+			p := m.Platforms[hostKey()]
+			args := []string{"launch-job-child", marker, "127.0.0.1:" + strconv.Itoa(port), reportPath}
+			p.Runtime.Mode = "command"
+			p.Runtime.Port = port
+			p.Runtime.Start = [][]string{append([]string{bin}, args...)}
+			p.Runtime.Stop = &StopSpec{Cmd: []string{bin, "touch", marker + "-stop"}, GraceS: 1}
+			p.Runtime.Health = nil
+			if name == "private-launch" {
+				p.Runtime.EditableLaunch = &EditableLaunch{FixedArgs: args}
+				p.Runtime.LaunchEnv = &[]string{"PAIR_TEST_JOB_LAUNCH=private"}
+			}
+			m.Platforms[hostKey()] = p
+			ex := newTestExecutor(t, m)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			startErr := ex.Start(ctx, "fake")
+
+			// The fake CLI recorded its immediate job while still alive, after
+			// spawning the daemon but before returning. The query needs no
+			// manager handle and ignores any outer job imposed by the runner.
+			data, err := os.ReadFile(reportPath)
+			if err != nil {
+				t.Fatalf("read CLI job witness: %v (start: %v)", err, startErr)
+			}
+			var witness struct {
+				CLI, Daemon int
+				JobFlags    uint32
+				JobMembers  []int
+			}
+			if err := json.Unmarshal(data, &witness); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { killOwnedTestPID(witness.Daemon, bin) })
+			const flags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+			if witness.CLI <= 0 || witness.Daemon <= 0 || witness.CLI == witness.Daemon ||
+				witness.JobFlags&flags != flags || len(witness.JobMembers) != 1 || witness.JobMembers[0] != witness.CLI {
+				t.Fatalf("expected only the CLI in its kill-on-close, silent-breakaway job: %+v (start: %v)", witness, startErr)
+			}
+			if startErr != nil {
+				t.Fatalf("production command-mode start: %v", startErr)
+			}
+			// Start's readiness probe runs only after the CLI returns and its
+			// job closes. Match the serving PID/image to the spawned daemon.
+			if pid, image, ok := pidOnPort(port); !ok || pid != witness.Daemon || !isOurEngineImage(image, bin) {
+				t.Fatalf("listener after CLI/job exit is not the fixture daemon: got pid=%d, want %d", pid, witness.Daemon)
+			}
+			t.Logf("production CLI %d was the sole member of its immediate job (flags=%#x); daemon %d served after job close", witness.CLI, witness.JobFlags, witness.Daemon)
+		})
+	}
+}
 
 // Use the same real job configuration and command lifetime as engine-manager.
 // The fake CLI launches a child in both modes; a daemon started independently

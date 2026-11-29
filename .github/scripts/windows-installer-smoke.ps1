@@ -74,15 +74,34 @@ if ($LASTEXITCODE -ne 0) { throw "Standalone installer build exited $LASTEXITCOD
 $sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
 Write-Evidence 'unsigned-reference-build' @{ version = $version; sha256 = $sha256 }
 
-# Source rules are the expected inventory; only live snapshots of firewall,
-# registry, shortcut and file state below count as install/uninstall evidence.
-$rulePrograms = @{}
-foreach ($line in Get-Content -LiteralPath 'services/installer/nvpair-setup.nsi') {
-    if ($line -match 'firewall add rule name="([^"]+)".*?program="\$INSTDIR\\([^"]+)"') {
-        $rulePrograms.Add($Matches[1], (Join-Path $installDir $Matches[2]))
-    }
+# Independent acceptance policy: program, protocol, local port. Proxies and
+# certain workers have program-wide rules; mDNS is UDP 5353 and the remaining
+# peer endpoints have fixed TCP ports. Do not read expectations from NSIS.
+$expectedRules = @{
+    'NVPAIR Ollama Proxy' = @('ollama-proxy.exe', 'Any', 'Any')
+    'NVPAIR LM Studio Proxy' = @('lmstudio-proxy.exe', 'Any', 'Any')
+    'NVPAIR oMLX Proxy' = @('omlx-proxy.exe', 'Any', 'Any')
+    'NVPAIR llama.cpp Proxy' = @('llamacpp-proxy.exe', 'Any', 'Any')
+    'NVPAIR Node Info' = @('nvpair-node-info.exe', 'Any', 'Any')
+    'NVPAIR Node Scanner' = @('nvpair-node-scanner.exe', 'Any', 'Any')
+    'NVPAIR Manual Nodes' = @('nvpair-manual-nodes.exe', 'Any', 'Any')
+    'NVPAIR Errors' = @('nvpair-errors.exe', 'Any', 'Any')
+
+    'NVPAIR mDNS (UDP 5353)' = @('ollama-proxy.exe', 'UDP', '5353')
+    'NVPAIR mDNS LM Studio Proxy (UDP 5353)' = @('lmstudio-proxy.exe', 'UDP', '5353')
+    'NVPAIR mDNS oMLX Proxy (UDP 5353)' = @('omlx-proxy.exe', 'UDP', '5353')
+    'NVPAIR mDNS llama.cpp Proxy (UDP 5353)' = @('llamacpp-proxy.exe', 'UDP', '5353')
+    'NVPAIR mDNS Node Info (UDP 5353)' = @('nvpair-node-info.exe', 'UDP', '5353')
+    'NVPAIR mDNS Node Scanner (UDP 5353)' = @('nvpair-node-scanner.exe', 'UDP', '5353')
+    'NVPAIR mDNS Workload Manager (UDP 5353)' = @('nvpair-workload-manager.exe', 'UDP', '5353')
+    'NVPAIR mDNS Errors (UDP 5353)' = @('nvpair-errors.exe', 'UDP', '5353')
+    'NVPAIR mDNS Cluster Manager (UDP 5353)' = @('nvpair-cluster-manager.exe', 'UDP', '5353')
+
+    'NVPAIR Workload Manager (TCP 14320)' = @('nvpair-workload-manager.exe', 'TCP', '14320')
+    'NVPAIR Cluster Manager (TCP 14321)' = @('nvpair-cluster-manager.exe', 'TCP', '14321')
+    'NVPAIR Engine Manager (TCP 14322)' = @('nvpair-engine-manager.exe', 'TCP', '14322')
+    'NVPAIR Engine Manager Control (TCP 14323)' = @('nvpair-engine-manager.exe', 'TCP', '14323')
 }
-if (-not $rulePrograms.Count) { throw 'No expected NSIS firewall rules found.' }
 
 # /D must be last and unquoted for NSIS, even when the path contains spaces.
 try {
@@ -132,13 +151,33 @@ try {
 
     $rules = @{}
     foreach ($rule in Get-PairFirewallRules) {
-        $program = ($rule | Get-NetFirewallApplicationFilter).Program
-        $rules.Add($rule.DisplayName, $program)
+        $address = $rule | Get-NetFirewallAddressFilter
+        $port = $rule | Get-NetFirewallPortFilter
+        $rules.Add($rule.DisplayName, @{
+            program = ($rule | Get-NetFirewallApplicationFilter).Program
+            direction = [string]$rule.Direction; action = [string]$rule.Action
+            enabled = [string]$rule.Enabled; profile = [string]$rule.Profile
+            remote_address = @($address.RemoteAddress); local_address = @($address.LocalAddress)
+            protocol = [string]$port.Protocol; local_port = @($port.LocalPort); remote_port = @($port.RemotePort)
+        })
     }
     Write-Evidence 'installed-firewall' $rules
-    if ($rules.Count -ne $rulePrograms.Count) { throw 'Installed firewall rule count differs from NSIS inventory.' }
-    foreach ($name in $rulePrograms.Keys) {
-        if ($rules[$name] -ne $rulePrograms[$name]) { throw "Missing or incorrect firewall rule: $name" }
+    if ($rules.Count -ne $expectedRules.Count) { throw 'Installed firewall rule count differs from known policy.' }
+    foreach ($name in $expectedRules.Keys) {
+        if (-not $rules.ContainsKey($name)) { throw "Missing firewall rule: $name" }
+        $exe, $protocol, $localPort = $expectedRules[$name]
+        $expected = @{
+            program = Join-Path $installDir "bin\$exe"
+            direction = 'Inbound'; action = 'Allow'; enabled = 'True'; profile = 'Any'
+            remote_address = 'LocalSubnet'; local_address = 'Any'
+            protocol = $protocol; local_port = $localPort; remote_port = 'Any'
+        }
+        foreach ($field in $expected.Keys) {
+            $actual = $rules[$name][$field] -join ','
+            if ($actual -ne $expected[$field]) {
+                throw "Firewall rule '$name': expected $field '$($expected[$field])', got '$actual'."
+            }
+        }
     }
 } finally {
     if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
