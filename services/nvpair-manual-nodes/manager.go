@@ -995,11 +995,14 @@ func (m *Manager) probeNode(entry ManualEntry) {
 	// errors:clear; further successful probes are no-ops.
 	switch {
 	case !reachable && prevFails < probeFailThreshold && curFails == probeFailThreshold:
-		msg := fmt.Sprintf("Manual node %q has not responded to probes for %d consecutive cycles (%s)", id, probeFailThreshold, probeFailThreshold*probeInterval)
-		// A node added by raw IP can't recover on its own if the device was
-		// reassigned a new address (sleep/wake, DHCP lease change); a hostname
-		// entry re-resolves on the next probe and recovers automatically.
-		if net.ParseIP(addr) != nil {
+		subject := fmt.Sprintf("Manual node %q", id)
+		if fromCluster {
+			subject = fmt.Sprintf("Cluster roster address %q for %q", addr, id)
+		}
+		msg := fmt.Sprintf("%s has not responded to probes for %d consecutive cycles (%s)", subject, probeFailThreshold, probeFailThreshold*probeInterval)
+		// Only a saved IP entry needs operator action after renumbering.
+		// Hostnames re-resolve, and roster seeds follow the cluster roster.
+		if !fromCluster && net.ParseIP(addr) != nil {
 			msg += ". This node was added by IP address, so if the device was reassigned a new IP it will not recover automatically — re-add it with the current address, or add it by hostname so it can be re-resolved."
 		}
 		if err := m.codec.Notify("errors:report", errors.ServiceError{

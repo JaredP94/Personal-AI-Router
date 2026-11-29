@@ -72,6 +72,12 @@ upgraded. Healthy plaintext engine ports do not prove a PAIR peer. Verified
 manual peers already use the same pinned-mTLS inventory and routing path as
 verified discovered peers; no weaker overlay transport is introduced.
 
+A **Cluster roster address** warning refers to the listed address, not to the
+whole peer. That address comes from cluster membership, not your saved entries.
+For example, a roster may still list a previous LAN address while the peer is
+reachable and verified at its saved overlay address. Do not re-add a working
+saved entry because of a roster address warning.
+
 Local unit tests are not a live multi-machine deployment check. Neither an
 unverified preview nor an entry's stored prior peer association can authorize
 routing, identity, scheduling inventory or telemetry.

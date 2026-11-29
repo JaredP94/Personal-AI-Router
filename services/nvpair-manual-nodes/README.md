@@ -150,11 +150,18 @@ Unreachable nodes emit no telemetry notification. Unlike `node/updated`, this no
 
 ### `node/removed`
 
-Emitted when a node is explicitly removed via `node/remove`.
+Emitted when a node is explicitly removed via `node/remove` or a cluster-seeded
+entry is dropped during roster sync.
 
 ### `errors:report` / `errors:clear`
 
-Emitted so the supervising broker can forward them into the `nvpair-errors` pipeline. A node whose probes fail `probeFailThreshold` consecutive times (3 probes, so roughly 30 s of unreachability) reports under the id `manual-nodes:probe-failed:<node-id>`; a subsequent successful probe clears the same id.
+Emitted so the supervising broker can forward them into the `nvpair-errors`
+pipeline. After 3 consecutive failed probes (roughly 30 s), the worker reports
+one warning for that entry under `manual-nodes:probe-failed:<node-id>`.
+A subsequent successful probe or removal of the entry clears the same id.
+For a cluster-seeded entry, the warning names the roster address that did not
+respond; it does not say the peer is offline or recommend re-adding the address.
+A saved IP entry still gets guidance on re-adding it after renumbering.
 
 ## JSON-RPC Methods (caller → manager)
 
