@@ -92,7 +92,7 @@ locked npm package's checksum. On each Mac the app was quiescent before
 `ditto` backed up the installed app and PAIR data. Both copies matched the
 original file contents, symlinks and modes before replacement. Both desktop
 apps relaunched with a broker and 13 workers. Functional checks used the
-packaged broker's RPC interface, not a desktop/TUI click-through.
+packaged broker's RPC interface, plus the desktop port-note check below.
 
 | Check | Observed |
 | --- | --- |
@@ -100,14 +100,14 @@ packaged broker's RPC interface, not a desktop/TUI click-through.
 | Verified model and inference | A retry downloaded the 101,016,128-byte SmolLM2-135M Q4_K_M file. Size and SHA-256 matched both the expected artifact and PAIR's manifest. Settings preview/apply selected the cache-relative file. Port 1237 advertised the catalog ID; non-streaming chat, streaming chat (including its terminator) and non-streaming Messages all returned HTTP 200. |
 | Cluster model management | The second Mac discovered the existing verified peer and listed the owned download. Deletion was refused while running. Restoring router mode produced a settings-change notification on the other Mac; the other Mac then stopped llama.cpp and deleted the model. The peer stayed verified as the entry disappeared. The temporary engine was uninstalled via PAIR. |
 | Saved versus effective port | With a non-explicit settings record, an owned loopback listener on 1237 moved the running proxy to 1238; the saved port stayed 1237 at revision 1. Freeing the port and restarting restored 1237 at revision 1. With an **explicit** record on the other Mac the occupied port instead exhausted proxy restarts: no fallback; the saved port/revision survived and the proxy returned after freeing the port and restarting it. Do not promise fallback on every conflict. |
-| Existing settings | Remote oMLX reported effective proxy port 1238, saved 1236. The existing LM Studio configuration also reserved 1236 as its server port. The three pre-existing engines retained their saved proxy/server ports and revisions on upgrade. |
+| Existing settings | On the local desktop, opening the verified peer’s oMLX Settings displayed “Running on port 1238 (saved setting: 1236).” The existing LM Studio configuration also reserved 1236 as its server port. The three pre-existing engines retained their saved proxy/server ports and revisions on upgrade. |
 
 **Limits:** The live check covered inference on the serving Mac and management
 from a verified peer, not a routed inference request from the second Mac.
 Discovery also showed an unverified record, and the desktop reported a missed
 manual-address probe; successful verified-peer operations do not establish
 roaming recovery. No re-pairing/removal, injected integrity or disk failures,
-visual port-note/TUI checks, restore rehearsal, final updater, or published
+local port-note/TUI click-through, restore rehearsal, final updater, or published
 asset test was performed. Windows, Linux desktop and Intel Mac runtime remain
 unverified.
 
