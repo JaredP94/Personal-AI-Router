@@ -238,6 +238,25 @@ Node and web targets. Refer to
 [`services/readme.md`](../services/readme.md#testing) for which Go tests skip
 themselves and why a skip is not a pass.
 
+### Native Windows x64 validation
+
+The [Windows validation workflow](../.github/workflows/windows-validation.yml)
+checks relevant pull requests on disposable, GitHub-hosted Windows Server
+2022 x64 VMs and supports manual dispatch. Its artifacts record the exact
+checkout SHA (the merge SHA for a PR), the PR head SHA, the runner environment,
+and either raw Go test JSON or installer inventory and checksums. Selected
+broker and engine tests must emit one `run` and one `pass` per expected case;
+skips or missing results fail the job. The engine fixtures cover owned job
+cleanup, command-daemon breakaway, stdin EOF, and hidden-console downloader
+cancellation without an external engine.
+
+A separate job builds the unsigned **standalone services** NSIS reference
+installer, runs silent install and uninstall, and checks the files, registry
+entry, shortcut and firewall rule inventory on the VM. It uploads diagnostics,
+not executables. Neither job validates real vendor apps, interactive console or
+GUI behavior, the Electron installer, upgrade/rollback, signing, or a released
+Windows asset. Do not run the installer smoke script on a developer machine.
+
 ## Where to Read Next
 
 - [Architecture](architecture.mdx) — process model, node-to-node transport,

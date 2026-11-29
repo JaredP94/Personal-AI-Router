@@ -245,6 +245,26 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "launch-job-child":
+			// Model a control CLI that starts a long-lived daemon without
+			// inheriting the CLI's stdio. Leave it for the job (or its test
+			// owner) to clean up after the CLI exits.
+			if len(os.Args) != 4 {
+				os.Exit(2)
+			}
+			child := exec.Command(os.Args[0], "persistent-host", os.Args[2], os.Args[3])
+			if err := child.Start(); err != nil {
+				os.Exit(2)
+			}
+			_ = child.Process.Release()
+			deadline := time.Now().Add(15 * time.Second)
+			for !filePresent(os.Args[2] + "-exit-cli") {
+				if time.Now().After(deadline) {
+					os.Exit(2)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			return
 		case "persistent-host":
 			// Model an app whose HTTP server can stop/restart without exiting.
 			var server *http.Server

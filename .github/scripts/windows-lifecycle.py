@@ -43,6 +43,9 @@ SUITES = {
                 "TestLMSCommandCancellationRequiresConfirmation/confirmed",
                 "TestLMSCommandCancellationRequiresConfirmation/unconfirmed",
                 "TestCommandStopAndRestartWithPersistentHost",
+                "TestWindowsCommandChildOwnership",
+                "TestWindowsCommandChildOwnership/owned-child-exits-on-job-close",
+                "TestWindowsCommandChildOwnership/command-daemon-survives-job-close",
             ),
         ),
     ),
@@ -104,6 +107,8 @@ def main():
         "pr_head_sha": os.getenv("PAIR_PR_HEAD_SHA") or None,
         "runner_os": os.environ["RUNNER_OS"],
         "runner_arch": os.environ["RUNNER_ARCH"],
+        "runner_environment": os.environ["RUNNER_ENVIRONMENT"],
+        "runner_image": os.getenv("ImageVersion"),
         "os_version": platform.platform(),
         "go_version": subprocess.check_output(["go", "version"], text=True).strip(),
         **json.loads(subprocess.check_output(
@@ -117,10 +122,11 @@ def main():
     if metadata["tested_sha"] != metadata["event_sha"]:
         raise SystemExit("checkout does not match the event SHA")
     if (platform.system(), metadata["runner_os"], metadata["runner_arch"],
-        metadata["GOOS"], metadata["GOARCH"], metadata["GOHOSTOS"], metadata["GOHOSTARCH"]) != (
-        "Windows", "Windows", "X64", "windows", "amd64", "windows", "amd64"
+        metadata["runner_environment"], metadata["GOOS"], metadata["GOARCH"],
+        metadata["GOHOSTOS"], metadata["GOHOSTARCH"]) != (
+        "Windows", "Windows", "X64", "github-hosted", "windows", "amd64", "windows", "amd64"
     ):
-        raise SystemExit("validation requires native Windows x64")
+        raise SystemExit("validation requires a GitHub-hosted native Windows x64 runner")
 
     directory, *groups = SUITES[suite]
     for name, tests in groups:
