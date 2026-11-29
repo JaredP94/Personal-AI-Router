@@ -102,6 +102,10 @@ This project exists as a forward-looking extension that introduces practical fea
 15. **Anthropic Messages API (0.9.0)**
    - `/v1/messages` routes through every proxy to engines that serve it natively (Ollama 0.14.0+, LM Studio 0.4.1+, oMLX 0.1.0+), so clients such as Claude Code can use PAIR.
 
+16. **llama.cpp and verified-peer model management (0.10.0 candidate)**
+   - On Apple Silicon, browse the curated catalog, download checked single-file Q4_K_M models, and select a local startup model. Desktop and TUI can list and delete PAIR-owned downloads on a verified peer once its engine is stopped. The llama.cpp proxy defaults to port 1237.
+   - Engine settings distinguish the saved port from the port in use without overwriting the saved choice.
+
 ## What is supported
 
 | | |
@@ -110,7 +114,7 @@ This project exists as a forward-looking extension that introduces practical fea
 | **Architectures** | x64 and arm64 on all three. Windows on ARM is experimental. |
 | **Packaging targets** | Windows `.exe`; Linux `.deb`; macOS `.dmg`. Published assets vary by release; this fork's current release ships **macOS arm64 only**. For other targets, [build from source](docs/building.mdx). |
 | **Mixing nodes** | Windows, Linux, and macOS nodes can all be paired with each other |
-| **Inference engines** | Ollama, LM Studio, and oMLX (Apple Silicon MLX) |
+| **Inference engines** | Ollama, LM Studio, oMLX (Apple Silicon MLX), and llama.cpp (macOS arm64, starting with 0.10.0) |
 
 **PAIR running on a machine does not mean an engine will.** PAIR itself runs on
 any supported Windows, Linux, or macOS machine. Each engine sets its own requirements
@@ -152,7 +156,7 @@ Windows `.exe`, Linux `.deb`, and macOS `.dmg` are supported build targets, not 
 promise that this fork publishes all of them for each release.
 
 **Upgrade clients and services together:** Desktop `0.9.0` ships service
-product `3.0.0`. Relay protocol stays v2, introduced in `0.7.0-rc.1`. Do not mix
+product `3.0.0`; the `0.10.0` candidate bundles product `3.1.0`. Relay protocol stays v2, introduced in `0.7.0-rc.1`. Do not mix
 pre-v2 desktop/TUI clients or individual workers from other bundles with this
 bundle. See the changelog for the changes in this release.
 
