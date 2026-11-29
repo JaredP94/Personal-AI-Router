@@ -1109,7 +1109,7 @@ func TestSyncClusterMembers(t *testing.T) {
 			ID:        "Peer",
 			NodeUUID:  peerUUID,
 			Name:      "Peer",
-			IPAddress: "100.107.205.77",
+			IPAddress: "192.0.2.1",
 			State:     "member",
 		},
 	}
@@ -1129,6 +1129,12 @@ func TestSyncClusterMembers(t *testing.T) {
 	}
 	bindTestManager(t, m)
 
+	// The roster seeds identity synchronously. The first probe samples the clock
+	// before replacing that snapshot; hold it there to inspect both phases.
+	probe := make(chan struct{})
+	releaseProbe := sync.OnceFunc(func() { close(probe) })
+	t.Cleanup(releaseProbe)
+	m.now = func() time.Time { <-probe; return time.Now() }
 	m.syncClusterMembers()
 
 	nodes := m.listNodes()
@@ -1141,8 +1147,15 @@ func TestSyncClusterMembers(t *testing.T) {
 	if nodes[0].ClusterUUID != peerUUID {
 		t.Fatalf("expected ClusterUUID %s, got %s", peerUUID, nodes[0].ClusterUUID)
 	}
-	if nodes[0].Address != "100.107.205.77" {
-		t.Fatalf("expected Address 100.107.205.77, got %s", nodes[0].Address)
+	if nodes[0].Address != members[1].IPAddress {
+		t.Fatalf("expected Address %s, got %s", members[1].IPAddress, nodes[0].Address)
+	}
+
+	releaseProbe()
+	readCaptureUntil(t, rw, func(msg Message) bool { return msg.Method == "node/discovered" })
+	nodes = m.listNodes()
+	if len(nodes) != 1 || nodes[0].IdentityVerification != "unverified" || nodes[0].HostUUID != "" || nodes[0].ClusterUUID != "" {
+		t.Fatalf("expected one unverified node after the unsuccessful probe, got %#v", nodes)
 	}
 
 	// Now remove peer from members.json
