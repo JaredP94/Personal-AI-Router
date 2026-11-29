@@ -12,9 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Source changes for the planned **0.10.0** release; not yet published or
-certified as packaged artifacts. Live validation of the combined changes is
-[pending](docs/release-readiness.mdx#live-validation-pending). llama.cpp support
+## [0.10.0] - Pending publication
+
+The [packaged candidate smoke test](docs/release-readiness.mdx#packaged-candidate-smoke-test-2026-11-29)
+covers two Apple Silicon Macs, not published release assets. llama.cpp support
 is macOS arm64 only; Windows runtime behavior remains untested.
 
 ### Added

@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 The next planned fork release is **0.10.0**. This checklist describes source
 changes since `v0.9.0` through `877e99f` (fork PRs #55–#67), not a released
 artifact. Release numbering, packaging and publication are separate work; this
-documentation update changes no versions or installed applications. Historical
+candidate validation does not certify the final release assets. Historical
 validation and maintenance notes below remain evidence only for their stated
 builds and dates.
 
@@ -48,7 +48,7 @@ builds and dates.
   notes. llama.cpp peer settings updates now stay live. Previously overwritten
   saved choices are not reconstructed automatically.
 
-See [Unreleased](../CHANGELOG.md#unreleased) for the user-facing notes and
+See the [0.10.0 changelog](../CHANGELOG.md) for the user-facing notes and
 [known issues](known-issues.mdx#llamacpp-model-hub-limitations) for model limits.
 Runtime engine/model downloads are not bundled dependencies; their own terms
 apply. A checksum verifies bytes, not publisher trust or notarization.
@@ -82,38 +82,38 @@ multi-node inference. PR #60–#62 contain earlier local packaged smoke evidence
 with their own incomplete checks; that evidence does not certify #63–#67 or a
 0.10.0 artifact. The 2026-11-05 evidence below predates all these changes.
 
-## Live validation (pending)
+## Packaged candidate smoke test (2026-11-29)
 
-**Placeholder — no combined 0.10.0 live-validation result is recorded yet.**
-Before release, record the exact commit, package digest, macOS versions,
-machine architecture, method, observed results and anything not exercised.
+Two macOS 27.2.1 arm64 Macs ran the same local ZIP built from `7df8565`
+(SHA-256 `3e03bf8cf8868a65c7f982a14d5f8fab0f3f84f48732b09015e83a31733fd2da`).
+This was the combined candidate, still labelled **0.9.0**, not a published
+0.10.0 asset. Electron 42.10.0 came from a local cache checked against the
+locked npm package's checksum. On each Mac the app was quiescent before
+`ditto` backed up the installed app and PAIR data. Both copies matched the
+original file contents, symlinks and modes before replacement. Both desktop
+apps relaunched with a broker and 13 workers. Functional checks used the
+packaged broker's RPC interface, plus the desktop port-note check below.
 
-- [ ] Install the candidate packaged app on two backed-up macOS arm64 Macs;
-  verify upgrade/data retention, broker plus all 13 workers, app relaunch,
-  signatures/notarization status and restore/rollback procedure.
-- [ ] Through PAIR, install llama.cpp; download/cancel/retry a catalog model;
-  confirm size/checksum and catalog ID; run streaming/non-streaming inference
-  through port 1237 (chat and Messages); stop/restart, delete the owned model,
-  and uninstall while checking cache retention. Exercise failed integrity,
-  disk-space and identity checks without treating an error as cancellation.
-- [ ] In desktop and TUI, check verified-peer installed models, stopped-engine
-  owned deletion, running/unowned refusal, inventory refresh and cache-error
-  recovery; confirm the peer startup-picker limitation and settings updates.
-- [ ] Check the running-port note locally and on a verified desktop peer;
-  exercise an occupied port, confirm the saved value/revision stays unchanged,
-  and ensure viewing/editing a peer cannot alter a local editor. Do not infer
-  a next-start retry from the note.
-- [ ] Check discovery/pairing on both Macs, address roaming with a remaining
-  authenticated path, manual-address precedence, peer removal and same-UUID
-  preview/verified-row separation. Recheck unclustered LAN reachability.
+| Check | Observed |
+| --- | --- |
+| Catalog and cancellation | PAIR installed and started llama.cpp. Catalog returned 94 models; a SmolLM2 search returned 34. Cancellation was accepted at the first progress event, ended as cancelled, and left no cache file or pull-failed error. |
+| Verified model and inference | A retry downloaded the 101,016,128-byte SmolLM2-135M Q4_K_M file. Size and SHA-256 matched both the expected artifact and PAIR's manifest. Settings preview/apply selected the cache-relative file. Port 1237 advertised the catalog ID; non-streaming chat, streaming chat (including its terminator) and non-streaming Messages all returned HTTP 200. |
+| Cluster model management | The second Mac discovered the existing verified peer and listed the owned download. Deletion was refused while running. Restoring router mode produced a settings-change notification on the other Mac; the other Mac then stopped llama.cpp and deleted the model. The peer stayed verified as the entry disappeared. The temporary engine was uninstalled via PAIR. |
+| Saved versus effective port | With a non-explicit settings record, an owned loopback listener on 1237 moved the running proxy to 1238; the saved port stayed 1237 at revision 1. Freeing the port and restarting restored 1237 at revision 1. With an **explicit** record on the other Mac the occupied port instead exhausted proxy restarts: no fallback; the saved port/revision survived and the proxy returned after freeing the port and restarting it. Do not promise fallback on every conflict. |
+| Existing settings | On the local desktop, opening the verified peer’s oMLX Settings displayed “Running on port 1238 (saved setting: 1236).” The existing LM Studio configuration also reserved 1236 as its server port. The three pre-existing engines retained their saved proxy/server ports and revisions on upgrade. |
 
-Windows runtime, Linux desktop, Intel Macs and final published artifacts are
-not validated by this placeholder. Windows process jobs, console behavior and
-installer lifecycle need a real Windows test before any runtime-support claim.
+**Limits:** The live check covered inference on the serving Mac and management
+from a verified peer, not a routed inference request from the second Mac.
+Discovery also showed an unverified record, and the desktop reported a missed
+manual-address probe; successful verified-peer operations do not establish
+roaming recovery. No re-pairing/removal, injected integrity or disk failures,
+local port-note/TUI click-through, restore rehearsal, final updater, or published
+asset test was performed. Windows, Linux desktop and Intel Mac runtime remain
+unverified.
 
 ## 0.10.0 open decisions
 
-- Complete and record the combined live checklist above, then decide the exact
+- Review the remaining validation limits above, then decide the exact
   release commit and publication scope. Inspect the actual fork assets rather
   than inheriting upstream signing, notarization or platform claims. The latest
   published fork release remains unsigned/unnotarized macOS arm64 **0.9.0**.
@@ -182,7 +182,7 @@ fresh Ollama download pinning, status races/test cleanup and FreeBSD compilation
 (#58), and Windows owned-process jobs (#59). oMLX stop now confirms serving-PID
 exit when available; LM Studio's persistent host is not required to exit.
 Windows runtime remains untested. These findings are no longer listed as
-unfixed source defects; combined packaged validation is still pending above.
+unfixed source defects; the combined candidate results and limits are listed above.
 
 llama.cpp was not included in the 2026-11-05 build. Its later PR-specific smoke
 checks do not replace the combined-release checklist.
