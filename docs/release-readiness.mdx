@@ -5,12 +5,9 @@ SPDX-License-Identifier: Apache-2.0
 
 # Next Release Readiness
 
-The next planned fork release is **0.10.0**. This checklist describes source
-changes since `v0.9.0` through `877e99f` (fork PRs #55–#67), not a released
-artifact. Release numbering, packaging and publication are separate work; this
-candidate validation does not certify the final release assets. Historical
-validation and maintenance notes below remain evidence only for their stated
-builds and dates.
+The fork published **0.10.0** on 2026-11-29. This page separates source and CI
+coverage from the candidate smoke test and the later checks of the published
+macOS arm64 ZIP. Historical results apply only to the stated builds.
 
 ## Included in 0.10.0
 
@@ -111,19 +108,33 @@ local port-note/TUI click-through, restore rehearsal, final updater, or publishe
 asset test was performed. Windows, Linux desktop and Intel Mac runtime remain
 unverified.
 
-## 0.10.0 open decisions
+## Published release validation (2026-11-29)
 
-- Review the remaining validation limits above, then decide the exact
-  release commit and publication scope. Inspect the actual fork assets rather
-  than inheriting upstream signing, notarization or platform claims. The latest
-  published fork release remains unsigned/unnotarized macOS arm64 **0.9.0**.
-- Decide whether to accept the documented llama.cpp scope: macOS arm64,
-  single-file Q4_K_M catalog, no peer startup-model picker, no promised partial
-  download resume, and stopped-engine owned deletion. Packaged update/rollback
-  and multi-node inference remain gates, not completed certification.
-- Keep the existing unclustered macOS reachability limitation and remaining
-  platform/metrics/profiling checks below visible; no new benchmark or
-  zero-overhead claim is made by this update.
+The [v0.10.0 release](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v0.10.0)
+points to `3a0d6789`. All eight assets were downloaded and checked. The DMG
+and app ZIP contain desktop 0.10.0 and service product 3.1.0 for macOS arm64.
+Neither Developer ID signing nor notarization is provided.
+
+- **Install and rollback:** Both Macs installed the published app ZIP (SHA-256
+  `917ff7843c0df718333fa2b40219824c1685e479079db5b5b20322ed39f68790`).
+  Each machine stopped PAIR, backed up the prior candidate app **and data**
+  with `ditto`, and verified regular-file contents, modes, and symlinks.
+  After a first launch of 0.10.0, both restored and launched the candidate
+  from backup, then installed and launched the release again. Each ended with
+  its broker and 13 workers. This was a manual replacement and rollback, not
+  an automatic-updater test.
+- **Routed inference:** The initiating Mac had no Ollama engine listening on
+  11435. A chat request to its loopback PAIR proxy on 11434 for `qwen2.5:0.5b`
+  returned HTTP 200 with a nonempty completion. The verified peer's Ollama
+  engine reported the model loaded; it was returned to its prior stopped
+  state. This verifies one routed Ollama request, not every engine or route.
+- **Outstanding:** A verified saved address worked while a separate
+  cluster-seeded address for the same peer was stale. See [#71](https://github.com/JaredP94/Personal-AI-Router/issues/71);
+  no saved address or roster was removed. Windows runtime [#72](https://github.com/JaredP94/Personal-AI-Router/issues/72),
+  detached LM Studio download behavior [#73](https://github.com/JaredP94/Personal-AI-Router/issues/73)
+  and development oMLX restart timing [#74](https://github.com/JaredP94/Personal-AI-Router/issues/74)
+  are separate follow-ups. The earlier candidate's limits still apply except
+  where superseded by these published-build checks.
 
 ### Held items
 
@@ -192,8 +203,7 @@ checks do not replace the combined-release checklist.
 - [x] Backfill `0.7.0-rc.1` in the changelog using its published notes and source;
   keep later performance changes under **Unreleased**.
 - [x] Separate supported build targets from published assets. The fork's latest
-  release is an unsigned/unnotarized macOS arm64 candidate, even though GitHub
-  marks it regular/latest.
+  release is unsigned/unnotarized macOS arm64 and marked Latest on GitHub.
 - [x] Correct current source inventory: 15 service executables, 13 supervised workers,
   and a separate TUI; distinguish standalone/desktop startup requirements.
 - [x] Document relay v2 envelopes, epoch recovery, broker-client silence handling,
