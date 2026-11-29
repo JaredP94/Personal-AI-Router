@@ -12,10 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.10.0] - Pending publication
+## [0.10.0] - 2026-11-29
 
-The [packaged candidate smoke test](docs/release-readiness.mdx#packaged-candidate-smoke-test-2026-11-29)
-covers two Apple Silicon Macs, not published release assets. llama.cpp support
+See the [release assets](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v0.10.0) and
+[published-build validation](docs/release-readiness.mdx#published-release-validation-2026-11-29). llama.cpp support
 is macOS arm64 only; Windows runtime behavior remains untested.
 
 ### Added

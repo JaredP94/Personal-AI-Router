@@ -12,11 +12,11 @@ Report vulnerabilities privately as described in [Security](../SECURITY.md).
 
 ## Current Fork Release Is an Unsigned macOS Build
 
-The latest published fork build, `0.9.0`, targets macOS arm64 only. It is
+The latest published fork build, `0.10.0`, targets macOS arm64 only. It is
 unsigned/unnotarized; its privileged helper and helper-based firewall setup are
 unavailable. Downloading via `curl` or verifying its checksum does not change
 those trust restrictions. Windows/Linux desktop and Intel Mac runtime validation
-remain outstanding for that release. See the [release notes](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v0.9.0)
+remain outstanding for that release. See the [release notes](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v0.10.0)
 for the exact tested scope; source-platform support is not artifact certification.
 
 `nvpair-helper-ctl trust` checks the host app and the tool against helper code-signing
@@ -28,7 +28,7 @@ can reach this machine.
 
 ## llama.cpp Model Hub Limitations
 
-**Unreleased source, not certification of a published package.** The managed
+**Available in 0.10.0.** The managed
 b12171 engine supports macOS arm64 only. Its existing ad-hoc signatures are
 checked for integrity, but it is not notarized; a checksum does not establish
 publisher trust.
@@ -154,7 +154,7 @@ This remains open in [release readiness](release-readiness.mdx#known-limitations
 
 ## Roaming Peers Still Need a Reachable Address
 
-**Improved in unreleased source (#55), pending combined live validation.** PAIR
+**Improved in 0.10.0 (#55); full roaming recovery remains unverified.** PAIR
 remembers a bounded set of addresses learned only from pin-verified cluster
 connections and keeps the pairing-time address as a fallback. Public discovery
 and relayed third-party address claims do not teach that set. User-saved manual
@@ -205,7 +205,7 @@ An external HTTP service with no local executable cannot provide a CLI.
 
 ## Platform Limits Worth Knowing
 
-- **Windows engine process ownership is not runtime-validated.** Unreleased
+- **Windows engine process ownership is not runtime-validated.** The 0.10.0
   engine-manager uses kill-on-close jobs for owned servers/downloads/helpers;
   command-mode controls intentionally preserve independent vendor daemons.
   Unix CI, cross-compilation and injected-job tests do not prove Windows job
