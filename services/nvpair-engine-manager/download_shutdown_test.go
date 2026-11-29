@@ -174,21 +174,25 @@ func testRunStopsDownloader(t *testing.T, ignore, midCancel, tree, exitEarly, us
 			t.Fatal("downloader child alive after Run returned")
 		}
 	}
-	interrupted, cancelled := false, false
+	want := "interrupted"
+	if userCancel {
+		want = "cancelled"
+	}
+	var terminal []string
 	for len(events) > 0 {
 		ev := <-events
-		if !userCancel && ev.Stage == "cancelled" {
-			t.Fatal("shutdown claimed cancellation succeeded")
+		switch ev.Stage {
+		case "interrupted", "cancelled", "done", "error":
+			if ev.OpID != "shutdown-pull" {
+				t.Fatalf("terminal event for unexpected operation %q", ev.OpID)
+			}
+			terminal = append(terminal, ev.Stage)
 		}
-		interrupted = interrupted || ev.Stage == "interrupted"
-		cancelled = cancelled || ev.Stage == "cancelled"
 	}
-	if !userCancel && !interrupted {
-		t.Fatal("no interrupted terminal update")
+	if len(terminal) != 1 || terminal[0] != want {
+		t.Fatalf("terminal pull stages = %v, want exactly one %q", terminal, want)
 	}
-	if userCancel && !cancelled {
-		t.Fatal("no confirmed cancellation after process-group cleanup")
-	}
+	t.Logf("observed exactly one %s terminal pull event after cleanup", want)
 	ex.pullMu.Lock()
 	remaining := len(ex.pulls)
 	ex.pullMu.Unlock()
