@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Windows desktop installer smoke
+
+on:
+    pull_request:
+        paths:
+            - '.github/workflows/windows-desktop-smoke.yml'
+            - '.github/scripts/windows-desktop-smoke.ps1'
+            - 'desktop/**'
+            - 'services/**'
+            - 'scripts/**'
+            - 'LICENSE'
+            - 'THIRD_PARTY_NOTICES.md'
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: windows-desktop-smoke-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+    installer:
+        name: Windows x64 Electron NSIS smoke
+        runs-on: windows-2022
+        timeout-minutes: 20
+        env:
+            GOTOOLCHAIN: local
+            CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+            PAIR_TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        steps:
+            - uses: actions/checkout@v5.0.0
+              with:
+                  ref: ${{ env.PAIR_TEST_SHA }}
+                  persist-credentials: false
+            - uses: actions/setup-node@v5.0.0
+              with:
+                  node-version: '25.5.0'
+            - uses: actions/setup-go@v6.0.0
+              with:
+                  go-version: '1.26.7'
+                  cache: false
+            - run: npm ci --prefer-offline
+              working-directory: desktop
+            - name: Build unsigned reference installer (publish never)
+              run: npm run build:win:x64
+              working-directory: desktop
+            - name: Verify silent install and uninstall on this disposable VM
+              shell: pwsh
+              run: ./.github/scripts/windows-desktop-smoke.ps1
+            - name: Upload checksums and observations only
+              if: always()
+              uses: actions/upload-artifact@v4.6.2
+              with:
+                  name: windows-x64-electron-nsis-${{ env.PAIR_TEST_SHA }}
+                  path: ${{ runner.temp }}/pair-windows-desktop/evidence.json
+                  if-no-files-found: ignore
+                  retention-days: 7
