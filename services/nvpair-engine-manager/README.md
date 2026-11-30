@@ -225,19 +225,30 @@ the pin only selects the initial install, not a permanent runtime version.
 
 ### oMLX: the release disk image
 
-oMLX installs the way oMLX recommends: the `.dmg` from its GitHub releases,
-copied to `/Applications`. The manifest pins one build per macOS release
-(`fetch_variants`, newest first, each with its SHA-256): the runner downloads the
-first whose `min_os_version` the host meets, so macOS 26–27 and macOS 15 each get
-their own build, and an older macOS reports that no build fits. The manifest's
+Fresh installs use [oMLX v0.8.4](https://github.com/jundot/omlx/releases/tag/v0.8.4)
+on macOS arm64. PAIR downloads the official `.dmg` and copies the app to
+`/Applications`. The manifest pins each image to its release SHA-256 and
+selects by macOS major version: the macOS 26–27 image from 26 onward and the
+Sequoia image for 15. An older macOS reports that no build fits. The MLX library
+in the 26–27 image targets macOS 26.2, as it did in v0.7.3; this major-version
+selector does not distinguish macOS 26.0 and 26.1. The manifest's
 `disk_image` step, which the engine manager runs itself rather than through a
 shell, mounts the image read-only, copies `oMLX.app` into a hidden staging bundle
 beside `/Applications/oMLX.app` and renames it into place once complete (unless an
 app is already there), detaches the image on every path — failure and
 cancellation included — and opens the app. Opening it is what
-writes `~/.omlx/bin/omlx`, the CLI shim PAIR detects and drives, so the first-run
-setup window appears then. The app updates itself afterwards, so the pinned
-version only decides what a fresh install starts from.
+writes `~/.omlx/bin/omlx`, the CLI shim PAIR detects and runs.
+
+If oMLX asks **Enable `omlx` in Terminal?**, choose **Dismiss Now** to continue
+without changing shell startup files. PAIR uses the shim's path directly and
+does not need it on `PATH`. oMLX waits for a response before starting its
+control socket, so PAIR can report it installed before it can start the server.
+This vendor prompt can appear on a fresh account or on a later app launch while
+the shim is still off `PATH`. It is separate from macOS first-open confirmation
+and from oMLX's setup wizard. In the wizard, keep the server on loopback and
+choose port **1235** instead of oMLX's default **8000** to match the bundled
+PAIR configuration. The app updates itself afterwards, so the pin only affects
+fresh installs.
 
 `install.creates` names `/Applications/oMLX.app`: an install that finds an app
 already there opens it but does not record it as PAIR's (and drops any earlier
@@ -829,7 +840,7 @@ progress subscription dropped its last frame.
   This follows [the CLI cancellation flow](https://github.com/lmstudio-ai/lms/blob/43d4b2680e3cf679ad19753fcc7af0cb0e4a12a2/src/handleDownloadWithProgressBar.ts);
   the daemon's storage lifecycle remains the engine's responsibility.
 - **oMLX:** the bundled macOS arm64 manifest has no `pull_model` action, so PAIR
-  exposes no download/Cancel button. [oMLX v0.7.3 admin tasks](https://github.com/jundot/omlx/blob/v0.7.3/omlx/admin/hf_downloader.py)
+  exposes no download/Cancel button. [oMLX v0.8.4 admin tasks](https://github.com/jundot/omlx/blob/v0.8.4/omlx/admin/hf_downloader.py)
   support progress and cancellation in its separate admin interface, but mark a
   task cancelled before its worker has stopped writing. That is not a confirmed
   stop contract PAIR can use. oMLX itself cleans incomplete staging files on
