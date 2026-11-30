@@ -1,6 +1,6 @@
 {
     "name": "nvpair",
-    "version": "0.10.1",
+    "version": "1.0.0",
     "description": "Personal AI Router",
     "engines": {
         "node": ">=25.5.0"
