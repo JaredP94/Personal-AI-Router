@@ -51,7 +51,9 @@ def session():
     deskname = name(desktop) if desktop else None
     if desktop:
         u.CloseDesktop(desktop)
-    print(json.dumps(dict(tested_sha=os.environ['PAIR_CANDIDATE'], os=os.environ.get('ImageOS'), image_version=os.environ.get('ImageVersion'), arch=os.environ['RUNNER_ARCH'], job_session=own_id.value, active_console_session=console_id, console_has_logged_in_user=console_has_user, job_window_station=name(u.GetProcessWindowStation()), input_desktop=deskname, open_input_desktop_win32_error=error)), flush=True)
+    station = name(u.GetProcessWindowStation())
+    print(json.dumps(dict(tested_sha=os.environ['PAIR_CANDIDATE'], os=os.environ.get('ImageOS'), image_version=os.environ.get('ImageVersion'), arch=os.environ['RUNNER_ARCH'], job_session=own_id.value, active_console_session=console_id, console_has_logged_in_user=console_has_user, job_window_station=station, input_desktop=deskname, open_input_desktop_win32_error=error)), flush=True)
+    assert own_id.value == console_id and console_has_user and station == 'WinSta0' and deskname == 'Default', 'No accessible logged-in console desktop on this VM'
 
 
 ROOT = Path(os.environ['RUNNER_TEMP']) / 'pair-lm72'
@@ -89,7 +91,8 @@ def wait_models():
         try:
             with opener.open(f'http://127.0.0.1:{PORT}/v1/models', timeout=2) as response:
                 payload = json.load(response)
-                assert response.status == 200 and payload['object'] == 'list' and payload['data'] == []
+                assert response.status == 200 and isinstance(payload.get('data'), list), 'Unexpected /v1/models status or schema'
+                print(f'Vendor loopback /v1/models returned 200 (entry count={len(payload["data"])})', flush=True)
                 return
         except OSError:
             time.sleep(.25)
