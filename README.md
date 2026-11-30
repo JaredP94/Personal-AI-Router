@@ -108,6 +108,8 @@ This project exists as a forward-looking extension that introduces practical fea
 
 ## What is supported
 
+See [Apple Silicon compatibility](docs/v1-support.mdx) for engine OS requirements, client interfaces, and the manual update and rollback procedure for the fork’s 1.0 scope.
+
 | | |
 | --- | --- |
 | **Operating systems** | Windows 11; Linux; macOS |
