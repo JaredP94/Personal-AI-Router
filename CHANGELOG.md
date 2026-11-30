@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Fresh oMLX installs use v0.8.4 (`nvpair-engine-manager`)**: The two official macOS arm64 disk images are pinned by SHA-256. PAIR does not replace an existing oMLX app or change the vendor's update flow.
 
+## [0.10.1] - Release candidate (not published)
+
+Candidate scope: macOS Apple Silicon (arm64) only, without Developer ID signing
+or notarization. Desktop `0.10.1` pairs with service product/installer `3.1.1`;
+relay protocol remains v2. No Windows asset is planned. The latest published
+release remains [v0.10.0](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v0.10.0).
+See [candidate scope and limits](docs/release-readiness.mdx#0101-release-candidate-not-published).
+
 ### Fixed
 - **Failed cluster roster probes name the address that failed (`nvpair-manual-nodes` 1.4.1)**: The warning no longer suggests re-adding a saved address or implies the peer is offline. It does not remove stale roster entries or change saved addresses, verification or routing ([#77](https://github.com/JaredP94/Personal-AI-Router/pull/77)).
 

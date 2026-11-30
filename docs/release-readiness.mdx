@@ -5,9 +5,34 @@ SPDX-License-Identifier: Apache-2.0
 
 # Next Release Readiness
 
-The fork published **0.10.0** on 2026-11-29. This page separates release-time
-source, CI and smoke-test coverage from [post-release follow-ups](#post-release-follow-ups).
-Each result applies only to the stated build and scenario.
+The latest published fork release is **0.10.0** (2026-11-29). This page
+separates the next candidate from published-build evidence and
+[post-release follow-ups](#post-release-follow-ups). Each result applies only
+to the stated build and scenario.
+
+## 0.10.1 release candidate (not published)
+
+This patch candidate targets **macOS arm64 only**, with desktop `0.10.1`,
+service product/installer `3.1.1` and relay protocol v2. The only component
+version changed since `0.10.0` is `nvpair-manual-nodes` (`1.4.1`), which
+[names the failed roster address](#cluster-roster-address-warnings). No roster
+pruning, saved-address migration or routing change is included. The oMLX
+installer pin stays at `v0.7.3`; engines and model weights are not bundled.
+
+- No Developer ID signing or notarization is planned. The privileged helper
+  and helper-based firewall setup are unavailable; use manual setup if needed.
+  A checksum verifies bytes, not publisher identity or platform trust.
+- The hosted [Windows x64 checks](#native-windows-x64-lifecycle-and-installer)
+  are source and installer smoke coverage, not Windows release assets or
+  Windows support certification. Windows, Linux desktop and Intel Mac assets
+  are not planned for this candidate.
+- Source checks and local archive inspection do not establish live install,
+  rollback, automatic update or routed inference for the exact candidate.
+  The earlier `0.10.0` results below apply to their own builds only. See the
+  [known issues](known-issues.mdx) for engine and discovery boundaries.
+
+The candidate has no download link. Download the published build from
+[v0.10.0](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v0.10.0).
 
 ## Included in 0.10.0
 
@@ -79,6 +104,23 @@ multi-node inference. PR #60–#62 contain earlier local packaged smoke evidence
 with their own incomplete checks; that evidence does not certify #63–#67 or a
 0.10.0 artifact. The 2026-11-05 evidence below predates all these changes.
 
+### Native Windows reference checks
+
+For [#72](https://github.com/JaredP94/Personal-AI-Router/issues/72),
+[#76](https://github.com/JaredP94/Personal-AI-Router/pull/76) exercises native
+Windows Server 2022 x64 jobs, a fixture control CLI and daemon, and the
+standalone services installer. The separate **Windows desktop installer smoke**
+workflow builds the unsigned Electron NSIS installer with publishing disabled.
+It runs on the exact PR head for packaging-relevant changes and supports manual
+runs. It silently installs and uninstalls on a fresh GitHub-hosted VM, checks
+installed payload bytes, per-machine registration, shortcuts and firewall
+policy, verifies both process-closing hooks with a fixture, and checks that
+markers in the current and legacy PAIR data roots and updater directory survive.
+It retains a small JSON record with the tested revision, installer checksum and
+observations, never the installer or user data. See #72 for run links and the
+remaining Windows checks. Silent smoke coverage does not establish interactive
+uninstall choices, packet reachability, ARM64 support, or release signing.
+
 ## Packaged candidate smoke test (2026-11-29)
 
 Two macOS 27.2.1 arm64 Macs ran the same local ZIP built from `7df8565`
@@ -148,9 +190,9 @@ release-time validation.
 ### Cluster roster address warnings
 
 [#71](https://github.com/JaredP94/Personal-AI-Router/issues/71) is closed.
-[#77](https://github.com/JaredP94/Personal-AI-Router/pull/77) is on `main`
-(`nvpair-manual-nodes` 1.4.1), but has not been published; the 0.10.0 release
-contains 1.4.0. The new warning identifies the failed roster address instead of
+[#77](https://github.com/JaredP94/Personal-AI-Router/pull/77) is included in
+the unpublished 0.10.1 candidate (`nvpair-manual-nodes` 1.4.1); the 0.10.0
+release contains 1.4.0. The new warning identifies the failed roster address instead of
 suggesting that the operator re-add a saved address or implying the peer is
 unreachable. It does not remove stale roster addresses or change saved entries,
 identity verification or routing.
