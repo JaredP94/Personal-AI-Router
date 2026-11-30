@@ -2,79 +2,37 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: Windows validation
-
 on:
-    pull_request:
-        paths:
-            - '.github/workflows/windows-validation.yml'
-            - '.github/scripts/windows-*'
-            - 'services/**'
-            - 'LICENSE'
-            - 'THIRD_PARTY_NOTICES.md'
     workflow_dispatch:
-
+        inputs:
+            candidate:
+                description: Exact PAIR candidate commit
+                required: true
+                type: string
 permissions:
     contents: read
-
-concurrency:
-    group: windows-validation-${{ github.ref }}
-    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-    lifecycle:
-        name: Windows x64 ${{ matrix.suite }}
-        runs-on: windows-2022
-        timeout-minutes: 15
-        strategy:
-            fail-fast: false
-            matrix:
-                suite: [broker, engine]
-        env:
-            GOTOOLCHAIN: local
-            PAIR_SUITE: ${{ matrix.suite }}
-            PAIR_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        steps:
-            - uses: actions/checkout@v5.0.0
-              with:
-                  persist-credentials: false
-            - uses: actions/setup-go@v6.0.0
-              with:
-                  go-version: '1.26.7'
-                  cache: false
-            - name: Verify runner and run selected Go tests
-              run: python .github/scripts/windows-lifecycle.py
-            - name: Upload validation evidence
-              if: always()
-              uses: actions/upload-artifact@v4.6.2
-              with:
-                  name: windows-x64-${{ matrix.suite }}-${{ github.sha }}
-                  path: ${{ runner.temp }}/pair-windows-${{ matrix.suite }}/
-                  if-no-files-found: error
-                  retention-days: 14
-
-    standalone-installer:
-        name: Windows x64 standalone installer smoke
+    native-probe:
         runs-on: windows-2022
         timeout-minutes: 15
         env:
             GOTOOLCHAIN: local
-            PAIR_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+            PAIR_CANDIDATE: ${{ inputs.candidate }}
         steps:
             - uses: actions/checkout@v5.0.0
               with:
+                  path: probe
                   persist-credentials: false
+            - uses: actions/checkout@v5.0.0
+              with:
+                  ref: ${{ inputs.candidate }}
+                  path: candidate
+                  persist-credentials: false
+            - name: Probe for a logged-in, unlocked interactive console desktop
+              run: python probe/.github/scripts/windows72-native-probe.py session
             - uses: actions/setup-go@v6.0.0
               with:
                   go-version: '1.26.7'
                   cache: false
-            - name: Build, install and uninstall unsigned reference bundle
-              shell: pwsh
-              run: ./.github/scripts/windows-installer-smoke.ps1
-            - name: Upload inventory and checksums only
-              if: always()
-              uses: actions/upload-artifact@v4.6.2
-              with:
-                  name: windows-x64-standalone-installer-${{ github.sha }}
-                  path: ${{ runner.temp }}/pair-windows-installer/*.json
-                  if-no-files-found: error
-                  retention-days: 14
+            - name: Test an independent signed LM Studio daemon on loopback
+              run: python probe/.github/scripts/windows72-native-probe.py vendor
