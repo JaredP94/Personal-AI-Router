@@ -99,23 +99,40 @@ def wait_models():
     raise AssertionError('The vendor loopback endpoint did not become ready')
 
 
-def manager(binary, env, expect_pid=None):
-    with open(ROOT / 'manager.stderr', 'w') as err, sp.Popen([binary], env=env, text=True, stdin=sp.PIPE, stdout=sp.PIPE, stderr=err) as proc:
+def manager(binary, env, expect_pid=None, health_only=False):
+    print(f'Manager phase: {"health preflight" if health_only else "adopt" if expect_pid else "start"}', flush=True)
+    stderr_path = ROOT / 'manager.stderr'
+    with stderr_path.open('wb') as err, sp.Popen([binary], env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=err, bufsize=0) as proc:
         messages = queue.Queue()
         def consume():
-            for ln in proc.stdout:
-                messages.put(json.loads(ln))
-            messages.put(None)
+            try:
+                with open(proc.stdout.fileno(), 'rb', closefd=False) as reader:
+                    for ln in reader:
+                        messages.put(json.loads(ln))
+            finally:
+                messages.put(None)
         threading.Thread(target=consume, daemon=True).start()
+        received = []
+        def next_frame(deadline):
+            try:
+                frame = messages.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty as exc:
+                raise AssertionError(f'No frame before deadline: {received}; child exit={proc.poll()}') from exc
+            assert frame is not None, f'manager closed stdout: {received}; child exit={proc.poll()}'
+            received.append(frame.get('method') or str(frame.get('id')))
+            return frame
         try:
-            for message_id, method in enumerate(('worker/health', 'engine:status', 'engine:start'), 1):
+            deadline = time.monotonic() + 10
+            while next_frame(deadline).get('method') != 'engine:ready':
+                pass
+            methods = ('worker/health',) if health_only else ('worker/health', 'engine:status', 'engine:start')
+            for message_id, method in enumerate(methods, 1):
                 params = {} if message_id == 1 else dict(engine='lmstudio')
-                proc.stdin.write(json.dumps(dict(jsonrpc='2.0', id=message_id, method=method, params=params)) + '\n')
-                proc.stdin.flush()
-                deadline = time.monotonic() + 65
+                print(f'Requesting {method}', flush=True)
+                proc.stdin.write((json.dumps(dict(jsonrpc='2.0', id=message_id, method=method, params=params)) + '\n').encode('utf-8'))
+                deadline = time.monotonic() + (65 if method == 'engine:start' else 10)
                 while True:
-                    response = messages.get(timeout=max(0, deadline - time.monotonic()))
-                    assert response is not None, 'manager closed stdout before responding'
+                    response = next_frame(deadline)
                     if response.get('id') == message_id:
                         break
                 assert 'result' in response, f'{method} failed, code={response.get("error",{}).get("code")}'
@@ -126,20 +143,25 @@ def manager(binary, env, expect_pid=None):
                     assert status['installed'] and status['healthy'] and status['running'] and status['port'] == PORT, (method, status)
                 else:
                     assert status['installed'] and not status['running'], (method, status)
-            wait_models()
-            actual = listener()
-            assert len(actual) == 1 and actual[0]['LocalAddress'] == '127.0.0.1', actual
-            pid = actual[0]['OwningProcess']
-            if expect_pid is not None:
-                assert pid == expect_pid, (pid, expect_pid)
+            pid = None
+            if not health_only:
+                wait_models()
+                actual = listener()
+                assert len(actual) == 1 and actual[0]['LocalAddress'] == '127.0.0.1', actual
+                pid = actual[0]['OwningProcess']
+                assert pid == expect_pid or expect_pid is None
             proc.stdin.close()
             assert proc.wait(timeout=35) == 0, 'manager did not exit cleanly on stdin close'
-            print(json.dumps(dict(manager_exit=0, phase='adopt-existing-vendor' if expect_pid else 'launch-with-vendor-control-cli', listener_pid=pid, endpoint_ok_after_cli_exit=True)), flush=True)
+            print(json.dumps(dict(manager_exit=0, health_only=health_only, listener_pid=pid, metadata=received)), flush=True)
             return pid
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=10)
+            diagnostics = stderr_path.read_bytes().decode(errors='replace')
+            for marker in ('using stdio transport', 'loaded 4 engine manifest', 'shutdown complete', 'adopting already-running external engine', 'JSON-RPC decode error', 'failed to respond to worker/health'):
+                if marker in diagnostics:
+                    print(f'manager emitted: {marker}', flush=True)
 
 
 def vendor():
@@ -148,6 +170,16 @@ def vendor():
     print(f'tested_sha={sha}', flush=True)
     assert not listener(), 'The disposable VM already has a listener on 1235'
     ROOT.mkdir()
+    home = ROOT / 'home'
+    home.mkdir()
+    local = home / 'local'
+    local.mkdir()
+    roaming = home / 'roaming'
+    roaming.mkdir()
+    env = dict(os.environ, USERPROFILE=str(home), HOME=str(home), LOCALAPPDATA=str(local), APPDATA=str(roaming), LMS_NO_MODIFY_PATH='1')
+    binary = ROOT / 'nvpair-engine-manager.exe'
+    run('go', 'build', '-trimpath', '-o', binary, '.', cwd='candidate/services/nvpair-engine-manager', timeout=210)
+    manager(binary, env, health_only=True)
     assert shutil.disk_usage(ROOT).free > 6_000_000_000, 'Insufficient disposable disk for vendor bundle'
     archive = ROOT / 'lmstudio.zip'
     run('curl.exe', '--fail', '--silent', '--show-error', '--location', '--max-time', '240', '--max-filesize', str(SIZE), '--output', str(archive), URL, timeout=245)
@@ -159,18 +191,9 @@ def vendor():
     archive.unlink()
     bootstrap = bundle / 'llmster.exe'
     assert_signed(bootstrap)
-    home = ROOT / 'home'
-    home.mkdir()
-    local = home / 'local'
-    local.mkdir()
-    roaming = home / 'roaming'
-    roaming.mkdir()
-    env = dict(os.environ, USERPROFILE=str(home), HOME=str(home), LOCALAPPDATA=str(local), APPDATA=str(roaming), LMS_NO_MODIFY_PATH='1')
     run(bootstrap, 'bootstrap', env=dict(env, LMS_BOOTSTRAP_INSTALL_SH='1'), cwd=bundle)
     lms = home / '.lmstudio' / 'bin' / 'lms.exe'
     assert_signed(lms)
-    binary = ROOT / 'nvpair-engine-manager.exe'
-    run('go', 'build', '-trimpath', '-o', binary, '.', cwd='candidate/services/nvpair-engine-manager', timeout=210)
     run(lms, 'daemon', 'up', env=env)
     try:
         run(lms, 'server', 'start', '--port', str(PORT), '--bind', '127.0.0.1', env=env)
@@ -178,21 +201,25 @@ def vendor():
         before = listener()
         assert len(before) == 1 and before[0]['LocalAddress'] == '127.0.0.1', before
         pid = before[0]['OwningProcess']
-        listener_exe = Path(powershell(f'(Get-Process -Id {pid}).Path')).resolve()
+        def host_identity():
+            return json.loads(powershell(f'$p = Get-Process -Id {pid}; @{{path=$p.Path; started=$p.StartTime.ToFileTimeUtc()}} | ConvertTo-Json -Compress'))
+        original = host_identity()
+        listener_exe = Path(original['path']).resolve()
         assert listener_exe.is_relative_to(ROOT.resolve()), 'Unexpected listener process path'
         assert_signed(listener_exe)
-        manager(binary, env, expect_pid=pid)
-        for _ in range(3):
-            wait_models()
-            assert listener() == before, 'The externally started vendor listener did not survive'
-            time.sleep(1)
-        print(json.dumps(dict(signed_vendor_listener_survived_manager_shutdown=True, unchanged_listener_pid=pid, executable=listener_exe.name)), flush=True)
+        # For LM Studio, PAIR shutdown may invoke the declared server stop
+        # command even when it adopted the endpoint; it must leave the host alive.
+        assert manager(binary, env, expect_pid=pid) == pid
+        assert host_identity() == original, 'The independently started vendor host did not survive PAIR shutdown'
+        print(json.dumps(dict(phase='adopt', signed_vendor_host_survived_manager_shutdown=True, pid=pid, executable=listener_exe.name, loopback_listener_after_pair_shutdown=bool(listener()))), flush=True)
 
-        run(lms, 'server', 'stop', env=env)
+        if listener():
+            run(lms, 'server', 'stop', env=env)
         assert not listener(), 'Vendor server did not stop itself'
         assert manager(binary, env) == pid, 'Control CLI did not reuse the independent vendor host'
-        assert listener_exe == Path(powershell(f'(Get-Process -Id {pid}).Path')).resolve(), 'The vendor host did not survive on PAIR shutdown'
-        print(json.dumps(dict(signed_vendor_host_survived_control_job_and_shutdown=True, pid=pid, executable=listener_exe.name, loopback_listener_after_pair_shutdown=bool(listener()))), flush=True)
+        assert host_identity() == original, 'The vendor host did not survive the PAIR control job and shutdown'
+        assert not listener(), 'PAIR did not stop the HTTP server it started'
+        print(json.dumps(dict(phase='start-via-signed-control-cli', signed_vendor_host_survived_control_job_and_shutdown=True, pid=pid, executable=listener_exe.name, loopback_listener_after_pair_shutdown=False)), flush=True)
     finally:
         run(lms, 'daemon', 'down', env=env, timeout=35)
         assert not listener(), 'Probe cleanup left a vendor listener'
