@@ -160,6 +160,11 @@ product `3.1.0`. Relay protocol stays v2, introduced in `0.7.0-rc.1`. Do not mix
 pre-v2 desktop/TUI clients or individual workers from other bundles with this
 bundle. See the changelog for the changes in this release.
 
+The `0.10.1` release candidate is not published. See
+[next release readiness](docs/release-readiness.mdx#0101-release-candidate-not-published)
+for its scope and validation status. The download and installer instructions
+here still apply to the published `0.10.0`.
+
 **On macOS,** review the installer script before running it. It replaces
 `/Applications/PAIR.app` while retaining application data. A `curl` download
 normally avoids browser-added quarantine; it does **not** make an unsigned app
