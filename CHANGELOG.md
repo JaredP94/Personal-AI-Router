@@ -12,11 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Failed cluster roster probes name the address that failed (`nvpair-manual-nodes` 1.4.1)**: The warning no longer suggests re-adding a saved address or implies the peer is offline. It does not remove stale roster entries or change saved addresses, verification or routing ([#77](https://github.com/JaredP94/Personal-AI-Router/pull/77)).
+
 ## [0.10.0] - 2026-11-29
 
 See the [release assets](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v0.10.0) and
-[published-build validation](docs/release-readiness.mdx#published-release-validation-2026-11-29). llama.cpp support
-is macOS arm64 only; Windows runtime behavior remains untested.
+[published-build validation](docs/release-readiness.mdx#published-release-validation-2026-11-29).
+llama.cpp support is macOS arm64 only. No Windows asset was published; see
+[later Windows x64 source validation](docs/release-readiness.mdx#native-windows-x64-lifecycle-and-installer).
 
 ### Added
 - **llama.cpp as a fourth engine (`nvpair-engine-manager`, `desktop`, `nvpair-tui`)**: PAIR can install, start, stop and configure llama.cpp on macOS arm64. Installation uses the SHA-256-pinned b12171 archive, preserves and checks its existing ad-hoc signatures, and does not make it notarized. The engine defaults to `127.0.0.1:8082`; uninstall keeps its model cache (#60).
@@ -31,7 +35,7 @@ is macOS arm64 only; Windows runtime behavior remains untested.
 - **Slow JSON-RPC readers no longer block callers indefinitely (`services`)**: A bounded, ordered writer preserves request, response and notification order. Queue overflow, write failure or the five-second write deadline terminates the stream instead of silently dropping events and continuing; existing supervision and recovery policy is unchanged (#57).
 - **Missing oMLX apps are offered for installation (`nvpair-engine-manager`)**: A leftover launcher without its app CLI target no longer counts as installed or triggers saved automatic-start intent. PAIR does not remove the leftover files (#56).
 - **Engine stop/restart respects daemon lifetimes (`nvpair-engine-manager`)**: oMLX stop waits for the serving process to exit when its PID can be resolved, not just for its listener to close; a timeout does not falsely report stopped. LM Studio's persistent host is allowed to remain alive. Restored reviewed fixes also retry partial mDNS receive setup and stabilize lifecycle test cleanup (#56, #58).
-- **Owned Windows engine processes use kill-on-close jobs (`nvpair-engine-manager`)**: Servers, downloads and helpers are assigned to owned jobs before executing, replacing PID-tree `taskkill` cleanup. Command-mode controls intentionally leave vendor-managed daemons independent; legacy orphan cleanup targets only a proven process, not unproven descendants. Windows runtime testing remains outstanding (#59).
+- **Owned Windows engine processes use kill-on-close jobs (`nvpair-engine-manager`)**: Servers, downloads and helpers are assigned to owned jobs before executing, replacing PID-tree `taskkill` cleanup. Command-mode controls intentionally leave vendor-managed daemons independent; legacy orphan cleanup targets only a proven process, not unproven descendants. Windows runtime was not tested at release (#59).
 - **Proxy fallback selection keeps usable ports (`nvpair-ui-broker`)**: Ollama, LM Studio and oMLX proxies no longer exclude their own port merely because it belongs to that proxy. A usable saved port is tried first; other proxies' reservations, engine-server ports (including stopped engines) and node-service ports remain excluded. This also avoids unnecessarily moving a free oMLX proxy from 1236 on startup (#61).
 - **Temporary fallback ports stay out of saved settings (`nvpair-ui-broker`)**: A settings refresh keeps the desired proxy port and revision rather than saving the observed fallback. Ports already overwritten by an older broker cannot be reconstructed automatically (#65).
 - **llama.cpp keeps its catalog model name (`nvpair-engine-manager`)**: Recorded downloads advertise their catalog ID rather than an inherited file-descriptor path, so clients, peer routing and workload records agree on the name. Manually supplied cache files use their validated filename without `.gguf` (#63).

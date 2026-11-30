@@ -15,9 +15,10 @@ Report vulnerabilities privately as described in [Security](../SECURITY.md).
 The latest published fork build, `0.10.0`, targets macOS arm64 only. It is
 unsigned/unnotarized; its privileged helper and helper-based firewall setup are
 unavailable. Downloading via `curl` or verifying its checksum does not change
-those trust restrictions. Windows/Linux desktop and Intel Mac runtime validation
-remain outstanding for that release. See the [published release validation](release-readiness.mdx#published-release-validation-2026-11-29)
-for the exact tested scope; [release assets](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v0.10.0) are available separately.
+those trust restrictions. No Windows, Linux desktop or Intel Mac artifact was
+published for 0.10.0. See [release-time validation](release-readiness.mdx#published-release-validation-2026-11-29)
+and [post-release follow-ups](release-readiness.mdx#post-release-follow-ups)
+for the tested scope.
 
 `nvpair-helper-ctl trust` checks the host app and the tool against helper code-signing
 requirements; when not satisfied, PAIR skips the helper explanation dialog and registration
@@ -165,6 +166,20 @@ every known address, add a reachable IP address or hostname as **PAIR machine**
 on the peer that needs to connect, such as its Tailscale address. A saved address
 does not replace pairing or verification.
 
+In 0.10.0 a stale cluster roster address can appear beside a working verified
+saved address. A failed roster probe can suggest re-adding the address, but
+it does not mean the peer is offline. Do not remove a working saved address
+because of that warning. The [address-specific wording fix](release-readiness.mdx#cluster-roster-address-warnings)
+is on `main` but is not in the published release. It does not remove stale
+roster entries.
+
+## LM Studio Standalone Download Cancellation Is Unverified
+
+One [desktop-owned LM Studio download](release-readiness.mdx#lm-studio-desktop-owned-download-cancellation)
+was cancelled through PAIR. The running app showed no additional external TCP
+receive growth for 30 seconds. That observation does not prove vendor-cache
+cleanup, resume behavior or cancellation with standalone `llmster`.
+
 ## The Terminal Interface Cannot Do Everything the Desktop App Can
 
 **Implemented in source, pending release testing.** `nvpair-tui` now shows
@@ -205,11 +220,17 @@ An external HTTP service with no local executable cannot provide a CLI.
 
 ## Platform Limits Worth Knowing
 
-- **Windows engine process ownership is not runtime-validated.** The 0.10.0
-  engine-manager uses kill-on-close jobs for owned servers/downloads/helpers;
-  command-mode controls intentionally preserve independent vendor daemons.
-  Unix CI, cross-compilation and injected-job tests do not prove Windows job
-  nesting, console or installer behavior.
+- **Windows x64 lifecycle has limited native coverage from source.** After
+  0.10.0, [Windows Server 2022 x64 tests](release-readiness.mdx#native-windows-x64-lifecycle-and-installer)
+  verified owned job cleanup, fixture daemon survival and unattended standalone
+  NSIS install/uninstall, including the stored firewall policy. These checks
+  do not cover real vendor daemons, interactive console or GUI behavior,
+  the Electron installer, firewall packet reachability or ARM64.
+- **Idle oMLX restart checks do not cover inference.** The intermittent
+  restart failure did not reproduce in the [0.7.4.dev1 comparison](release-readiness.mdx#development-omlx-idle-restart):
+  three immediate restarts and three confirmed-exit controls passed, all
+  without a loaded model. This is not evidence about GPU inference or other
+  oMLX builds.
 - **The Linux desktop installer is a `.deb` only.** On RPM-based distributions,
   [build from source](building.mdx).
 - **Windows on ARM is experimental.** Refer to
