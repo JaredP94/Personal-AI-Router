@@ -152,7 +152,7 @@ try {
             'PAIR.exe', 'Uninstall PAIR.exe', 'resources\app.asar', 'LICENSE.electron.txt', 'LICENSES.chromium.html',
             'resources\LICENSE', 'resources\THIRD_PARTY_NOTICES.md', 'resources\cli-bin\manifest.json',
             'resources\tools\manifest.json', 'resources\tools\inference-dispatcher.exe',
-            'resources\scripts\collect-logs.exe', 'resources\scripts\collect-logs.ps1',
+            'resources\scripts\collectlogs.exe', 'resources\scripts\collect-logs.ps1',
             'resources\scripts\wipe-app-data.cmd', 'resources\scripts\wipe-app-data.ps1'
         )
         $components = (Get-Content -LiteralPath 'services/versions.json' -Raw | ConvertFrom-Json).components

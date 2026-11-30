@@ -7,7 +7,7 @@ on:
     pull_request:
         paths:
             - '.github/workflows/windows-desktop-smoke.yml'
-            - '.github/scripts/windows-desktop-smoke.ps1'
+            - '.github/scripts/desktop-windows-smoke.ps1'
             - 'desktop/**'
             - 'services/**'
             - 'scripts/**'
@@ -50,7 +50,7 @@ jobs:
               working-directory: desktop
             - name: Verify silent install and uninstall on this disposable VM
               shell: pwsh
-              run: ./.github/scripts/windows-desktop-smoke.ps1
+              run: ./.github/scripts/desktop-windows-smoke.ps1
             - name: Upload checksums and observations only
               if: always()
               uses: actions/upload-artifact@v4.6.2
