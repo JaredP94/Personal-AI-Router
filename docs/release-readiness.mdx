@@ -5,9 +5,9 @@ SPDX-License-Identifier: Apache-2.0
 
 # Next Release Readiness
 
-The fork published **0.10.0** on 2026-11-29. This page separates source and CI
-coverage from the candidate smoke test and the later checks of the published
-macOS arm64 ZIP. Historical results apply only to the stated builds.
+The fork published **0.10.0** on 2026-11-29. This page separates release-time
+source, CI and smoke-test coverage from [post-release follow-ups](#post-release-follow-ups).
+Each result applies only to the stated build and scenario.
 
 ## Included in 0.10.0
 
@@ -52,8 +52,8 @@ apply. A checksum verifies bytes, not publisher trust or notarization.
 
 ## Automated validation by PR
 
-The following are the latest PR-head check results retrieved from GitHub, not
-claims that every original attempt passed. The six jobs cover SPDX, desktop,
+These are the PR-head check results recorded for the 0.10.0 release, not claims
+that every original attempt passed. The six jobs cover SPDX, desktop,
 Go modules on Linux/macOS and cross-process tests on Linux/macOS. Earlier PR
 bodies sometimes retain pre-rerun results; the linked runs distinguish these.
 Neither hosted Unix CI nor local cross-vet establishes Windows runtime behavior.
@@ -128,17 +128,83 @@ Neither Developer ID signing nor notarization is provided.
   returned HTTP 200 with a nonempty completion. The verified peer's Ollama
   engine reported the model loaded; it was returned to its prior stopped
   state. This verifies one routed Ollama request, not every engine or route.
-- **Outstanding:** A verified saved address worked while a separate
-  cluster-seeded address for the same peer was stale. See [#71](https://github.com/JaredP94/Personal-AI-Router/issues/71);
-  no saved address or roster was removed. Windows runtime [#72](https://github.com/JaredP94/Personal-AI-Router/issues/72),
-  detached LM Studio download behavior [#73](https://github.com/JaredP94/Personal-AI-Router/issues/73)
-  and development oMLX restart timing [#74](https://github.com/JaredP94/Personal-AI-Router/issues/74)
-  are separate follow-ups. The earlier candidate's limits still apply except
-  where superseded by these published-build checks.
+- **Observed during release testing:** A verified saved overlay address
+  worked while a separate cluster-seeded address for the same peer was stale
+  ([#71](https://github.com/JaredP94/Personal-AI-Router/issues/71)). No saved
+  address or roster was removed. These checks did not cover Windows runtime,
+  LM Studio download cancellation or development oMLX restart timing. The
+  earlier candidate's limits still apply except where superseded by these
+  published-build checks.
 
 ### Held items
 
 items awaiting an upstream response
+
+## Post-release follow-ups
+
+These results do not change what shipped in 0.10.0 or the scope of its
+release-time validation.
+
+### Cluster roster address warnings
+
+[#71](https://github.com/JaredP94/Personal-AI-Router/issues/71) is closed.
+[#77](https://github.com/JaredP94/Personal-AI-Router/pull/77) is on `main`
+(`nvpair-manual-nodes` 1.4.1), but has not been published; the 0.10.0 release
+contains 1.4.0. The new warning identifies the failed roster address instead of
+suggesting that the operator re-add a saved address or implying the peer is
+unreachable. It does not remove stale roster addresses or change saved entries,
+identity verification or routing.
+
+### Native Windows x64 lifecycle and installer
+
+[#76](https://github.com/JaredP94/Personal-AI-Router/pull/76) added the native
+workflow. The [exact-head run at `c2bfc2a0`](https://github.com/JaredP94/Personal-AI-Router/actions/runs/46320124327)
+on Windows Server 2022 x64 passed **11 tests and 8 subtests, with no skips**.
+Coverage included broker restart and replay of saved pairing intent, owned
+downloader cleanup, and default and customized command-mode starts through the
+production launch path. The fixture control CLI belonged to the Windows job;
+its fixture daemon stayed alive and served after the job closed.
+
+The unsigned standalone services 3.1.0 NSIS build passed unattended install
+and uninstall. The [installer job](https://github.com/JaredP94/Personal-AI-Router/actions/runs/46320124327/job/141526055267)
+recorded 19 installed files, the Add/Remove Programs entry, Start Menu shortcut
+and 21 firewall rules; uninstall removed them all. All 21 rules matched the
+expected executable, protocol and local port. Each was enabled, allowed inbound
+traffic on any profile, and was scoped to LocalSubnet. This verifies stored
+firewall policy, not packet reachability. [#72 remains open](https://github.com/JaredP94/Personal-AI-Router/issues/72#issuecomment-7264074588):
+no real vendor daemon, interactive console or GUI, Electron installer, ARM64
+or published Windows binary was tested. 0.10.0 shipped no Windows asset.
+
+### Development oMLX idle restart
+
+[#74 is closed after the live comparison](https://github.com/JaredP94/Personal-AI-Router/issues/74#issuecomment-7273401199).
+A dedicated macOS 27.2.1 arm64 guest ran genuine oMLX **0.7.4.dev1 (build
+3628)** with the published PAIR 0.10.0 engine-manager 1.5.0 over stdio, with
+no model loaded. **3/3** immediate restarts and **3/3** confirmed-exit
+controls passed. The immediate requests followed the Stop reply by
+0.174–0.200 ms, with no added sleep. In every cycle the prior serving PID was
+gone before Start; its replacement had a different PID and returned HTTP 200
+on the same loopback listener. The intermittent symptom did not reproduce in
+those six idle cycles. This was validation, not a new fix or evidence about
+loaded models, sustained load, GPU inference or other builds.
+
+### LM Studio desktop-owned download cancellation
+
+[One live trial for #73](https://github.com/JaredP94/Personal-AI-Router/issues/73#issuecomment-7274007643)
+ran in a disposable macOS 27.2.1 arm64 guest. LM Studio **0.4.29+2** (CLI
+`138dcff`, `isDaemon:false`) was launched independently of PAIR and the
+LM Studio desktop app owned the transfer. PAIR engine-manager 1.5.0 was built
+from unchanged `v0.10.0` source (`3a0d6789`), not the published binary. At 2%
+of a 105 MB download, the app had received 1,368,543 additional bytes on an
+active external TCP flow. PAIR accepted cancellation, emitted
+`stage:"cancelled"` and returned `status:"cancelled"` for the original pull.
+The app stayed alive; 46 samples over 30 seconds showed no further external TCP
+receive growth. The model never appeared in CLI inventory, and the dedicated
+model directory was empty before, immediately after and at the end of the
+observation window. This does not establish vendor-cache cleanup, resumability
+or network behavior beyond that window.
+[#73](https://github.com/JaredP94/Personal-AI-Router/issues/73) remains open:
+standalone `llmster` (`isDaemon:true`) cancellation has not been tested.
 
 ## Packaged-app validation (2026-11-05)
 
@@ -192,8 +258,10 @@ fresh Ollama download pinning, status races/test cleanup and FreeBSD compilation
 (#56), bounded JSON-RPC output (#57), restored mDNS retry/stop-policy fixes
 (#58), and Windows owned-process jobs (#59). oMLX stop now confirms serving-PID
 exit when available; LM Studio's persistent host is not required to exit.
-Windows runtime remains untested. These findings are no longer listed as
-unfixed source defects; the combined candidate results and limits are listed above.
+Windows runtime was not tested for the release; see the later
+[native Windows x64 checks](#native-windows-x64-lifecycle-and-installer) for
+what was tested from source. The combined candidate results and limits are
+listed above.
 
 llama.cpp was not included in the 2026-11-05 build. Its later PR-specific smoke
 checks do not replace the combined-release checklist.
@@ -220,8 +288,9 @@ checks do not replace the combined-release checklist.
   and fails on any missing file. `services/installer/nvpair-setup.nsi` now installs
   `omlx-proxy` with firewall rules and the notices, and its uninstaller removes
   every rule it adds (including previously orphaned LM Studio proxy rules).
-  The NSIS script was not compiled (no `makensis` on macOS); keep that as an open
-  Windows build check.
+  The release-time macOS check did not compile NSIS. A subsequent
+  [native Windows job](#native-windows-x64-lifecycle-and-installer) built and
+  exercised the standalone installer, not the Electron installer.
 - [x] Handle unsigned macOS builds: `nvpair-helper-ctl trust` checks the host app
   and tool signatures against helper requirements. When not satisfied, PAIR skips
   helper registration prompts entirely and displays "Firewall setup: manual"
@@ -229,9 +298,10 @@ checks do not replace the combined-release checklist.
 - [x] Vendored Kaizen CSS integrity: `vendor:kaizen-css` verifies pinned SHA-256
   digests of downloaded bytes before writing to disk.
 
-Installer tests use mocked commands and a temporary destination. They do not
-certify real mounting, sudo installation, OS consent dialogs, or packaged app
-lifecycle. Those require an explicitly authorized artifact test.
+The local macOS installer script tests use mocked commands and a temporary
+destination. They do not certify real mounting, sudo installation, OS consent
+dialogs, or packaged app lifecycle. Those require an explicitly authorized
+artifact test.
 
 ## Open Release Decisions
 
@@ -560,8 +630,9 @@ Regeneration inventories **296 component/version entries**: 240 npm/Electron and
   stages every component in `services/versions.json` plus `LICENSE` and `THIRD_PARTY_NOTICES.md`
   and fails on any missing file; `services/installer/nvpair-setup.nsi` installs `omlx-proxy`
   with firewall rules and the notices, and its uninstaller removes every rule it adds (the
-  LM Studio proxy rules were previously left behind). The NSIS script was not compiled
-  (no `makensis` on macOS) — keep that as an open Windows build check.
+  LM Studio proxy rules were previously left behind). See the post-release
+  [native NSIS build and inventory check](#native-windows-x64-lifecycle-and-installer);
+  it did not certify a published installer.
 - Desktop packaging ships the canonical `LICENSE` and `THIRD_PARTY_NOTICES.md`
   in resources, plus Electron's separate `LICENSES.chromium.html` and
   `LICENSE.electron.txt`. On macOS the Electron notices are copied from the
