@@ -1,0 +1,86 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Supplemental exact-head macOS 26 arm64 (0.10.1)
+'on':
+    push:
+        branches: [validation/release0101-fea5b9a0-macos26-20261130]
+        paths: [.github/workflows/supplemental-fea5b9a0-macos26.yml]
+permissions:
+    contents: read
+
+env:
+    GOTOOLCHAIN: local
+
+jobs:
+    cross-process:
+        name: Supplemental cross-process (macos-26 arm64, fea5b9a0)
+        if: github.repository == 'JaredP94/Personal-AI-Router'
+        runs-on: macos-26
+        timeout-minutes: 20
+        steps:
+            - uses: actions/checkout@v5.0.0
+              with:
+                  ref: fea5b9a0891f22493065414a07a243a3d5c292d1
+                  persist-credentials: false
+            - name: Record and verify exact checkout and hosted platform
+              env:
+                  HOSTING: ${{ runner.environment }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  head=$(git rev-parse HEAD)
+                  tree=$(git rev-parse 'HEAD^{tree}')
+                  arch=$(uname -m)
+                  os=$(sw_vers -productVersion)
+                  jq -n --arg head "$head" --arg tree "$tree" --arg arch "$arch" --arg os "$os" \
+                      --arg build "$(sw_vers -buildVersion)" --arg hosting "$HOSTING" \
+                      --arg image "${ImageOS:-}" --arg image_version "${ImageVersion:-}" \
+                      --arg runner "$RUNNER_NAME" --arg workflow_sha "$GITHUB_SHA" \
+                      --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+                      '{schema:1,supplemental:true,source_head:$head,tree:$tree,arch:$arch,macos:$os,build:$build,hosting:$hosting,image:$image,image_version:$image_version,runner:$runner,workflow_sha:$workflow_sha,run_id:$run,attempt:$attempt}' \
+                      | tee "$RUNNER_TEMP/runner-info.json"
+                  test "$head" = fea5b9a0891f22493065414a07a243a3d5c292d1
+                  test "$tree" = 1db6e773835690c15dd66acd3a0fd2a37be2a923
+                  test -z "$(git status --porcelain)"
+                  test "$HOSTING" = github-hosted
+                  test "$RUNNER_OS" = macOS && test "$RUNNER_ARCH" = ARM64
+                  test "$arch" = arm64
+                  test "${os%%.*}" = 26
+            - uses: actions/setup-go@v6.0.0
+              with:
+                  go-version: '1.26.7'
+                  cache-dependency-path: services/**/go.sum
+            - name: Verify pinned toolchain
+              run: test "$(go env GOVERSION)" = go1.26.7 && go version
+            - name: Install port-owner tools
+              if: runner.os == 'Linux'
+              run: sudo apt-get update -qq && sudo apt-get install -y -qq lsof iproute2
+            - name: Check process isolation
+              working-directory: services/tests
+              run: go test -count=1 -run '^Test(ProcessHelpersRequireIsolation|CommandEnvironmentIsPerTest)$' .
+            - name: Vet cross-process suite
+              working-directory: services/tests
+              run: go vet ./...
+            - name: Run isolated cross-process suite with diagnostics
+              working-directory: services/tests
+              shell: bash
+              run: |
+                  set -o pipefail
+                  go test -v -count=1 -timeout=15m -json ./... 2>&1 \
+                      | tee "$RUNNER_TEMP/cross-process.jsonl" \
+                      | jq --unbuffered -j 'select(.Output != null) | .Output'
+            - name: Require llama.cpp broker routing coverage
+              if: success()
+              shell: bash
+              run: |
+                  jq -e 'select(.Action == "pass" and .Test == "TestBrokerLlamaCPPProxyRoutesOpenAI")' "$RUNNER_TEMP/cross-process.jsonl"
+            - name: Upload versioned supplemental evidence
+              if: always()
+              uses: actions/upload-artifact@v4.6.2
+              with:
+                  name: supplemental-v1-fea5b9a0-macos26-${{ github.run_id }}-${{ github.run_attempt }}
+                  path: |
+                      ${{ runner.temp }}/cross-process.jsonl
+                      ${{ runner.temp }}/runner-info.json
+                  if-no-files-found: error
