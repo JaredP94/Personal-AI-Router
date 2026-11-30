@@ -7,3 +7,6 @@
 
 *.sh   text eol=lf
 *.nsh  text eol=lf
+
+# The attribution manifest checks the exact bytes before packaging.
+/licenses/texts/*.txt text eol=lf

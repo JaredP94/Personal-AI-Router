@@ -79,6 +79,23 @@ multi-node inference. PR #60–#62 contain earlier local packaged smoke evidence
 with their own incomplete checks; that evidence does not certify #63–#67 or a
 0.10.0 artifact. The 2026-11-05 evidence below predates all these changes.
 
+### Native Windows reference checks
+
+For [#72](https://github.com/JaredP94/Personal-AI-Router/issues/72),
+[#76](https://github.com/JaredP94/Personal-AI-Router/pull/76) exercises native
+Windows Server 2022 x64 jobs, a fixture control CLI and daemon, and the
+standalone services installer. The separate **Windows desktop installer smoke**
+workflow builds the unsigned Electron NSIS installer with publishing disabled.
+It runs on the exact PR head for packaging-relevant changes and supports manual
+runs. It silently installs and uninstalls on a fresh GitHub-hosted VM, checks
+installed payload bytes, per-machine registration, shortcuts and firewall
+policy, verifies both process-closing hooks with a fixture, and checks that
+markers in the current and legacy PAIR data roots and updater directory survive.
+It retains a small JSON record with the tested revision, installer checksum and
+observations, never the installer or user data. See #72 for run links and the
+remaining Windows checks. Silent smoke coverage does not establish interactive
+uninstall choices, packet reachability, ARM64 support, or release signing.
+
 ## Packaged candidate smoke test (2026-11-29)
 
 Two macOS 27.2.1 arm64 Macs ran the same local ZIP built from `7df8565`
