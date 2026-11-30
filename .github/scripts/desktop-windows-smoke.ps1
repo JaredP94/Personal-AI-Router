@@ -87,10 +87,12 @@ function Invoke-Silent($Path, $Arguments, $Operation) {
 }
 
 # The fixture exercises the custom process-closing hook without running a
-# broker or exposing a service. Neither this probe nor /S tests a visible UI.
+# broker or exposing a service. Keep it alive until NSIS or our cleanup stops
+# it, so a slow install cannot pass because the fixture ran out of pings.
+# Neither this probe nor /S tests a visible UI.
 $probe = Join-Path $env:RUNNER_TEMP 'nvpair-errors.exe'
 function Start-HookProbe {
-    $process = Start-Process -FilePath $probe -ArgumentList '-n 120 127.0.0.1' -WindowStyle Hidden -PassThru
+    $process = Start-Process -FilePath $probe -ArgumentList '-t 127.0.0.1' -WindowStyle Hidden -PassThru
     if ($process.HasExited) { throw 'The process-closing fixture exited before NSIS ran.' }
     return $process
 }
@@ -121,7 +123,8 @@ $expectedRules = @{
 $seeds = @(
     'Nvidia Corporation\Personal AI Router', 'Nvidia Corporation\PAIR', 'nvpair-updater'
 )
-$createdDataRoots = @()
+$createdDataDirectories = @()
+$markers = @{}
 $probes = @()
 try {
     $installer = (Get-Item -LiteralPath $installer).FullName
@@ -210,10 +213,15 @@ try {
         $before = @{}
         foreach ($seed in $seeds) {
             $directory = Join-Path $env:LOCALAPPDATA $seed
-            New-Item -ItemType Directory -Path $directory -Force | Out-Null
-            $createdDataRoots += $directory
+            foreach ($path in @((Split-Path -Parent $directory), $directory)) {
+                if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+                    New-Item -ItemType Directory -Path $path | Out-Null
+                    $createdDataDirectories += $path
+                }
+            }
             $marker = Join-Path $directory 'pair-ci-marker.txt'
-            Set-Content -LiteralPath $marker -Value "Disposable PAIR installer probe: $seed"
+            New-Item -ItemType File -Path $marker -Value "Disposable PAIR installer probe: $seed" | Out-Null
+            $markers[$seed] = $marker
             $before[$seed] = (Get-FileHash -LiteralPath $marker).Hash
         }
         $evidence.seed_sha256_before_uninstall = $before
@@ -231,7 +239,7 @@ try {
     $after = @{}
     $evidence.seed_sha256_after_uninstall = $after
     foreach ($seed in $seeds) {
-        $after[$seed] = (Get-FileHash -LiteralPath (Join-Path $env:LOCALAPPDATA "$seed\pair-ci-marker.txt")).Hash
+        $after[$seed] = (Get-FileHash -LiteralPath $markers[$seed]).Hash
         Assert-Equal $after[$seed] $before[$seed] "Retained data in $seed"
     }
     Write-Host "Verified $($files.Count) installed files, both shortcuts and registry entries, $($rules.Count) firewall rules, both process hooks, complete uninstall and $($after.Count) retained data markers."
@@ -241,6 +249,15 @@ try {
         if (-not $process.HasExited) { $process.Kill() }
         $process.Dispose()
     }
-    foreach ($directory in $createdDataRoots) { Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($marker in $markers.Values) {
+        try { [IO.File]::Delete($marker) }
+        catch [IO.IOException], [UnauthorizedAccessException] { Write-Verbose "Could not remove marker: $marker" }
+    }
+    # Bottom up, never recursively: leave directories with any other contents.
+    for ($i = $createdDataDirectories.Count - 1; $i -ge 0; $i--) {
+        $directory = $createdDataDirectories[$i]
+        try { [IO.Directory]::Delete($directory, $false) }
+        catch [IO.IOException], [UnauthorizedAccessException] { Write-Verbose "Leaving directory: $directory" }
+    }
     $registry.Dispose()
 }
