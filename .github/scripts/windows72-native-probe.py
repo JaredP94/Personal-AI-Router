@@ -60,7 +60,8 @@ ROOT = Path(os.environ['RUNNER_TEMP']) / 'pair-lm72'
 URL = 'https://llmster.lmstudio.ai/download/0.1.2-1-win32-x64.full.zip'
 DIGEST = '86982572ce2b3310570afc3e01e77e4fd07486885760daa6ac33f298869828f66ea3f06fba07ad8e6ecf9692838cc44a42596f87fc58d40ca4679dd75bcccbed'
 SIZE = 1167009711
-PORT = 1235
+FACADE_PORT = 1234  # LM Studio's independently started stock server port
+PORT = 1235         # PAIR's first managed engine port; stock port is reserved
 
 
 def run(*args, **kw):
@@ -80,19 +81,19 @@ def assert_signed(path):
     assert sig['Status'] == 'Valid' and re.search(r'(^|,\s*)CN=Element Labs Inc\.(,|$)', sig['Subject']), 'Not running a binary without a validated Element Labs signature'
 
 
-def listener():
-    return json.loads(powershell("$l = @(Get-NetTCPConnection -State Listen -LocalPort 1235 -ErrorAction SilentlyContinue); ConvertTo-Json -InputObject @($l | Select-Object LocalAddress,OwningProcess) -Compress"))
+def listener(port=PORT):
+    return json.loads(powershell(f"$l = @(Get-NetTCPConnection -State Listen -LocalPort {port} -ErrorAction SilentlyContinue); ConvertTo-Json -InputObject @($l | Select-Object LocalAddress,OwningProcess) -Compress"))
 
 
-def wait_models():
+def wait_models(port=PORT):
     opener = build_opener(ProxyHandler({}))
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline:
         try:
-            with opener.open(f'http://127.0.0.1:{PORT}/v1/models', timeout=2) as response:
+            with opener.open(f'http://127.0.0.1:{port}/v1/models', timeout=2) as response:
                 payload = json.load(response)
                 assert response.status == 200 and isinstance(payload.get('data'), list), 'Unexpected /v1/models status or schema'
-                print(f'Vendor loopback /v1/models returned 200 (entry count={len(payload["data"])})', flush=True)
+                print(f'Vendor loopback :{port}/v1/models returned 200 (entry count={len(payload["data"])})', flush=True)
                 return
         except OSError:
             time.sleep(.25)
@@ -100,7 +101,7 @@ def wait_models():
 
 
 def pair_lifecycle(binary, env, expect_pid=None):
-    phase = 'adopt' if expect_pid else 'start'
+    phase = 'move-and-adopt' if expect_pid else 'start'
     print(f'PAIR lifecycle phase: {phase}', flush=True)
     stderr_path = ROOT / f'broker-{phase}.stderr'
     with stderr_path.open('wb') as err, sp.Popen([binary], cwd=binary.parent, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=err, bufsize=0) as proc:
@@ -157,6 +158,7 @@ def pair_lifecycle(binary, env, expect_pid=None):
             assert len(actual) == 1 and actual[0]['LocalAddress'] == '127.0.0.1', actual
             pid = actual[0]['OwningProcess']
             assert pid == expect_pid or expect_pid is None
+            assert not listener(FACADE_PORT), 'The stock port should be free without the optional proxy'
             call('shutdown')
             proc.stdin.close()
             assert proc.wait(timeout=35) == 0, 'broker did not exit cleanly on shutdown'
@@ -180,7 +182,7 @@ def vendor():
     sha = os.environ['PAIR_CANDIDATE']
     assert run('git', '-C', 'candidate', 'rev-parse', 'HEAD', capture_output=True).stdout.strip() == sha
     print(f'tested_sha={sha}', flush=True)
-    assert not listener(), 'The disposable VM already has a listener on 1235'
+    assert not listener() and not listener(FACADE_PORT), 'The disposable VM has a pre-existing listener on an expected port'
     ROOT.mkdir()
     home = ROOT / 'home'
     home.mkdir()
@@ -211,9 +213,9 @@ def vendor():
     assert_signed(lms)
     run(lms, 'daemon', 'up', env=env)
     try:
-        run(lms, 'server', 'start', '--port', str(PORT), '--bind', '127.0.0.1', env=env)
-        wait_models()
-        before = listener()
+        run(lms, 'server', 'start', '--port', str(FACADE_PORT), '--bind', '127.0.0.1', env=env)
+        wait_models(FACADE_PORT)
+        before = listener(FACADE_PORT)
         assert len(before) == 1 and before[0]['LocalAddress'] == '127.0.0.1', before
         pid = before[0]['OwningProcess']
         def host_identity():
@@ -226,7 +228,7 @@ def vendor():
         # command even when it adopted the endpoint; it must leave the host alive.
         assert pair_lifecycle(binary, env, expect_pid=pid) == pid
         assert host_identity() == original, 'The independently started vendor host did not survive PAIR shutdown'
-        print(json.dumps(dict(phase='adopt', signed_vendor_host_survived_pair_shutdown=True, pid=pid, executable=listener_exe.name, loopback_listener_after_pair_shutdown=bool(listener()))), flush=True)
+        print(json.dumps(dict(phase='move-and-adopt', signed_vendor_host_survived_pair_shutdown=True, pid=pid, executable=listener_exe.name, moved_from=FACADE_PORT, moved_to=PORT, loopback_listener_after_pair_shutdown=bool(listener()))), flush=True)
 
         if listener():
             run(lms, 'server', 'stop', env=env)
@@ -239,7 +241,7 @@ def vendor():
         print(json.dumps(dict(phase='start-via-signed-control-cli', signed_vendor_host_survived_control_job_and_shutdown=True, pid=pid, executable=listener_exe.name, loopback_listener_after_pair_shutdown=False)), flush=True)
     finally:
         run(lms, 'daemon', 'down', env=env, timeout=35)
-        assert not listener(), 'Probe cleanup left a vendor listener'
+        assert not listener() and not listener(FACADE_PORT), 'Probe cleanup left a vendor listener'
 
 
 if __name__ == '__main__':
