@@ -9,6 +9,11 @@ on:
                 description: Exact PAIR candidate commit
                 required: true
                 type: string
+            vendor_only:
+                description: Run only the signed vendor probe
+                required: false
+                type: boolean
+                default: false
 permissions:
     contents: read
 jobs:
@@ -37,6 +42,7 @@ jobs:
             - name: Test an independent signed LM Studio daemon on loopback
               run: python probe/.github/scripts/windows72-native-probe.py vendor
     visible:
+        if: '!inputs.vendor_only'
         runs-on: windows-2022
         timeout-minutes: 15
         strategy:

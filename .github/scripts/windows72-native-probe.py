@@ -99,10 +99,11 @@ def wait_models():
     raise AssertionError('The vendor loopback endpoint did not become ready')
 
 
-def manager(binary, env, expect_pid=None, health_only=False):
-    print(f'Manager phase: {"health preflight" if health_only else "adopt" if expect_pid else "start"}', flush=True)
-    stderr_path = ROOT / 'manager.stderr'
-    with stderr_path.open('wb') as err, sp.Popen([binary], env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=err, bufsize=0) as proc:
+def pair_lifecycle(binary, env, expect_pid=None):
+    phase = 'adopt' if expect_pid else 'start'
+    print(f'PAIR lifecycle phase: {phase}', flush=True)
+    stderr_path = ROOT / f'broker-{phase}.stderr'
+    with stderr_path.open('wb') as err, sp.Popen([binary], cwd=binary.parent, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=err, bufsize=0) as proc:
         messages = queue.Queue()
         def consume():
             try:
@@ -121,47 +122,58 @@ def manager(binary, env, expect_pid=None, health_only=False):
             assert frame is not None, f'manager closed stdout: {received}; child exit={proc.poll()}'
             received.append(frame.get('method') or str(frame.get('id')))
             return frame
+        message_id = 0
+        def call(method, params=None, budget=15):
+            nonlocal message_id
+            message_id += 1
+            request = dict(jsonrpc='2.0', id=message_id, method=method, params=params or {})
+            proc.stdin.write((json.dumps(request) + '\n').encode('utf-8'))
+            deadline = time.monotonic() + budget
+            while True:
+                response = next_frame(deadline)
+                if response.get('id') == message_id:
+                    if 'error' in response:
+                        raise AssertionError(f'{method}: PAIR error {response["error"]["code"]}: {response["error"]["message"]}')
+                    return response['result']
         try:
-            deadline = time.monotonic() + 10
-            while next_frame(deadline).get('method') != 'engine:ready':
-                pass
-            methods = ('worker/health',) if health_only else ('worker/health', 'engine:status', 'engine:start')
-            for message_id, method in enumerate(methods, 1):
-                params = {} if message_id == 1 else dict(engine='lmstudio')
-                print(f'Requesting {method}', flush=True)
-                proc.stdin.write((json.dumps(dict(jsonrpc='2.0', id=message_id, method=method, params=params)) + '\n').encode('utf-8'))
-                deadline = time.monotonic() + (65 if method == 'engine:start' else 10)
-                while True:
-                    response = next_frame(deadline)
-                    if response.get('id') == message_id:
-                        break
-                assert 'result' in response, f'{method} failed, code={response.get("error",{}).get("code")}'
-                status = response['result']
-                if message_id == 1:
-                    assert status['ok']
-                elif method == 'engine:start' or expect_pid is not None:
-                    assert status['installed'] and status['healthy'] and status['running'] and status['port'] == PORT, (method, status)
+            assert call('broker:resync', budget=35)['protocol'] == 2
+            deadline = time.monotonic() + 25
+            while True:
+                states = {x['name']: x['state'] for x in call('workers:get-status')['workers']}
+                if all(states.get(name) == 'running' for name in ('engine-manager', 'settings', 'scanner')):
+                    break
+                assert time.monotonic() < deadline, f'Required real workers failed to start: {states}'
+                time.sleep(.25)
+            for method in ('engine:status', 'engine:start'):
+                status = call(method, dict(engine='lmstudio'), budget=70)
+                assert status['installed'], (method, status)
+                if method == 'engine:start' or expect_pid is not None:
+                    assert status['healthy'] and status['running'] and status['port'] == PORT, (method, status)
                 else:
-                    assert status['installed'] and not status['running'], (method, status)
-            pid = None
-            if not health_only:
-                wait_models()
-                actual = listener()
-                assert len(actual) == 1 and actual[0]['LocalAddress'] == '127.0.0.1', actual
-                pid = actual[0]['OwningProcess']
-                assert pid == expect_pid or expect_pid is None
+                    assert not status['running'], (method, status)
+                print(f'{method}: installed={status["installed"]}, running={status["running"]}, healthy={status["healthy"]}', flush=True)
+            wait_models()
+            actual = listener()
+            assert len(actual) == 1 and actual[0]['LocalAddress'] == '127.0.0.1', actual
+            pid = actual[0]['OwningProcess']
+            assert pid == expect_pid or expect_pid is None
+            call('shutdown')
             proc.stdin.close()
-            assert proc.wait(timeout=35) == 0, 'manager did not exit cleanly on stdin close'
-            print(json.dumps(dict(manager_exit=0, health_only=health_only, listener_pid=pid, metadata=received)), flush=True)
+            assert proc.wait(timeout=35) == 0, 'broker did not exit cleanly on shutdown'
+            print(json.dumps(dict(broker_exit=0, phase=phase, listener_pid=pid, real_workers=['engine-manager', 'settings', 'scanner'])), flush=True)
             return pid
         finally:
             if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
+                if not proc.stdin.closed:
+                    proc.stdin.close()
+                try:
+                    proc.wait(timeout=25)
+                except sp.TimeoutExpired:
+                    sp.run(['taskkill.exe', '/F', '/T', '/PID', str(proc.pid)], timeout=15, capture_output=True)
             diagnostics = stderr_path.read_bytes().decode(errors='replace')
-            for marker in ('using stdio transport', 'loaded 4 engine manifest', 'shutdown complete', 'adopting already-running external engine', 'JSON-RPC decode error', 'failed to respond to worker/health'):
+            for marker in ('using stdio transport', 'shutdown complete', 'adopting already-running external engine', 'JSON-RPC decode error', 'resolve engine-settings recovery first'):
                 if marker in diagnostics:
-                    print(f'manager emitted: {marker}', flush=True)
+                    print(f'PAIR logs included: {marker}', flush=True)
 
 
 def vendor():
@@ -177,9 +189,12 @@ def vendor():
     roaming = home / 'roaming'
     roaming.mkdir()
     env = dict(os.environ, USERPROFILE=str(home), HOME=str(home), LOCALAPPDATA=str(local), APPDATA=str(roaming), LMS_NO_MODIFY_PATH='1')
-    binary = ROOT / 'nvpair-engine-manager.exe'
-    run('go', 'build', '-trimpath', '-o', binary, '.', cwd='candidate/services/nvpair-engine-manager', timeout=210)
-    manager(binary, env, health_only=True)
+    bindir = ROOT / 'bin'
+    bindir.mkdir()
+    modules = ('nvpair-ui-broker', 'nvpair-node-scanner', 'nvpair-node-settings', 'nvpair-engine-manager')
+    for module in modules:
+        run('go', 'build', '-trimpath', '-o', bindir / (module + '.exe'), '.', cwd=f'candidate/services/{module}', timeout=210)
+    binary = bindir / 'nvpair-ui-broker.exe'
     assert shutil.disk_usage(ROOT).free > 6_000_000_000, 'Insufficient disposable disk for vendor bundle'
     archive = ROOT / 'lmstudio.zip'
     run('curl.exe', '--fail', '--silent', '--show-error', '--location', '--max-time', '240', '--max-filesize', str(SIZE), '--output', str(archive), URL, timeout=245)
@@ -209,14 +224,16 @@ def vendor():
         assert_signed(listener_exe)
         # For LM Studio, PAIR shutdown may invoke the declared server stop
         # command even when it adopted the endpoint; it must leave the host alive.
-        assert manager(binary, env, expect_pid=pid) == pid
+        assert pair_lifecycle(binary, env, expect_pid=pid) == pid
         assert host_identity() == original, 'The independently started vendor host did not survive PAIR shutdown'
-        print(json.dumps(dict(phase='adopt', signed_vendor_host_survived_manager_shutdown=True, pid=pid, executable=listener_exe.name, loopback_listener_after_pair_shutdown=bool(listener()))), flush=True)
+        print(json.dumps(dict(phase='adopt', signed_vendor_host_survived_pair_shutdown=True, pid=pid, executable=listener_exe.name, loopback_listener_after_pair_shutdown=bool(listener()))), flush=True)
 
         if listener():
             run(lms, 'server', 'stop', env=env)
         assert not listener(), 'Vendor server did not stop itself'
-        assert manager(binary, env) == pid, 'Control CLI did not reuse the independent vendor host'
+        start_local = home / 'local-start'
+        start_local.mkdir()
+        assert pair_lifecycle(binary, dict(env, LOCALAPPDATA=str(start_local))) == pid, 'Control CLI did not reuse the independent vendor host'
         assert host_identity() == original, 'The vendor host did not survive the PAIR control job and shutdown'
         assert not listener(), 'PAIR did not stop the HTTP server it started'
         print(json.dumps(dict(phase='start-via-signed-control-cli', signed_vendor_host_survived_control_job_and_shutdown=True, pid=pid, executable=listener_exe.name, loopback_listener_after_pair_shutdown=False)), flush=True)
