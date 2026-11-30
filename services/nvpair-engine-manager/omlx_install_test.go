@@ -47,10 +47,36 @@ func TestBundledOMLXInstallsFromItsReleaseDiskImage(t *testing.T) {
 	if len(p.Install.FetchVariants) != 2 {
 		t.Fatalf("fetch variants = %+v, want the macOS 26 and macOS 15 builds", p.Install.FetchVariants)
 	}
-	for _, v := range p.Install.FetchVariants {
-		if len(v.SHA256) != 64 || filepath.Ext(v.URL) != ".dmg" {
-			t.Errorf("variant %+v is not a checksum-pinned disk image", v)
-		}
+	// Published GitHub release asset digests, independently checked against
+	// both downloaded disk images. Assert what the real selector returns.
+	const release = "https://github.com/jundot/omlx/releases/download/v0.8.4/"
+	sequoia := Fetch{
+		URL:          release + "oMLX-0.8.4-macos15-sequoia.dmg",
+		SHA256:       "4b83f19173fe5ed25d8adf358e9a6a4d4eefb83c14b90bd2ecd29bd1ec139d00",
+		MinOSVersion: 15,
+	}
+	modern := Fetch{
+		URL:          release + "oMLX-0.8.4-macos26-27.dmg",
+		SHA256:       "445c3d42b1ac5dbdd1d8f1eadca0ad4e35dded846026b3ca3d8537dd7ce08a0b",
+		MinOSVersion: 26,
+	}
+	for _, tc := range []struct {
+		name string
+		os   int
+		want Fetch
+	}{
+		{"macOS 15", 15, sequoia},
+		{"macOS 26", 26, modern},
+		{"macOS 27", 27, modern},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.Install.fetchFor(tc.os); got == nil || *got != tc.want {
+				t.Errorf("fetchFor(%d) = %+v, want %+v", tc.os, got, tc.want)
+			}
+		})
+	}
+	if got := p.Install.fetchFor(14); got != nil {
+		t.Errorf("fetchFor(14) = %+v, want no supported disk image", got)
 	}
 	if p.Install.Creates != "/Applications/oMLX.app" {
 		t.Errorf("creates = %q", p.Install.Creates)
