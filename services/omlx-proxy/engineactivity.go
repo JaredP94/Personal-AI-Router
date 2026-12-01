@@ -224,11 +224,14 @@ func (p *Proxy) releaseEngineJob(engineReqID string) {
 	}
 	p.engine.mu.Lock()
 	delete(p.engine.jobs, engineReqID)
-	idle := len(p.engine.jobs) == 0
+	if len(p.engine.jobs) != 0 {
+		p.engine.mu.Unlock()
+		return
+	}
 	cancel := p.engine.cancel
 	p.engine.cancel = nil
 	p.engine.mu.Unlock()
-	if idle && cancel != nil {
+	if cancel != nil {
 		cancel()
 	}
 }

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -30,6 +31,29 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", what)
+}
+
+// The active poller's context must remain owned until its last job leaves.
+// Seed its handle so cancellation is observable without timers or a live engine.
+func TestOverlappingJobsKeepPollerUntilLastRelease(t *testing.T) {
+	p := testProxy(NewDiscovery(), 1235)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	p.engine.cancel = cancel
+	for _, id := range []string{"a", "b"} {
+		p.bindEngineJob(&engineJob{jobID: id, engineReqID: id})
+	}
+	p.releaseEngineJob("a")
+	if ctx.Err() != nil {
+		t.Fatal("poller stopped with job b still active")
+	}
+	p.releaseEngineJob("b")
+	if ctx.Err() != context.Canceled {
+		t.Fatal("last job did not cancel the original poller")
+	}
+	if p.engine.cancel != nil {
+		t.Fatal("idle poller still registered")
+	}
 }
 
 // TestForwardedPeerRequestCarriesTheJobId: a request forwarded to a cluster

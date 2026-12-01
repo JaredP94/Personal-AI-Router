@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Routing
+- Overlapping oMLX jobs now share one activity poller until the last job ends; the proxy no longer keeps polling an idle engine after overlapping requests finish.
 - oMLX can report engine-native progress for local Responses jobs as well as peer-served jobs, without capturing Responses payloads.
 - `POST /v1/responses` routes to an advertised model owner on all four proxies and appears as one workload across retries. The serving engine must implement Responses; PAIR does not translate the protocol or synchronize stored response IDs.
 - Ollama `POST /api/show` uses the requested model (or legacy `name`) without creating a workload. A named lookup with no eligible owner returns JSON 404. The four proxies now label local no-node errors as JSON.
