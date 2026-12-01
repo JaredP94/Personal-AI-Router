@@ -9,7 +9,7 @@ A discovery-aware HTTP reverse proxy for LM Studio nodes on the local network. I
 
 > **Clone of `ollama-proxy`.** This proxy is a deliberate clone of [`ollama-proxy`](../ollama-proxy/README.md) so the two share identical routing, failover, CORS, and node-selection behavior — the CORS policy is literally the same code, `nvpair-shared/cors`, and is documented [there](../ollama-proxy/README.md#http-reverse-proxy). The differences are engine-specific: it subscribes to the discovery relay for `lm` nodes, forwards the OpenAI-compatible inference routes (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`), tags workloads `lmstudio`, and persists its port to its own file. It has no `--alias-address`, so its self-forward guard covers only its own listener.
 
-The local routing endpoint buffers at most **32 MiB per request body** for replay. Larger bodies return HTTP 413 before dispatch; incomplete reads are not forwarded. This is not a limit on streamed responses or terminal peer ingress.
+The local routing endpoint buffers at most **32 MiB per request body** for replay. Larger bodies return HTTP 413 before dispatch; incomplete reads are not forwarded. This is not a limit on streamed responses or terminal peer ingress. For `node/set-local-backend`, supply a numeric loopback host, `localhost`, or the empty default. Invalid hosts return `-32602` without changing the last accepted target. Clearing a target still requires a valid host and `healthy: false` or port zero. This restriction does not apply to separately configured **Engine only** addresses.
 
 ## Anthropic Messages API
 

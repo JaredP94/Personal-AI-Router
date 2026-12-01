@@ -32,7 +32,7 @@ cluster peers are routing candidates; previews are not. Manual bare engines
 follow the existing explicit-manual rules. Pinned mTLS peer ingress is terminal:
 it forwards only to the broker-supplied healthy loopback engine, never onward.
 
-The local routing endpoint buffers at most **32 MiB per request body** for replay. Larger bodies return HTTP 413 before dispatch; incomplete reads are not forwarded. This is not a limit on streamed responses or terminal peer ingress.
+The local routing endpoint buffers at most **32 MiB per request body** for replay. Larger bodies return HTTP 413 before dispatch; incomplete reads are not forwarded. This is not a limit on streamed responses or terminal peer ingress. For `node/set-local-backend`, supply a numeric loopback host, `localhost`, or the empty default. Invalid hosts return `-32602` without changing the last accepted target. Clearing a target still requires a valid host and `healthy: false` or port zero. This restriction does not apply to separately configured **Engine only** addresses.
 
 ## Control protocol
 

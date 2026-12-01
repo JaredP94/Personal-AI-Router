@@ -342,7 +342,9 @@ func TestNoPeerTraceContext(t *testing.T) {
 	}))
 	defer backend.Close()
 	local := nodeForModel(t, "local", backend.URL, "llama")
-	peer.setLocalBackend(localBackend{Host: "127.0.0.1", Port: local.Port, Healthy: true})
+	if err := peer.setLocalBackend(localBackend{Host: "127.0.0.1", Port: local.Port, Healthy: true}); err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("traceparent") != "" || r.Header.Get("tracestate") != "" || r.Header.Get("baggage") != "" {
 			t.Error("trace context sent to peer")

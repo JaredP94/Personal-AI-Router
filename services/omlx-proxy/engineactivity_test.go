@@ -459,7 +459,9 @@ func TestEngineActivityFallsBackToTheEngineAdminAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.setLocalBackend(localBackend{Engine: "omlx", Host: host, Port: port, Healthy: true})
+	if err := p.setLocalBackend(localBackend{Engine: "omlx", Host: host, Port: port, Healthy: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	done := make(chan struct{})
 	go func() {

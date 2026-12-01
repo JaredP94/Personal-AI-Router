@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"sync"
 
 	"nvpair-shared/cors"
+	"nvpair-shared/proxyguard"
 )
 
 const engineIdentityProbeHeader = "X-NVPAIR-Engine-Identity-Probe"
@@ -76,10 +78,16 @@ type localBackend struct {
 
 // setLocalBackend records (or, with a zero port / unhealthy flag, effectively
 // clears) the local engine the ingress serves.
-func (p *Proxy) setLocalBackend(b localBackend) {
+func (p *Proxy) setLocalBackend(b localBackend) error {
+	host, ok := proxyguard.LoopbackHost(b.Host)
+	if !ok {
+		return errors.New("local engine host must be loopback")
+	}
+	b.Host = host
 	p.backendMu.Lock()
 	p.backend = b
 	p.backendMu.Unlock()
+	return nil
 }
 
 // localBackendTarget returns the loopback URL of the current local engine, and
@@ -92,11 +100,7 @@ func (p *Proxy) localBackendTarget() (*url.URL, bool) {
 	if b.Port <= 0 || !b.Healthy {
 		return nil, false
 	}
-	host := b.Host
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	return &url.URL{Scheme: "http", Host: net.JoinHostPort(host, strconv.Itoa(b.Port))}, true
+	return &url.URL{Scheme: "http", Host: net.JoinHostPort(b.Host, strconv.Itoa(b.Port))}, true
 }
 
 // handlePlain is the plaintext personality: it accepts requests only from

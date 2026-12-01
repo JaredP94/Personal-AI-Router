@@ -153,6 +153,15 @@ func (p *proxyProc) pump(want func(jsonrpc.Message) bool, timeout time.Duration)
 
 func (p *proxyProc) call(method string, params any) jsonrpc.Message {
 	p.t.Helper()
+	resp := p.callResponse(method, params)
+	if resp.Error != nil {
+		p.t.Fatalf("%s returned error %d: %s", method, resp.Error.Code, resp.Error.Message)
+	}
+	return resp
+}
+
+func (p *proxyProc) callResponse(method string, params any) jsonrpc.Message {
+	p.t.Helper()
 	id := p.nextID
 	p.nextID++
 	req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
@@ -164,11 +173,17 @@ func (p *proxyProc) call(method string, params any) jsonrpc.Message {
 	if _, err := p.stdin.Write(b); err != nil {
 		p.t.Fatalf("write %s: %v", method, err)
 	}
-	resp := p.pump(func(m jsonrpc.Message) bool { return m.Method == "" && idEquals(m.ID, id) }, 15*time.Second)
-	if resp.Error != nil {
-		p.t.Fatalf("%s returned error %d: %s", method, resp.Error.Code, resp.Error.Message)
+	return p.pump(func(m jsonrpc.Message) bool { return m.Method == "" && idEquals(m.ID, id) }, 15*time.Second)
+}
+
+func TestProxyLocalTargetRequiresLoopback(t *testing.T) {
+	p := startProxyProc(t, t.TempDir())
+	t.Cleanup(p.stop)
+	resp := p.callResponse("node/set-local-backend", map[string]any{"engine": "ollama", "host": "example.invalid", "port": 1, "healthy": true})
+	if resp.Error == nil || resp.Error.Code != -32602 {
+		t.Fatalf("expected invalid params, got %+v", resp)
 	}
-	return resp
+	p.setLocalBackend("ollama", "", 0, false)
 }
 
 func (p *proxyProc) notify(method string, params any) {
