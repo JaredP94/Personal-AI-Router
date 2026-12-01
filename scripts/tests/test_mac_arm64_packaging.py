@@ -97,19 +97,44 @@ class MacPackaging(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, 'public packaging accepted invalid output')
         self.assertIn(diagnostic, result.stdout)
 
-    def test_actual_signer_preserves_linker_signed_go_resources(self):
+    def test_actual_signer_seals_universal_helpers_and_preserves_go_resources(self):
         app = self.copy_app()
         # Start from a linker-only main executable, not the already sealed control.
         shutil.rmtree(app / 'Contents/_CodeSignature')
         shutil.copy2(self.inputs / 'cli-bin/ollama-proxy', app / 'Contents/MacOS/PAIR')
         self.assertNotEqual(subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', app],
                                            capture_output=True).returncode, 0)
+        # Use copies of the public Swift/lipo outputs, never execute them. PAIR and
+        # both nested executables are siblings at the same depth in the signer walk.
+        helpers = [app / 'Contents/MacOS' / name for name in ('com.nvidia.nvpair.helper', 'nvpair-helper-ctl')]
+        for helper in helpers:
+            source = ROOT / 'desktop/native/build' / helper.name
+            self.assertTrue(source.is_file(), 'Run npm run build:helper:mac in desktop/ before this fixture')
+            shutil.copy2(source, helper)
         result = self.driver('sign', app)
         self.assertEqual(result.returncode, 0, result.stdout)
+        for helper in helpers:
+            archs = subprocess.check_output(['/usr/bin/lipo', '-archs', helper], text=True).split()
+            self.assertEqual(set(archs), {'arm64', 'x86_64'}, helper.name)
+            run('/usr/bin/codesign', '--verify', '--strict', '--all-architectures', helper)
+            for arch in archs:
+                with self.subTest(helper=helper.name, arch=arch):
+                    display = subprocess.run(['/usr/bin/codesign', '--display', '--arch', arch,
+                                              '--verbose=4', '--entitlements', '-', helper],
+                                             check=True, capture_output=True)
+                    self.assertIn(b'Signature=adhoc', display.stderr.splitlines())
+                    self.assertIn(b'TeamIdentifier=not set', display.stderr.splitlines())
+                    self.assertNotIn(b'linker-signed', display.stderr)
+                    self.assertFalse(display.stdout, 'helper received entitlements')
         for folder, source in [('cli-bin', 'cli-bin'), ('tools', 'tools'), ('scripts', 'out/collect-logs')]:
             for p in (self.inputs / source).iterdir():
                 self.assertEqual((app / 'Contents/Resources' / folder / p.name).read_bytes(), p.read_bytes(), p.name)
-        run('/usr/bin/codesign', '--verify', '--deep', '--strict', app)
+        # Exercise the unchanged final gate on the app containing the real helpers.
+        archive, dmg = app.parent.parent / 'signed.zip', app.parent.parent / 'signed.dmg'
+        self.archive(app, archive)
+        self.disk(app, dmg)
+        result = self.driver('verify', app, archive, dmg)
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_display_policy_fails_closed_without_a_certificate_fixture(self):
         check = runpy.run_path(str(ROOT / 'desktop/scripts/build/macos/verify-arm64.py'))['verify_display']

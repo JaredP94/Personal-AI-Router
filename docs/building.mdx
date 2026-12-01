@@ -128,7 +128,9 @@ mounted DMG. It requires strict deep verification, a bound Info.plist and resour
 seal, the PAIR identifier, no Team ID, and matching app inventories (file bytes,
 modes and symlink targets). The linker-signed Go tools remain byte-for-byte equal
 to the original build outputs; their bytes are hash-bound by the enclosing seal.
-Missing either final artifact fails the check. No app is launched.
+The two universal Swift helpers in `Contents/MacOS` are signed ad hoc before the
+app executable, without Electron entitlements. This does not register or approve
+the helper. Missing either final artifact fails the check. No app is launched.
 
 To repeat just this check from `desktop/`, retain the original `cli-bin/`, `tools/`
 and `out/collect-logs/` and pass the three paths from the same build:
@@ -137,10 +139,12 @@ and `out/collect-logs/` and pass the three paths from the same build:
 /usr/bin/python3 scripts/build/macos/verify-arm64.py "$STAGED_APP" "$FINAL_ZIP" "$FINAL_DMG" --inputs .
 ```
 
-The small native regression fixtures run with `/usr/bin/python3 ../scripts/tests/test_mac_arm64_packaging.py -v`
-after desktop dependencies are installed. Neither fixtures nor this packaging hook
-replace release checks on the final standalone ZIP, independently rebuilt services,
-notices, provenance, updater metadata and blockmaps, or clean-machine launch testing.
+For the native regression fixtures, run `npm run build:helper:mac` in `desktop/`
+after installing desktop dependencies, then `/usr/bin/python3 ../scripts/tests/test_mac_arm64_packaging.py -v`.
+The signer fixture uses temporary copies of those universal Swift outputs.
+Neither fixtures nor this packaging hook replace release checks on the final
+standalone ZIP, independently rebuilt services, notices, provenance, updater
+metadata and blockmaps, or clean-machine launch testing.
 
 ## Build the Services Alone
 

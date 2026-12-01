@@ -3,7 +3,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { signAsync, type SignOptions } from '@electron/osx-sign'
 import type { AfterPackContext, BuildResult } from 'electron-builder'
 // electron-builder loads this hook through jiti (via electron-builder.config.ts),
@@ -58,7 +58,23 @@ export async function signPublicArm64(options: SignOptions): Promise<void> {
     if (options.identity !== '-' || options.keychain || options.provisioningProfile) {
         throw new Error('Public macOS arm64 signing requires ad hoc identity without credentials')
     }
-    await signAsync({ ...options, preEmbedProvisioningProfile: false })
+    // osx-sign sorts by path depth. Signing Contents/MacOS/PAIR can seal the
+    // bundle before its same-depth Swift helpers are reached. Sign the staged
+    // universal files first; their x86_64 slices have no linker signature.
+    const ignore = options.ignore
+    if (typeof ignore !== 'function') throw new Error('Missing electron-builder signing filter')
+    const helpers = ['com.nvidia.nvpair.helper', 'nvpair-helper-ctl'].map(name =>
+        resolve(options.app, 'Contents/MacOS', name)
+    )
+    execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', ...helpers])
+    execFileSync('/usr/bin/codesign', ['--verify', '--strict', '--all-architectures', ...helpers])
+    await signAsync({
+        ...options,
+        // Do not re-sign these helpers with Electron's inherited entitlements.
+        // Retain the builder filter (including the byte-preserving Go policy).
+        ignore: file => helpers.includes(file) || ignore(file),
+        preEmbedProvisioningProfile: false
+    })
 }
 
 export async function macAfterAllArtifactBuild(buildResult: BuildResult): Promise<string[]> {
