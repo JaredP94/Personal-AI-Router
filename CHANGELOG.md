@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+- Documented [manual first open of the unreleased macOS DMG](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg), including when to stop rather than approve the app.
+
 ### Changed
 - **Fresh oMLX installs use v0.8.4 (`nvpair-engine-manager`)**: The two official macOS arm64 disk images are pinned by SHA-256. PAIR does not replace an existing oMLX app or change the vendor's update flow.
 
