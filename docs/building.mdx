@@ -105,11 +105,11 @@ you can build any of those targets from any host.
 `npm run build` produces application bundles, not a complete staged runtime.
 The platform `build:mac:*`, `build:linux:*`, and `build:win:*` scripts in
 `desktop/package.json` also stage Go binaries/tools and run electron-builder to
-produce packages. These public packaging targets have no publisher signature.
-The public macOS arm64 target seals the app ad hoc, without notarization; the
-seal establishes integrity, not identity or Gatekeeper acceptance. This source
-change does not apply retroactively to any artifact. The fork's current
-**0.10.0** release is **macOS arm64, unsigned and unnotarized**; inspect the
+produce packages. These public targets have no publisher signature and are not
+NVIDIA-certified. The public macOS arm64 target seals the app ad hoc, without
+notarization; the seal establishes integrity, not identity or Gatekeeper
+acceptance. This source change does not apply retroactively to any artifact.
+The fork's current **0.10.1** release is **macOS arm64, unsigned and unnotarized**; inspect the
 actual release assets rather than assuming upstream platform or signing status.
 
 Go cross-compilation does not extend to the macOS privileged helper. Its package

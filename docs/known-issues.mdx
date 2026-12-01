@@ -12,11 +12,11 @@ Report vulnerabilities privately as described in [Security](../SECURITY.md).
 
 ## Current Fork Release Is an Unsigned macOS Build
 
-The latest published fork build, `0.10.0`, targets macOS arm64 only. It is
+The latest published fork build, `0.10.1`, targets macOS arm64 only. It is
 unsigned/unnotarized; its privileged helper and helper-based firewall setup are
 unavailable. Downloading via `curl` or verifying its checksum does not change
 those trust restrictions. No Windows, Linux desktop or Intel Mac artifact was
-published for 0.10.0. See [release-time validation](release-readiness.mdx#published-release-validation-2026-11-29)
+published for 0.10.1. See [0.10.1 validation](release-readiness.mdx#published-0101)
 and [post-release follow-ups](release-readiness.mdx#post-release-follow-ups)
 for the tested scope.
 
@@ -170,7 +170,7 @@ In 0.10.0 a stale cluster roster address can appear beside a working verified
 saved address. A failed roster probe can suggest re-adding the address, but
 it does not mean the peer is offline. Do not remove a working saved address
 because of that warning. The [address-specific wording fix](release-readiness.mdx#cluster-roster-address-warnings)
-is on `main` but is not in the published release. It does not remove stale
+shipped in 0.10.1. It does not remove stale
 roster entries.
 
 ## LM Studio Standalone Download Cancellation Is Unverified
