@@ -105,8 +105,10 @@ you can build any of those targets from any host.
 `npm run build` produces application bundles, not a complete staged runtime.
 The platform `build:mac:*`, `build:linux:*`, and `build:win:*` scripts in
 `desktop/package.json` also stage Go binaries/tools and run electron-builder to
-produce packages. These public packaging targets are unsigned, noncertified
-candidates, not NVIDIA's signed distribution pipeline. The fork's current
+produce packages. These public packaging targets have no publisher signature.
+The public macOS arm64 target seals the app ad hoc, without notarization; the
+seal establishes integrity, not identity or Gatekeeper acceptance. This source
+change does not apply retroactively to any artifact. The fork's current
 **0.10.0** release is **macOS arm64, unsigned and unnotarized**; inspect the
 actual release assets rather than assuming upstream platform or signing status.
 
@@ -115,6 +117,30 @@ build requires a macOS SDK and Xcode Command Line Tools (`swiftc`, `xcrun`, and
 `lipo`). NVIDIA signing and notarization are separate release-policy steps, not
 credentials or approvals supplied by this checkout. Downloading an app with
 `curl` cannot sign/notarize it or approve its privileged helper.
+
+### Public macOS arm64 package check
+
+Build from a fresh, credential-free checkout and environment (`npm run build:mac:arm64`
+from `desktop/`, `--publish never` in the packaging script). Do not pass signing,
+Apple account or provisioning credentials. The final packaging hook checks the staged
+`PAIR.app`, the app extracted from this build's ZIP, and the app on its read-only
+mounted DMG. It requires strict deep verification, a bound Info.plist and resource
+seal, the PAIR identifier, no Team ID, and matching app inventories (file bytes,
+modes and symlink targets). The linker-signed Go tools remain byte-for-byte equal
+to the original build outputs; their bytes are hash-bound by the enclosing seal.
+Missing either final artifact fails the check. No app is launched.
+
+To repeat just this check from `desktop/`, retain the original `cli-bin/`, `tools/`
+and `out/collect-logs/` and pass the three paths from the same build:
+
+```bash
+/usr/bin/python3 scripts/build/macos/verify-arm64.py "$STAGED_APP" "$FINAL_ZIP" "$FINAL_DMG" --inputs .
+```
+
+The small native regression fixtures run with `/usr/bin/python3 ../scripts/tests/test_mac_arm64_packaging.py -v`
+after desktop dependencies are installed. Neither fixtures nor this packaging hook
+replace release checks on the final standalone ZIP, independently rebuilt services,
+notices, provenance, updater metadata and blockmaps, or clean-machine launch testing.
 
 ## Build the Services Alone
 

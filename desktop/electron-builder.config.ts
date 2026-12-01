@@ -6,9 +6,8 @@
 // bundles into an application directory and, on the `build:win*` / `build:linux*`
 // scripts, an installer.
 //
-// Its installer targets are reference material rather than a distribution path:
-// signing and notarization live outside this repository, so anything built here
-// is unsigned. Released builds come from NVIDIA's own signed pipeline.
+// Public packaging has no publisher identity. The macOS arm64 bundle is sealed
+// ad hoc for integrity, not Developer ID signed or notarized.
 import { readFileSync, readdirSync } from 'node:fs'
 import type { Configuration } from 'electron-builder'
 import electronPkg from 'electron/package.json'
@@ -33,7 +32,11 @@ import {
 } from './src/shared/constants/inference-dispatcher'
 import type { JsonValue } from './src/shared/types/json'
 import type { SupportedPlatform } from './src/shared/types/platform'
-import { macAfterAllArtifactBuild, macAfterPack } from './scripts/build/macos/hooks'
+import {
+    macAfterAllArtifactBuild,
+    macAfterPack,
+    signPublicArm64
+} from './scripts/build/macos/hooks'
 import { assertPackedElectronLicenses } from './scripts/build/electron-licenses'
 
 // electron-builder's `directories` is a root-only field — there is no
@@ -216,6 +219,8 @@ const selectedArchs: PkgArch[] =
 
 assertCliBinPackagingInputs()
 assertToolsPackagingInputs()
+const publicMacArm64 =
+    osSegment === 'mac' && selectedArchs.length === 1 && selectedArchs[0] === 'arm64'
 
 // Pin the NSIS payload's 7z branch filter to BCJ.
 //
@@ -421,10 +426,23 @@ const config: Configuration = {
                 arch: selectedArchs
             }
         ],
-        // The public build is unsigned (`identity: null`); electron-builder
-        // performs no code signing. NVIDIA 3S signing + notarization (hardened
-        // runtime + entitlements) is layered on by internal-build.
-        identity: null,
+        // In a credential-free environment electron-builder 26 uses '-' for an
+        // ad hoc signature. null skips signing entirely (still the x64 policy).
+        identity: publicMacArm64 ? '-' : null,
+        notarize: false,
+        sign: publicMacArm64 ? signPublicArm64 : undefined,
+        // osx-sign normally force-re-signs every Mach-O. Preserve exactly the
+        // separately built Go executables: their linker signatures are valid and
+        // codesign still seals their bytes as Resources when signing PAIR.app.
+        signIgnore: publicMacArm64
+            ? [
+                  ...modularShippedBinaryBaseNames().map(
+                      name => `/Contents/Resources/cli-bin/${name}$`
+                  ),
+                  `/Contents/Resources/${INFERENCE_DISPATCHER_RESOURCE_DIR}/${inferenceDispatcherFileName('darwin')}$`,
+                  '/Contents/Resources/scripts/collectlogs$'
+              ]
+            : undefined,
         extraResources: [
             // On macOS electron-builder copies only Electron.app (or removes
             // these top-level distribution files after extraction). Windows and
@@ -475,7 +493,7 @@ const config: Configuration = {
         )
         await macAfterPack(context)
     },
-    afterAllArtifactBuild: macAfterAllArtifactBuild
+    afterAllArtifactBuild: publicMacArm64 ? macAfterAllArtifactBuild : undefined
 }
 
 export default config
