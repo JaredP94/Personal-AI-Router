@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- The four engine proxies cap buffered client request bodies at 32 MiB and reject incomplete reads before forwarding. Oversized requests return HTTP 413.
+
 ### Documentation
 - Documented [manual first open of the unreleased macOS DMG](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg), including when to stop rather than approve the app.
 

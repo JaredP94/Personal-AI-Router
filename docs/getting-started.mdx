@@ -234,6 +234,8 @@ how to change them.
 
 ## 6. Run Your First Inference
 
+A local proxy accepts request bodies up to **32 MiB**, including JSON and any encoded images. If a multimodal request receives HTTP `413`, reduce the input size before retrying. This limit does not apply to streamed responses or model downloads.
+
 Send a request using the API style below. Replace `<MODEL_NAME>` with a model
 you prepared in step 4; each style explains which copied base URL to use.
 

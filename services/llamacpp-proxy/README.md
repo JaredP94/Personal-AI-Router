@@ -32,6 +32,8 @@ cluster peers are routing candidates; previews are not. Manual bare engines
 follow the existing explicit-manual rules. Pinned mTLS peer ingress is terminal:
 it forwards only to the broker-supplied healthy loopback engine, never onward.
 
+The local routing endpoint buffers at most **32 MiB per request body** for replay. Larger bodies return HTTP 413 before dispatch; incomplete reads are not forwarded. This is not a limit on streamed responses or terminal peer ingress.
+
 ## Control protocol
 
 Newline-delimited JSON-RPC 2.0 on stdio, or `--ipc`. The broker owns lifecycle
