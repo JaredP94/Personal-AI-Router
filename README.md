@@ -167,9 +167,8 @@ tracks qualification of the existing Apple Silicon router, separately from
 [0.10.1 validation](docs/release-readiness.mdx#published-0101).
 
 **On macOS,** review the installer script before running it. It replaces
-`/Applications/PAIR.app` while retaining application data. A `curl` download
-normally avoids browser-added quarantine; it does **not** make an unsigned app
-trusted or repair privileged-helper signing:
+`/Applications/PAIR.app` while retaining application data. The script does not
+establish publisher identity or provide privileged-helper signing:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/JaredP94/Personal-AI-Router/main/scripts/install-mac.sh | bash
@@ -180,8 +179,12 @@ The installer checks the downloaded DMG against that release's `SHA256SUMS` befo
 installation. This detects corruption but is not a signature or independent
 publisher authentication. Local `--dmg` installs require your own verification.
 
-Alternatively, open the downloaded `.dmg` and drag `PAIR.app` to **Applications**.
-Do not disable system-wide macOS security protections to run this build.
+For a manual install, verify the DMG against the expected fork checksum before
+opening it, then drag `PAIR.app` to **Applications**. Leave Gatekeeper enabled.
+The [manual first-open
+guide](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg) describes
+the Gatekeeper prompt tested with the **unreleased 1.0.0 candidate**, not a
+first-open result for the published 0.10.1 DMG.
 
 **On Windows,** when an installer is available, double-click it and follow the prompts.
 
