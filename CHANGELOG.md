@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Routing
+- `POST /v1/responses` routes to an advertised model owner on all four proxies and appears as one workload across retries. The serving engine must implement Responses; PAIR does not translate the protocol or synchronize stored response IDs.
+- Ollama `POST /api/show` uses the requested model (or legacy `name`) without creating a workload. A named lookup with no eligible owner returns JSON 404. The four proxies now label local no-node errors as JSON.
+
 ### Security
 - Desktop caps each successful node-info display sample at 1 MiB. A failed sample leaves the last good readings intact and does not change routing or peer trust.
 - The four engine proxies cap buffered client request bodies at 32 MiB and reject incomplete reads before forwarding. Oversized requests return HTTP 413, including Ollama blob uploads. For a large local model import, point the client directly at the running Ollama engine’s loopback port, not the proxy. Each proxy also validates that its local engine target is loopback; explicitly configured remote engine addresses are unchanged.

@@ -3,8 +3,8 @@
   "product": "3.1.2",
   "installer": "3.1.2",
   "components": {
-    "ollama-proxy": "1.5.2",
-    "lmstudio-proxy": "1.5.2",
+    "ollama-proxy": "1.6.0",
+    "lmstudio-proxy": "1.6.0",
     "nvpair-node-info": "1.4.1",
     "nvpair-node-scanner": "1.4.0",
     "nvpair-manual-nodes": "1.4.1",
@@ -16,7 +16,7 @@
     "nvpair-cluster-manager": "2.3.0",
     "nvpair-job-scheduler": "1.2.0",
     "nvpair-tui": "1.4.0",
-    "omlx-proxy": "1.5.2",
-    "llamacpp-proxy": "1.0.1"
+    "omlx-proxy": "1.6.0",
+    "llamacpp-proxy": "1.1.0"
   }
 }

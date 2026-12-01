@@ -11,6 +11,12 @@ The local routing endpoint buffers at most **32 MiB per request body** for repla
 
 Ollama’s `POST /api/blobs/:digest` is an upload, not a model download. If `ollama create` must upload a blob larger than 32 MiB, use the local engine’s effective loopback port for the import. The proxy does not stream or retry an oversized upload.
 
+## OpenAI Responses API
+
+`POST /v1/responses` selects from owners of the requested model and tracks a dispatched model-bearing request as one workload, including across pre-output failover. The engine must serve Responses natively. Response IDs are not shared between engines; PAIR does not guarantee stateful follow-ups, retrieval or cancellation on a different peer.
+
+Ollama `POST /api/show` is a metadata lookup. A named request uses `model`, then legacy `name`, to find owners and retry a stale owner’s 404. Without an eligible owner the proxy returns JSON 404; it does not create a job. Standard registry/library prefixes, letter case and implicit `:latest` are normalized for comparison, not rewritten on the wire. Digest-qualified IDs are exact.
+
 ## Anthropic Messages API
 
 `POST /v1/messages` is an inference route, supported with **Ollama

@@ -172,6 +172,7 @@ const (
 // are the OpenAI inference routes.
 var inferenceEndpoints = map[string]bool{
 	"/v1/chat/completions": true,
+	"/v1/responses":        true,
 	"/v1/completions":      true,
 	"/v1/embeddings":       true,
 	"/v1/messages":         true,
@@ -1126,7 +1127,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			attribute.Bool("pair.is_streaming", isStreaming),
 		)
 		span.SetAttributes(telemetry.RequestAttributes(r.Header)...)
-		if session.RecordPayloads() {
+		if r.URL.Path != "/v1/responses" && session.RecordPayloads() {
 			promptStr, truncated := telemetry.TruncateUTF8(extractPrompt(bodyBytes), telemetry.MaxPayloadBytes)
 			if promptStr != "" {
 				span.SetAttributes(
@@ -1202,15 +1203,21 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("proxy request rejected",
 			"id", reqID, "method", r.Method, "path", r.URL.Path,
 			"remote", r.RemoteAddr, "reason", rejectionError)
-		http.Error(w, rejectionBody, http.StatusBadGateway)
 		finalStatus = http.StatusBadGateway
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(finalStatus)
+		_, _ = fmt.Fprintln(w, rejectionBody)
+		routed, hits := p.routing.Snapshot()
 		p.codec.Notify("proxy/request", RequestEvent{
-			ID:       reqID,
-			Method:   r.Method,
-			Path:     r.URL.Path,
-			Status:   http.StatusBadGateway,
-			Duration: time.Since(start).Milliseconds(),
-			Error:    rejectionError,
+			ID:                reqID,
+			Method:            r.Method,
+			Path:              r.URL.Path,
+			Status:            finalStatus,
+			Duration:          time.Since(start).Milliseconds(),
+			Error:             rejectionError,
+			Requests:          routed,
+			CacheAffinityHits: hits,
 		})
 		return
 	}
@@ -1417,7 +1424,8 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				// that publish no policy retain the proxy's permissive 204 fallback.
 				cors.CompletePreflightFallback(resp)
 				upstreamBody = newAffinityBodyReader(resp.Body, resp.Header.Get("Content-Type"))
-				if isInf && dispatchSpan != nil {
+				// Responses is native passthrough; do not parse its body as Chat Completions.
+				if isInf && dispatchSpan != nil && r.URL.Path != "/v1/responses" {
 					reader := newTelemetryBodyReader(upstreamBody, dispatchSpan, dispatchStart, start, session)
 					reader.onProgress = func(prog LiveProgress) {
 						p.publishProgress(reqID, cand.id, start, &progressLim, prog)

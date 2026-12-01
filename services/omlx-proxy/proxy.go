@@ -174,6 +174,7 @@ const (
 // are the OpenAI inference routes.
 var inferenceEndpoints = map[string]bool{
 	"/v1/chat/completions": true,
+	"/v1/responses":        true,
 	"/v1/completions":      true,
 	"/v1/embeddings":       true,
 	"/v1/messages":         true,
@@ -1156,7 +1157,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// failover attempt replays, never the client's body. Anthropic Messages
 	// requests pass through unchanged and must not get OpenAI stream_options.
 	forwardBody := bodyBytes
-	if isInf && r.URL.Path != "/v1/messages" {
+	if isInf && r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/responses" {
 		if injected := withUsageRequested(bodyBytes); !bytes.Equal(injected, bodyBytes) {
 			forwardBody = injected
 			// The forwarded body is longer than the client's, so a declared
@@ -1198,7 +1199,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			attribute.Bool("pair.is_streaming", isStreaming),
 		)
 		span.SetAttributes(telemetry.RequestAttributes(r.Header)...)
-		if session.RecordPayloads() {
+		if r.URL.Path != "/v1/responses" && session.RecordPayloads() {
 			promptStr, truncated := telemetry.TruncateUTF8(extractPrompt(bodyBytes), telemetry.MaxPayloadBytes)
 			if promptStr != "" {
 				span.SetAttributes(
@@ -1274,15 +1275,21 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("proxy request rejected",
 			"id", reqID, "method", r.Method, "path", r.URL.Path,
 			"remote", r.RemoteAddr, "reason", rejectionError)
-		http.Error(w, rejectionBody, http.StatusBadGateway)
 		finalStatus = http.StatusBadGateway
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(finalStatus)
+		_, _ = fmt.Fprintln(w, rejectionBody)
+		routed, hits := p.routing.Snapshot()
 		p.codec.Notify("proxy/request", RequestEvent{
-			ID:       reqID,
-			Method:   r.Method,
-			Path:     r.URL.Path,
-			Status:   http.StatusBadGateway,
-			Duration: time.Since(start).Milliseconds(),
-			Error:    rejectionError,
+			ID:                reqID,
+			Method:            r.Method,
+			Path:              r.URL.Path,
+			Status:            finalStatus,
+			Duration:          time.Since(start).Milliseconds(),
+			Error:             rejectionError,
+			Requests:          routed,
+			CacheAffinityHits: hits,
 		})
 		return
 	}
@@ -1502,7 +1509,8 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				// with PAIR's job id is what lets the engine's live rows be
 				// published already keyed by that job id.
 				engineReqID := resp.Header.Get(engineRequestIDHeader)
-				if isInf && dispatchSpan != nil {
+				// Responses is native passthrough; do not parse its body as Chat Completions.
+				if isInf && dispatchSpan != nil && r.URL.Path != "/v1/responses" {
 					reader := newTelemetryBodyReader(upstreamBody, dispatchSpan, dispatchStart, start, session)
 					// The job holds the readings its two publishers share:
 					// the engine's own numbers, and what PAIR measured of

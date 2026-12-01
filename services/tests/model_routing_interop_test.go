@@ -115,6 +115,11 @@ func TestStrictModelRoutingAcrossProcesses(t *testing.T) {
 	cases := []proxyCase{
 		{name: "ollama", rpcPrefix: "proxy", path: "/api/chat", port: ollamaPort},
 		{name: "ollama-anthropic", rpcPrefix: "proxy", path: "/v1/messages", port: ollamaPort},
+		{name: "ollama-show", rpcPrefix: "proxy", path: "/api/show", port: ollamaPort},
+		{name: "ollama-responses", rpcPrefix: "proxy", path: "/v1/responses", port: ollamaPort},
+		{name: "lmstudio-responses", rpcPrefix: "lmstudio-proxy", path: "/v1/responses", port: lmstudioPort},
+		{name: "omlx-responses", rpcPrefix: "omlx-proxy", path: "/v1/responses", port: omlxPort},
+		{name: "llamacpp-responses", rpcPrefix: "llamacpp-proxy", path: "/v1/responses", port: llamacppPort},
 		{name: "lmstudio", rpcPrefix: "lmstudio-proxy", path: "/v1/chat/completions", port: lmstudioPort},
 		{name: "lmstudio-anthropic", rpcPrefix: "lmstudio-proxy", path: "/v1/messages", port: lmstudioPort},
 		{name: "omlx-anthropic", rpcPrefix: "omlx-proxy", path: "/v1/messages", port: omlxPort},
@@ -189,9 +194,13 @@ func TestStrictModelRoutingAcrossProcesses(t *testing.T) {
 			}
 			body, _ = io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusBadGateway ||
+			wantStatus := http.StatusBadGateway
+			if tc.path == "/api/show" {
+				wantStatus = http.StatusNotFound
+			}
+			if resp.StatusCode != wantStatus || resp.Header.Get("Content-Type") != "application/json" ||
 				!strings.Contains(string(body), "no available node advertises the requested model") {
-				t.Fatalf("ownerless response = %d %s, want actionable local 502", resp.StatusCode, body)
+				t.Fatalf("ownerless response = %d %s, want actionable local JSON %d", resp.StatusCode, body, wantStatus)
 			}
 			if after = snapshot(); after != before {
 				t.Fatalf("ownerless request reached an upstream: hits %v -> %v", before, after)

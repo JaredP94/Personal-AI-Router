@@ -22,7 +22,7 @@ restored as a proxy listener. Shared listen conflict checks apply.
 candidate `/models` endpoints. IDs are exact, without implied tags. Model-bearing
 inference only considers advertised llama.cpp owners, never another engine's
 inventory. Supported inference routes are `POST /v1/chat/completions`,
-`/v1/completions`, `/v1/embeddings`, and **`/v1/messages`**. The latter is native
+`/v1/completions`, `/v1/embeddings`, `/v1/responses`, and **`/v1/messages`**. The latter is native
 in ggml-org/llama.cpp **b12171** (`tools/server/server.cpp` registers
 `routes.post_anthropic_messages`); PAIR does not translate protocols. Streaming
 responses pass through without retry after body commitment.
@@ -33,6 +33,10 @@ follow the existing explicit-manual rules. Pinned mTLS peer ingress is terminal:
 it forwards only to the broker-supplied healthy loopback engine, never onward.
 
 The local routing endpoint buffers at most **32 MiB per request body** for replay. Larger bodies return HTTP 413 before dispatch; incomplete reads are not forwarded. This is not a limit on streamed responses or terminal peer ingress.
+
+## OpenAI Responses API
+
+`POST /v1/responses` selects from owners of the requested model and tracks a dispatched model-bearing request as one workload, including across pre-output failover. The engine must serve Responses natively. Response IDs are not shared between engines; PAIR does not guarantee stateful follow-ups, retrieval or cancellation on a different peer.
 
 ## Control protocol
 

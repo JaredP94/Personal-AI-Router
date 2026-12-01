@@ -178,6 +178,7 @@ var inferenceEndpoints = map[string]bool{
 	"/api/embeddings":      true,
 	"/api/embed":           true,
 	"/v1/chat/completions": true,
+	"/v1/responses":        true,
 	"/v1/completions":      true,
 	"/v1/embeddings":       true,
 	"/v1/messages":         true,
@@ -1103,11 +1104,23 @@ type modelListResult struct {
 
 func ollamaModelKey(model string) string {
 	model = strings.TrimSpace(model)
-	name := model[strings.LastIndex(model, "/")+1:]
-	if name != "" && !strings.ContainsAny(name, ":@") {
-		return model + ":latest"
+	if model == "" || strings.Contains(model, "@") {
+		return model
 	}
-	return model
+	key := strings.ToLower(model)
+	// A full name is registry/namespace/model. Short names imply the
+	// default registry, and within that registry an omitted namespace is library.
+	if strings.Count(key, "/") == 2 {
+		key = strings.TrimPrefix(key, "registry.ollama.ai/")
+	}
+	if strings.Count(key, "/") == 1 {
+		key = strings.TrimPrefix(key, "library/")
+	}
+	name := key[strings.LastIndex(key, "/")+1:]
+	if name != "" && !strings.Contains(name, ":") {
+		key += ":latest"
+	}
+	return key
 }
 
 // serveModelList queries every Ollama candidate concurrently and returns the
@@ -1202,8 +1215,8 @@ func (p *Proxy) serveModelList(w http.ResponseWriter, r *http.Request, candidate
 					if key == "" {
 						key = identity.Name
 					}
-					key = ollamaModelKey(key)
 				}
+				key = ollamaModelKey(key)
 				if key == "" {
 					results[i].err = fmt.Errorf("model record has no identity")
 					return
@@ -1312,7 +1325,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			attribute.Bool("pair.is_streaming", isStreaming),
 		)
 		span.SetAttributes(telemetry.RequestAttributes(r.Header)...)
-		if session.RecordPayloads() {
+		if r.URL.Path != "/v1/responses" && session.RecordPayloads() {
 			promptStr, truncated := telemetry.TruncateUTF8(extractPrompt(bodyBytes), telemetry.MaxPayloadBytes)
 			if promptStr != "" {
 				span.SetAttributes(
@@ -1327,8 +1340,18 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(ctx)
 	}
 
+	// /api/show needs an owner but is metadata, not inference.
+	lookup := r.Method == http.MethodPost && r.URL.Path == "/api/show"
+	if lookup && strings.TrimSpace(model) == "" {
+		var legacy struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(bodyBytes, &legacy)
+		model = strings.TrimSpace(legacy.Name)
+	}
+	namedLookup := lookup && model != ""
 	routingModel := ""
-	if isInf {
+	if isInf || namedLookup {
 		routingModel = model
 	}
 	candidates := p.resolveCandidates(routingModel)
@@ -1381,22 +1404,31 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		cors.Apply(w.Header())
 		rejectionBody := `{"error":"no active node selected or available"}`
 		rejectionError := "no active node"
-		if isInf && model != "" {
+		if routingModel != "" {
 			rejectionBody = `{"error":"no available node advertises the requested model"}`
 			rejectionError = "no node advertises requested model"
 		}
 		slog.Warn("proxy request rejected",
 			"id", reqID, "method", r.Method, "path", r.URL.Path,
 			"remote", r.RemoteAddr, "reason", rejectionError)
-		http.Error(w, rejectionBody, http.StatusBadGateway)
 		finalStatus = http.StatusBadGateway
+		if namedLookup {
+			finalStatus = http.StatusNotFound
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(finalStatus)
+		_, _ = fmt.Fprintln(w, rejectionBody)
+		routed, hits := p.routing.Snapshot()
 		p.codec.Notify("proxy/request", RequestEvent{
-			ID:       reqID,
-			Method:   r.Method,
-			Path:     r.URL.Path,
-			Status:   http.StatusBadGateway,
-			Duration: time.Since(start).Milliseconds(),
-			Error:    rejectionError,
+			ID:                reqID,
+			Method:            r.Method,
+			Path:              r.URL.Path,
+			Status:            finalStatus,
+			Duration:          time.Since(start).Milliseconds(),
+			Error:             rejectionError,
+			Requests:          routed,
+			CacheAffinityHits: hits,
 		})
 		return
 	}
@@ -1414,7 +1446,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			http.StatusGatewayTimeout:
 			return true
 		case http.StatusNotFound:
-			return isInf
+			return isInf || namedLookup
 		}
 		return code >= 500
 	}
@@ -1603,7 +1635,8 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				// that publish no policy retain the proxy's permissive 204 fallback.
 				cors.CompletePreflightFallback(resp)
 				upstreamBody = newAffinityBodyReader(resp.Body, resp.Header.Get("Content-Type"), r.URL.Path)
-				if isInf && dispatchSpan != nil {
+				// Responses is native passthrough; do not parse its body as Chat Completions.
+				if isInf && dispatchSpan != nil && r.URL.Path != "/v1/responses" {
 					reader := newTelemetryBodyReader(upstreamBody, dispatchSpan, dispatchStart, start, session)
 					reader.onProgress = func(prog LiveProgress) {
 						p.publishProgress(reqID, cand.id, start, &progressLim, prog)
