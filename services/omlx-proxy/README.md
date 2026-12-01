@@ -15,6 +15,8 @@ The local routing endpoint buffers at most **32 MiB per request body** for repla
 
 `POST /v1/responses` selects from owners of the requested model and tracks a dispatched model-bearing request as one workload, including across pre-output failover. The engine must serve Responses natively. Response IDs are not shared between engines; PAIR does not guarantee stateful follow-ups, retrieval or cancellation on a different peer.
 
+While a model-bearing Responses job is running, the serving oMLX proxy can report the engine’s own progress when its response includes a request ID and its activity endpoint reports a matching row. This works for local and peer-served jobs without extracting prompts or completions from the Responses stream.
+
 ## Anthropic Messages API
 
 `POST /v1/messages` is an inference route, supported with **oMLX

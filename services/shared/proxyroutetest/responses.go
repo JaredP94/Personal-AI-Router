@@ -155,5 +155,29 @@ func Responses(t *testing.T, router Router) {
 		if retries.Load() != 0 {
 			t.Fatal("retried after output")
 		}
+		var id string
+		terminals := 0
+		dec := json.NewDecoder(&wire)
+		for dec.More() {
+			var msg struct {
+				Method string
+				Params struct{ WorkloadInfo struct{ ID, State string } }
+			}
+			if err := dec.Decode(&msg); err != nil {
+				t.Fatal(err)
+			}
+			switch msg.Method {
+			case "workload:started":
+				id = msg.Params.WorkloadInfo.ID
+			case "workload:completed", "workload:errored":
+				terminals++
+				if id == "" || msg.Params.WorkloadInfo.ID != id || msg.Method != "workload:errored" || msg.Params.WorkloadInfo.State != "failed" {
+					t.Fatal("wrong disconnect terminal", msg)
+				}
+			}
+		}
+		if terminals != 1 {
+			t.Fatalf("got %d terminal events", terminals)
+		}
 	})
 }

@@ -36,6 +36,20 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 // peer carries PAIR's job id, so the serving peer can pair the engine's
 // request id with it. A request that is not forwarded to a peer does not
 // carry it — the header exists for the peer that serves the request.
+func TestUntrackedResponsesCannotForwardJobHeaders(t *testing.T) {
+	p := testProxy(NewDiscovery(), 1235)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	for _, h := range []string{nvpairRequestIDHeader, nvpairOriginNodeHeader, nvpairRunIDHeader} {
+		req.Header.Set(h, "client-value")
+	}
+	p.forwardDirector(candidate{url: &url.URL{Scheme: "https", Host: "peer.invalid"}, peerUUID: "peer"}, "")(req)
+	for _, h := range []string{nvpairRequestIDHeader, nvpairOriginNodeHeader, nvpairRunIDHeader} {
+		if req.Header.Get(h) != "" {
+			t.Fatalf("untracked request carried %s", h)
+		}
+	}
+}
+
 func TestForwardedPeerRequestCarriesTheJobId(t *testing.T) {
 	p := testProxy(NewDiscovery(), 1235)
 	p.nodeID = "node-origin"
@@ -149,6 +163,11 @@ func TestIngressPairsTheEngineRequestIdWithTheJobId(t *testing.T) {
 // PAIR's job id — so the engine's live rows are published under the job id
 // the rest of the cluster uses.
 func TestLocalRequestPairsTheEngineRequestIdWithTheJobId(t *testing.T) {
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+		t.Run(path, func(t *testing.T) { testLocalEngineJobBinding(t, path) })
+	}
+}
+func testLocalEngineJobBinding(t *testing.T, path string) {
 	release := make(chan struct{})
 	var once sync.Once
 	releaseEngine := func() { once.Do(func() { close(release) }) }
@@ -173,7 +192,7 @@ func TestLocalRequestPairsTheEngineRequestIdWithTheJobId(t *testing.T) {
 	go func() {
 		defer close(done)
 		p.handleHTTP(httptest.NewRecorder(),
-			httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"llama"}`)))
+			httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"llama"}`)))
 	}()
 
 	var jobID string
@@ -211,6 +230,9 @@ func TestLocalRequestPairsTheEngineRequestIdWithTheJobId(t *testing.T) {
 
 	releaseEngine()
 	<-done
+	if _, ok := p.engineJobID("eng-456"); ok {
+		t.Fatal("binding outlived request")
+	}
 }
 
 // fakeEngineActivity answers the em surface's engine-activity endpoint with
@@ -323,6 +345,11 @@ func TestPublishedEngineRowsCarryOnlyReportedValues(t *testing.T) {
 // behalf of a peer publishes the engine's live rows under the origin's job
 // id, so a client never joins anything.
 func TestPeerPublishesTheEngineRowsUnderTheOriginsJobId(t *testing.T) {
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+		t.Run(path, func(t *testing.T) { testPeerProgress(t, path) })
+	}
+}
+func testPeerProgress(t *testing.T, path string) {
 	restorePoll := engineActivityPollInterval
 	engineActivityPollInterval = 20 * time.Millisecond
 	defer func() { engineActivityPollInterval = restorePoll }()
@@ -363,7 +390,7 @@ func TestPeerPublishesTheEngineRowsUnderTheOriginsJobId(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"m"}`))
 		req.Header.Set(nvpairRequestIDHeader, "job-99")
 		req.Header.Set(nvpairOriginNodeHeader, "origin-a")
 		p.serveLocalEngine(httptest.NewRecorder(), req, target,

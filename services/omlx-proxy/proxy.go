@@ -1469,8 +1469,12 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		jobID := ""
+		if wl != nil {
+			jobID = reqID
+		}
 		proxy := &httputil.ReverseProxy{
-			Director: p.forwardDirector(cand, reqID),
+			Director: p.forwardDirector(cand, jobID),
 			// A remote cluster peer is dialed over mTLS (per-peer pinned config);
 			// self/manual candidates use the plain transport. See candidateTransport.
 			Transport:  stallTransport{base: p.candidateTransport(cand), proxy: p, id: cand.id, timeout: proxyResponseTimeout},
@@ -1509,9 +1513,8 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				// with PAIR's job id is what lets the engine's live rows be
 				// published already keyed by that job id.
 				engineReqID := resp.Header.Get(engineRequestIDHeader)
-				// Responses is native passthrough; do not parse its body as Chat Completions.
-				if isInf && dispatchSpan != nil && r.URL.Path != "/v1/responses" {
-					reader := newTelemetryBodyReader(upstreamBody, dispatchSpan, dispatchStart, start, session)
+				resp.Body = upstreamBody
+				if isInf && dispatchSpan != nil {
 					// The job holds the readings its two publishers share:
 					// the engine's own numbers, and what PAIR measured of
 					// the response. Each publisher carries both halves of
@@ -1526,21 +1529,24 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 						nodeID:      cand.id,
 						start:       start,
 					}
-					reader.onProgress = func(prog LiveProgress) {
-						job.recordFacts(prog)
-						p.publishProgress(job, prog)
+					// Responses progress comes from the engine activity endpoint,
+					// not from parsing the caller's input or the engine's output.
+					if r.URL.Path != "/v1/responses" {
+						reader := newTelemetryBodyReader(upstreamBody, dispatchSpan, dispatchStart, start, session)
+						reader.onProgress = func(prog LiveProgress) {
+							job.recordFacts(prog)
+							p.publishProgress(job, prog)
+						}
+						telReader = reader
+						resp.Body = reader
 					}
-					telReader = reader
-					resp.Body = reader
-					if engineReqID != "" && bindsLocalEngineJob(cand) {
+					if wl != nil && engineReqID != "" && bindsLocalEngineJob(cand) {
 						// The engine's own publisher shares the request's
 						// limiter, so the job leaves at most one frame per
 						// window whichever publisher has something to say.
 						p.bindEngineJob(job)
 						boundEngineReqIDs = append(boundEngineReqIDs, engineReqID)
 					}
-				} else {
-					resp.Body = upstreamBody
 				}
 				// Committing to this candidate — body stream is about to begin.
 				ttfbMs = time.Since(start).Milliseconds()
@@ -1802,6 +1808,10 @@ func (p *Proxy) forwardDirector(cand candidate, jobID string) func(*http.Request
 				req.Header.Set("Authorization", "Bearer "+key)
 			}
 		}
+		// Only this proxy can associate a forwarded request with its workload.
+		req.Header.Del(nvpairRequestIDHeader)
+		req.Header.Del(nvpairOriginNodeHeader)
+		req.Header.Del(nvpairRunIDHeader)
 		if cand.peerUUID != "" && jobID != "" {
 			req.Header.Set(nvpairRequestIDHeader, jobID)
 			if p.nodeID != "" {
