@@ -607,7 +607,7 @@ tracing-enabled profiling scenarios are still open.
 Linux AMD/Intel remain names-only.**
 
 - Go reports `dedicated`, `unified`, `shared`, or `unavailable` per adapter.
-  Apple unified usage is GPU-mapped allocation; Linux NVIDIA unified usage is
+  Apple unified usage in 1.0.0 was GPU-mapped allocation; the 1.1.0 candidate uses the driver's in-use counter. Linux NVIDIA unified usage is
   system-used RAM. Unified detail reads `<used> used of <total> unified memory`.
   macOS Intel GPUs report a shared budget, while AMD/NVIDIA discrete GPUs remain
   dedicated; neither substitutes system allocation for dedicated-used counters.

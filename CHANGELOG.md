@@ -27,8 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Desktop caps each successful node-info display sample at 1 MiB. A failed sample leaves the last good readings intact and does not change routing or peer trust.
 - The four engine proxies cap buffered client request bodies at 32 MiB and reject incomplete reads before forwarding. Oversized requests return HTTP 413, including Ollama blob uploads. For a large local model import, point the client directly at the running Ollama engine’s loopback port, not the proxy. Each proxy also validates that its local engine target is loopback; explicitly configured remote engine addresses are unchanged.
 
+## [1.0.0] - 2026-12-01
+
+The [published fork release](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.0.0) contains desktop 1.0.0 and service product/installer 3.1.2 for macOS arm64, built from `3eee45c5`. No Developer ID signing or notarization.
+
 ### Documentation
-- Documented [manual first open of the unreleased macOS DMG](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg), including when to stop rather than approve the app.
+- Documented [manual first open of the macOS DMG](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg), including when to stop rather than approve the app.
 
 ### Changed
 - **Fresh oMLX installs use v0.8.4 (`nvpair-engine-manager`)**: The two official macOS arm64 disk images are pinned by SHA-256. PAIR does not replace an existing oMLX app or change the vendor's update flow.

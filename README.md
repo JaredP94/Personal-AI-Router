@@ -140,7 +140,7 @@ with no desktop — but neither is the ordinary way in. Those are covered in
 
 Download PAIR from this fork's
 [GitHub releases page](https://github.com/JaredP94/Personal-AI-Router/releases).
-The latest published build is **`0.10.1` (2026-11-30), an unsigned,
+The latest published build is **`1.0.0` (2026-12-01), an ad hoc–sealed,
 unnotarized macOS Apple Silicon release**, not an NVIDIA-signed release.
 Earlier releases and candidates remain available on the releases page.
 It includes an arm64 DMG, application ZIP, service-binary ZIP, updater metadata,
@@ -148,7 +148,7 @@ and `SHA256SUMS`; it does not include Windows, Linux, or Intel Mac installers.
 Its privileged helper and automatic helper-based firewall setup are unavailable.
 Automatic updater installation is not certified for this unsigned release;
 use the Terminal installer or a manual replacement. Read its
-[release notes and limitations](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v0.10.1).
+[release notes and limitations](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.0.0).
 It is marked as GitHub's Latest release for the Terminal installer and in-app
 update discovery.
 
@@ -157,8 +157,8 @@ Upstream official releases are separate and available at
 Windows `.exe`, Linux `.deb`, and macOS `.dmg` are supported build targets, not a
 promise that this fork publishes all of them for each release.
 
-**Upgrade clients and services together:** Desktop `0.10.1` ships service
-product `3.1.1`. Relay protocol stays v2, introduced in `0.7.0-rc.1`. Do not mix
+**Upgrade clients and services together:** Desktop `1.0.0` ships service
+product `3.1.2`. Relay protocol stays v2, introduced in `0.7.0-rc.1`. Do not mix
 pre-v2 desktop/TUI clients or individual workers from other bundles with this
 bundle. See the changelog for the changes in this release.
 
@@ -174,7 +174,7 @@ establish publisher identity or provide privileged-helper signing:
 curl -fsSL https://raw.githubusercontent.com/JaredP94/Personal-AI-Router/main/scripts/install-mac.sh | bash
 ```
 
-To pin the release, pass `--version 0.10.1` using `bash -s --` after the pipe.
+To pin the release, pass `--version 1.0.0` using `bash -s --` after the pipe.
 The installer checks the downloaded DMG against that release's `SHA256SUMS` before
 installation. This detects corruption but is not a signature or independent
 publisher authentication. Local `--dmg` installs require your own verification.
@@ -183,8 +183,7 @@ For a manual install, verify the DMG against the expected fork checksum before
 opening it, then drag `PAIR.app` to **Applications**. Leave Gatekeeper enabled.
 The [manual first-open
 guide](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg) describes
-the Gatekeeper prompt tested with the **unreleased 1.0.0 candidate**, not a
-first-open result for the published 0.10.1 DMG.
+the Gatekeeper prompt observed with the 1.0.0 candidate on macOS 27.2.1.
 
 **On Windows,** when an installer is available, double-click it and follow the prompts.
 
