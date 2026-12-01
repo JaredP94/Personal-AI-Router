@@ -538,6 +538,9 @@ async function readNodeInfo(response: Response, signal: AbortSignal): Promise<Pr
         }
         try {
             const parsed: JsonValue = JSON.parse(new TextDecoder().decode(bytes.subarray(0, used)))
+            if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                return { parsed: null, reason: 'expected a node-info object' }
+            }
             return { parsed, reason: '' }
         } catch {
             // SyntaxError.message can quote the peer's response text.

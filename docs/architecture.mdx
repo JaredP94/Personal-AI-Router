@@ -329,8 +329,8 @@ Electron polls `/v1/node-info` on eligible PAIR nodes for display details not
 available in the broker snapshot. Successful response bodies are limited to
 1 MiB before parsing. Oversized, malformed, or interrupted samples do not replace
 the last good display data; the poller can try an alternate address. This HTTP
-read does not authenticate hardware data or supply routing or scheduling inputs. Healthy-node polling
-runs every two seconds with a visible UI, or every 30 seconds when all windows
+read does not authenticate hardware data or supply routing or scheduling inputs.
+Healthy-node polling runs every two seconds with a visible UI, or every 30 seconds when all windows
 are hidden/minimized; failures use capped backoff. This is the one place Electron
 makes service-data HTTP calls of its own.
 
