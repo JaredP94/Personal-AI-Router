@@ -65,7 +65,10 @@ func startTeardownCleanupProcess(t *testing.T, name string, delay time.Duration,
 }
 
 func TestProxyTeardownReservesPreparationAndCleanup(t *testing.T) {
-	for _, name := range []string{"proxy", "lmstudio-proxy", "omlx-proxy"} {
+	if isInferenceProxy("engine-manager") {
+		t.Fatal("engine manager is not an inference proxy")
+	}
+	for _, name := range []string{"proxy", "lmstudio-proxy", "omlx-proxy", "llamacpp-proxy"} {
 		t.Run(name, func(t *testing.T) {
 			resetTeardownClock()
 			t.Cleanup(resetTeardownClock)
