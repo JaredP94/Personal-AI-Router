@@ -2550,7 +2550,6 @@ func (p *Proxy) handleMessage(msg *Message) {
 			p.codec.RespondError(msg.ID, -32602, err.Error())
 			return
 		}
-		slog.Info("local backend updated", "engine", b.Engine, "host", b.Host, "port", b.Port, "healthy", b.Healthy)
 		if err := p.codec.Respond(msg.ID, map[string]bool{"ok": true}); err != nil {
 			log.Printf("failed to respond to node/set-local-backend: %v", err)
 		}

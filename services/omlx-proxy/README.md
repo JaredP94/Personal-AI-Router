@@ -9,7 +9,7 @@ A discovery-aware HTTP reverse proxy for oMLX nodes on the local network (Apple 
 
 > **OpenAI API Compatibility.** This proxy shares identical routing, failover, CORS, and node-selection behavior with [`lmstudio-proxy`](../lmstudio-proxy/README.md) and [`ollama-proxy`](../ollama-proxy/README.md). It subscribes to the discovery relay for `om` nodes, forwards the OpenAI-compatible inference routes (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`), tags workloads `omlx`, and persists its port to `omlx-proxy-port.json`.
 
-The local routing endpoint buffers at most **32 MiB per request body** for replay. Larger bodies return HTTP 413 before dispatch; incomplete reads are not forwarded. This is not a limit on streamed responses or terminal peer ingress. For `node/set-local-backend`, supply a numeric loopback host, `localhost`, or the empty default. Invalid hosts return `-32602` without changing the last accepted target. Clearing a target still requires a valid host and `healthy: false` or port zero. This restriction does not apply to separately configured **Engine only** addresses.
+The local routing endpoint buffers at most **32 MiB per request body** for replay. Larger bodies return HTTP 413 before dispatch; incomplete reads are not forwarded. This is not a limit on streamed responses or terminal peer ingress.
 
 ## Anthropic Messages API
 
@@ -197,6 +197,8 @@ A request has been committed to a target and its response body is about to strea
 ```
 
 #### `proxy/request`
+
+A buffered body rejected before routing emits one `proxy/request` with `target: "rejected"` and `status: 413` (too large) or `400` (incomplete read). No `proxy/request-started` or workload is emitted.
 
 A proxied request finished, or was rejected before forwarding. `duration_ms` covers the whole request; `ttfb_ms` is the time to the upstream's status line and is omitted where no response header arrived (rejection and transport-error paths). `error` carries normalized error text. This is operational metadata only — request and response bodies are never reported.
 
@@ -468,6 +470,8 @@ Remove a previously added manual node.
 The proxy emits a `node/removed` notification and clears the active selection if it pointed to this node.
 
 #### `node/set-local-backend`
+
+For `node/set-local-backend`, supply a numeric loopback host, `localhost`, or the empty default. Invalid hosts return `-32602` without changing the last accepted target. Clearing a target still requires a valid host and `healthy: false` or port zero. This restriction does not apply to separately configured **Engine only** addresses.
 
 Tell the proxy which loopback engine this node's own traffic terminates on. The broker sends it once the local oMLX address and health are known. It is the target the cluster mTLS ingress forwards to, and the substitute used when discovery advertises this node's own proxy endpoint as a candidate. A zero `port` or `"healthy":false` effectively clears it, and the ingress then answers `503`.
 

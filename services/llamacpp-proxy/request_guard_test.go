@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+
+	"nvpair-shared/proxyguard"
 )
 
 func TestBufferedRequestRejectedBeforeDispatch(t *testing.T) {
@@ -61,8 +63,8 @@ func TestBufferBodyCountsUnknownLength(t *testing.T) {
 	for _, length := range []int64{-1, 1} {
 		req := httptest.NewRequest("POST", "/control", strings.NewReader("123456789"))
 		req.ContentLength = length
-		if got, _, err := bufferBodyAndModel(req, 8); err == nil || got != nil {
-			t.Fatalf("length %d: accepted oversized body", length)
+		if got, _, err := bufferBodyAndModel(req, 8); !errors.Is(err, proxyguard.ErrBodyTooLarge) || got != nil {
+			t.Fatalf("length %d: want nil bytes and overflow, got %d bytes, %v", length, len(got), err)
 		}
 	}
 }

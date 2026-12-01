@@ -87,6 +87,7 @@ func (p *Proxy) setLocalBackend(b localBackend) error {
 	p.backendMu.Lock()
 	p.backend = b
 	p.backendMu.Unlock()
+	slog.Info("local backend updated", "engine", b.Engine, "host", b.Host, "port", b.Port, "healthy", b.Healthy)
 	return nil
 }
 
