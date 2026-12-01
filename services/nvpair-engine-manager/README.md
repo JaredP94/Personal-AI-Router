@@ -530,6 +530,9 @@ failure (including an HTTP 200 NDJSON `{"error":"…"}` frame) returns a
 JSON-RPC error, not a successful result containing an error body. The peer's
 pull endpoint emits a terminal error frame for the same failure, which the
 initiating `engine:remote-pull-model` call propagates as a JSON-RPC error.
+For Ollama, only a `{"status":"success"}` record confirms installation. PAIR
+returns that record immediately, without waiting for the connection to close.
+An empty stream or EOF after progress but before success is an error on both paths.
 
 The `engine:remote-*` methods are the client half of remote engine
 management: engine-manager resolves the target `node` in an `ec` peer

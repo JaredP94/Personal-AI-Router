@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Correctness
+- An Ollama pull is complete only after the engine reports success. An interrupted download no longer appears installed.
+- Apple Silicon GPU memory usage now reports the driver's in-use counter, not allocated memory. Missing readings stay unavailable.
+- Shutdown now applies the short proxy allowance to llama.cpp, preserving time for engine preparation and cleanup.
+
 ### Routing
 - Overlapping oMLX jobs now share one activity poller until the last job ends; the proxy no longer keeps polling an idle engine after overlapping requests finish.
 - oMLX can report engine-native progress for local Responses jobs as well as peer-served jobs, without capturing Responses payloads.

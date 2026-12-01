@@ -146,12 +146,8 @@ func (e *Executor) pullModelStream(ctx context.Context, engine, model string, pa
 		return nil, fmt.Errorf("pull %q: engine returned HTTP %d: %s", model, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 
-	// Coalesce redundant frames: a chatty engine streams many byte-progress
-	// lines per layer, most of which map to the same (stage, percent) pair. We
-	// keep the newest raw line for the terminal result but only notify/publish
-	// when the rendered stage or percent actually changes, bounding the event
-	// volume a subscriber (local UI or remote relay) has to absorb. lastPct=-1
-	// is a sentinel pullProgressFromLine never yields, so the first frame emits.
+	// Many byte-progress lines map to the same rendered stage and percent.
+	// Notify subscribers only when one changes; -1 lets the first frame through.
 	last := json.RawMessage("null")
 	lastStage, lastPct := "", -1
 	sc := bufio.NewScanner(resp.Body)
@@ -167,24 +163,64 @@ func (e *Executor) pullModelStream(ctx context.Context, engine, model string, pa
 		var result struct {
 			Error string `json:"error"`
 		}
-		if json.Unmarshal(line, &result) == nil && result.Error != "" {
+		decodeErr := json.Unmarshal(line, &result)
+		if decodeErr == nil && result.Error != "" {
 			return nil, fmt.Errorf("pull %q: %s", model, result.Error)
 		}
-		last = append(json.RawMessage(nil), line...)
 		ev := pullProgressFromLine(engine, line)
+		if engine == "ollama" {
+			if ev.Stage == "success" {
+				if decodeErr != nil || !ollamaSuccessRecord(line) {
+					continue
+				}
+				// Fence the acknowledgement against an accepted cancel, even if
+				// Scanner already buffered it before cancellation closed the body.
+				if e.finishPull(ctx) {
+					return nil, context.Canceled
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return bytes.Clone(line), nil
+			}
+			if terminalPullStage(ev.Stage) {
+				continue // only trackedPull publishes PAIR terminal states
+			}
+		} else {
+			last = append(last[:0], line...)
+		}
 		if ev.Stage == lastStage && ev.Percent == lastPct {
 			continue
 		}
 		lastStage, lastPct = ev.Stage, ev.Percent
 		e.emitPullUpdate(ctx, ev)
 	}
+	if sc.Err() == nil && engine != "ollama" {
+		return last, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := sc.Err(); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		return nil, fmt.Errorf("pull %q: %w", model, err)
 	}
-	return last, nil
+	return nil, fmt.Errorf("pull %q: Ollama stream ended without a success record", model)
+}
+
+// Struct decoding matches keys case-insensitively. Check the vendor's exact
+// status key before accepting a candidate success line as confirmation.
+func ollamaSuccessRecord(line []byte) bool {
+	var fields map[string]json.RawMessage
+	var status string
+	return json.Unmarshal(line, &fields) == nil && json.Unmarshal(fields["status"], &status) == nil && status == "success"
+}
+
+func terminalPullStage(stage string) bool {
+	switch stage {
+	case "done", "cancelled", "interrupted", "error":
+		return true
+	}
+	return false
 }
 
 // engineDisplayName returns the manifest display name for user-facing copy.

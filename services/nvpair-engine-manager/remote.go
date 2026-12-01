@@ -157,7 +157,16 @@ func (m *Manager) runRemote(ctx context.Context, msg *Message) {
 		}
 		defer finish()
 		body := pullRequest{OpID: opID, Engine: p.Engine, Model: p.Model, Params: p.Params}
-		terminal, err := client.stream(ctx, controlPullPath, body, m.remoteProgressFn(opID, peer.nodeID))
+		relay := m.remoteProgressFn(opID, peer.nodeID)
+		var terminalProgress streamFrame
+		terminal, err := client.stream(ctx, controlPullPath, body, func(f streamFrame) {
+			if p.Engine == "ollama" && terminalPullStage(f.Stage) {
+				// Publish this detail only once the peer confirms the outcome.
+				terminalProgress = f
+				return
+			}
+			relay(f)
+		})
 		stage, message := "done", ""
 		if err != nil {
 			var frameError *remoteFrameError
@@ -176,7 +185,14 @@ func (m *Manager) runRemote(ctx context.Context, msg *Message) {
 		}
 		// Hub progress is lossy; the terminal stream result is authoritative.
 		// Publish its state before replying, even if the hub's last frame dropped.
-		_ = m.codec.Notify("engine:remote-progress", remoteProgress{OpID: opID, Node: peer.nodeID, Engine: p.Engine, Model: p.Model, Op: "pull", Stage: stage, Message: message})
+		final := streamFrame{Engine: p.Engine, Model: p.Model, Op: "pull", Stage: stage, Message: message}
+		if stage == terminalProgress.Stage {
+			final.Percent = terminalProgress.Percent
+			if final.Message == "" {
+				final.Message = terminalProgress.Message
+			}
+		}
+		relay(final)
 		if err != nil {
 			m.codec.RespondError(msg.ID, -32000, err.Error())
 			return

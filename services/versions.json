@@ -1,7 +1,7 @@
 {
   "$comment": "Single source of truth for all version numbers. See VERSIONING.md for bump rules.",
-  "product": "3.1.2",
-  "installer": "3.1.2",
+  "product": "3.2.0",
+  "installer": "3.2.0",
   "components": {
     "ollama-proxy": "1.6.0",
     "lmstudio-proxy": "1.6.0",
@@ -12,7 +12,7 @@
     "nvpair-errors": "1.1.2",
     "nvpair-node-settings": "3.2.1",
     "nvpair-ui-broker": "2.6.1",
-    "nvpair-engine-manager": "1.5.1",
+    "nvpair-engine-manager": "1.5.2",
     "nvpair-cluster-manager": "2.3.0",
     "nvpair-job-scheduler": "1.2.0",
     "nvpair-tui": "1.4.0",
