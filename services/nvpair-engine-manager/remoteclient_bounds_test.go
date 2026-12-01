@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,16 @@ func streamingPeer(t *testing.T, body string) *remoteClient {
 	}))
 	t.Cleanup(srv.Close)
 	return &remoteClient{http: srv.Client(), base: srv.URL}
+}
+
+func TestRemotePullCallerCancelBeforeBufferedResult(t *testing.T) {
+	c := streamingPeer(t, `{"type":"progress"}`+"\n"+`{"type":"result","result":{"status":"success"}}`+"\n")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f, err := c.stream(ctx, controlPullPath, pullRequest{}, func(streamFrame) { cancel() })
+	if !errors.Is(err, context.Canceled) || f.Type != "" {
+		t.Fatalf("cancel before result: frame=%+v err=%v", f, err)
+	}
 }
 
 // A peer cannot make this node buffer an unbounded frame: one line past the
