@@ -9,6 +9,8 @@ A discovery-aware HTTP reverse proxy for Ollama nodes on the local network. It r
 
 The local routing endpoint buffers at most **32 MiB per request body** for replay. Larger bodies return HTTP 413 before dispatch; incomplete reads are not forwarded. This is not a limit on streamed responses or terminal peer ingress. For `node/set-local-backend`, supply a numeric loopback host, `localhost`, or the empty default. Invalid hosts return `-32602` without changing the last accepted target. Clearing a target still requires a valid host and `healthy: false` or port zero. This restriction does not apply to separately configured **Engine only** addresses.
 
+Ollama’s `POST /api/blobs/:digest` is an upload, not a model download. If `ollama create` must upload a blob larger than 32 MiB, use the local engine’s effective loopback port for the import. The proxy does not stream or retry an oversized upload.
+
 ## Anthropic Messages API
 
 `POST /v1/messages` is an inference route, supported with **Ollama

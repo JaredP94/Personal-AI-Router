@@ -234,7 +234,7 @@ how to change them.
 
 ## 6. Run Your First Inference
 
-A local proxy accepts request bodies up to **32 MiB**, including JSON and any encoded images. If a multimodal request receives HTTP `413`, reduce the input size before retrying. This limit does not apply to streamed responses or model downloads.
+A local proxy accepts request bodies up to **32 MiB**, including JSON and any encoded images. If a multimodal request receives HTTP `413`, reduce the input size before retrying. This limit does not apply to streamed responses or model downloads. It **does** apply to uploads: when `ollama create` needs to upload a local model file larger than 32 MiB, point `OLLAMA_HOST` at the running Ollama engine on that Mac (`127.0.0.1:<engine port>`), not at the PAIR proxy. Use the effective engine port shown in Settings. The import then goes directly to that engine, without cluster routing.
 
 Send a request using the API style below. Replace `<MODEL_NAME>` with a model
 you prepared in step 4; each style explains which copied base URL to use.

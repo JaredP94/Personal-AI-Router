@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
-- The four engine proxies cap buffered client request bodies at 32 MiB and reject incomplete reads before forwarding. Oversized requests return HTTP 413. Each proxy also validates that its local engine target is loopback; explicitly configured remote engine addresses are unchanged.
+- The four engine proxies cap buffered client request bodies at 32 MiB and reject incomplete reads before forwarding. Oversized requests return HTTP 413, including Ollama blob uploads. For a large local model import, point the client directly at the running Ollama engine’s loopback port, not the proxy. Each proxy also validates that its local engine target is loopback; explicitly configured remote engine addresses are unchanged.
 
 ### Documentation
 - Documented [manual first open of the unreleased macOS DMG](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg), including when to stop rather than approve the app.
