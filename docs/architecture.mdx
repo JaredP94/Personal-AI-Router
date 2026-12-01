@@ -336,8 +336,11 @@ makes service-data HTTP calls of its own.
 
 GPU memory classification is owned by Go. Each adapter carries `memory_kind`
 (`dedicated`, `unified`, `shared`, or `unavailable`); `vram_bytes` means capacity
-of that kind, not necessarily dedicated VRAM. Apple macOS GPUs report unified
-physical RAM with GPU-mapped allocation usage. Non-Apple macOS Intel GPUs report
+of that kind, not necessarily dedicated VRAM. Apple Silicon GPUs report physical
+RAM as unified capacity and the driver's `In use system memory` counter as usage.
+If the counter is absent, usage is unknown; `Alloc system memory` is never a
+substitute. The counter does not establish physical residency or how much RAM
+is available for a model. Non-Apple macOS Intel GPUs report
 a shared budget from `VRAM,totalMB`; other non-Apple GPUs (AMD/NVIDIA discrete)
 report dedicated VRAM. Both use only dedicated-used counters, never system
 allocation, for usage. Linux NVIDIA numeric totals mean dedicated VRAM;

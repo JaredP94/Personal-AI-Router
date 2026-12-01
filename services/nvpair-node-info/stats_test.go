@@ -313,8 +313,8 @@ func TestBuildResponseTelemetryFreshness(t *testing.T) {
 
 // buildResponseDecode is a test helper that marshals through the real
 // JSON path so omitempty behavior is part of the assertion — e.g. a
-// GPU whose stats are zero must produce a response with the field
-// absent, not `"vram_used_bytes":0`; a nil CPUInfo must produce JSON
+// GPU whose usage is unknown must omit the field, unlike a measured
+// `"vram_used_bytes":0`; a nil CPUInfo must produce JSON
 // with no "cpu" key at all, not `"cpu":null`.
 func buildResponseDecode(t *testing.T, static []GPUInfo, cpu *CPUInfo, memTotal uint64, snap statsSnapshot) (NodeInfoResponse, map[string]any) {
 	t.Helper()
@@ -419,10 +419,9 @@ func TestBuildResponseUnifiedMemoryUsesSystemSnapshot(t *testing.T) {
 	}
 }
 
-// Apple Silicon shares physical memory but ioreg reports the GPU-specific
-// mapped allocation. It must flow through the normal per-adapter stats path,
-// not be replaced with whole-system memory usage.
-func TestBuildResponseAppleUnifiedMemoryUsesGPUAllocation(t *testing.T) {
+// Apple Silicon shares physical memory, but its driver reports memory in use
+// by the GPU. Do not replace that counter with whole-system memory usage.
+func TestBuildResponseAppleUnifiedMemoryUsesGPUCounter(t *testing.T) {
 	static := []GPUInfo{{
 		Name: "Apple M3 Max", MemoryKind: MemoryUnified,
 		VRAMBytes: byteCapacity(36 << 30),

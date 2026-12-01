@@ -242,7 +242,7 @@ func TestDynamicGPUReadingFromIORegistry(t *testing.T) {
 		t.Fatalf("dynamicGPUReadingFromIORegistry() error = %v", err)
 	}
 	apple := reading.stats["ioreg:2a"]
-	if apple.VRAMUsed != 8<<30 || apple.UtilizationPct != 100 {
+	if !apple.VRAMUsedValid || apple.VRAMUsed != 4<<30 || apple.UtilizationPct != 100 {
 		t.Fatalf("unexpected Apple stats: %+v", apple)
 	}
 	discrete := reading.stats["ioreg:63"]

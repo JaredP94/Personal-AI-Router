@@ -13,8 +13,7 @@ import (
 type ioRegistryPerformance struct {
 	DeviceUtilization   *uint64 `plist:"Device Utilization %"`
 	GPUActivity         *uint64 `plist:"GPU Activity(%)"`
-	AllocSystemMemory   *uint64 `plist:"Alloc system memory"`
-	InUseSystemMemory   uint64  `plist:"In use system memory"`
+	InUseSystemMemory   *uint64 `plist:"In use system memory"`
 	VRAMUsedBytes       *uint64 `plist:"vramUsedBytes"`
 	InUseVidMemoryBytes *uint64 `plist:"inUseVidMemoryBytes"`
 	VRAMFreeBytes       *uint64 `plist:"vramFreeBytes"`
@@ -101,8 +100,8 @@ func normalizeIORegistryGPU(entry ioRegistryEntry, name string, systemMemory uin
 	if isApple {
 		record.memoryKind = MemoryUnified
 		record.vramTotal = systemMemory
-		if entry.Performance.AllocSystemMemory != nil {
-			record.vramUsed = *entry.Performance.AllocSystemMemory
+		if entry.Performance.InUseSystemMemory != nil {
+			record.vramUsed = *entry.Performance.InUseSystemMemory
 			record.vramUsedValid = true
 		}
 	} else {
