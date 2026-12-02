@@ -17,6 +17,7 @@ ACQUISITION = 'The job was not acquired by Runner of type hosted even after mult
 def validate(sha, run_id, attempts):
     if not re.fullmatch('[a-f0-9]{40}', sha) or len(attempts) < 2:
         raise ValueError('need an exact SHA and at least two completed attempts')
+    always_missing = MAC.copy()
     for n, attempt in enumerate(attempts, 1):
         run = attempt['run']
         if (run['id'], run['run_attempt'], run['head_sha'], run['status'], run['path']) != (
@@ -36,7 +37,15 @@ def validate(sha, run_id, attempts):
             missing.append(name)
         if not CI_JOBS <= seen or not missing:
             raise ValueError(f'attempt {n}: missing expected macOS jobs or no fallback needed')
+        always_missing.intersection_update(missing)
+    if set(missing) != always_missing:
+        raise ValueError('a last-attempt cancellation has a hosted pass in an earlier attempt')
     return sorted(missing)
+
+
+def require_single_run(run_id, listing):
+    if listing['total_count'] != 1 or [run['id'] for run in listing['workflow_runs']] != [run_id]:
+        raise ValueError('need one unambiguous CI run for this SHA')
 
 
 def api(path):
@@ -63,8 +72,11 @@ def main():
     missing = validate(args.sha, args.run_id, attempts)
     if api(base)['run_attempt'] != len(attempts):
         raise ValueError('run changed during collection')
+    listing = api(f'actions/workflows/ci.yml/runs?head_sha={args.sha}&per_page=100')
+    require_single_run(args.run_id, listing)
     with args.output.open('x') as f:
-        json.dump(dict(repository=REPO, sha=args.sha, run_id=args.run_id, attempts=attempts, unavailable=missing), f, indent=2)
+        json.dump(dict(repository=REPO, sha=args.sha, run_id=args.run_id, attempts=attempts,
+                       workflow_runs=listing, unavailable=missing), f, indent=2)
     print('Eligible for release-only VM verification:', ', '.join(missing))
 
 

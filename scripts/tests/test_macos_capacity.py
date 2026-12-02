@@ -36,6 +36,16 @@ class CapacityTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     gate.validate(self.sha, 22, [a, self.attempt(2)])
 
+    def test_retry_must_be_for_the_same_job(self):
+        first, second = self.attempt(1), self.attempt(2)
+        first['jobs'][0]['conclusion'] = second['jobs'][1]['conclusion'] = 'success'
+        with self.assertRaises(ValueError):
+            gate.validate(self.sha, 22, [first, second])
+
+    def test_competing_run_refused(self):
+        with self.assertRaises(ValueError):
+            gate.require_single_run(22, {'total_count': 2, 'workflow_runs': [{'id': 22}, {'id': 23}]})
+
     def test_missing_unrelated_check(self):
         a = self.attempt(2)
         a['jobs'] = [j for j in a['jobs'] if j['name'] != 'Desktop checks']

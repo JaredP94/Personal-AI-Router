@@ -33,6 +33,17 @@ class GuestTest(unittest.TestCase):
             path.write_text(''.join(json.dumps(e) + '\n' for e in events))
             self.assertFalse(guest.cross_summary(path)['strict_ran'])
 
+    def test_unexpected_module_and_cross_skips_refuse_guest_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'modules.log'
+            path.write_text('==> services/omlx-proxy\n--- SKIP: TestLiveOMLXCacheAffinityConversation (0.0s)\n')
+            skips = guest.module_skips(path)
+            self.assertTrue(guest.coverage_ok(skips, {'strict_ran': True, 'skipped': []}))
+            self.assertFalse(guest.coverage_ok(skips, {'strict_ran': True, 'skipped': ['TestModelInventoryRefusesLANPlaintext']}))
+            with path.open('a') as f:
+                f.write('==> services/nvpair-node-info\n--- SKIP: TestServedRequestReportsTheAddressTheClientReached (0s)\n')
+            self.assertFalse(guest.coverage_ok(guest.module_skips(path), {'strict_ran': True, 'skipped': []}))
+
     def test_unrelated_control_checkout_refused(self):
         with self.assertRaises(ValueError):
             guest.require_control('a'*40, 'b'*40)

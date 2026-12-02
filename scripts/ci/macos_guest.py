@@ -4,6 +4,7 @@
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import sys
 
 # Do not dirty the pristine control checkout when importing the shared gate.
 sys.dont_write_bytecode = True
-from macos_capacity import REPO, validate
+from macos_capacity import REPO, require_single_run, validate
 
 LEGACY = '68310a699d9ed442ebccf48773b320bcf7173f3e'
 CONTROL = Path(__file__).resolve().parents[2]
@@ -31,8 +32,8 @@ def require_control(sha, control):
         raise ValueError('use the qualification scripts from the candidate SHA')
 
 
-def output(*cmd, cwd=None):
-    return subprocess.check_output(cmd, cwd=cwd, text=True).strip()
+def output(*cmd, cwd=None, env=None):
+    return subprocess.check_output(cmd, cwd=cwd, env=env, text=True).strip()
 
 
 def clean(root):
@@ -54,10 +55,29 @@ def cross_summary(path):
                 strict_cases=cases, skipped=sorted(name for name, action in terminal.items() if action == 'skip'))
 
 
+def module_skips(path):
+    module = None
+    skipped = []
+    with path.open() as log:
+        for line in log:
+            if line.startswith('==> '):
+                module = line[4:].strip()
+            match = re.match(r'^\s*--- SKIP: (\S+)', line)
+            if match:
+                skipped.append(f'{module}/{match[1]}')
+    return skipped
+
+
+def coverage_ok(skips, cross):
+    # Opt-in live engines are out of scope. All other skips disqualify the VM.
+    return (set(skips) <= {'services/omlx-proxy/TestLiveOMLXCacheAffinityConversation'}
+            and cross['strict_ran'] and not cross['skipped'])
+
+
 def suite(name, source, evidence, env):
     with (evidence / f'{name}.log').open('x') as log:
         proc = subprocess.Popen(['/bin/bash', CONTROL / 'scripts/ci/go-checks.sh', name], cwd=source,
-                                env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                                env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             return proc.wait(timeout=20 * 60)
         except subprocess.TimeoutExpired:
@@ -86,12 +106,16 @@ def main():
     proof = json.loads(args.eligibility.read_text())
     if proof['repository'] != REPO or proof['sha'] != sha:
         raise ValueError('eligibility repository or SHA mismatch')
+    require_single_run(proof['run_id'], proof['workflow_runs'])
     missing = validate(sha, proof['run_id'], proof['attempts'])
     if platform.system() != 'Darwin' or os.geteuid() == 0:
         raise ValueError('use a non-root disposable macOS guest account')
+    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'USER', 'LOGNAME', 'TMPDIR', 'GOMODCACHE') if key in os.environ}
+    env.update(GOENV='off', GOTOOLCHAIN='local', GOPROXY='off', RUNNER_TEMP=str(evidence))
+    env.setdefault('GOMODCACHE', output('go', 'env', 'GOMODCACHE', env=env, cwd=source))
     model = output('/usr/sbin/sysctl', '-n', 'hw.model')
-    require_platform(platform.system(), platform.machine(), model, output('go', 'env', 'GOVERSION'))
-    if output('go', 'env', 'GOHOSTARCH', 'GOARCH').splitlines() != ['arm64', 'arm64']:
+    require_platform(platform.system(), platform.machine(), model, output('go', 'env', 'GOVERSION', env=env, cwd=source))
+    if output('go', 'env', 'GOHOSTARCH', 'GOARCH', env=env, cwd=source).splitlines() != ['arm64', 'arm64']:
         raise ValueError('native Go arm64 toolchain required')
     for family in ('inet', 'inet6'):
         routes = output('/usr/sbin/netstat', '-rn', '-f', family)
@@ -99,27 +123,32 @@ def main():
             raise ValueError('guest has a default route; disconnect external networking')
     evidence.mkdir(mode=0o700)
     (evidence / 'eligibility.json').write_text(json.dumps(proof, indent=2))
-    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'USER', 'LOGNAME', 'TMPDIR', 'GOMODCACHE') if key in os.environ}
-    # Nested fixture builds may replace HOME. Keep the guest's prewarmed
-    # module cache accessible to those builds, without permitting downloads.
-    env.setdefault('GOMODCACHE', output('go', 'env', 'GOMODCACHE'))
-    env.update(GOENV='off', GOTOOLCHAIN='local', GOPROXY='off', RUNNER_TEMP=str(evidence))
+    entry = CONTROL / 'scripts/ci/go-checks.sh'
+    script_hash = hashlib.sha256(entry.read_bytes()).hexdigest()
     if output('git', 'status', '--porcelain', cwd=source):
         raise ValueError('checkout changed during preflight')
     record = dict(result='incomplete', sha=sha, control_sha=control, repository=REPO, run_id=proof['run_id'],
-                  hosted_unavailable=missing, platform=output('sw_vers'), model=model, go=output('go', 'version'),
+                  hosted_unavailable=missing, platform=output('sw_vers'), model=model, go=output('go', 'version', env=env, cwd=source),
+                  script_sha256=script_hash,
                   started=datetime.datetime.now(datetime.timezone.utc).isoformat(), suites={})
     summary = evidence / 'result.json'
     summary.write_text(json.dumps(record, indent=2))
     for name in ('modules', 'cross-process'):
         record['suites'][name] = suite(name, source, evidence, env)
         summary.write_text(json.dumps(record, indent=2))
-    # Tests can create ignored build outputs; tracked files must not change.
-    if output('git', 'diff', 'HEAD', '--name-only', cwd=source):
-        raise ValueError('candidate source changed during validation')
+        for root, expected in ((source, sha), (CONTROL, control)):
+            if output('git', 'rev-parse', 'HEAD', cwd=root) != expected or output('git', 'status', '--porcelain', cwd=root):
+                raise ValueError(f'checkout changed during validation: {root}')
+        if hashlib.sha256(entry.read_bytes()).hexdigest() != script_hash:
+            raise ValueError('shared test entry point changed during validation')
     cross_log = evidence / 'cross-process.jsonl'
-    record['cross_process'] = cross_summary(cross_log) if cross_log.is_file() else {'strict_ran': False}
-    record['result'] = 'passed' if not any(record['suites'].values()) and record['cross_process']['strict_ran'] else 'failed'
+    record['module_skips'] = module_skips(evidence / 'modules.log')
+    try:
+        record['cross_process'] = cross_summary(cross_log)
+    except (FileNotFoundError, json.JSONDecodeError) as exc:
+        record['cross_process'] = dict(strict_ran=False, skipped=[], error=str(exc))
+    sufficient = coverage_ok(record['module_skips'], record['cross_process'])
+    record['result'] = 'passed' if not any(record['suites'].values()) and sufficient else 'failed'
     record['finished'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     summary.write_text(json.dumps(record, indent=2))
     print(summary, record['result'], record['suites'])
