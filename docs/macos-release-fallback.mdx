@@ -1,0 +1,47 @@
+{/*
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+*/}
+
+# Apple Silicon release checks when GitHub cannot supply a runner
+
+**Scope: reviewed release candidates only.** Routine PRs use disposable GitHub-hosted runners. Do not register a personal Mac as an Actions runner, dispatch fork PRs into a VM, or put GitHub credentials in the guest. A VM result is release evidence, not a green hosted check, a branch protection override, or an instruction to publish.
+
+## 1. Establish eligibility on the host
+
+Inspect the candidate PR, the full source SHA, **all** its check runs and its reviews. Retry the hosted capacity cancellation once. If the run is pending, a step ran and failed, or an unrelated required check is not green, stop. Do not reroute a real failure to a different runner. From the reviewed control checkout, use a read-only GitHub login:
+
+```bash
+python3 -B scripts/ci/macos_capacity.py "$SHA" "$CI_RUN_ID" "$OUT/eligibility.json"
+```
+
+`OUT` must already exist outside the repository; the file must be new. The command reads the fork's CI workflow attempts, exact SHA, job steps, assigned runner and GitHub acquisition annotations. It rejects ambiguous cancellations. The JSON is a record to corroborate against GitHub, not a signed authorization. Inspect separate workflows (including Windows) and verify PR head has not moved before accepting any result. If GitHub changes its annotation text or job names, review the change rather than loosening the gate ad hoc.
+
+## 2. Prepare a disposable Apple Silicon VM
+
+Use an authorized Apple Silicon host with enough free storage for a second copy of the guest, local builds and evidence. Use an approved, powered-off **clean base** (Apple Virtualization, native arm64, preferably the hosted macOS major). Record the base image ID/digest, macOS build and network configuration. A different OS build must be disclosed; it cannot satisfy a requirement for one specific hosted image.
+
+- Install Xcode Command Line Tools, native Go **1.26.7**, Git, Python 3 and jq in the clean base. Do not use a personal user profile, Apple ID, keychain, SSH agent, GitHub token, signing certificate, PAIR data, installed engines or live test settings. Use an ordinary non-admin account for tests.
+- Prepare the candidate, toolchain and module dependencies **before** running candidate code. On a separate staging system with read-only public network access, fetch the reviewed commit and prewarm `go mod download` for every `services/*/go.mod` into a dedicated `GOMODCACHE`. Import only that cache and the reviewed sources (for example, a `git bundle` cloned inside the VM). Use guest-local storage, not the host Go caches, home, repository, or a writable shared folder. No online setup or updater during qualification.
+- In UTM, clone the powered-off base, e.g. `utmctl clone "$BASE_UUID" --name "PAIR-release-${SHA:0:12}"`. Inspect the **clone**, then start only the clone by its UUID. Use a guest-only isolated virtual network with no DHCP gateway, forwarding, NAT, bridge to the LAN, or connectivity to the host. Disable shared directories, clipboard and USB passthrough. A default-route check is not an isolation boundary: a bridged network can reach same-subnet hosts without a gateway. Validate the hypervisor settings before boot. If the hypervisor cannot provide a private segment, leave the adapter disconnected and report multicast skips; do not enable a live network to erase skips.
+- Guest-local loopback, Unix sockets, ordinary process inspection (`/bin/ps`), and fixture subprocesses must work. Do not sandbox the test process itself to compensate for missing VM isolation. Do not enable live/integration flags. Never use the fallback to qualify actual two-machine failover or packaged UI behavior.
+
+## 3. Run the same checks as hosted CI
+
+Copy `eligibility.json` into the guest. Make a pristine, detached checkout of the exact reviewed SHA (including no ignored build outputs). On future releases use that same checkout for **both** scripts and source. In the guest:
+
+```bash
+export GOTOOLCHAIN=local GOENV=off GOPROXY=off
+export GOMODCACHE="$HOME/release-deps/pkg/mod"  # prewarmed guest-local copy
+python3 -B "$CONTROL/scripts/ci/macos_guest.py" "$SHA" "$SOURCE" "$INPUT/eligibility.json" "$HOME/release-evidence"
+```
+
+`CONTROL` and `SOURCE` are absolute paths. **Transition for 1.1.0 only:** `68310a699d9ed442ebccf48773b320bcf7173f3e` predates these scripts. Use a second, pristine checkout of this reviewed tooling commit as `CONTROL`, record both SHAs and compare its `go-checks.sh` to the candidate’s `.github/workflows/ci.yml` before running. Do not add or copy files into `SOURCE`. An unrelated control revision is refused for other candidates.
+
+Both jobs run serially with their 20-minute budgets; their Go deadlines, race runs, isolation guard and required llama.cpp check are shared with CI. The command requires a new evidence directory, records incomplete/failed runs, and reports success only if both suites exit zero. Read `modules.log` for skips and race results; inspect `cross-process.jsonl` for exact pass/fail/skip events. Failing discovery or cleanup tests are failures, not infrastructure skips.
+
+## 4. Preserve evidence, then discard the guest
+
+Export only the evidence directory (e.g. a dedicated removable evidence disk). Save the host eligibility record independently and compare it with the guest copy. Inspect `result.json`, both logs and JSONL. Verify SHA, control SHA, OS, arch, Go version, image identity, both exit codes, per-test skips and expected strict-routing cases; do not accept missing or partial evidence. Publish a **maintainer-reviewed PR comment** identifying `macOS VM fallback`, the hosted run/attempt URL, guest configuration, what passed and what was skipped. Do not post raw logs without checking them for local data. Never label this `macos-15 hosted: passed`. Required hosted checks remain subject to the repository's normal merge rules.
+
+Shut down the clone, detach the evidence disk, confirm the clone UUID is not the base UUID, and delete **only the disposable clone**. Recheck the release target and artifact digests before any separate publish decision. A changed candidate needs its own evidence.
