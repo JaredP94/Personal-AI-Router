@@ -377,7 +377,7 @@ Component references, for when you already know what you are looking for:
 
 See [`CHANGELOG.md`](CHANGELOG.md) for published changes and the separate
 **Unreleased** section, and [Next release readiness](docs/release-readiness.mdx)
-for outstanding runtime, privacy, attribution, and artifact checks. Desktop release versions are independent of the service
+for outstanding runtime, privacy, attribution, and artifact checks. The [macOS release fallback](docs/macos-release-fallback.mdx) covers hosted runner capacity outages, not test failures. Desktop release versions are independent of the service
 product and per-component versions in `services/versions.json`.
 
 Downloads and release notes are available on the

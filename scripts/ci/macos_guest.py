@@ -1,0 +1,159 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Run the release fallback inside a provisioned, disposable Apple Virtualization guest."""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import signal
+import subprocess
+import sys
+
+# Do not dirty the pristine control checkout when importing the shared gate.
+sys.dont_write_bytecode = True
+from macos_capacity import REPO, require_single_run, validate
+
+LEGACY = '68310a699d9ed442ebccf48773b320bcf7173f3e'
+CONTROL = Path(__file__).resolve().parents[2]
+
+
+def require_platform(system, arch, model, go):
+    if (system, arch, go) != ('Darwin', 'arm64', 'go1.26.7') or not re.fullmatch(r'VirtualMac\d+,\d+', model):
+        raise ValueError('requires an Apple Silicon VirtualMac guest and native Go 1.26.7')
+
+
+def require_control(sha, control):
+    if sha != control and sha != LEGACY:
+        raise ValueError('use the qualification scripts from the candidate SHA')
+
+
+def output(*cmd, cwd=None, env=None):
+    return subprocess.check_output(cmd, cwd=cwd, env=env, text=True).strip()
+
+
+def clean(root):
+    if output('git', 'rev-parse', '--show-toplevel', cwd=root) != str(root) or output(
+            'git', 'status', '--porcelain', '--untracked-files=all', '--ignored', cwd=root):
+        raise ValueError(f'requires a pristine checkout at {root}')
+
+
+def cross_summary(path):
+    strict = 'TestStrictModelRoutingAcrossProcesses'
+    terminal = {}
+    with path.open() as events:
+        for line in events:
+            event = json.loads(line)
+            if event.get('Test') and event['Action'] in ('pass', 'skip', 'fail'):
+                terminal[event['Test']] = event['Action']
+    cases = {name: outcome for name, outcome in terminal.items() if name.startswith(strict + '/')}
+    return dict(strict_ran=terminal.get(strict) == 'pass' and bool(cases) and all(v == 'pass' for v in cases.values()),
+                strict_cases=cases, skipped=sorted(name for name, action in terminal.items() if action == 'skip'))
+
+
+def module_skips(path):
+    module = None
+    skipped = []
+    with path.open() as log:
+        for line in log:
+            if line.startswith('==> '):
+                module = line[4:].strip()
+            match = re.match(r'^\s*--- SKIP: (\S+)', line)
+            if match:
+                skipped.append(f'{module}/{match[1]}')
+    return skipped
+
+
+def coverage_ok(skips, cross):
+    # Opt-in live engines are out of scope. All other skips disqualify the VM.
+    return (set(skips) <= {'services/omlx-proxy/TestLiveOMLXCacheAffinityConversation'}
+            and cross['strict_ran'] and not cross['skipped'])
+
+
+def suite(name, source, evidence, env):
+    with (evidence / f'{name}.log').open('x') as log:
+        proc = subprocess.Popen(['/bin/bash', CONTROL / 'scripts/ci/go-checks.sh', name], cwd=source,
+                                env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            return proc.wait(timeout=20 * 60)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            return 124
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('sha', help='independently reviewed release commit (full SHA)')
+    parser.add_argument('source', type=Path)
+    parser.add_argument('eligibility', type=Path)
+    parser.add_argument('evidence', type=Path, help='new directory outside either checkout')
+    args = parser.parse_args()
+    source, evidence = args.source.resolve(), args.evidence.resolve()
+    if any(p == evidence or p in evidence.parents for p in (source, CONTROL)):
+        raise ValueError('evidence must be outside the source and control checkouts')
+    clean(source)
+    clean(CONTROL)
+    sha = output('git', 'rev-parse', 'HEAD', cwd=source)
+    control = output('git', 'rev-parse', 'HEAD', cwd=CONTROL)
+    if sha != args.sha:
+        raise ValueError('candidate checkout does not match the requested SHA')
+    require_control(sha, control)
+    proof = json.loads(args.eligibility.read_text())
+    if proof['repository'] != REPO or proof['sha'] != sha:
+        raise ValueError('eligibility repository or SHA mismatch')
+    require_single_run(proof['run_id'], proof['workflow_runs'])
+    missing = validate(sha, proof['run_id'], proof['attempts'])
+    if platform.system() != 'Darwin' or os.geteuid() == 0:
+        raise ValueError('use a non-root disposable macOS guest account')
+    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'USER', 'LOGNAME', 'TMPDIR', 'GOMODCACHE') if key in os.environ}
+    env.update(GOENV='off', GOTOOLCHAIN='local', GOPROXY='off', RUNNER_TEMP=str(evidence))
+    env.setdefault('GOMODCACHE', output('go', 'env', 'GOMODCACHE', env=env, cwd=source))
+    model = output('/usr/sbin/sysctl', '-n', 'hw.model')
+    require_platform(platform.system(), platform.machine(), model, output('go', 'env', 'GOVERSION', env=env, cwd=source))
+    if output('go', 'env', 'GOHOSTARCH', 'GOARCH', env=env, cwd=source).splitlines() != ['arm64', 'arm64']:
+        raise ValueError('native Go arm64 toolchain required')
+    for family in ('inet', 'inet6'):
+        routes = output('/usr/sbin/netstat', '-rn', '-f', family)
+        if any(line.split()[:1] == ['default'] for line in routes.splitlines()):
+            raise ValueError('guest has a default route; disconnect external networking')
+    evidence.mkdir(mode=0o700)
+    (evidence / 'eligibility.json').write_text(json.dumps(proof, indent=2))
+    entry = CONTROL / 'scripts/ci/go-checks.sh'
+    script_hash = hashlib.sha256(entry.read_bytes()).hexdigest()
+    if output('git', 'status', '--porcelain', cwd=source):
+        raise ValueError('checkout changed during preflight')
+    record = dict(result='incomplete', sha=sha, control_sha=control, repository=REPO, run_id=proof['run_id'],
+                  hosted_unavailable=missing, platform=output('sw_vers'), model=model, go=output('go', 'version', env=env, cwd=source),
+                  script_sha256=script_hash,
+                  started=datetime.datetime.now(datetime.timezone.utc).isoformat(), suites={})
+    summary = evidence / 'result.json'
+    summary.write_text(json.dumps(record, indent=2))
+    for name in ('modules', 'cross-process'):
+        record['suites'][name] = suite(name, source, evidence, env)
+        summary.write_text(json.dumps(record, indent=2))
+        for root, expected in ((source, sha), (CONTROL, control)):
+            if output('git', 'rev-parse', 'HEAD', cwd=root) != expected or output('git', 'status', '--porcelain', cwd=root):
+                raise ValueError(f'checkout changed during validation: {root}')
+        if hashlib.sha256(entry.read_bytes()).hexdigest() != script_hash:
+            raise ValueError('shared test entry point changed during validation')
+    cross_log = evidence / 'cross-process.jsonl'
+    record['module_skips'] = module_skips(evidence / 'modules.log')
+    try:
+        record['cross_process'] = cross_summary(cross_log)
+    except (FileNotFoundError, json.JSONDecodeError) as exc:
+        record['cross_process'] = dict(strict_ran=False, skipped=[], error=str(exc))
+    sufficient = coverage_ok(record['module_skips'], record['cross_process'])
+    record['result'] = 'passed' if not any(record['suites'].values()) and sufficient else 'failed'
+    record['finished'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    summary.write_text(json.dumps(record, indent=2))
+    print(summary, record['result'], record['suites'])
+    return int(record['result'] != 'passed')
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

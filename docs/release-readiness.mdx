@@ -11,6 +11,10 @@ firewall setup, updates and rollback are in scope; Developer ID signing,
 notarization and new platforms are not. Evidence below applies only to the
 stated build and scenario.
 
+## Hosted macOS runner unavailable
+
+For reviewed release candidates only, use the [disposable Apple Silicon VM procedure](macos-release-fallback.mdx) after a confirmed runner acquisition failure and one hosted retry. Tests that actually ran and failed are not eligible. Record VM results separately from GitHub checks, packaged UI and live multi-node qualification.
+
 ## Published 0.10.1
 
 The [2026-11-30 patch release](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v0.10.1) targets **macOS arm64 only**, with desktop `0.10.1`,
