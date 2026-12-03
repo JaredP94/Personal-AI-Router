@@ -188,11 +188,15 @@ func TestIORegistryClassificationReachesWire(t *testing.T) {
 <dict><key>IORegistryEntryID</key><integer>1</integer>
 <key>IOObjectClass</key><string>AGXFamily</string>
 <key>PerformanceStatistics</key><dict>
-<key>Alloc system memory</key><integer>0</integer>
+<key>Alloc system memory</key><integer>8589934592</integer>
+<key>In use system memory</key><integer>0</integer>
 <key>Device Utilization %</key><integer>0</integer>
 </dict></dict>
 <dict><key>IORegistryEntryID</key><integer>2</integer>
-<key>model</key><string>Apple M4</string></dict>
+<key>model</key><string>Apple M4</string>
+<key>PerformanceStatistics</key><dict>
+<key>Alloc system memory</key><integer>8589934592</integer>
+</dict></dict>
 <dict><key>IORegistryEntryID</key><integer>3</integer>
 <key>model</key><string>AMD Radeon Pro</string>
 <key>VRAM,totalMB</key><integer>8192</integer>
@@ -207,7 +211,16 @@ func TestIORegistryClassificationReachesWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, _ := buildResponseDecode(t, static, nil, 0, statsSnapshot{GPU: reading.stats})
+	response, raw := buildResponseDecode(t, static, nil, 32<<30, statsSnapshot{
+		GPU: reading.stats, MemUsedBytes: 24 << 30, MemUsedValid: true,
+	})
+	wireGPUs := raw["GPUs"].([]any)
+	if got := wireGPUs[0].(map[string]any)["vram_used_bytes"]; got != float64(0) {
+		t.Errorf("measured zero must serialize as 0, got %v", got)
+	}
+	if got, ok := wireGPUs[1].(map[string]any)["vram_used_bytes"]; ok {
+		t.Errorf("missing in-use counter must omit vram_used_bytes, got %v", got)
+	}
 	for i, kind := range []MemoryKind{MemoryUnified, MemoryUnified, MemoryDedicated} {
 		gpu := response.GPUs[i]
 		wantTotal := uint64(32 << 30)

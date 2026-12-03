@@ -103,6 +103,35 @@ func telemetryEngine(t *testing.T, p *Proxy, response string) {
 	p.discovery.AddManual(nodeForModel(t, "engine", engine.URL, "llama"))
 }
 
+func TestResponsesConsentExportsMetadataOnly(t *testing.T) {
+	p, exporter := setupTestProxyWithTelemetry(t, true)
+	telemetryEngine(t, p, `{"choices":[{"text":"PRIVATE_OUTPUT","message":{"content":"PRIVATE_OUTPUT"}}],"response":"PRIVATE_OUTPUT","done":true}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"llama","input":"PRIVATE_INPUT"}`))
+	req.RemoteAddr = "127.0.0.1:12345"
+	w := httptest.NewRecorder()
+	p.handlePlain(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "PRIVATE_OUTPUT") {
+		t.Fatal("fixture request not served")
+	}
+	flushTelemetry(t, p)
+	seen := map[string]bool{}
+	for _, s := range exporter.GetSpans() {
+		seen[s.Name] = true
+		for _, a := range s.Attributes {
+			switch string(a.Key) {
+			case "input.value", "output.value", "gen_ai.prompt", "gen_ai.completion":
+				t.Errorf("captured payload attribute %s", a.Key)
+			}
+			if strings.Contains(a.Value.Emit(), "PRIVATE_") {
+				t.Errorf("payload leaked into %s", a.Key)
+			}
+		}
+	}
+	if !seen["pair.proxy.inference"] || !seen["pair.engine.dispatch"] {
+		t.Fatal("missing metadata spans")
+	}
+}
+
 func TestUnconfiguredProxyExportsNothing(t *testing.T) {
 	p, exporter, _ := unconfiguredTelemetryProxy(t)
 	telemetryEngine(t, p, `{"choices":[{"text":"hello","finish_reason":"stop"}]}`)
@@ -342,7 +371,9 @@ func TestNoPeerTraceContext(t *testing.T) {
 	}))
 	defer backend.Close()
 	local := nodeForModel(t, "local", backend.URL, "llama")
-	peer.setLocalBackend(localBackend{Host: "127.0.0.1", Port: local.Port, Healthy: true})
+	if err := peer.setLocalBackend(localBackend{Host: "127.0.0.1", Port: local.Port, Healthy: true}); err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("traceparent") != "" || r.Header.Get("tracestate") != "" || r.Header.Get("baggage") != "" {
 			t.Error("trace context sent to peer")

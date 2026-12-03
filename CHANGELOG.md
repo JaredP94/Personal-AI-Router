@@ -12,8 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Correctness
+- An Ollama pull is complete only after the engine reports success. An interrupted download no longer appears installed.
+- Apple Silicon GPU memory usage now reports the driver's in-use counter, not allocated memory. Missing readings stay unavailable.
+- Shutdown now applies the short proxy allowance to llama.cpp, preserving time for engine preparation and cleanup.
+
+### Routing
+- Overlapping oMLX jobs now share one activity poller until the last job ends; the proxy no longer keeps polling an idle engine after overlapping requests finish.
+- oMLX can report engine-native progress for local Responses jobs as well as peer-served jobs, without capturing Responses payloads.
+- `POST /v1/responses` routes to an advertised model owner on all four proxies and appears as one workload across retries. The serving engine must implement Responses; PAIR does not translate the protocol or synchronize stored response IDs.
+- Ollama `POST /api/show` uses the requested model (or legacy `name`) without creating a workload. A named lookup with no eligible owner returns JSON 404. The four proxies now label local no-node errors as JSON.
+
+### Security
+- Desktop caps each successful node-info display sample at 1 MiB. A failed sample leaves the last good readings intact and does not change routing or peer trust.
+- The four engine proxies cap buffered client request bodies at 32 MiB and reject incomplete reads before forwarding. Oversized requests return HTTP 413, including Ollama blob uploads. For a large local model import, point the client directly at the running Ollama engine’s loopback port, not the proxy. Each proxy also validates that its local engine target is loopback; explicitly configured remote engine addresses are unchanged.
+
+## [1.0.0] - 2026-12-01
+
+The [published fork release](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.0.0) contains desktop 1.0.0 and service product/installer 3.1.2 for macOS arm64, built from `3eee45c5`. No Developer ID signing or notarization.
+
 ### Documentation
-- Documented [manual first open of the unreleased macOS DMG](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg), including when to stop rather than approve the app.
+- Documented [manual first open of the macOS DMG](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg), including when to stop rather than approve the app.
 
 ### Changed
 - **Fresh oMLX installs use v0.8.4 (`nvpair-engine-manager`)**: The two official macOS arm64 disk images are pinned by SHA-256. PAIR does not replace an existing oMLX app or change the vendor's update flow.

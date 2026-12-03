@@ -6,6 +6,7 @@ import type { NodeItemMetrics } from '@/shared/types/metrics'
 import type { JsonObject } from '@/electron/service-bridge/json-rpc-subprocess'
 import { subscribePush } from '@/electron/service-bridge/push-bus'
 import { useMetricsStore } from '@/ui/stores/metrics.store'
+import { getGpuMemoryPresentation } from '@/ui/utils/gpu-memory'
 
 vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }))
 vi.mock('@/electron/window', () => ({ createOverviewWindow: vi.fn() }))
@@ -123,6 +124,20 @@ describe('GPU memory semantics from node-info through metrics history', () => {
         ])
         expect(current().gpuUtilization.map(gpu => gpu.value)).toEqual([0, null])
         expect(current().gpuVramUsage.map(gpu => gpu.value)).toEqual([0, null])
+    })
+
+    it('displays Apple unified usage from node-info without treating a missing counter as idle', () => {
+        const gpu = { name: 'Apple M3 Max', memory_kind: 'unified', vram_bytes: 36 * 1024 ** 3 }
+        for (const [sample, expected] of [
+            [{ ...gpu, vram_used_bytes: 4 * 1024 ** 3 }, '4 GB used of 36 GB unified memory'],
+            [gpu, '— used of 36 GB unified memory'],
+            [{ ...gpu, vram_used_bytes: 0 }, '0 B used of 36 GB unified memory']
+        ] satisfies [JsonObject, string][]) {
+            merge([sample])
+            const { value, sharedUsed } = current().gpuVramUsage[0]
+            expect(getGpuMemoryPresentation(topology()[0], value, sharedUsed).detail).toBe(expected)
+            vi.advanceTimersByTime(1000)
+        }
     })
 
     it('requires both measured usage and positive capacity to compute a percentage', () => {

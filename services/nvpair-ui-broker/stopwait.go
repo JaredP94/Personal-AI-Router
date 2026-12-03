@@ -133,7 +133,7 @@ func teardownWaitReserving(d, reserve time.Duration) time.Duration {
 }
 
 func isInferenceProxy(name string) bool {
-	return name == "proxy" || name == "lmstudio-proxy" || name == "omlx-proxy"
+	return name == "proxy" || name == "lmstudio-proxy" || name == "omlx-proxy" || name == "llamacpp-proxy"
 }
 
 func graceFor(name string) time.Duration {

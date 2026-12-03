@@ -50,7 +50,7 @@ func TestParseIORegistryGPUs(t *testing.T) {
 	if apple.statsKey != "ioreg:2a" || apple.name != "Apple M3 Max" {
 		t.Fatalf("unexpected Apple identity: %+v", apple)
 	}
-	if apple.memoryKind != MemoryUnified || apple.vramTotal != systemMemory || apple.vramUsed != 8<<30 || !apple.vramUsedValid {
+	if apple.memoryKind != MemoryUnified || apple.vramTotal != systemMemory || apple.vramUsed != 4<<30 || !apple.vramUsedValid {
 		t.Fatalf("unexpected Apple memory: %+v", apple)
 	}
 	if apple.utilizationPct != 100 || !apple.utilizationValid {

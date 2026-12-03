@@ -190,6 +190,28 @@ items awaiting an upstream response
 
 ## Post-release follow-ups
 
+### Single-Mac oMLX Responses progress (2026-12-01)
+
+On macOS 27.2.1 arm64, a standalone `omlx-proxy` built from fork `009e0a00`
+(component 1.6.2) routed synthetic `POST /v1/responses` streams to local oMLX
+0.8.5.dev1 with `Qwen--Qwen3.5-0.8B`. The test used a temporary proxy with
+an explicitly configured local engine, not the packaged desktop or a peer.
+
+- A request with a 384-token output budget returned HTTP 200 SSE and
+  `response.completed`. PAIR emitted `workload:completed` for the same job and
+  run that started it. No matching progress frame was observed in that run.
+- A request with a 1,024-token output budget returned HTTP 200 SSE. In 3.3 s,
+  PAIR emitted one `workload:progress` frame in the `generating` phase. Its
+  job and run IDs matched the workload, and its engine request ID matched the
+  response header. Both `generatedTokens` and `tokensPerSecond` were present.
+  The engine sent `response.incomplete`; PAIR reported `workload:completed`.
+  The latter describes transport completion, **not** a guarantee that the
+  model finished its answer. The reason for incompleteness was not recorded.
+- The temporary proxy exited and the test model was unloaded; only the
+  previously loaded MarkItDown model remained. No payloads or raw IDs are
+  included here. Prefill progress through PAIR, desktop rendering, and
+  two-machine routing/failover remain unqualified by this check.
+
 These results do not change what shipped in 0.10.0 or the scope of its
 release-time validation.
 
@@ -589,7 +611,7 @@ tracing-enabled profiling scenarios are still open.
 Linux AMD/Intel remain names-only.**
 
 - Go reports `dedicated`, `unified`, `shared`, or `unavailable` per adapter.
-  Apple unified usage is GPU-mapped allocation; Linux NVIDIA unified usage is
+  Apple unified usage in 1.0.0 was GPU-mapped allocation; the 1.1.0 candidate uses the driver's in-use counter. Linux NVIDIA unified usage is
   system-used RAM. Unified detail reads `<used> used of <total> unified memory`.
   macOS Intel GPUs report a shared budget, while AMD/NVIDIA discrete GPUs remain
   dedicated; neither substitutes system allocation for dedicated-used counters.

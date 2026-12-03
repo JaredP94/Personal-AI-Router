@@ -12,11 +12,11 @@ Report vulnerabilities privately as described in [Security](../SECURITY.md).
 
 ## Current Fork Release Is an Unsigned macOS Build
 
-The latest published fork build, `0.10.1`, targets macOS arm64 only. It is
+The latest published fork build, `1.0.0`, targets macOS arm64 only. It is
 unsigned/unnotarized; its privileged helper and helper-based firewall setup are
 unavailable. Downloading via `curl` or verifying its checksum does not change
 those trust restrictions. No Windows, Linux desktop or Intel Mac artifact was
-published for 0.10.1. See [0.10.1 validation](release-readiness.mdx#published-0101)
+published for 1.0.0. See the [fork release notes](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.0.0)
 and [post-release follow-ups](release-readiness.mdx#post-release-follow-ups)
 for the tested scope.
 
@@ -75,7 +75,7 @@ published `0.7.0-rc.1` assets. Current behavior depends on the collector:
 
 | System / source | Kind and displayed memory |
 | --- | --- |
-| macOS Apple GPU (AGX class or `Apple ` name) | **Unified memory:** physical RAM capacity and GPU-mapped allocation (`Alloc system memory`), not whole-system RAM usage. |
+| macOS Apple GPU (AGX class or `Apple ` name) | **Unified memory:** physical RAM capacity and the driver's in-use reading (`In use system memory`, as of the 1.1.0 candidate), not whole-system RAM usage. |
 | macOS non-Apple Intel GPU (class, model, or entry name contains `Intel`, case-insensitive) | **Shared memory:** `VRAM,totalMB` shared budget and dedicated-used counters only; `Alloc system memory` is never substituted for usage. |
 | macOS other non-Apple GPU (AMD/NVIDIA discrete) | **VRAM** (`dedicated`): dedicated capacity and dedicated used counters only; system allocation is never substituted for VRAM usage. |
 | Linux NVIDIA with numeric `memory.total` | **VRAM** (`dedicated`), from `nvidia-smi`. |
@@ -86,7 +86,7 @@ published `0.7.0-rc.1` assets. Current behavior depends on the collector:
 | Linux AMD/Intel names-only inventory and other names-only platforms | **Memory unavailable**, without GPU utilization. Driver/collector support remains out of scope. |
 
 Unified detail reads `<used> used of <total> unified memory` on every platform,
-covering both macOS GPU allocation and Linux system-used RAM.
+covering both macOS GPU usage and Linux system-used RAM.
 Missing readings display `—`, not `0`; a measured idle `0` remains visible.
 Unknown readings on one adapter do not hide measured readings on another. Memory
 history breaks at missing samples rather than dropping to zero. Capacities and

@@ -211,6 +211,10 @@ func (c *remoteClient) stream(ctx context.Context, path string, body any, onProg
 	var result streamFrame
 	haveResult := false
 	for scanner.Scan() {
+		// Scan can yield a buffered frame even after the caller cancels.
+		if err := ctx.Err(); err != nil {
+			return streamFrame{}, err
+		}
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
@@ -230,6 +234,9 @@ func (c *remoteClient) stream(ctx context.Context, path string, body any, onProg
 		case "error":
 			return streamFrame{}, &remoteFrameError{Code: f.Code, Msg: f.Message}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return streamFrame{}, err
 	}
 	if err := scanner.Err(); err != nil {
 		return streamFrame{}, fmt.Errorf("remote %s: read frame: %w", path, err)

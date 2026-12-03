@@ -22,7 +22,7 @@ restored as a proxy listener. Shared listen conflict checks apply.
 candidate `/models` endpoints. IDs are exact, without implied tags. Model-bearing
 inference only considers advertised llama.cpp owners, never another engine's
 inventory. Supported inference routes are `POST /v1/chat/completions`,
-`/v1/completions`, `/v1/embeddings`, and **`/v1/messages`**. The latter is native
+`/v1/completions`, `/v1/embeddings`, `/v1/responses`, and **`/v1/messages`**. The latter is native
 in ggml-org/llama.cpp **b12171** (`tools/server/server.cpp` registers
 `routes.post_anthropic_messages`); PAIR does not translate protocols. Streaming
 responses pass through without retry after body commitment.
@@ -32,6 +32,12 @@ cluster peers are routing candidates; previews are not. Manual bare engines
 follow the existing explicit-manual rules. Pinned mTLS peer ingress is terminal:
 it forwards only to the broker-supplied healthy loopback engine, never onward.
 
+The local routing endpoint buffers at most **32 MiB per request body** for replay. Larger bodies return HTTP 413 before dispatch; incomplete reads are not forwarded. This is not a limit on streamed responses or terminal peer ingress.
+
+## OpenAI Responses API
+
+`POST /v1/responses` selects from owners of the requested model and tracks a dispatched model-bearing request as one workload, including across pre-output failover. The engine must serve Responses natively. Response IDs are not shared between engines; PAIR does not guarantee stateful follow-ups, retrieval or cancellation on a different peer.
+
 ## Control protocol
 
 Newline-delimited JSON-RPC 2.0 on stdio, or `--ipc`. The broker owns lifecycle
@@ -39,11 +45,13 @@ and relays client calls and subscribed events under **`llamacpp-proxy:`**.
 
 - `worker/health` → `{ok:true}` (control-loop responsiveness only).
 - `nodes/list`, `node/select`, `node/add-manual`, `node/remove-manual`.
-- `node/set-priority`, `node/set-local-backend`, discovery snapshots.
+- `node/set-priority`, `node/set-local-backend`, discovery snapshots. For `node/set-local-backend`, supply a numeric loopback host, `localhost`, or the empty default. Invalid hosts return `-32602` without changing the last accepted target. Clearing a target still requires a valid host and `healthy: false` or port zero. This restriction does not apply to separately configured **Engine only** addresses.
 - `set-port`, `port/cancel`, `log/set-level`, telemetry configuration.
 - `ready`, `error`, `node/discovered`, `node/updated`, `node/removed`,
   `node/selection-changed`, `proxy/request-started`, `proxy/request`,
   `workload:started`, `workload:completed`, `workload:errored`, progress/activity.
+
+A buffered body rejected before routing emits one `proxy/request` with `target: "rejected"` and `status: 413` (too large) or `400` (incomplete read). No `proxy/request-started` or workload is emitted.
 
 Workloads use `engine:"llamacpp"`, with per-process run identity. The broker
 stamps their origin and forwards them to workload-manager. See the LM Studio

@@ -325,16 +325,22 @@ shows:
 
 Each of these listens on its own port. Refer to the [port map](#port-map) below.
 
-Electron polls every discovered node's `/v1/node-info` directly because that
-detail is richer than the broker's control surface exposes. Healthy-node polling
-runs every two seconds with a visible UI, or every 30 seconds when all windows
+Electron polls `/v1/node-info` on eligible PAIR nodes for display details not
+available in the broker snapshot. Successful response bodies are limited to
+1 MiB before parsing. Oversized, malformed, or interrupted samples do not replace
+the last good display data; the poller can try an alternate address. This HTTP
+read does not authenticate hardware data or supply routing or scheduling inputs.
+Healthy-node polling runs every two seconds with a visible UI, or every 30 seconds when all windows
 are hidden/minimized; failures use capped backoff. This is the one place Electron
 makes service-data HTTP calls of its own.
 
 GPU memory classification is owned by Go. Each adapter carries `memory_kind`
 (`dedicated`, `unified`, `shared`, or `unavailable`); `vram_bytes` means capacity
-of that kind, not necessarily dedicated VRAM. Apple macOS GPUs report unified
-physical RAM with GPU-mapped allocation usage. Non-Apple macOS Intel GPUs report
+of that kind, not necessarily dedicated VRAM. Apple Silicon GPUs report physical
+RAM as unified capacity and the driver's `In use system memory` counter as usage.
+If the counter is absent, usage is unknown; `Alloc system memory` is never a
+substitute. The counter does not establish physical residency or how much RAM
+is available for a model. Non-Apple macOS Intel GPUs report
 a shared budget from `VRAM,totalMB`; other non-Apple GPUs (AMD/NVIDIA discrete)
 report dedicated VRAM. Both use only dedicated-used counters, never system
 allocation, for usage. Linux NVIDIA numeric totals mean dedicated VRAM;

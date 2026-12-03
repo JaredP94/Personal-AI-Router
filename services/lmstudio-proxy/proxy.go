@@ -42,6 +42,7 @@ import (
 	"nvpair-shared/nodeactivity"
 	"nvpair-shared/noderec"
 	"nvpair-shared/prefixhash"
+	"nvpair-shared/proxyguard"
 	"nvpair-shared/proxyport"
 	"nvpair-shared/reach"
 	"nvpair-shared/routingmetrics"
@@ -171,6 +172,7 @@ const (
 // are the OpenAI inference routes.
 var inferenceEndpoints = map[string]bool{
 	"/v1/chat/completions": true,
+	"/v1/responses":        true,
 	"/v1/completions":      true,
 	"/v1/embeddings":       true,
 	"/v1/messages":         true,
@@ -219,28 +221,25 @@ type workloadParams struct {
 	WorkloadInfo Workload `json:"workloadInfo"`
 }
 
-// bufferBodyAndModel reads the request body once and returns the raw bytes
-// (so each failover attempt can replay it — see the loop in handleHTTP) along
-// with the JSON "model" field for workload tracking. Inference bodies are
-// small (prompt + model), so full buffering is cheap. Returns (nil, "") when
-// the body is absent and an empty model when none is parseable. The caller
-// restores r.Body from the returned bytes before each forward attempt.
-func bufferBodyAndModel(r *http.Request) ([]byte, string) {
-	if r.Body == nil {
-		return nil, ""
+// bufferBodyAndModel returns complete replay bytes, including non-JSON control bodies.
+func bufferBodyAndModel(r *http.Request, limit int64) ([]byte, string, error) {
+	if r.ContentLength > limit {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, "", proxyguard.ErrBodyTooLarge
 	}
-	body, err := io.ReadAll(r.Body)
-	_ = r.Body.Close()
+	body, err := proxyguard.ReadBody(r.Body, limit)
 	if err != nil {
-		return body, ""
+		return nil, "", err
 	}
 	var probe struct {
 		Model string `json:"model"`
 	}
-	if err := json.Unmarshal(body, &probe); err != nil {
-		return body, ""
+	if json.Unmarshal(body, &probe) != nil {
+		return body, "", nil
 	}
-	return body, probe.Model
+	return body, probe.Model, nil
 }
 
 type statusCapture struct {
@@ -1084,7 +1083,21 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// Parse the request's model before choosing a node. Model eligibility only
 	// applies to inference routes; control endpoints retain their existing
 	// routing behavior even when their JSON happens to contain a model field.
-	bodyBytes, model := bufferBodyAndModel(r)
+	bodyBytes, model, readErr := bufferBodyAndModel(r, proxyguard.MaxBufferedBodyBytes)
+	if readErr != nil {
+		status, detail := http.StatusBadRequest, "could not read request body"
+		if stderrors.Is(readErr, proxyguard.ErrBodyTooLarge) {
+			status, detail = http.StatusRequestEntityTooLarge, proxyguard.ErrBodyTooLarge.Error()
+		}
+		cors.Apply(w.Header())
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": detail})
+		routed, hits := p.routing.Snapshot()
+		p.codec.Notify("proxy/request", RequestEvent{ID: reqID, Method: r.Method, Path: r.URL.Path, Status: status, Target: "rejected", Duration: time.Since(start).Milliseconds(), Error: detail, Requests: routed, CacheAffinityHits: hits})
+		return
+	}
 	isInf := isInferenceRequest(r.Method, r.URL.Path)
 
 	var ctx = r.Context()
@@ -1114,7 +1127,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			attribute.Bool("pair.is_streaming", isStreaming),
 		)
 		span.SetAttributes(telemetry.RequestAttributes(r.Header)...)
-		if session.RecordPayloads() {
+		if r.URL.Path != "/v1/responses" && session.RecordPayloads() {
 			promptStr, truncated := telemetry.TruncateUTF8(extractPrompt(bodyBytes), telemetry.MaxPayloadBytes)
 			if promptStr != "" {
 				span.SetAttributes(
@@ -1190,15 +1203,21 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("proxy request rejected",
 			"id", reqID, "method", r.Method, "path", r.URL.Path,
 			"remote", r.RemoteAddr, "reason", rejectionError)
-		http.Error(w, rejectionBody, http.StatusBadGateway)
 		finalStatus = http.StatusBadGateway
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(finalStatus)
+		_, _ = fmt.Fprintln(w, rejectionBody)
+		routed, hits := p.routing.Snapshot()
 		p.codec.Notify("proxy/request", RequestEvent{
-			ID:       reqID,
-			Method:   r.Method,
-			Path:     r.URL.Path,
-			Status:   http.StatusBadGateway,
-			Duration: time.Since(start).Milliseconds(),
-			Error:    rejectionError,
+			ID:                reqID,
+			Method:            r.Method,
+			Path:              r.URL.Path,
+			Status:            finalStatus,
+			Duration:          time.Since(start).Milliseconds(),
+			Error:             rejectionError,
+			Requests:          routed,
+			CacheAffinityHits: hits,
 		})
 		return
 	}
@@ -1405,7 +1424,8 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				// that publish no policy retain the proxy's permissive 204 fallback.
 				cors.CompletePreflightFallback(resp)
 				upstreamBody = newAffinityBodyReader(resp.Body, resp.Header.Get("Content-Type"))
-				if isInf && dispatchSpan != nil {
+				// Responses is native passthrough; do not parse its body as Chat Completions.
+				if isInf && dispatchSpan != nil && r.URL.Path != "/v1/responses" {
 					reader := newTelemetryBodyReader(upstreamBody, dispatchSpan, dispatchStart, start, session)
 					reader.onProgress = func(prog LiveProgress) {
 						p.publishProgress(reqID, cand.id, start, &progressLim, prog)
@@ -2421,8 +2441,10 @@ func (p *Proxy) handleMessage(msg *Message) {
 			p.codec.RespondError(msg.ID, -32602, "invalid params: expected {\"engine\",\"host\",\"port\",\"healthy\"}")
 			return
 		}
-		p.setLocalBackend(b)
-		slog.Info("local backend updated", "engine", b.Engine, "host", b.Host, "port", b.Port, "healthy", b.Healthy)
+		if err := p.setLocalBackend(b); err != nil {
+			p.codec.RespondError(msg.ID, -32602, err.Error())
+			return
+		}
 		if err := p.codec.Respond(msg.ID, map[string]bool{"ok": true}); err != nil {
 			log.Printf("failed to respond to node/set-local-backend: %v", err)
 		}

@@ -126,7 +126,7 @@ System RAM is never dedicated VRAM.
 
 | Collector / classification condition | `memory_kind` | Capacity / used source |
 | --- | --- | --- |
-| macOS Apple GPU: AGX class or `Apple ` name | `unified` | Physical RAM / GPU-mapped `Alloc system memory`, not whole-system used RAM. |
+| macOS Apple GPU: AGX class or `Apple ` name | `unified` | Physical RAM / the GPU driver's `In use system memory` counter. Missing counter: usage omitted; measured zero: `0`. No fallback to `Alloc system memory` or whole-system usage. |
 | macOS non-Apple Intel GPU: class, model, or entry name contains `Intel` (case-insensitive) | `shared` | `VRAM,totalMB` shared budget / `vramUsedBytes` or `inUseVidMemoryBytes` only; otherwise usage omitted. Never `Alloc system memory`. |
 | macOS other non-Apple GPU (AMD/NVIDIA discrete) | `dedicated` | `VRAM,totalMB` (or dedicated used + free when total is missing) / `vramUsedBytes` or `inUseVidMemoryBytes` only; otherwise usage omitted. |
 | Linux NVIDIA: numeric `memory.total` | `dedicated` | `nvidia-smi` total / used, converted from MiB to bytes. |
@@ -142,9 +142,11 @@ rather than inferring from names or numeric capacities. Unknown readings become
 nullable desktop values: `—` in current displays and gaps in chart history.
 Measured zero is retained independently on each adapter. Labels are `VRAM`,
 `Unified memory`, `Shared memory`, and `Memory unavailable`. The unified detail
-is `<used> used of <total> unified memory` on every platform; on Linux NVIDIA
-unified adapters its used-byte source is **system-used RAM**, not a GPU-only
-allocation measurement.
+is `<used> used of <total> unified memory`. On Apple Silicon, used bytes are a
+driver reading, not a measurement of physical residency; subtracting them from
+physical RAM does not tell you how much memory is available for a model. On
+Linux NVIDIA unified adapters, used bytes are **system-used RAM**, not GPU-only
+usage.
 
 Memory semantics do not change scheduler policy: compact telemetry takes the
 maximum **measured** utilization across adapters and retains the existing
@@ -191,7 +193,7 @@ The service no longer advertises itself over mDNS. Its parent (the broker) regis
 
 - **Windows** (first-class): GPU inventory comes from DXGI (vendor-agnostic, includes dedicated capacity and shared budget). Dynamic CPU / dedicated and shared GPU usage / utilization / system-memory-used numbers come from a persistent PDH query plus `GlobalMemoryStatusEx`.
 - **Linux** (first-class): NVIDIA GPU inventory, dedicated VRAM usage, and utilization come from `nvidia-smi`; CPU and system-memory usage come from `/proc`. Unified-memory GPUs use the `/proc/meminfo` system-memory snapshot even when dynamic `nvidia-smi` collection is unavailable. Non-NVIDIA adapters fall back to names from `ghw` without dynamic GPU stats.
-- **macOS**: CPU and system-memory usage come from Mach through gopsutil's purego bindings. GPU identity, mapped memory, and utilization come from the built-in, unprivileged `/usr/sbin/ioreg` command's `IOAccelerator` `PerformanceStatistics`; no sudo or private framework binding is required. Apple Silicon is supported directly. Intel/AMD fields are best-effort when their drivers expose the same dedicated-memory counters. The performance keys are undocumented and may change across macOS releases; a missing or changed key leaves only that metric out and does not stop CPU or memory collection.
+- **macOS**: CPU and system-memory usage come from Mach through gopsutil's purego bindings. GPU identity, memory usage, and utilization come from the built-in, unprivileged `/usr/sbin/ioreg` command's `IOAccelerator` `PerformanceStatistics`; no sudo or private framework binding is required. Apple Silicon is supported directly. Intel/AMD fields are best-effort when their drivers expose the same dedicated-memory counters. The performance keys are undocumented and may change across macOS releases; a missing or changed key leaves only that metric out and does not stop CPU or memory collection.
 - **Other platforms**: GPU names come from `ghw`; VRAM and dynamic stats are not reported.
 
 ## Shutdown

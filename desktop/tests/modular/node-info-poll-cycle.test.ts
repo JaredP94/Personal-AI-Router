@@ -475,6 +475,170 @@ describe('node info polling', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1)
     })
 
+    const sizeTarget = { id: 'uuid-size', hosts: ['192.0.2.1'], port: 14318 }
+    const maxBytes = 1024 * 1024
+
+    it.each(['declared', 'unknown', 'understated'])(
+        'rejects %s oversized node info and uses the alternate address',
+        async kind => {
+            const cancel = vi.fn()
+            const bytes = new TextEncoder().encode('{"sample":"too large"}'.padEnd(maxBytes + 1))
+            const response = new Response(
+                new ReadableStream<Uint8Array>({
+                    start(c) {
+                        const split = maxBytes / 2
+                        c.enqueue(bytes.subarray(0, split))
+                        c.enqueue(bytes.subarray(split))
+                    },
+                    cancel
+                }),
+                {
+                    headers:
+                        kind === 'unknown'
+                            ? {}
+                            : { 'Content-Length': kind === 'declared' ? String(bytes.length) : '1' }
+                }
+            )
+            fetchMock.mockImplementation(input =>
+                Promise.resolve(
+                    String(input).includes('192.0.2.1') ? response : answersFor(sizeTarget.id)
+                )
+            )
+            mocks.state.getNodeInfoPollTargets.mockReturnValue([
+                { ...sizeTarget, hosts: ['192.0.2.1', '192.0.2.2'] }
+            ])
+            startNodeInfoPoller()
+            await vi.advanceTimersByTimeAsync(0)
+            expect(cancel).toHaveBeenCalledOnce()
+            expect(response.body?.locked).toBe(false)
+            expect(mocks.state.mergeNodeInfoResponse.mock.calls).toEqual([
+                [sizeTarget.id, { hostUuid: sizeTarget.id }]
+            ])
+            fetchMock.mockClear()
+            await vi.advanceTimersByTimeAsync(MODULAR_NODE_INFO_POLL_INTERVAL_MS)
+            expect(fetchCallsFor('192.0.2.1')).toBe(0)
+            expect(fetchCallsFor('192.0.2.2')).toBe(1)
+        }
+    )
+
+    it('accepts exactly 1 MiB and decodes a split UTF-8 character', async () => {
+        const json = '{"sample":"é"}'
+        const bytes = new TextEncoder().encode(json.padEnd(maxBytes - 1))
+        expect(bytes.length).toBe(maxBytes)
+        const response = new Response(
+            new ReadableStream<Uint8Array>({
+                start(c) {
+                    const split = bytes.indexOf(0xc3) + 1
+                    c.enqueue(bytes.subarray(0, split))
+                    c.enqueue(bytes.subarray(split))
+                    c.close()
+                }
+            })
+        )
+        mocks.state.getNodeInfoPollTargets.mockReturnValue([sizeTarget])
+        fetchMock.mockResolvedValueOnce(response)
+        startNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(mocks.state.mergeNodeInfoResponse).toHaveBeenCalledWith(sizeTarget.id, {
+            sample: 'é'
+        })
+        expect(response.body?.locked).toBe(false)
+    })
+
+    it('counts decoded bytes rather than the encoded content length', async () => {
+        // Fetch exposes the decoded body but retains the wire headers.
+        const response = new Response(JSON.stringify({ hostUuid: sizeTarget.id }), {
+            headers: { 'Content-Encoding': 'gzip', 'Content-Length': String(maxBytes + 1) }
+        })
+        mocks.state.getNodeInfoPollTargets.mockReturnValue([sizeTarget])
+        fetchMock.mockResolvedValueOnce(response)
+        startNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(mocks.state.mergeNodeInfoResponse.mock.calls).toEqual([
+            [sizeTarget.id, { hostUuid: sizeTarget.id }]
+        ])
+    })
+
+    it('releases an errored stream without logging its error text', async () => {
+        const response = new Response(
+            new ReadableStream<Uint8Array>({
+                start(c) {
+                    c.enqueue(new TextEncoder().encode('{'))
+                },
+                pull(c) {
+                    c.error(new Error('private reader detail'))
+                }
+            })
+        )
+        mocks.state.getNodeInfoPollTargets.mockReturnValue([sizeTarget])
+        fetchMock.mockResolvedValueOnce(response)
+        startNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(response.body?.locked).toBe(false)
+        expect(mocks.state.mergeNodeInfoResponse).not.toHaveBeenCalled()
+        expect(outageReasons()[sizeTarget.id]).toBe('could not read node-info response')
+        expect(JSON.stringify(mocks.logged)).not.toContain('private reader detail')
+    })
+
+    it.each(['null', '0', 'false', '""', '[1]', '"sample"'])(
+        'does not accept %s as a node-info record',
+        async json => {
+            mocks.state.getNodeInfoPollTargets.mockReturnValue([sizeTarget])
+            fetchMock.mockResolvedValueOnce(new Response(json))
+            startNodeInfoPoller()
+            await vi.advanceTimersByTimeAsync(0)
+            expect(mocks.state.mergeNodeInfoResponse).not.toHaveBeenCalled()
+            expect(outageReasons()[sizeTarget.id]).toBe('expected a node-info object')
+        }
+    )
+
+    it('reports malformed JSON without including response text in diagnostics', async () => {
+        mocks.state.getNodeInfoPollTargets.mockReturnValue([sizeTarget])
+        fetchMock.mockResolvedValueOnce(new Response('private-sample'))
+        startNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(mocks.state.mergeNodeInfoResponse).not.toHaveBeenCalled()
+        expect(outageReasons()[sizeTarget.id]).toBe('invalid node-info JSON')
+        expect(JSON.stringify(mocks.logged)).not.toContain('private-sample')
+    })
+
+    it('keeps the last good sample and omits an unexpected peer identity from diagnostics', async () => {
+        mocks.state.getNodeInfoPollTargets.mockReturnValue([sizeTarget])
+        fetchMock.mockResolvedValueOnce(answersFor(sizeTarget.id))
+        startNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(0)
+        fetchMock.mockImplementation(() => Promise.resolve(answersFor('private-mismatch')))
+        await vi.advanceTimersByTimeAsync(MODULAR_NODE_INFO_POLL_INTERVAL_MS)
+        expect(mocks.state.mergeNodeInfoResponse.mock.calls).toEqual([
+            [sizeTarget.id, { hostUuid: sizeTarget.id }]
+        ])
+        expect(outageReasons()[sizeTarget.id]).toBe('answered for a different host')
+        expect(JSON.stringify(mocks.logged)).not.toContain('private-mismatch')
+    })
+
+    it.each(['stop', 'deadline'])('cancels a pending body read on %s', async mode => {
+        const cancel = vi.fn()
+        const response = new Response(
+            new ReadableStream<Uint8Array>({
+                start(c) {
+                    c.enqueue(new Uint8Array([123]))
+                },
+                cancel
+            })
+        )
+        mocks.state.getNodeInfoPollTargets.mockReturnValue([sizeTarget])
+        fetchMock.mockResolvedValueOnce(response)
+        startNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(0)
+        if (mode === 'stop') stopNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(mode === 'stop' ? 0 : MODULAR_NODE_INFO_POLL_TIMEOUT_MS)
+        expect(cancel).toHaveBeenCalledOnce()
+        expect(response.body?.locked).toBe(false)
+        expect(mocks.state.mergeNodeInfoResponse).not.toHaveBeenCalled()
+        if (mode === 'stop') expect(outageWarnings()).toEqual([])
+        else expect(outageReasons()[sizeTarget.id]).toContain('no response within')
+    })
+
     it('drains a non-OK response body before backing off', async () => {
         const response = new Response('temporarily unavailable', { status: 503 })
         fetchMock.mockResolvedValue(response)

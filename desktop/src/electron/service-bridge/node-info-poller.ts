@@ -17,6 +17,7 @@ import {
 
 const log = createStructuredLogger('service-bridge')
 const NODE_INFO_ERROR_BODY_DRAIN_LIMIT_BYTES = 64 * 1024
+const NODE_INFO_MAX_BYTES = 1024 * 1024
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -338,9 +339,9 @@ async function probeHost(
         log.verbose({
             sublevel: 'node-info',
             message: 'Node info candidate answered for a different host; trying next',
-            data: { nodeId, reportedUuid, url: nodeInfoUrl(host, port) }
+            data: { nodeId, url: nodeInfoUrl(host, port) }
         })
-        return { parsed: null, reason: `answered for ${reportedUuid}` }
+        return { parsed: null, reason: 'answered for a different host' }
     }
     return probe
 }
@@ -474,7 +475,7 @@ async function fetchNodeInfo(host: string, port: number, run: AbortSignal): Prom
             return { parsed: null, reason: `HTTP ${response.status}` }
         }
 
-        return { parsed: await response.json(), reason: '' }
+        return await readNodeInfo(response, signal)
     } catch (err) {
         // The poller stopping is not a verdict on this endpoint: the caller
         // discards the attempt, so no reason is ever read from it.
@@ -491,6 +492,67 @@ async function fetchNodeInfo(host: string, port: number, run: AbortSignal): Prom
         }
     } finally {
         clearTimeout(attemptTimer)
+    }
+}
+
+// Count the delivered bytes, not just Content-Length: fetch can decompress a
+// body and a peer need not declare its size. Keep no references to chunk views
+// (a small view can keep a much larger backing buffer alive).
+async function readNodeInfo(response: Response, signal: AbortSignal): Promise<Probe> {
+    if (!response.body) return { parsed: null, reason: 'invalid node-info JSON' }
+    const reader = response.body.getReader()
+    const cancel = (): void => {
+        void reader.cancel().catch(() => {})
+    }
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+        signal.throwIfAborted()
+        const overflow = { parsed: null, reason: 'node-info response exceeds 1 MiB' }
+        if (
+            !response.headers.has('content-encoding') &&
+            Number(response.headers.get('content-length')) > NODE_INFO_MAX_BYTES
+        ) {
+            cancel()
+            return overflow
+        }
+        let bytes = new Uint8Array(0)
+        let used = 0
+        for (;;) {
+            const { value, done } = await reader.read()
+            signal.throwIfAborted()
+            if (done) break
+            const next = used + value.byteLength
+            if (next > NODE_INFO_MAX_BYTES) {
+                cancel()
+                return overflow
+            }
+            if (next > bytes.length) {
+                const buffer = new Uint8Array(
+                    Math.min(NODE_INFO_MAX_BYTES, Math.max(next, bytes.length * 2))
+                )
+                buffer.set(bytes)
+                bytes = buffer
+            }
+            bytes.set(value, used)
+            used = next
+        }
+        try {
+            const parsed: JsonValue = JSON.parse(new TextDecoder().decode(bytes.subarray(0, used)))
+            if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                return { parsed: null, reason: 'expected a node-info object' }
+            }
+            return { parsed, reason: '' }
+        } catch {
+            // SyntaxError.message can quote the peer's response text.
+            return { parsed: null, reason: 'invalid node-info JSON' }
+        }
+    } catch {
+        cancel()
+        signal.throwIfAborted() // let fetchNodeInfo distinguish a deadline from a stop
+        return { parsed: null, reason: 'could not read node-info response' }
+    } finally {
+        signal.removeEventListener('abort', cancel)
+        reader.releaseLock()
     }
 }
 

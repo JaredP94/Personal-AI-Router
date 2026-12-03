@@ -234,6 +234,8 @@ how to change them.
 
 ## 6. Run Your First Inference
 
+A local proxy accepts request bodies up to **32 MiB**, including JSON and any encoded images. If a multimodal request receives HTTP `413`, reduce the input size before retrying. This limit does not apply to streamed responses or model downloads. It **does** apply to uploads: when `ollama create` needs to upload a local model file larger than 32 MiB, point `OLLAMA_HOST` at the running Ollama engine on that Mac (`127.0.0.1:<engine port>`), not at the PAIR proxy. Use the effective engine port shown in Settings. The import then goes directly to that engine, without cluster routing.
+
 Send a request using the API style below. Replace `<MODEL_NAME>` with a model
 you prepared in step 4; each style explains which copied base URL to use.
 
@@ -493,6 +495,10 @@ What that base URL serves depends on the engine behind it:
 | --- | --- | --- |
 | Ollama | `http://127.0.0.1:11434` | Ollama's own API — `/api/chat`, `/api/generate`, `/api/embed`, `/api/tags` — and the OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, plus Anthropic `POST /v1/messages` |
 | LM Studio | `http://127.0.0.1:1234` | The OpenAI-compatible paths and Anthropic `POST /v1/messages` |
+
+All four engine endpoints route OpenAI `POST /v1/responses` creation to an advertised owner of the requested model. The owner must implement Responses natively. JSON and streamed SSE pass through unchanged. PAIR does not track which peer owns a stored response ID: do not rely on cross-peer `previous_response_id` chains, retrieval, or cancellation. Use self-contained requests when a conversation can move between nodes.
+
+On the Ollama endpoint, `POST /api/show` looks up the named model on its owners (including requests using the older `name` field). A model lookup is not an inference job. With no eligible owner the lookup returns JSON `404`; ownerless inference returns JSON `502`.
 
 Anthropic clients such as Claude Code can use `POST /v1/messages` with Ollama
 0.14.0+, LM Studio 0.4.1+, or oMLX 0.1.0+. PAIR routes the body's `model` to an
