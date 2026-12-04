@@ -38,17 +38,28 @@
     left: 0;
     top: 0;
     opacity: 0.08;
-    clip-path: polygon(50% 50%, 50% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 50%);
+    /*
+     * The gap in each ring is a transparent border side, not a clip-path. A
+     * clip-path on an animated element makes the compositor draw that element
+     * through its own masked surface on every frame; six of them cost far more
+     * than the rings are worth. A transparent side leaves the same quarter-turn
+     * gap for free.
+     */
+    border-left-color: transparent;
     transition: box-shadow 0.3s ease-in-out;
     animation: ring-spin 10s linear infinite;
 }
 
+/*
+ * A transparent left side opens the gap between the lower-left and upper-left
+ * diagonals. Starting 45 degrees on puts it over the upper-left quarter.
+ */
 @keyframes ring-spin {
     0% {
-        transform: rotate(0deg);
+        transform: rotate(45deg);
     }
     100% {
-        transform: rotate(360deg);
+        transform: rotate(405deg);
     }
 }
 
@@ -216,4 +227,12 @@
         ring-spin 10s linear infinite reverse,
         ring-pulse-5 1.4s ease-in-out infinite;
     animation-delay: -1s, 0s;
+}
+
+/*
+ * Must stay last: the per-ring rules above set the `animation` shorthand, which
+ * resets the play state.
+ */
+.ring-outer-container[data-paused='true'] .ring-item {
+    animation-play-state: paused;
 }

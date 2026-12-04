@@ -6,15 +6,37 @@ import { useAssignedWorkloads } from '@/ui/stores/workloads.store'
 import type { Workload } from '@/shared/types/workloads'
 import { workloadExecutionNodeId, workloadKey } from '@/shared/utils/workloads'
 import { getWorkloadStateColor } from '@/ui/utils/colors'
+import { connectionPath, sampleConnectionCurve, type CurvePoint } from '@/ui/utils/connection-curve'
+import { useWindowFocused } from '@/ui/hooks/useWindowFocused'
 import { WORKLOAD_COLOR_MAP } from '@/ui/constants/colors'
 import { CONNECTIONS_WIDTH } from '@/ui/constants/app'
 
-// Above this many concurrently *running* connections we drop the costly per-line
-// Gaussian-blur glow (lineGlow + beadGlow) and collapse the three-bead trail to a
-// single plain moving dot. The blur filters are the dominant cost when a burst of
-// jobs lands; a lone un-filtered animated circle is cheap, so the "running" signal
-// still shows under load instead of disappearing.
+// Above this many concurrently *running* connections we drop the per-line
+// Gaussian-blur glow (lineGlow) and shrink each glowing bead to a plain dot. Every
+// change to the job set repaints all the lines, and a blur per line adds up when a
+// burst of jobs lands; the plain dot keeps the "running" signal visible under
+// load instead of disappearing.
 const HEAVY_LINE_LIMIT = 12
+
+// The bead is a `transform` animation the compositor runs by itself: no script,
+// style, layout, or repaint per frame. It replaced an SVG `<animateMotion>`, which
+// forced all four on every frame for as long as a job ran.
+const BEAD_DURATION_MS = 1000
+// Straight steps that approximate the curve. Enough that the bead never visibly
+// leaves the line, even on a connector several hundred pixels tall.
+const BEAD_SEGMENTS = 32
+const BEAD_SIZE = 32
+const PLAIN_BEAD_SIZE = 5
+
+// Reproduces the old filtered bead (three stacked circles under three merged
+// Gaussian blurs): a white core, the solid dot, its halo, then the fading glow.
+function beadBackground(color: string): string {
+    const tint = (percent: number) => `color-mix(in srgb, ${color} ${percent}%, transparent)`
+    return [
+        'radial-gradient(circle, rgb(255 255 255 / 0.5) 0 0.9px, transparent 1.2px)',
+        `radial-gradient(circle, ${tint(66)} 0 2.3px, ${tint(38)} 2.7px, ${tint(27)} 4.8px, ${tint(12)} 5.2px, ${tint(8)} 6px, ${tint(5.5)} 7px, ${tint(3.5)} 8px, ${tint(2.2)} 9px, ${tint(0.6)} 12px, transparent 15px)`
+    ].join(', ')
+}
 
 // The job-card list sits below a fixed filter row + divider that occupy ~52px at
 // the top of the column. Lines on the job-card side must never anchor above this,
@@ -27,6 +49,8 @@ interface Connection {
     workloadId: string
     nodeId: string
     color: string
+    start: CurvePoint
+    end: CurvePoint
     path: string
     isRunning: boolean
     animateForward: boolean
@@ -110,21 +134,93 @@ function computeConnections(svg: SVGSVGElement, workloads: readonly Workload[]):
             endY = nodeAnchorY
         }
 
-        const cpOff = Math.abs(endX - startX) * 0.5
-        const path = `M ${startX},${startY} C ${startX + cpOff},${startY} ${endX - cpOff},${endY} ${endX},${endY}`
+        const start = { x: startX, y: startY }
+        const end = { x: endX, y: endY }
 
         const color = getWorkloadStateColor(workload.state)
         result.push({
             workloadId: workloadKey(workload),
             nodeId: executionNodeId,
             color: `${WORKLOAD_COLOR_MAP[color]}${workload.state === 'running' ? 'FF' : '88'}`,
-            path,
+            start,
+            end,
+            path: connectionPath(start, end),
             isRunning: workload.state === 'running',
             animateForward: !nodeIsLeft
         })
     }
 
     return result
+}
+
+/**
+ * The dot that travels a running job's connector, from the job card to the node.
+ *
+ * One animation lives for as long as the bead is mounted. When the connector
+ * moves (scroll, resize, a card expanding) only its keyframes are replaced, so
+ * the bead carries on from where it was instead of jumping back to the start.
+ */
+function ConnectionBead({
+    connection,
+    plain,
+    paused
+}: {
+    connection: Connection
+    plain: boolean
+    paused: boolean
+}) {
+    const beadRef = useRef<HTMLDivElement>(null)
+    const animationRef = useRef<Animation | null>(null)
+    const { start, end, animateForward, color } = connection
+
+    useEffect(() => {
+        const bead = beadRef.current
+        if (!bead) return
+        const animation = bead.animate([], {
+            duration: BEAD_DURATION_MS,
+            iterations: Infinity
+        })
+        animationRef.current = animation
+        return () => {
+            animation.cancel()
+            animationRef.current = null
+        }
+    }, [])
+
+    useEffect(() => {
+        const effect = animationRef.current?.effect
+        if (!(effect instanceof KeyframeEffect)) return
+        const points = sampleConnectionCurve(start, end, BEAD_SEGMENTS)
+        if (!animateForward) points.reverse()
+        effect.setKeyframes(
+            points.map(point => ({
+                transform: `translate(${point.x.toFixed(2)}px, ${point.y.toFixed(2)}px)`
+            }))
+        )
+    }, [start, end, animateForward])
+
+    useEffect(() => {
+        const animation = animationRef.current
+        if (!animation) return
+        if (paused) animation.pause()
+        else animation.play()
+    }, [paused])
+
+    const size = plain ? PLAIN_BEAD_SIZE : BEAD_SIZE
+    return (
+        <div
+            ref={beadRef}
+            className="absolute top-0 left-0 rounded-full"
+            style={{
+                width: `${size}px`,
+                height: `${size}px`,
+                margin: `${-size / 2}px 0 0 ${-size / 2}px`,
+                background: plain ? color : beadBackground(color),
+                opacity: plain ? 0.7 : 1,
+                willChange: 'transform'
+            }}
+        />
+    )
 }
 
 function WorkloadNodeConnections({
@@ -141,6 +237,7 @@ function WorkloadNodeConnections({
     const loopRunning = useRef(false)
 
     const assignedWorkloads = useAssignedWorkloads()
+    const windowFocused = useWindowFocused()
     const workloadsRef = useRef(assignedWorkloads)
     workloadsRef.current = assignedWorkloads
 
@@ -152,7 +249,7 @@ function WorkloadNodeConnections({
     // permanent 60fps loop thrashed layout with getBoundingClientRect every frame
     // for every job even when nothing moved. Instead we run the rAF loop only
     // inside a short "awake" window that interactions extend, and let it sleep
-    // once geometry settles. The SMIL beads keep animating while the loop sleeps.
+    // once geometry settles. The beads keep animating while the loop sleeps.
     //
     // The loop reads live data from refs, so it only needs to start/stop with
     // `assignedWorkloads`; defining `tick`/`wake` inside the effect keeps them off
@@ -292,36 +389,6 @@ function WorkloadNodeConnections({
                         </feMerge>
                     </filter>
 
-                    <filter id="beadGlow" x="-100%" y="-100%" width="300%" height="300%">
-                        <feGaussianBlur in="SourceGraphic" stdDeviation="8" result="blur1" />
-                        <feColorMatrix
-                            in="blur1"
-                            type="matrix"
-                            values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0.3 0"
-                            result="glow1"
-                        />
-                        <feGaussianBlur in="SourceGraphic" stdDeviation="4" result="blur2" />
-                        <feColorMatrix
-                            in="blur2"
-                            type="matrix"
-                            values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0.5 0"
-                            result="glow2"
-                        />
-                        <feGaussianBlur in="SourceGraphic" stdDeviation="2" result="blur3" />
-                        <feColorMatrix
-                            in="blur3"
-                            type="matrix"
-                            values="1.2 0 0 0 0  0 1.2 0 0 0  0 0 1.2 0 0  0 0 0 0.8 0"
-                            result="glow3"
-                        />
-                        <feMerge>
-                            <feMergeNode in="glow1" />
-                            <feMergeNode in="glow2" />
-                            <feMergeNode in="glow3" />
-                            <feMergeNode in="SourceGraphic" />
-                        </feMerge>
-                    </filter>
-
                     {/* Vertical-only clip: CSS cannot express overflow-x visible +
                         overflow-y hidden, but this can. Lines may still bridge
                         left/right across the panels, but can never render above the
@@ -335,74 +402,39 @@ function WorkloadNodeConnections({
 
                 <g clipPath="url(#connClip)">
                     {connections.map(connection => (
-                        <g key={`${connection.workloadId}-${connection.nodeId}`}>
-                            <path
-                                d={connection.path}
-                                stroke={connection.color}
-                                strokeWidth="2"
-                                fill="none"
-                                opacity={connection.isRunning ? '0.8' : '0.6'}
-                                strokeLinecap="round"
-                                filter={
-                                    !heavy && connection.isRunning ? 'url(#lineGlow)' : undefined
-                                }
-                            />
-
-                            {connection.isRunning &&
-                                (heavy ? (
-                                    // Under heavy load we drop the costly Gaussian-blur
-                                    // glow but keep one plain moving dot so "jobs are
-                                    // running" still reads at a glance.
-                                    <circle r="2.5" fill={connection.color} opacity="0.7">
-                                        <animateMotion
-                                            dur="1s"
-                                            repeatCount="indefinite"
-                                            path={connection.path}
-                                            keyPoints={connection.animateForward ? '0;1' : '1;0'}
-                                            keyTimes="0;1"
-                                        />
-                                    </circle>
-                                ) : (
-                                    <g filter="url(#beadGlow)">
-                                        <circle r="5" fill={connection.color} opacity="0.15">
-                                            <animateMotion
-                                                dur="1s"
-                                                repeatCount="indefinite"
-                                                path={connection.path}
-                                                keyPoints={
-                                                    connection.animateForward ? '0;1' : '1;0'
-                                                }
-                                                keyTimes="0;1"
-                                            />
-                                        </circle>
-                                        <circle r="2.5" fill={connection.color} opacity="0.4">
-                                            <animateMotion
-                                                dur="1s"
-                                                repeatCount="indefinite"
-                                                path={connection.path}
-                                                keyPoints={
-                                                    connection.animateForward ? '0;1' : '1;0'
-                                                }
-                                                keyTimes="0;1"
-                                            />
-                                        </circle>
-                                        <circle r="1" fill="#FFFFFF" opacity="0.5">
-                                            <animateMotion
-                                                dur="1s"
-                                                repeatCount="indefinite"
-                                                path={connection.path}
-                                                keyPoints={
-                                                    connection.animateForward ? '0;1' : '1;0'
-                                                }
-                                                keyTimes="0;1"
-                                            />
-                                        </circle>
-                                    </g>
-                                ))}
-                        </g>
+                        <path
+                            key={`${connection.workloadId}-${connection.nodeId}`}
+                            d={connection.path}
+                            stroke={connection.color}
+                            strokeWidth="2"
+                            fill="none"
+                            opacity={connection.isRunning ? '0.8' : '0.6'}
+                            strokeLinecap="round"
+                            filter={!heavy && connection.isRunning ? 'url(#lineGlow)' : undefined}
+                        />
                     ))}
                 </g>
             </svg>
+
+            {/* Beads ride above the lines as their own layers. `clip` on the
+                vertical axis only matches the SVG's connClip: a bead may cross
+                sideways into the panels but never above or below the content row. */}
+            <div
+                className="absolute inset-0 pointer-events-none"
+                style={{ overflowX: 'visible', overflowY: 'clip' }}
+            >
+                {connections.map(
+                    connection =>
+                        connection.isRunning && (
+                            <ConnectionBead
+                                key={`${connection.workloadId}-${connection.nodeId}`}
+                                connection={connection}
+                                plain={heavy}
+                                paused={!windowFocused}
+                            />
+                        )
+                )}
+            </div>
         </div>
     )
 }

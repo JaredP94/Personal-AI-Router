@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useMemo } from 'react'
+import { useWindowFocused } from '@/ui/hooks/useWindowFocused'
 import './NodeActive.css'
 
 export default function NodeActive({ show, color }: { show: boolean; color: string }) {
+    const windowFocused = useWindowFocused()
+
     const borderColor = useMemo(() => {
         if (!show) return { first: '', second: '', third: '', fourth: '' }
         const first = `${color}87`
@@ -49,6 +52,7 @@ export default function NodeActive({ show, color }: { show: boolean; color: stri
         <div
             className={`ring-outer-container transition-opacity duration-300`}
             style={{ opacity: 1 }}
+            data-paused={!windowFocused}
         >
             <div className="ring-inner-container">
                 <div className="ring-glow" style={glowStyle} />

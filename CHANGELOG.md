@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Desktop
+- **Running-job animations cost less to draw**: The rings round an active node's chart and the bead on a running job's connector are now animated by the compositor alone, without a repaint on every frame. Both pause while the PAIR window is not focused and resume when it is. They look the same as before while the window is focused.
+
 ### Correctness
 - An Ollama pull is complete only after the engine reports success. An interrupted download no longer appears installed.
 - Apple Silicon GPU memory usage now reports the driver's in-use counter, not allocated memory. Missing readings stay unavailable.
