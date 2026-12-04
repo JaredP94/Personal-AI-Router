@@ -7,7 +7,19 @@ SPDX-License-Identifier: Apache-2.0
 
 **Scope: reviewed release candidates only.** Routine PRs use disposable GitHub-hosted runners. Do not register a personal Mac as an Actions runner, dispatch fork PRs into a VM, or put GitHub credentials in the guest. A VM result is release evidence, not a green hosted check, a branch protection override, or an instruction to publish.
 
-## 1. Establish eligibility on the host
+## Prefer one hosted Mac per release
+
+A maintainer can qualify a reviewed full release SHA on either pinned **macOS 15 or 26, native arm64**. Normal PR CI retains its macOS 15 compatibility checks. In the fork, dispatch `release-macos.yml` from `main` with the exact asset source, not a branch or PR merge SHA:
+
+```bash
+gh workflow run release-macos.yml -R JaredP94/Personal-AI-Router --ref main -f candidate="$SHA" -f image=macos-15
+```
+
+Both Go suites run sequentially on one acquisition. If the first pool has been queued for **10 minutes with no runner or steps**, the maintainer may dispatch the same SHA with `image=macos-26` instead (or the reverse). This cutoff is an operator decision, not a job timeout. Do not switch pools to evade a test failure. If the original job starts too, inspect both results and investigate any executed failure. Do not mistake an explicitly cancelled duplicate for a pass.
+
+Before release, check that the run completed both suites successfully, inspect the artifact (candidate SHA, image/build, toolchain, control SHA, logs and skips) and confirm all other PR gates. Dispatch runs are attached to `main`'s workflow SHA: the run title alone is not evidence of the tested revision. Record the URL and actual OS major on the release PR; a pass on 26 is not a macOS 15 compatibility pass. No workflow publishes assets, changes check statuses or bypasses branch protection. If neither hosted image is available, the stricter VM procedure below remains an option.
+
+## 1. Establish VM eligibility on the host
 
 Inspect the candidate PR, the full source SHA, **all** its check runs and its reviews. Retry the hosted capacity cancellation once. If the run is pending, a step ran and failed, or an unrelated required check is not green, stop. Do not reroute a real failure to a different runner. From the reviewed control checkout, use a read-only GitHub login:
 
