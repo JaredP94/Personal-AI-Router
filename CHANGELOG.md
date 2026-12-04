@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-04
+
+Desktop 1.1.1 for macOS arm64. Service product/installer stays at 3.2.0; no service binary changed since 1.1.0. No Developer ID signing or notarization.
+
+### Desktop
+- **Running-job animations cost less to draw**: The rings round an active node's chart and the bead on a running job's connector are now animated by the compositor alone, without a repaint on every frame. Both pause while the PAIR window is not focused and resume when it is. They look the same as before while the window is focused.
+
+## [1.1.0] - 2026-12-03
+
+The [published fork release](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.1.0) contains desktop 1.1.0 and service product/installer 3.2.0 for macOS arm64, built from `68310a69`. No Developer ID signing or notarization.
+
 ### Correctness
 - An Ollama pull is complete only after the engine reports success. An interrupted download no longer appears installed.
 - Apple Silicon GPU memory usage now reports the driver's in-use counter, not allocated memory. Missing readings stay unavailable.
