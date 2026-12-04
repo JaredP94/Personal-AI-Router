@@ -8,6 +8,7 @@ import { workloadExecutionNodeId, workloadKey } from '@/shared/utils/workloads'
 import { getWorkloadStateColor } from '@/ui/utils/colors'
 import { connectionPath, sampleConnectionCurve, type CurvePoint } from '@/ui/utils/connection-curve'
 import { useWindowFocused } from '@/ui/hooks/useWindowFocused'
+import { setLoopRunning, steppedEasing } from '@/ui/utils/looping-animation'
 import { WORKLOAD_COLOR_MAP } from '@/ui/constants/colors'
 import { CONNECTIONS_WIDTH } from '@/ui/constants/app'
 
@@ -178,7 +179,8 @@ function ConnectionBead({
         if (!bead) return
         const animation = bead.animate([], {
             duration: BEAD_DURATION_MS,
-            iterations: Infinity
+            iterations: Infinity,
+            easing: steppedEasing(BEAD_DURATION_MS)
         })
         animationRef.current = animation
         return () => {
@@ -202,8 +204,7 @@ function ConnectionBead({
     useEffect(() => {
         const animation = animationRef.current
         if (!animation) return
-        if (paused) animation.pause()
-        else animation.play()
+        setLoopRunning(animation, !paused)
     }, [paused])
 
     const size = plain ? PLAIN_BEAD_SIZE : BEAD_SIZE

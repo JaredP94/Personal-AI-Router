@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Desktop
+- **Running-job animations draw at most 60 frames a second**: The rings round an active node's chart and the bead on a running job's connector previously produced a frame on every display refresh, so twice as many on a 120 Hz display. They now step together at 60 frames a second.
+
 ## [1.1.1] - 2026-12-04
 
 Desktop 1.1.1 for macOS arm64. Service product/installer stays at 3.2.0; no service binary changed since 1.1.0. No Developer ID signing or notarization.

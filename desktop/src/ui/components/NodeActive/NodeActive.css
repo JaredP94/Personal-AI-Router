@@ -228,11 +228,3 @@
         ring-pulse-5 1.4s ease-in-out infinite;
     animation-delay: -1s, 0s;
 }
-
-/*
- * Must stay last: the per-ring rules above set the `animation` shorthand, which
- * resets the play state.
- */
-.ring-outer-container[data-paused='true'] .ring-item {
-    animation-play-state: paused;
-}

@@ -1,12 +1,29 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { useMemo } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useWindowFocused } from '@/ui/hooks/useWindowFocused'
+import { setLoopRunning, steppedEasing } from '@/ui/utils/looping-animation'
 import './NodeActive.css'
 
 export default function NodeActive({ show, color }: { show: boolean; color: string }) {
     const windowFocused = useWindowFocused()
+    const containerRef = useRef<HTMLDivElement>(null)
+
+    // The rings are CSS animations; this takes over their clock. They step at
+    // the shared loop frame rate and stop while the window is unfocused.
+    useEffect(() => {
+        const container = containerRef.current
+        if (!show || !container) return
+        for (const animation of container.getAnimations({ subtree: true })) {
+            // Skips the box-shadow and opacity transitions, which run once and end.
+            if (!(animation instanceof CSSAnimation)) continue
+            const duration = animation.effect?.getComputedTiming().duration
+            if (typeof duration !== 'number') continue
+            animation.effect?.updateTiming({ easing: steppedEasing(duration) })
+            setLoopRunning(animation, windowFocused)
+        }
+    }, [show, windowFocused])
 
     const borderColor = useMemo(() => {
         if (!show) return { first: '', second: '', third: '', fourth: '' }
@@ -50,9 +67,9 @@ export default function NodeActive({ show, color }: { show: boolean; color: stri
 
     return (
         <div
+            ref={containerRef}
             className={`ring-outer-container transition-opacity duration-300`}
             style={{ opacity: 1 }}
-            data-paused={!windowFocused}
         >
             <div className="ring-inner-container">
                 <div className="ring-glow" style={glowStyle} />

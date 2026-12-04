@@ -16,19 +16,26 @@ import WorkloadNodeConnections from '@/ui/components/Workloads/WorkloadNodeConne
  * bead on its connector) loop for as long as the job runs. Chromium keeps
  * drawing a background window that is still visible, so both must stop while
  * the window is unfocused, and the bead must be one long-lived animation whose
- * keyframes are swapped when the connector moves rather than a restart.
+ * keyframes are swapped when the connector moves rather than a restart. While
+ * they run they are held to 60 frames a second on one shared frame grid.
  */
 
 class FakeKeyframeEffect {
     setKeyframes = vi.fn<(keyframes: Keyframe[]) => void>()
+    updateTiming = vi.fn<(timing: OptionalEffectTiming) => void>()
+    getComputedTiming = () => ({ duration: 1400 })
 }
 
 class FakeAnimation {
     effect = new FakeKeyframeEffect()
+    startTime: number | null = 1234.5
+    ready = Promise.resolve()
     pause = vi.fn()
     play = vi.fn()
     cancel = vi.fn()
 }
+
+class FakeCssAnimation extends FakeAnimation {}
 
 const JOB: Workload = {
     id: '1',
@@ -100,6 +107,7 @@ beforeEach(() => {
     rects = { job: LEFT_CARD, node: RIGHT_CARD }
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     vi.stubGlobal('KeyframeEffect', FakeKeyframeEffect)
+    vi.stubGlobal('CSSAnimation', FakeCssAnimation)
     vi.stubGlobal(
         'ResizeObserver',
         class {
@@ -139,18 +147,69 @@ afterEach(async () => {
 })
 
 describe('NodeActive rings', () => {
-    it('pause while the window is unfocused and resume when it is focused again', async () => {
+    let ringLoops: FakeCssAnimation[]
+    let transition: FakeAnimation
+
+    beforeEach(() => {
+        ringLoops = [new FakeCssAnimation(), new FakeCssAnimation()]
+        transition = new FakeAnimation()
+        Object.defineProperty(Element.prototype, 'getAnimations', {
+            configurable: true,
+            value: () => [...ringLoops, transition]
+        })
+    })
+
+    afterEach(() => {
+        Reflect.deleteProperty(Element.prototype, 'getAnimations')
+    })
+
+    async function renderRings() {
         await act(async () =>
             root.render(createElement(NodeActive, { show: true, color: '#76B900' }))
         )
-        const rings = container.querySelector('.ring-outer-container')
-        expect(rings?.getAttribute('data-paused')).toBe('false')
+    }
+
+    it('step at the shared frame rate, on the shared frame grid', async () => {
+        await renderRings()
+
+        for (const loop of ringLoops) {
+            expect(loop.effect.updateTiming).toHaveBeenCalledWith({ easing: 'steps(84)' })
+            expect(loop.play).toHaveBeenCalledTimes(1)
+            expect(loop.startTime).toBeCloseTo((74 * 1000) / 60, 6)
+        }
+    })
+
+    it('pause while the window is unfocused and resume when it is focused again', async () => {
+        await renderRings()
+        for (const loop of ringLoops) loop.play.mockClear()
 
         await setFocused(false)
-        expect(rings?.getAttribute('data-paused')).toBe('true')
+        for (const loop of ringLoops) {
+            expect(loop.pause).toHaveBeenCalledTimes(1)
+            expect(loop.play).not.toHaveBeenCalled()
+        }
 
         await setFocused(true)
-        expect(rings?.getAttribute('data-paused')).toBe('false')
+        for (const loop of ringLoops) expect(loop.play).toHaveBeenCalledTimes(1)
+    })
+
+    it('start paused when the job begins in an unfocused window', async () => {
+        focused = false
+        await renderRings()
+
+        for (const loop of ringLoops) {
+            expect(loop.pause).toHaveBeenCalledTimes(1)
+            expect(loop.play).not.toHaveBeenCalled()
+        }
+    })
+
+    it('leave the one-shot transitions on the rings alone', async () => {
+        await renderRings()
+        await setFocused(false)
+
+        expect(transition.effect.updateTiming).not.toHaveBeenCalled()
+        expect(transition.pause).not.toHaveBeenCalled()
+        expect(transition.play).not.toHaveBeenCalled()
     })
 })
 
@@ -161,7 +220,8 @@ describe('connector bead', () => {
         expect(animations).toHaveLength(1)
         expect(Element.prototype.animate).toHaveBeenCalledWith([], {
             duration: 1000,
-            iterations: Infinity
+            iterations: Infinity,
+            easing: 'steps(60)'
         })
         const keyframes = lastKeyframes(animations[0])
         expect(keyframes).toHaveLength(33)
@@ -190,6 +250,7 @@ describe('connector bead', () => {
         await settle()
 
         expect(animations).toHaveLength(1)
+        expect(animations[0].startTime).toBeCloseTo((74 * 1000) / 60, 6)
         expect(animations[0].cancel).not.toHaveBeenCalled()
         expect(animations[0].effect.setKeyframes.mock.calls.length).toBe(before + 1)
         expect(lastKeyframes(animations[0])[0]).toEqual({
