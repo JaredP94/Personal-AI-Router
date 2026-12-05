@@ -23,10 +23,7 @@ function validNodes(nodes: AvailableNode[]): AvailableNode[] {
     return [...records.values()]
 }
 
-function sameOptionalStringArray(
-    left: string[] | undefined,
-    right: string[] | undefined
-): boolean {
+function sameOptionalStringArray(left: string[] | undefined, right: string[] | undefined): boolean {
     if (left === right) return true
     if (!left || !right || left.length !== right.length) return false
     for (let i = 0; i < left.length; i += 1) {
