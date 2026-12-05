@@ -92,6 +92,14 @@ type Mesh struct {
 	recordCache    map[string]string
 
 	trust *Trust
+	now   func() time.Time
+}
+
+func (m *Mesh) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 // Open returns a live Mesh for clusterDir and performs the first read, so a
@@ -136,7 +144,7 @@ func (m *Mesh) Refresh() {
 	defer m.refreshMu.Unlock()
 
 	trustChanged := m.trust.reload()
-	now := time.Now()
+	now := m.clock()
 
 	certPath := filepath.Join(m.dir, "node.crt")
 	curCert, certStatErr := statFile(certPath)
@@ -166,15 +174,19 @@ func (m *Mesh) Refresh() {
 			samePEM := bytes.Equal(certPEM, m.idCertPEM)
 			m.mu.RUnlock()
 			if samePEM {
-				if certStatErr == nil {
+				if certStatErr == nil && curCert.isSettled(now) {
 					m.idCertStamp = curCert
 					m.idCertChecked = true
+				} else {
+					m.idCertChecked = false
 				}
 			} else if id, err := LoadIdentity(m.dir); err == nil {
 				newID, newCertPEM, haveNewID = id, certPEM, true
-				if certStatErr == nil {
+				if certStatErr == nil && curCert.isSettled(now) {
 					m.idCertStamp = curCert
 					m.idCertChecked = true
+				} else {
+					m.idCertChecked = false
 				}
 			} else {
 				m.idCertChecked = false
@@ -197,9 +209,11 @@ func (m *Mesh) Refresh() {
 		} else if admission, err := readAdmission(m.dir); err == nil {
 			newAdm = admission
 			haveNewAdm = true
-			if admStatErr == nil && curAdm.exists {
+			if admStatErr == nil && curAdm.isSettled(now) {
 				m.admissionStamp = curAdm
 				m.admissionChecked = true
+			} else {
+				m.admissionChecked = false
 			}
 		} else {
 			m.admissionChecked = false

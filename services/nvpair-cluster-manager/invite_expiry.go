@@ -120,9 +120,8 @@ func (m *Manager) inviteExpiryLoop(ctx context.Context) {
 			timer.Stop()
 			return
 		case <-timer.C:
+			// Already armed: new invites share this sweep, they do not delay it.
 			m.expirePendingInvites(time.Now())
-		case <-m.inviteWake:
-			timer.Stop()
 		}
 	}
 }

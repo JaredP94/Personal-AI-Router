@@ -129,6 +129,7 @@ type Store struct {
 	maxAgeMs        int64
 	dirty           bool
 	historySeq      uint64
+	backupCheckAt   int64 // next retention deadline across rotation files; zero means scan on next checkpoint
 	checkpointedSeq uint64
 	dirtyWake       chan struct{}
 }

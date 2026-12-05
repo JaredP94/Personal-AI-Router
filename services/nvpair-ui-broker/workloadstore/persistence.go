@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"sort"
 	"time"
@@ -50,6 +51,10 @@ func (s *Store) Load() error {
 	now := s.now()
 
 	s.mu.Lock()
+	s.dirty = false
+	s.historySeq = 0
+	s.checkpointedSeq = 0
+	s.backupCheckAt = 0
 	for _, info := range infos {
 		in, ok := ParseIncoming(info)
 		if !ok {
@@ -61,10 +66,9 @@ func (s *Store) Load() error {
 		}
 		s.records[keyOf(in)] = rec
 	}
-	s.pruneLocked(now.UnixMilli())
-	s.dirty = false
-	s.historySeq = 0
-	s.checkpointedSeq = 0
+	if s.pruneLocked(now.UnixMilli()) {
+		s.markDirtyLocked()
+	}
 	s.mu.Unlock()
 	return err
 }
@@ -82,7 +86,9 @@ func (s *Store) Flush() error {
 		s.mu.Unlock()
 		return nil
 	}
-	s.pruneLocked(s.now().UnixMilli())
+	if s.pruneLocked(s.now().UnixMilli()) {
+		s.historySeq++
+	}
 	infos := s.historyInfosLocked()
 	s.dirty = false
 	path := s.path
@@ -105,12 +111,17 @@ func (s *Store) Checkpoint() error {
 		return nil
 	}
 	s.mu.Lock()
-	if s.pruneLocked(s.now().UnixMilli()) {
+	now := s.now().UnixMilli()
+	if s.pruneLocked(now) {
 		s.dirty = true
 		s.historySeq++
 	}
 	if !s.dirty && s.historySeq == s.checkpointedSeq {
+		due := now >= s.backupCheckAt
 		s.mu.Unlock()
+		if due {
+			return s.pruneBackups(now)
+		}
 		return nil
 	}
 	infos := s.historyInfosLocked()
@@ -119,6 +130,8 @@ func (s *Store) Checkpoint() error {
 	prevCheckpointed := s.checkpointedSeq
 	s.dirty = false
 	s.checkpointedSeq = seq
+	// Reset before rotating so a transient pruneBackups failure still retries on the next checkpoint.
+	s.backupCheckAt = 0
 	s.mu.Unlock()
 
 	rotate(path, rotations)
@@ -131,7 +144,108 @@ func (s *Store) Checkpoint() error {
 		s.mu.Unlock()
 		return err
 	}
-	return nil
+	return s.pruneBackups(now)
+}
+
+// Check rotations on first use, after a rotation, and at the next expiry.
+// Preserve unexpired backups for recovery, without rewriting them on idle ticks.
+func (s *Store) pruneBackups(now int64) error {
+	s.mu.Lock()
+	path, rotations, maxAgeMs, historyCap := s.path, s.rotations, s.maxAgeMs, s.historyCap
+	s.mu.Unlock()
+
+	if path == "" || (maxAgeMs <= 0 && historyCap <= 0) {
+		s.mu.Lock()
+		s.backupCheckAt = math.MaxInt64
+		s.mu.Unlock()
+		return nil
+	}
+
+	type backupEntry struct {
+		raw json.RawMessage
+		ord int64
+	}
+
+	next := int64(math.MaxInt64)
+	var firstErr error
+	hadIOErr := false
+
+	for i := 1; i <= rotations; i++ {
+		rotPath := fmt.Sprintf("%s.%d", path, i)
+		data, err := os.ReadFile(rotPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			hadIOErr = true
+			continue
+		}
+		var infos []json.RawMessage
+		if err := json.Unmarshal(data, &infos); err != nil {
+			// Corrupt backup JSON cannot be pruned and will not self-heal on retry;
+			// skip it without stalling backupCheckAt or blocking older rotations.
+			continue
+		}
+		fi, err := os.Stat(rotPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			hadIOErr = true
+			continue
+		}
+		entries := make([]backupEntry, 0, len(infos))
+		for _, info := range infos {
+			in, ok := ParseIncoming(info)
+			if !ok {
+				continue
+			}
+			rec := recordFrom(in, fi.ModTime())
+			if !rec.Terminal {
+				continue
+			}
+			ord := completionOrder(rec)
+			if maxAgeMs > 0 && now-ord > maxAgeMs {
+				continue
+			}
+			entries = append(entries, backupEntry{raw: info, ord: ord})
+		}
+		if historyCap > 0 && len(entries) > historyCap {
+			sort.SliceStable(entries, func(a, b int) bool {
+				return entries[a].ord < entries[b].ord
+			})
+			entries = entries[len(entries)-historyCap:]
+		}
+		if maxAgeMs > 0 {
+			for _, e := range entries {
+				next = min(next, e.ord+maxAgeMs+1)
+			}
+		}
+		if len(entries) != len(infos) {
+			kept := make([]json.RawMessage, len(entries))
+			for idx, e := range entries {
+				kept[idx] = e.raw
+			}
+			if err := writeSnapshotFile(rotPath, kept); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				hadIOErr = true
+			}
+		}
+	}
+	if !hadIOErr {
+		s.mu.Lock()
+		s.backupCheckAt = next
+		s.mu.Unlock()
+	}
+	return firstErr
 }
 
 func (s *Store) isDirty() bool {
