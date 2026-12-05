@@ -45,7 +45,7 @@ function modelsFixture(overrides: Partial<EngineModels> = {}): EngineModels {
                 digest: 'abc123',
                 sizeVram: 1024,
                 expiresAt: null,
-                expiry: '5m',
+                expiry: '1m',
                 capabilities: ['completion', 'tools']
             }
         ],
@@ -97,7 +97,9 @@ describe('renderer store equality guards', () => {
         const initialStatus = statusFixture()
         await useEngineStatusStore.getState().initialize({
             statuses: [initialStatus],
-            models: []
+            models: [],
+            activeProgress: [],
+            updateAvailable: []
         })
         const before = useEngineStatusStore.getState().statusByNode
 
@@ -138,7 +140,9 @@ describe('renderer store equality guards', () => {
         const initialModels = modelsFixture()
         await useEngineModelsStore.getState().initialize({
             statuses: [],
-            models: [initialModels]
+            models: [initialModels],
+            activeProgress: [],
+            updateAvailable: []
         })
         const before = useEngineModelsStore.getState().models
 
