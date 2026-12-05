@@ -179,3 +179,14 @@ Re-measured from the packaged post-remediation `perf/power-public-5-services-pol
 | Unfocused, unhidden in Stage Manager | 7.96 → 1.16 → 1.96 | 6.90 → 0.74 → 1.34 | 2.04 → 0.20 → 0.04 | 1,229 → 310 → 381 |
 
 Both post-remediation background samples had 19 stable processes with zero process churn (`churn: set()`), verified candidate binary ownership, and verified listening ports (`14318`, `14320`, `14322`). Unlike the pre-remediation run (18 processes), `macmon` remained active (`0.28%` CPU / `0.20` `POWER` in hidden; `0.24%` CPU / `0.20` `POWER` in unfocused) because one paired peer gives two scheduler-eligible destinations, keeping `2 s` `X-NVPAIR-Poll: scheduling` polls and `nvpair-node-info` `ModeScheduling` (`5 s`) active. Focused Overview was not re-measured in this pass. After the run, the installed app again owned ports `11434`, `14318`, `14320`, and `14322`.
+
+### Phase 6 idle follow-up background measurements — 2026-12-05
+
+Re-measured from the packaged `perf/power-public-6-idle-followups` (`c140de9c`) candidate on the same M5 Max Mac on battery (`88%`, discharging) with Stage Manager enabled, one paired peer, no active workloads, and no local engines (display kept awake via `caffeinate -d`; 60 s settle and 25 s `top -l 6 -s 5` window per state).
+
+| UI state | CPU %, baseline → PR #96 → Phase 6 | macOS `POWER`, baseline → PR #96 → Phase 6 | Idle wakeups/s, baseline → PR #96 → Phase 6 | Context switches/s, baseline → PR #96 → Phase 6 |
+| --- | ---: | ---: | ---: | ---: |
+| Hidden | 3.20 → 0.92 → 0.80 | 2.30 → 0.54 → 0.30 | 0.72 → 0.08 → 0.08 | 900 → 279 → 236 |
+| Unfocused, unhidden in Stage Manager | 7.96 → 1.96 → 1.56 | 6.90 → 1.34 → 1.08 | 2.04 → 0.04 → 0.00 | 1,229 → 381 → 318 |
+
+Both Phase 6 background samples had 18 stable processes with zero process churn (`churn: set()`), verified candidate binary ownership, verified listening ports (`14318`, `14320`, `14322`), and no `macmon` child: gating `macmon` to `ModeInteractive` removed its `0.28%`/`0.24%` CPU and `0.20` `POWER` overhead even while one paired peer kept `ModeScheduling` active. Between `8ac3490f` and `c140de9c`, `nvpair-engine-manager` dropped from `0.16%` CPU / `0.10` `POWER` / `62.7/s` csw to `0.08%` / `0.06` / `44.1/s` (hidden) and from `0.20%` / `0.14` / `72.6/s` to `0.16%` / `0.10` / `60.8/s` (unfocused); `nvpair-manual-nodes` context switches dropped from `40.9/s` to `37.6/s` (hidden) and `46.9/s` to `37.7/s` (`0.12% → 0.08%` CPU, unfocused); and in unfocused mode `PAIR` + `PAIR Helper (Renderer)` dropped from `22.1 + 12.7/s` csw (`0.20% + 0.24%` CPU, `0.14 + 0.20` `POWER`) to `12.4 + 11.2/s` csw (`0.20% + 0.20%` CPU, `0.14 + 0.14` `POWER`). Focused Overview was not re-measured in this pass. After the run, the installed app again owned ports `11434`, `14318`, `14320`, and `14322`.
