@@ -60,18 +60,85 @@ type SamplingPolicy struct {
 	interactiveUntil time.Time
 	schedulingUntil  time.Time
 	localExecution   bool
-	wake             func()
+	raiseListeners   []func()
+	changeListeners  []func()
 }
 
 // NewSamplingPolicy creates a new SamplingPolicy with the standard intervals.
 // wake is called whenever a lease renewal or demand update raises the mode.
 func NewSamplingPolicy(wake func()) *SamplingPolicy {
+	var raiseListeners []func()
+	if wake != nil {
+		raiseListeners = []func(){wake}
+	}
 	return &SamplingPolicy{
 		interactiveInterval: InteractiveInterval,
 		schedulingInterval:  SchedulingInterval,
 		idleInterval:        IdleInterval,
 		leaseTTL:            LeaseTTL,
-		wake:                wake,
+		raiseListeners:      raiseListeners,
+	}
+}
+
+// SubscribeRaise registers a callback invoked whenever a lease renewal or
+// demand update strictly raises the sampling mode.
+func (p *SamplingPolicy) SubscribeRaise(fn func()) {
+	if p == nil || fn == nil {
+		return
+	}
+	p.mu.Lock()
+	p.raiseListeners = append(p.raiseListeners, fn)
+	p.mu.Unlock()
+}
+
+// SubscribeChange registers a callback invoked whenever a lease renewal or
+// demand update changes the effective sampling mode in either direction.
+func (p *SamplingPolicy) SubscribeChange(fn func()) {
+	if p == nil || fn == nil {
+		return
+	}
+	p.mu.Lock()
+	p.changeListeners = append(p.changeListeners, fn)
+	p.mu.Unlock()
+}
+
+// NextTransition returns the time remaining until the next active lease
+// expiry transition at now, or (0, false) if in ModeIdle or pinned by
+// localExecution.
+func (p *SamplingPolicy) NextTransition(now time.Time) (time.Duration, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.localExecution {
+		return 0, false
+	}
+	if now.Before(p.interactiveUntil) {
+		return p.interactiveUntil.Sub(now), true
+	}
+	if now.Before(p.schedulingUntil) {
+		return p.schedulingUntil.Sub(now), true
+	}
+	return 0, false
+}
+
+func (p *SamplingPolicy) listenersForTransitionLocked(prevMode, newMode SamplingMode) []func() {
+	if newMode == prevMode {
+		return nil
+	}
+	var listeners []func()
+	if newMode > prevMode && len(p.raiseListeners) > 0 {
+		listeners = append(listeners, p.raiseListeners...)
+	}
+	if len(p.changeListeners) > 0 {
+		listeners = append(listeners, p.changeListeners...)
+	}
+	return listeners
+}
+
+func invokePolicyListeners(listeners []func()) {
+	for _, fn := range listeners {
+		if fn != nil {
+			fn()
+		}
 	}
 }
 
@@ -138,12 +205,10 @@ func (p *SamplingPolicy) RenewInteractive(now time.Time) bool {
 	}
 	newMode := p.modeLocked(now)
 	raised := newMode > prevMode
-	wake := p.wake
+	listeners := p.listenersForTransitionLocked(prevMode, newMode)
 	p.mu.Unlock()
 
-	if raised && wake != nil {
-		wake()
-	}
+	invokePolicyListeners(listeners)
 	return raised
 }
 
@@ -158,12 +223,10 @@ func (p *SamplingPolicy) RenewScheduling(now time.Time) bool {
 	}
 	newMode := p.modeLocked(now)
 	raised := newMode > prevMode
-	wake := p.wake
+	listeners := p.listenersForTransitionLocked(prevMode, newMode)
 	p.mu.Unlock()
 
-	if raised && wake != nil {
-		wake()
-	}
+	invokePolicyListeners(listeners)
 	return raised
 }
 
@@ -175,11 +238,9 @@ func (p *SamplingPolicy) SetLocalExecution(active bool, now time.Time) bool {
 	p.localExecution = active
 	newMode := p.modeLocked(now)
 	raised := newMode > prevMode
-	wake := p.wake
+	listeners := p.listenersForTransitionLocked(prevMode, newMode)
 	p.mu.Unlock()
 
-	if raised && wake != nil {
-		wake()
-	}
+	invokePolicyListeners(listeners)
 	return raised
 }

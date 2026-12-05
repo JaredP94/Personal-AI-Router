@@ -456,3 +456,49 @@ func TestFreshnessTimeoutCompanion(t *testing.T) {
 		t.Fatalf("expected delivered age to grow past 10s when collection times out; final age was %v", lastAge)
 	}
 }
+
+func TestSamplingPolicySubscribersAndNextTransition(t *testing.T) {
+	epoch := time.Unix(1000000, 0)
+	raises := 0
+	extraRaises := 0
+	changes := 0
+
+	p := NewSamplingPolicy(func() { raises++ })
+	p.SubscribeRaise(func() { extraRaises++ })
+	p.SubscribeChange(func() { changes++ })
+
+	if d, ok := p.NextTransition(epoch); ok || d != 0 {
+		t.Fatalf("idle NextTransition = (%v, %v), want (0, false)", d, ok)
+	}
+
+	p.RenewScheduling(epoch)
+	if raises != 1 || extraRaises != 1 || changes != 1 {
+		t.Fatalf("after Idle->Scheduling: raises=%d extraRaises=%d changes=%d", raises, extraRaises, changes)
+	}
+	if d, ok := p.NextTransition(epoch.Add(2 * time.Second)); !ok || d != LeaseTTL-2*time.Second {
+		t.Fatalf("scheduling NextTransition = (%v, %v), want (%v, true)", d, ok, LeaseTTL-2*time.Second)
+	}
+
+	p.RenewInteractive(epoch.Add(time.Second))
+	if raises != 2 || extraRaises != 2 || changes != 2 {
+		t.Fatalf("after Scheduling->Interactive: raises=%d extraRaises=%d changes=%d", raises, extraRaises, changes)
+	}
+	if d, ok := p.NextTransition(epoch.Add(2 * time.Second)); !ok || d != (time.Second+LeaseTTL)-(2*time.Second) {
+		t.Fatalf("interactive NextTransition = (%v, %v)", d, ok)
+	}
+
+	// Pinning localExecution removes finite transition until cleared.
+	p.SetLocalExecution(true, epoch.Add(10*time.Second))
+	if raises != 3 || extraRaises != 3 || changes != 3 {
+		t.Fatalf("after Idle->LocalExecution: raises=%d extraRaises=%d changes=%d", raises, extraRaises, changes)
+	}
+	if d, ok := p.NextTransition(epoch.Add(10 * time.Second)); ok || d != 0 {
+		t.Fatalf("localExecution NextTransition = (%v, %v), want (0, false)", d, ok)
+	}
+
+	// Clearing localExecution drops mode: SubscribeChange fires, SubscribeRaise does NOT.
+	p.SetLocalExecution(false, epoch.Add(11*time.Second))
+	if raises != 3 || extraRaises != 3 || changes != 4 {
+		t.Fatalf("after LocalExecution->Idle: raises=%d extraRaises=%d changes=%d, want 3/3/4", raises, extraRaises, changes)
+	}
+}

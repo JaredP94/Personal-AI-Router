@@ -35,9 +35,10 @@ type statsCollector struct {
 	readGPU    func(context.Context) (darwinGPUReading, error)
 	interval   time.Duration
 
-	policy  *SamplingPolicy
-	wakeGPU chan struct{}
-	sensors *sensorCollector
+	policy     *SamplingPolicy
+	wakeGPU    chan struct{}
+	wakeSystem chan struct{}
+	sensors    *sensorCollector
 
 	gpuWarning sync.Once
 	cancel     context.CancelFunc
@@ -69,11 +70,18 @@ func newDarwinStatsCollector(
 		readGPU:    readGPU,
 		interval:   interval,
 		wakeGPU:    make(chan struct{}, 1),
+		wakeSystem: make(chan struct{}, 1),
 		cancel:     cancel,
 	}
 	c.policy = NewSamplingPolicy(func() {
 		select {
 		case c.wakeGPU <- struct{}{}:
+		default:
+		}
+	})
+	c.policy.SubscribeRaise(func() {
+		select {
+		case c.wakeSystem <- struct{}{}:
 		default:
 		}
 	})
@@ -101,17 +109,41 @@ func initialDarwinMemorySnapshot(readMemory func() (uint64, bool)) *statsSnapsho
 	return snap
 }
 
+func (c *statsCollector) systemInterval() time.Duration {
+	if c.interval > statsTickInterval {
+		return c.interval
+	}
+	if c.policy != nil {
+		return c.policy.Interval(time.Now())
+	}
+	if c.interval > 0 {
+		return c.interval
+	}
+	return statsTickInterval
+}
+
 func (c *statsCollector) runSystem(ctx context.Context) {
 	defer c.done.Done()
-	ticker := time.NewTicker(c.interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(c.systemInterval())
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			c.latest.Store(c.decodeSystemSnapshot())
+		case <-timer.C:
+		case <-c.wakeSystem:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		c.latest.Store(c.decodeSystemSnapshot())
+		timer.Reset(c.systemInterval())
 	}
 }
 

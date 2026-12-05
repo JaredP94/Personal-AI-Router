@@ -19,6 +19,7 @@ type sensorCollector struct {
 	latest     atomic.Pointer[directSensors]
 	supervisor *macmonSupervisor
 	policy     *SamplingPolicy
+	wakeDirect chan struct{}
 	cancel     context.CancelFunc
 	done       sync.WaitGroup
 	stopOnce   sync.Once
@@ -26,7 +27,19 @@ type sensorCollector struct {
 
 func startSensorCollector(policy *SamplingPolicy) *sensorCollector {
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &sensorCollector{policy: policy, cancel: cancel}
+	c := &sensorCollector{
+		policy:     policy,
+		wakeDirect: make(chan struct{}, 1),
+		cancel:     cancel,
+	}
+	if policy != nil {
+		policy.SubscribeRaise(func() {
+			select {
+			case c.wakeDirect <- struct{}{}:
+			default:
+			}
+		})
+	}
 	c.supervisor = newMacmonSupervisor(macmonConfig{
 		Paths:      []string{"/opt/homebrew/bin/macmon", "/usr/local/bin/macmon"},
 		Interval:   func() time.Duration { return c.interval(time.Now()) },
@@ -52,27 +65,26 @@ func (c *sensorCollector) interval(now time.Time) time.Duration {
 
 func (c *sensorCollector) runDirect(ctx context.Context) {
 	defer c.done.Done()
-	ticker := time.NewTicker(statsTickInterval)
-	defer ticker.Stop()
-	var lastThermal time.Time
-	var thermal string
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		now := time.Now()
-		direct := directSensors{MemoryPressure: readMemoryPressure()}
-		direct.SwapTotalBytes, direct.SwapUsedBytes = readSwap()
-		if lastThermal.IsZero() || now.Sub(lastThermal) >= c.interval(now) {
-			thermal = readThermalPressure(ctx)
-			lastThermal = now
+		direct := directSensors{
+			MemoryPressure:  readMemoryPressure(),
+			ThermalPressure: readThermalPressure(ctx),
 		}
-		direct.ThermalPressure = thermal
+		direct.SwapTotalBytes, direct.SwapUsedBytes = readSwap()
 		c.latest.Store(&direct)
+
+		timer := time.NewTimer(c.interval(now))
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
+		case <-c.wakeDirect:
+			timer.Stop()
 		}
 	}
 }

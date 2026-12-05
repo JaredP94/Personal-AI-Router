@@ -185,6 +185,12 @@ func buildResponse(gpus []GPUInfo, cpuStatic *CPUInfo, memTotal uint64, snap sta
 }
 
 func buildResponseAt(gpus []GPUInfo, cpuStatic *CPUInfo, memTotal uint64, snap statsSnapshot, hostUUID string, clusterUUID *string, now time.Time) []byte {
+	resp := buildResponseStructAt(gpus, cpuStatic, memTotal, snap, hostUUID, clusterUUID, now)
+	body, _ := json.Marshal(resp)
+	return body
+}
+
+func buildResponseStructAt(gpus []GPUInfo, cpuStatic *CPUInfo, memTotal uint64, snap statsSnapshot, hostUUID string, clusterUUID *string, now time.Time) NodeInfoResponse {
 	outGPUs := mergeGPUInventory(gpus, snap.GPUInventory)
 	for i := range outGPUs {
 		gpu := &outGPUs[i]
@@ -232,8 +238,7 @@ func buildResponseAt(gpus []GPUInfo, cpuStatic *CPUInfo, memTotal uint64, snap s
 			UsedBytes:  snap.MemUsedBytes,
 		}
 	}
-	body, _ := json.Marshal(resp)
-	return body
+	return resp
 }
 
 func telemetryStatus(sampledAt time.Time, seq uint64, now time.Time) (bool, int64, uint64) {
@@ -441,7 +446,10 @@ func main() {
 		default: // PollIntentForeground
 			snap = collector.Snapshot()
 		}
-		return metadata.decorate(buildResponse(gpus, cpu, memTotal, snap, hostUUID, clusterPrincipal()), hostUUID, r.TLS != nil && mesh.Clustered())
+		resp := buildResponseStructAt(gpus, cpu, memTotal, snap, hostUUID, clusterPrincipal(), time.Now())
+		metadata.decorateResponse(&resp, hostUUID, r.TLS != nil && mesh.Clustered())
+		body, _ := json.Marshal(resp)
+		return body
 	}))
 
 	// Listener layout (set up below depending on flags). Exactly one of the two
