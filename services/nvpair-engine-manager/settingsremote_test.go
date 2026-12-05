@@ -325,6 +325,66 @@ func TestSettingsStreamTrustHubKeepaliveAndInstantRevocation(t *testing.T) {
 	})
 }
 
+func TestSettingsStreamFallsBackToOneSecondCheckWhenTrustHubCloses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		hub := &trustChangeHub{}
+		for _, state := range []string{"open", "already closed"} {
+			a, s, req := trustStreamFixture(t, ctx)
+			s.trustChanges = hub
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { defer close(done); s.streamSettings(rec, req) }()
+			synctest.Wait()
+			if state == "open" {
+				hub.close()
+				synctest.Wait() // Process closure while the pin is still valid.
+			}
+			select {
+			case <-done:
+				t.Fatalf("%s hub: closed a still-authorized stream", state)
+			default:
+			}
+			if err := os.Remove(filepath.Join(a, "trusted", "c.json")); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+			select {
+			case <-done:
+			default:
+				t.Fatalf("%s hub: revoked stream still open after one second", state)
+			}
+			if got := rec.Body.String(); got != "[]\n" {
+				t.Fatalf("%s hub: unexpected frames %q", state, got)
+			}
+		}
+	})
+}
+
+func TestSettingsStreamRechecksPinOnHubClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a, s, req := trustStreamFixture(t, ctx)
+		s.trustChanges = &trustChangeHub{}
+		done := make(chan struct{})
+		go func() { defer close(done); s.streamSettings(httptest.NewRecorder(), req) }()
+		synctest.Wait()
+		if err := os.Remove(filepath.Join(a, "trusted", "c.json")); err != nil {
+			t.Fatal(err)
+		}
+		s.trustChanges.close()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("did not recheck revoked pin on watcher closure")
+		}
+	})
+}
+
 type firstFlushRecorder struct {
 	*httptest.ResponseRecorder
 	first chan struct{}
@@ -378,7 +438,7 @@ func TestWatchPeerSettingsWakesOnDiscoveryAndTrustChange(t *testing.T) {
 		settingsPin(t, a, "c", leaf)
 		m := NewManager(NewCodec(&bytes.Buffer{}), &Executor{}, clustertrust.Open(a))
 		m.trustChanges = &trustChangeHub{}
-		m.peerSettingsInterval = 10 * time.Second
+		m.peerSettingsInterval = 0 // A zero interval uses the normal backstop.
 		client, ok := m.remoteHTTP.Client("c")
 		if !ok {
 			t.Fatal("peer not pinned")
@@ -411,6 +471,62 @@ func TestWatchPeerSettingsWakesOnDiscoveryAndTrustChange(t *testing.T) {
 		case <-closed:
 		default:
 			t.Fatal("trust change did not cancel peer stream immediately")
+		}
+	})
+}
+
+func TestWatchPeerSettingsReconnectsOnPinRotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a, _ := settingsMesh(t, "a")
+		_, leaf1 := settingsMesh(t, "c")
+		settingsPin(t, a, "c", leaf1)
+		m := NewManager(NewCodec(&bytes.Buffer{}), &Executor{}, clustertrust.Open(a))
+		m.trustChanges = &trustChangeHub{}
+		client1, ok := m.remoteHTTP.Client("c")
+		if !ok {
+			t.Fatal("initial peer not pinned")
+		}
+		// Block each request until the manager cancels its stream context.
+		observe := func(client *http.Client) (opened, closed chan struct{}) {
+			opened, closed = make(chan struct{}), make(chan struct{})
+			client.Transport = healthProbeTransport(func(r *http.Request) (*http.Response, error) {
+				close(opened)
+				<-r.Context().Done()
+				close(closed)
+				return nil, r.Context().Err()
+			})
+			return opened, closed
+		}
+		opened1, closed1 := observe(client1)
+		m.updateDownloadPeers([]noderec.DirectoryNode{{HostUUID: "peer", PeerRecordID: "record", IdentityVerification: "verified", Trusted: true, IP: "192.0.2.1", ClusterUUID: "c", Services: map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceEngineControl: {Port: 14323}}}})
+		go m.watchPeerSettings(ctx)
+		synctest.Wait()
+		select {
+		case <-opened1:
+		default:
+			t.Fatal("initial stream did not open")
+		}
+		_, leaf2 := settingsMesh(t, "c")
+		settingsPin(t, a, "c", leaf2)
+		m.mesh.Refresh()
+		client2, ok := m.remoteHTTP.Client("c")
+		if !ok || client2 == client1 {
+			t.Fatal("pool did not replace client after pin rotation")
+		}
+		opened2, _ := observe(client2)
+		m.trustChanges.Notify()
+		synctest.Wait()
+		select {
+		case <-closed1:
+		default:
+			t.Error("old stream still open after pin rotation")
+		}
+		select {
+		case <-opened2:
+		default:
+			t.Error("new stream did not open on pin rotation")
 		}
 	})
 }

@@ -116,18 +116,36 @@ func (s *controlServer) streamSettings(w http.ResponseWriter, r *http.Request) {
 	var poll, heartbeat <-chan time.Time
 	lastWrite := time.Now()
 	var keepalive *time.Timer
+	var fallbackTicker *time.Ticker
+	enableFallback := func() {
+		if keepalive != nil {
+			keepalive.Stop()
+			keepalive = nil
+			heartbeat = nil
+		}
+		if fallbackTicker == nil {
+			fallbackTicker = time.NewTicker(time.Second)
+			poll = fallbackTicker.C
+		}
+	}
+	defer func() {
+		if keepalive != nil {
+			keepalive.Stop()
+		}
+		if fallbackTicker != nil {
+			fallbackTicker.Stop()
+		}
+	}()
 	if s.trustChanges != nil {
-		events, unsubscribe := s.trustChanges.Subscribe()
-		defer unsubscribe()
-		trustCh = events
-		keepalive = time.NewTimer(settingsKeepalive)
-		defer keepalive.Stop()
-		heartbeat = keepalive.C
-	} else {
-		// No native watcher: keep the original one-second authorization check.
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		poll = ticker.C
+		if events, unsubscribe, ok := s.trustChanges.Subscribe(); ok {
+			defer unsubscribe()
+			trustCh = events
+			keepalive = time.NewTimer(settingsKeepalive)
+			heartbeat = keepalive.C
+		}
+	}
+	if trustCh == nil {
+		enableFallback()
 	}
 	for {
 		var frame any // nil is the keepalive frame
@@ -140,7 +158,7 @@ func (s *controlServer) streamSettings(w http.ResponseWriter, r *http.Request) {
 		case _, ok := <-trustCh:
 			if !ok {
 				trustCh = nil
-				continue
+				enableFallback()
 			}
 			write = false
 		case <-poll:
@@ -214,36 +232,53 @@ func (m *Manager) wakePeerSettings() {
 // Discovery and trust changes manage connection lifetimes. Each authority pushes
 // its own configuration; the periodic backstop never polls peers for settings.
 func (m *Manager) watchPeerSettings(ctx context.Context) {
-	active := map[string]context.CancelFunc{}
+	type activeSettingsStream struct {
+		cancel      context.CancelFunc
+		clusterUUID string
+		client      *http.Client
+	}
+	active := map[string]activeSettingsStream{}
 	defer func() {
-		for _, cancel := range active {
-			cancel()
+		for _, stream := range active {
+			stream.cancel()
 		}
 	}()
 	reconcile := func() {
-		if m.mesh == nil {
+		if m.mesh == nil || m.remoteHTTP == nil {
 			return
 		}
 		m.mesh.Refresh()
+		clustered := m.mesh.Clustered()
 		m.peers.mu.RLock()
 		peers := make(map[string]ecPeer, len(m.peers.peers))
 		for k, v := range m.peers.peers {
 			peers[k] = v
 		}
 		m.peers.mu.RUnlock()
-		for node, cancel := range active {
+		for node, stream := range active {
 			p, exists := peers[node]
-			if !exists || !p.verified || !m.mesh.HasPin(p.clusterUUID) {
-				cancel()
-				delete(active, node)
+			if clustered && exists && p.verified && p.clusterUUID == stream.clusterUUID {
+				// The pool replaces the client when either side's certificate rotates.
+				if client, pinned := m.remoteHTTP.Client(p.clusterUUID); pinned && client == stream.client {
+					continue
+				}
 			}
+			stream.cancel()
+			delete(active, node)
+		}
+		if !clustered {
+			return
 		}
 		for node, peer := range peers {
-			if active[node] != nil || len(active) >= 64 || !peer.verified || !m.mesh.HasPin(peer.clusterUUID) {
+			if _, exists := active[node]; exists || len(active) >= 64 || !peer.verified {
+				continue
+			}
+			client, pinned := m.remoteHTTP.Client(peer.clusterUUID)
+			if !pinned {
 				continue
 			}
 			streamCtx, cancel := context.WithCancel(ctx)
-			active[node] = cancel
+			active[node] = activeSettingsStream{cancel: cancel, clusterUUID: peer.clusterUUID, client: client}
 			go func(node string) {
 				for streamCtx.Err() == nil {
 					current, exists := m.peers.lookup(node)
@@ -263,11 +298,16 @@ func (m *Manager) watchPeerSettings(ctx context.Context) {
 	}
 	var trustCh <-chan struct{}
 	if m.trustChanges != nil {
-		events, unsubscribe := m.trustChanges.Subscribe()
-		defer unsubscribe()
-		trustCh = events
+		if events, unsubscribe, ok := m.trustChanges.Subscribe(); ok {
+			defer unsubscribe()
+			trustCh = events
+		}
 	}
-	ticker := time.NewTicker(m.peerSettingsInterval)
+	interval := m.peerSettingsInterval
+	if interval <= 0 {
+		interval = peerSettingsBackstopInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	reconcile()
 	for {
