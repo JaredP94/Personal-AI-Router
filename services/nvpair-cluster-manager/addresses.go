@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	maxPeerAddresses   = 8 // includes the permanent pairing-time fallback
-	peerAddressTTL     = 30 * 24 * time.Hour
-	newAddressInterval = 30 * time.Second
+	maxPeerAddresses           = 8 // includes the permanent pairing-time fallback
+	peerAddressTTL             = 30 * 24 * time.Hour
+	newAddressInterval         = 30 * time.Second
+	lastSuccessPersistInterval = time.Hour
 )
 
 // Address hints are local durable state, not membership authority and not part
@@ -161,6 +162,10 @@ func (m *Manager) learnPeerAddressesLocked(uuid, observed string, reports []stri
 				return
 			} // a repeated claim never renews expiry or retry budget
 			c := n.addresses.AddressCandidates[i]
+			if i == 0 && c.LastSuccess > 0 && now.UnixMilli()-c.LastSuccess < lastSuccessPersistInterval.Milliseconds() {
+				n.IPAddress, n.Port = splitAddr(addr, n.Port)
+				return
+			}
 			n.addresses.AddressCandidates = append(n.addresses.AddressCandidates[:i], n.addresses.AddressCandidates[i+1:]...)
 			c.LastSuccess = now.UnixMilli()
 			n.addresses.AddressCandidates = append([]addressCandidate{c}, n.addresses.AddressCandidates...)
@@ -280,4 +285,22 @@ func localRosterAddresses(port int) []string {
 		}
 	}
 	return out
+}
+
+func (m *Manager) localAddresses() []string {
+	m.localAddrsMu.RLock()
+	cached := m.localAddrsCached
+	addrs := m.localAddrs
+	m.localAddrsMu.RUnlock()
+	if cached {
+		return slices.Clone(addrs)
+	}
+	return localRosterAddresses(m.port)
+}
+
+func (m *Manager) setLocalAddresses(addrs []string) {
+	m.localAddrsMu.Lock()
+	m.localAddrs = slices.Clone(addrs)
+	m.localAddrsCached = true
+	m.localAddrsMu.Unlock()
 }

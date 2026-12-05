@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -250,4 +251,48 @@ func TestHandlePairingExpiredTearsDownInviter(t *testing.T) {
 	if id, _ := m.clusterIdentity(); id == "" {
 		t.Fatal("intentional cluster erased by an expire signal")
 	}
+}
+
+func TestInviteExpiryLoopWakesOnNewInviteAndSleepsWhenIdle(t *testing.T) {
+	oldTTL, oldInterval := inviteTTLOverride, inviteExpiryIntervalOverride
+	inviteTTLOverride = 30 * time.Millisecond
+	inviteExpiryIntervalOverride = 15 * time.Millisecond
+	t.Cleanup(func() {
+		inviteTTLOverride = oldTTL
+		inviteExpiryIntervalOverride = oldInterval
+	})
+
+	m := newTestManager(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.inviteExpiryLoop(ctx)
+	}()
+
+	// Give the loop time to park idle on inviteWake with zero active invites/sessions.
+	time.Sleep(25 * time.Millisecond)
+
+	invID := "inv-wake-test"
+	m.putInvite(&Invite{
+		InviteID:     invID,
+		FromNodeID:   m.identity.NodeID,
+		FromNodeUUID: m.identity.NodeUUID,
+		ClusterID:    "cluster-1",
+		State:        inviteStatePending,
+		CreatedAt:    time.Now().Add(-time.Second).UnixMilli(),
+	})
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if inv, ok := m.getInvite(invID); ok && inv.State == inviteStateExpired {
+			cancel()
+			<-done
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	t.Fatal("inviteExpiryLoop did not wake and expire newly added pending invite")
 }

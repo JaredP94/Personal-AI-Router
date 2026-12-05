@@ -20,6 +20,7 @@ import (
 	"nvpair-shared/applog"
 	"nvpair-shared/clustertrust"
 	"nvpair-shared/jsonrpc"
+	"nvpair-shared/netmon"
 	"nvpair-shared/noderec"
 	"nvpair-shared/reach"
 	"nvpair-shared/workerhealth"
@@ -138,6 +139,12 @@ type Manager struct {
 	// whichever one it happens to rank first.
 	peerAddrs *reach.Chooser
 
+	localAddrsMu     sync.RWMutex
+	localAddrs       []string
+	localAddrsCached bool
+
+	inviteWake chan struct{}
+
 	cancel context.CancelFunc
 
 	// Test-only removal boundary hooks; nil in production.
@@ -236,6 +243,7 @@ func NewManager(codec *Codec, configDir string, port int) (*Manager, error) {
 		removalProofs: make(map[string]RemovalProof),
 		sessions:      make(map[string]*pairingSession),
 		peerAddrs:     reach.NewChooser(),
+		inviteWake:    make(chan struct{}, 1),
 	}
 	// Announce every pin-set mutation. This node's other workers cache answers
 	// derived from the trusted/ directory — above all "may work be routed to this
@@ -328,6 +336,7 @@ func (m *Manager) Run(ctx context.Context) error {
 		log.Printf("failed to subscribe to discovery relay: %v", err)
 	}
 
+	go m.watchLocalAddresses(ctx)
 	go m.reconcileLoop(ctx)
 	go m.inviteExpiryLoop(ctx)
 
@@ -348,9 +357,31 @@ func (m *Manager) startResolver() {
 	m.browser = newBrowser()
 }
 
+func (m *Manager) watchLocalAddresses(ctx context.Context) {
+	mon, err := netmon.Watch(ctx)
+	if err != nil {
+		log.Printf("netmon unavailable; using uncached local roster addresses: %v", err)
+		return
+	}
+	changes := mon.Subscribe()
+	m.setLocalAddresses(localRosterAddresses(m.port))
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-changes:
+			if !ok {
+				return
+			}
+			m.setLocalAddresses(localRosterAddresses(m.port))
+		}
+	}
+}
+
 // applyDiscovery replaces the browser's resolver map from a discovery:nodes
 // snapshot pushed down by the broker relay, which backs invite/member address
 // resolution.
+
 func (m *Manager) applyDiscovery(msg *Message) {
 	if m.browser == nil {
 		return

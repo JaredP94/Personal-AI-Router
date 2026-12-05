@@ -60,19 +60,69 @@ func applyInviteExpiryTestOverrides() {
 	}
 }
 
-// inviteExpiryLoop periodically expires pending invites past their TTL (both the
-// outbound self-heal and the inbound receiver-side teardown) and runs the
-// invite-created solo cleanup. Cancelled with the manager context.
+func (m *Manager) wakeInviteExpiry() {
+	if m == nil || m.inviteWake == nil {
+		return
+	}
+	select {
+	case m.inviteWake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) hasActiveInvitesOrSessions() bool {
+	m.memMu.Lock()
+	hasInvite := false
+	for _, inv := range m.invites {
+		if inv.State == inviteStatePending {
+			hasInvite = true
+			break
+		}
+	}
+	m.memMu.Unlock()
+	if hasInvite {
+		return true
+	}
+	m.sessMu.Lock()
+	hasSession := len(m.sessions) > 0
+	m.sessMu.Unlock()
+	return hasSession
+}
+
+// inviteExpiryLoop expires pending invites past their TTL (both the outbound
+// self-heal and the inbound receiver-side teardown) and runs the
+// invite-created solo cleanup. Sleeps without waking when no pending invite or
+// active session exists. Cancelled with the manager context.
 func (m *Manager) inviteExpiryLoop(ctx context.Context) {
 	applyInviteExpiryTestOverrides()
-	ticker := time.NewTicker(m.effectiveInviteExpiryInterval())
-	defer ticker.Stop()
 	for {
+		if !m.hasActiveInvitesOrSessions() {
+			if m.inviteWake == nil {
+				timer := time.NewTimer(m.effectiveInviteExpiryInterval())
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+					continue
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-m.inviteWake:
+				continue
+			}
+		}
+		timer := time.NewTimer(m.effectiveInviteExpiryInterval())
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			m.expirePendingInvites(time.Now())
+		case <-m.inviteWake:
+			timer.Stop()
 		}
 	}
 }

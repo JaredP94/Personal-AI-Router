@@ -60,7 +60,7 @@ func (m *Manager) buildLocalRoster() *Roster {
 	cid, _ := m.clusterIdentity()
 	r := &Roster{
 		ClusterID:     cid,
-		SelfAddresses: localRosterAddresses(m.port),
+		SelfAddresses: m.localAddresses(),
 		Tombstones:    m.snapshotTombstones(),
 		RemovalProofs: m.snapshotRemovalProofs(),
 	}
