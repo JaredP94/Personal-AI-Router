@@ -40,13 +40,27 @@ func startSensorCollector(policy *SamplingPolicy) *sensorCollector {
 			}
 		})
 	}
-	c.supervisor = newMacmonSupervisor(macmonConfig{
+	cfg := macmonConfig{
 		Paths:      []string{"/opt/homebrew/bin/macmon", "/usr/local/bin/macmon"},
 		Interval:   func() time.Duration { return c.interval(time.Now()) },
 		BackoffMin: time.Second,
 		BackoffMax: 30 * time.Second,
 		CheckEvery: time.Second,
-	})
+	}
+	if policy != nil {
+		wakeMacmon := make(chan struct{}, 1)
+		policy.SubscribeChange(func() {
+			select {
+			case wakeMacmon <- struct{}{}:
+			default:
+			}
+		})
+		cfg.Paused = func() bool { return policy.Mode(time.Now()) == ModeIdle }
+		cfg.NextTransition = func() (time.Duration, bool) { return policy.NextTransition(time.Now()) }
+		cfg.Wake = wakeMacmon
+		cfg.CheckEvery = 0
+	}
+	c.supervisor = newMacmonSupervisor(cfg)
 	c.done.Add(2)
 	go c.runDirect(ctx)
 	go func() {
@@ -93,8 +107,8 @@ func (c *sensorCollector) state() *sensorState {
 	if c == nil {
 		return nil
 	}
-	status, sample, interval := c.supervisor.Latest()
-	state := &sensorState{Macmon: status, Sample: sample, Interval: interval}
+	status, sample, interval, paused := c.supervisor.LatestState()
+	state := &sensorState{Macmon: status, Paused: paused, Sample: sample, Interval: interval}
 	if direct := c.latest.Load(); direct != nil {
 		state.Direct = *direct
 	}

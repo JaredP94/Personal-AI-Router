@@ -59,13 +59,15 @@ type directSensors struct {
 // sensorState is what the collector publishes; wire turns it into the response object.
 type sensorState struct {
 	Macmon   MacmonStatus
+	Paused   bool
 	Direct   directSensors
 	Sample   *macmonSample // latest usable sample, nil when none
 	Interval time.Duration // interval at which Sample was collected, or current interval if nil
 }
 
 // wire retains measured zeros and drops only stale macmon readings, leaving
-// direct readings intact. Available requires a fresh sample. A nil state omits sensors entirely.
+// direct readings intact. Available requires a fresh sample unless macmon is
+// intentionally suspended in idle mode. A nil state omits sensors entirely.
 func (s *sensorState) wire(now time.Time) *SensorInfo {
 	if s == nil {
 		return nil
@@ -78,7 +80,7 @@ func (s *sensorState) wire(now time.Time) *SensorInfo {
 		SwapUsedBytes:   s.Direct.SwapUsedBytes,
 	}
 	if s.Sample == nil || now.Sub(s.Sample.SampledAt) > 3*s.Interval {
-		if info.Macmon == MacmonAvailable {
+		if info.Macmon == MacmonAvailable && !s.Paused {
 			info.Macmon = MacmonFailed
 		}
 		return info

@@ -17,11 +17,14 @@ import (
 )
 
 type macmonConfig struct {
-	Paths      []string
-	Interval   func() time.Duration
-	BackoffMin time.Duration
-	BackoffMax time.Duration
-	CheckEvery time.Duration
+	Paths          []string
+	Interval       func() time.Duration
+	Paused         func() bool
+	NextTransition func() (time.Duration, bool)
+	Wake           <-chan struct{}
+	BackoffMin     time.Duration
+	BackoffMax     time.Duration
+	CheckEvery     time.Duration
 
 	// waitBackoff defaults to the context-aware timer in waitMacmon.
 	waitBackoff func(context.Context, time.Duration) bool
@@ -35,6 +38,7 @@ type macmonSupervisor struct {
 
 	mu             sync.Mutex
 	status         MacmonStatus
+	paused         bool
 	sample         *macmonSample
 	interval       time.Duration
 	sampleInterval time.Duration
@@ -51,8 +55,13 @@ func newMacmonSupervisor(cfg macmonConfig) *macmonSupervisor {
 }
 
 func (s *macmonSupervisor) Latest() (MacmonStatus, *macmonSample, time.Duration) {
+	status, sample, interval, _ := s.LatestState()
+	return status, sample, interval
+}
+
+func (s *macmonSupervisor) LatestState() (MacmonStatus, *macmonSample, time.Duration, bool) {
 	s.mu.Lock()
-	status, sample, interval, started := s.status, s.sample, s.interval, s.started
+	status, paused, sample, interval, started := s.status, s.paused, s.sample, s.interval, s.started
 	if sample != nil {
 		interval = s.sampleInterval
 	}
@@ -60,7 +69,27 @@ func (s *macmonSupervisor) Latest() (MacmonStatus, *macmonSample, time.Duration)
 	if !started {
 		interval = s.cfg.Interval()
 	}
-	return status, sample, interval
+	return status, sample, interval, paused
+}
+
+func (s *macmonSupervisor) isPaused() bool {
+	return s.cfg.Paused != nil && s.cfg.Paused()
+}
+
+func (s *macmonSupervisor) enterPaused() {
+	path := s.executable()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if path == "" {
+		s.status = MacmonMissing
+		s.sample = nil
+		s.paused = true
+		return
+	}
+	if s.status == MacmonMissing {
+		s.status = MacmonAvailable
+	}
+	s.paused = true
 }
 
 // Run blocks until cancellation and does not return until its child has been
@@ -68,12 +97,20 @@ func (s *macmonSupervisor) Latest() (MacmonStatus, *macmonSample, time.Duration)
 func (s *macmonSupervisor) Run(ctx context.Context) {
 	backoff := s.cfg.BackoffMin
 	for ctx.Err() == nil {
+		if s.isPaused() {
+			s.enterPaused()
+			if !s.waitWhilePaused(ctx) {
+				return
+			}
+			continue
+		}
+
 		path := s.executable()
 		if path == "" {
 			s.mu.Lock()
-			s.status, s.sample = MacmonMissing, nil
+			s.status, s.sample, s.paused = MacmonMissing, nil, false
 			s.mu.Unlock()
-			if !waitMacmon(ctx, s.cfg.Interval()) {
+			if !s.waitOrWake(ctx, s.cfg.Interval()) {
 				return
 			}
 			continue
@@ -91,6 +128,7 @@ func (s *macmonSupervisor) Run(ctx context.Context) {
 		}
 		s.mu.Lock()
 		s.status = MacmonFailed
+		s.paused = false
 		s.mu.Unlock()
 		if !s.cfg.waitBackoff(ctx, backoff) {
 			return
@@ -163,25 +201,41 @@ func (s *macmonSupervisor) runChild(ctx context.Context, path string, interval t
 		<-waited
 		return <-scanned
 	}
-	tick := time.NewTicker(s.cfg.CheckEvery)
-	defer tick.Stop()
+	timer := time.NewTimer(s.nextCheckDelay(interval))
+	defer timer.Stop()
+	resetTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(s.nextCheckDelay(interval))
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return false, stop()
-		case <-tick.C:
+		case <-s.cfg.Wake:
+			if s.isPaused() || s.cfg.Interval() != interval {
+				return true, stop()
+			}
+			resetTimer()
+		case <-timer.C:
+			if s.isPaused() || s.cfg.Interval() != interval {
+				return true, stop()
+			}
 			s.mu.Lock()
 			stalled := time.Since(s.lastUsable) > 3*interval
 			if stalled {
 				s.status = MacmonFailed
+				s.paused = false
 			}
 			s.mu.Unlock()
 			if stalled {
 				return false, stop()
 			}
-			if s.cfg.Interval() != interval {
-				return true, stop()
-			}
+			timer.Reset(s.nextCheckDelay(interval))
 		case <-waited:
 			return false, <-scanned
 		case good := <-scanned:
@@ -191,6 +245,63 @@ func (s *macmonSupervisor) runChild(ctx context.Context, path string, interval t
 			<-waited
 			return false, good
 		}
+	}
+}
+
+func (s *macmonSupervisor) nextCheckDelay(interval time.Duration) time.Duration {
+	s.mu.Lock()
+	lastUsable := s.lastUsable
+	s.mu.Unlock()
+
+	delay := time.Until(lastUsable.Add(3*interval)) + 5*time.Millisecond
+	if s.cfg.NextTransition != nil {
+		if d, ok := s.cfg.NextTransition(); ok {
+			if td := d + 10*time.Millisecond; td < delay {
+				delay = td
+			}
+		}
+	}
+	if s.cfg.CheckEvery > 0 && s.cfg.CheckEvery < delay {
+		delay = s.cfg.CheckEvery
+	}
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	return delay
+}
+
+func (s *macmonSupervisor) waitWhilePaused(ctx context.Context) bool {
+	if s.cfg.Wake != nil {
+		if !s.isPaused() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-s.cfg.Wake:
+			return true
+		}
+	}
+	delay := s.cfg.CheckEvery
+	if delay <= 0 {
+		delay = s.cfg.Interval()
+	}
+	return waitMacmon(ctx, delay)
+}
+
+func (s *macmonSupervisor) waitOrWake(ctx context.Context, delay time.Duration) bool {
+	if s.cfg.Wake == nil {
+		return waitMacmon(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	case <-s.cfg.Wake:
+		return true
 	}
 }
 
@@ -206,9 +317,11 @@ func (s *macmonSupervisor) readSamples(reader io.Reader) bool {
 			s.lastUsable = sample.SampledAt
 			s.status, s.sample = MacmonAvailable, &sample
 			s.sampleInterval = s.interval
+			s.paused = false
 			good = true
 		} else {
 			s.status = MacmonFailed
+			s.paused = false
 		}
 		s.mu.Unlock()
 	}
