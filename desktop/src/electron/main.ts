@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { app, dialog, session } from 'electron'
-import { electronApp } from '@electron-toolkit/utils'
+import { electronApp, is } from '@electron-toolkit/utils'
 
 import { buildCspHeader } from '@/electron/csp'
 import { registerApplicationIconMenu } from '@/electron/application-icon-menu'
@@ -32,8 +32,10 @@ import { startEventLoopMonitor } from '@/electron/event-loop-monitor'
 const gotTheLock = app.requestSingleInstanceLock()
 const exitRequested = process.argv.includes(APP_EXIT_ARGUMENT)
 
-app.commandLine.appendSwitch('enable-logging')
-app.commandLine.appendSwitch('disable-http-cache')
+if (is.dev || process.env.NVPAIR_DEBUG_ELECTRON === '1') {
+    app.commandLine.appendSwitch('enable-logging')
+    app.commandLine.appendSwitch('disable-http-cache')
+}
 
 if (currentPlatform() === 'win32') {
     // This prevents the GPU process crash on Windows

@@ -186,7 +186,7 @@ function attachWebContentsDiagnostics(window: BrowserWindow): void {
 
 const iconPath = join(__dirname, '../resources/icons/logo.png')
 const icon = nativeImage.createFromPath(iconPath)
-const devTools = true
+const devTools = is.dev || process.env.NVPAIR_DEBUG_ELECTRON === '1'
 
 let overviewWindow: BrowserWindow | null = null
 let overviewReady = false
