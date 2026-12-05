@@ -40,9 +40,22 @@ func startSensorCollector(policy *SamplingPolicy) *sensorCollector {
 			}
 		})
 	}
+	cfg := macmonPolicyConfig(policy, func() time.Duration { return c.interval(time.Now()) },
+		[]string{"/opt/homebrew/bin/macmon", "/usr/local/bin/macmon"})
+	c.supervisor = newMacmonSupervisor(cfg)
+	c.done.Add(2)
+	go c.runDirect(ctx)
+	go func() {
+		defer c.done.Done()
+		c.supervisor.Run(ctx)
+	}()
+	return c
+}
+
+func macmonPolicyConfig(policy *SamplingPolicy, interval func() time.Duration, paths []string) macmonConfig {
 	cfg := macmonConfig{
-		Paths:      []string{"/opt/homebrew/bin/macmon", "/usr/local/bin/macmon"},
-		Interval:   func() time.Duration { return c.interval(time.Now()) },
+		Paths:      paths,
+		Interval:   interval,
 		BackoffMin: time.Second,
 		BackoffMax: 30 * time.Second,
 		CheckEvery: time.Second,
@@ -55,19 +68,12 @@ func startSensorCollector(policy *SamplingPolicy) *sensorCollector {
 			default:
 			}
 		})
-		cfg.Paused = func() bool { return policy.Mode(time.Now()) == ModeIdle }
+		cfg.Paused = func() bool { return policy.Mode(time.Now()) != ModeInteractive }
 		cfg.NextTransition = func() (time.Duration, bool) { return policy.NextTransition(time.Now()) }
 		cfg.Wake = wakeMacmon
 		cfg.CheckEvery = 0
 	}
-	c.supervisor = newMacmonSupervisor(cfg)
-	c.done.Add(2)
-	go c.runDirect(ctx)
-	go func() {
-		defer c.done.Done()
-		c.supervisor.Run(ctx)
-	}()
-	return c
+	return cfg
 }
 
 func (c *sensorCollector) interval(now time.Time) time.Duration {
