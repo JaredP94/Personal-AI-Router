@@ -396,7 +396,10 @@ type Broker struct {
 	// manual-nodes, so a workload heartbeat that changes nothing does not re-push.
 	// Separate from lastLocalDemand because the two describe different scopes:
 	// local execution raises THIS node to interactive sampling, while scheduling
-	// demand covers work anywhere and raises every node to the scheduling cadence.
+	// demand covers work anywhere or competing scheduler destinations and raises
+	// every node to the scheduling cadence.
+	// Lock order: workloadEmitMu -> schedulingDemandMu -> schedulerFeedMu.
+	schedulingDemandMu   sync.Mutex
 	lastSchedulingDemand atomic.Bool
 
 	// nodeMetrics is the per-node inference-metrics accumulator. It is fed
@@ -1108,6 +1111,7 @@ func (b *Broker) spawnJobScheduler() (supervisedHandle, error) {
 	b.pushSchedulerNodes(w, true)
 	b.schedulerFeedMu.Unlock()
 	b.workloadEmitMu.Unlock()
+	b.syncSchedulingDemand(false)
 
 	if replayed > 0 {
 		slog.Info("replayed active workloads to scheduler", "count", replayed)
@@ -1412,13 +1416,27 @@ func (b *Broker) pushDemandToNodeInfo(active bool) {
 	}
 }
 
-// recomputeSchedulingDemand evaluates whether any workload still needs the fleet
-// to deliver fresh telemetry — queued, running, local, or on a peer, because the
-// scheduler weighs all of them — and pushes a change to the two workers that poll
-// node-info on a fixed cadence.
-func (b *Broker) recomputeSchedulingDemand() {
-	active := b.workloads.HasActive()
-	if b.lastSchedulingDemand.Load() == active {
+// schedulingDemandActive reports whether the fleet must keep fresh
+// telemetry for placement: either any workload is active anywhere, or at least
+// two scheduler-eligible destinations compete for first placement.
+func (b *Broker) schedulingDemandActive() bool {
+	if b.workloads != nil && b.workloads.HasActive() {
+		return true
+	}
+	return len(b.schedulerNodes()) > 1
+}
+
+// syncSchedulingDemand serializes evaluation and push of scheduling demand
+// under schedulingDemandMu (ordered after workloadEmitMu and before
+// schedulerFeedMu) so concurrent workload and discovery updates converge in
+// order. When force is true, the current state is always pushed (used on
+// worker respawn).
+func (b *Broker) syncSchedulingDemand(force bool) {
+	b.schedulingDemandMu.Lock()
+	defer b.schedulingDemandMu.Unlock()
+
+	active := b.schedulingDemandActive()
+	if !force && b.lastSchedulingDemand.Load() == active {
 		return
 	}
 	// Serialize the idle-to-active cache replay with live observations. No
@@ -1433,6 +1451,14 @@ func (b *Broker) recomputeSchedulingDemand() {
 	b.pushSchedulingDemand(active)
 }
 
+// recomputeSchedulingDemand evaluates whether any workload or competing
+// destination needs the fleet to deliver fresh telemetry — queued, running,
+// local, or on a peer, or >= 2 eligible destinations — and pushes a change to
+// the two workers that poll node-info on a fixed cadence.
+func (b *Broker) recomputeSchedulingDemand() {
+	b.syncSchedulingDemand(false)
+}
+
 // pushSchedulingDemandOnStart re-asserts the current scheduling demand to a
 // newly spawned or restarted scanner or manual-nodes worker, whose default is
 // inactive (background polls) until told otherwise. It takes workloadEmitMu so
@@ -1443,9 +1469,7 @@ func (b *Broker) pushSchedulingDemandOnStart() {
 	b.workloadEmitMu.Lock()
 	defer b.workloadEmitMu.Unlock()
 
-	active := b.workloads.HasActive()
-	b.lastSchedulingDemand.Store(active)
-	b.pushSchedulingDemand(active)
+	b.syncSchedulingDemand(true)
 }
 
 // pushSchedulingDemand tells the scanner and manual-nodes whether their node-info
@@ -2249,16 +2273,15 @@ func (b *Broker) emitNodesChanged() {
 
 // fanDiscoveryToScheduler pushes the current discovery snapshot to the scheduler
 // child as a discovery:nodes-changed notification (same bare-array shape the
-// client stream uses). A no-op when no scheduler is running.
+// client stream uses) and updates scheduling demand when eligible destinations
+// transition across single vs competing nodes.
 func (b *Broker) fanDiscoveryToScheduler() {
 	b.schedulerFeedMu.Lock()
-	defer b.schedulerFeedMu.Unlock()
-
-	sc := b.getScheduler()
-	if sc == nil {
-		return
+	if sc := b.getScheduler(); sc != nil {
+		b.pushSchedulerNodes(sc, false)
 	}
-	b.pushSchedulerNodes(sc, false)
+	b.schedulerFeedMu.Unlock()
+	b.syncSchedulingDemand(false)
 }
 
 // pushNodesChanged takes a fresh snapshot and writes it to the peer as a

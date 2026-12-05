@@ -16,7 +16,9 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
-const settingsKeepalive = 30 * time.Second
+// Stay below pre-upgrade consumers' 15 s watchdog during rolling upgrades while
+// cutting idle writes 10x from the former 1 s heartbeat; new consumers use 2x.
+const settingsKeepalive = 10 * time.Second
 
 const settingsPath = "/v1/engine-settings/"
 

@@ -4,12 +4,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nvpair-shared/noderec"
+	"nvpair-shared/pollcadence"
 	"nvpair-shared/schedulerwire"
 )
 
@@ -318,4 +321,66 @@ func TestTelemetryNotificationEmitsOnlyOnPressureChange(t *testing.T) {
 			t.Fatalf("%s pressure snapshot = %+v", engine, got[1].Ranks)
 		}
 	}
+}
+
+func TestCompetingIdleNodesHoldRankAcrossIdleCycles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		recorder := &capRW{}
+		manager := NewManager(NewCodec(recorder), time.Second)
+		manager.handleMessage(&Message{
+			JSONRPC: "2.0",
+			Method:  "discovery:nodes-changed",
+			Params:  json.RawMessage(`[{"hostUuid":"a-busy"},{"hostUuid":"b-idle"}]`),
+		})
+
+		type sampler struct {
+			lastAt time.Time
+			seq    uint64
+			gpuPct uint32
+		}
+		pollSampler := func(host string, s *sampler, now time.Time) {
+			if s.seq == 0 || now.Sub(s.lastAt) >= 5*time.Second {
+				s.seq++
+				s.lastAt = now
+			}
+			manager.applyTelemetryAt(noderec.NodeTelemetry{
+				HostUUID:          host,
+				TelemetryValid:    true,
+				GPUUtilizationPct: s.gpuPct,
+				MSSince:           now.Sub(s.lastAt).Milliseconds(),
+				SampleSeq:         s.seq,
+			}, now)
+		}
+
+		busy := &sampler{gpuPct: 95}
+		idle := &sampler{gpuPct: 0}
+		var demand pollcadence.Demand
+		demand.Store(true)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			demand.Run(ctx, 2*time.Second, pollcadence.IdleInterval, func() {
+				now := time.Now()
+				pollSampler("a-busy", busy, now)
+				pollSampler("b-idle", idle, now)
+			})
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		synctest.Wait()
+		for sec := 0; sec < 60; sec++ {
+			order, ranks := manager.rankAt(time.Now())
+			if len(order) != 2 || order[0] != "b-idle" {
+				t.Fatalf("t=%ds: order = %v ranks = %+v, want b-idle ranked first", sec, order, ranks)
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+		}
+	})
 }

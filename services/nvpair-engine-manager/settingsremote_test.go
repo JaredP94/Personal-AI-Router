@@ -249,13 +249,16 @@ func TestSettingsIdleStreamSurvivesToKeepalive(t *testing.T) {
 		rec := &settingsDeadlineRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
 		server := &controlServer{exec: ex, mesh: clustertrust.Open(dir)}
 		done := make(chan struct{})
+		if settingsKeepalive >= 15*time.Second {
+			t.Fatalf("settingsKeepalive = %v, must remain below pre-upgrade 15s consumer watchdog", settingsKeepalive)
+		}
 		go func() { defer close(done); server.streamSettings(rec, req) }()
 		synctest.Wait()
-		time.Sleep(30 * time.Second)
+		time.Sleep(10 * time.Second)
 		synctest.Wait()
 		cancel()
 		<-done
-		if len(rec.writes) != 2 || rec.writes[1].Sub(rec.writes[0]) != 30*time.Second {
+		if len(rec.writes) != 2 || rec.writes[1].Sub(rec.writes[0]) != 10*time.Second {
 			t.Fatalf("unexpected idle write times: %v", rec.writes)
 		}
 		if got := rec.Body.String(); got != "[]\nnull\n" {

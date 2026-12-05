@@ -182,10 +182,11 @@ nothing to answer and the caller must not wait:
   id-bearing call would cost it a pending entry and a blocked goroutine per
   report in exchange for an ack nobody reads.
 - `telemetry/set-scheduling-demand` `{active}` — whether the broker has queued or
-  running work anywhere, local or on a peer. It sets the `X-NVPAIR-Poll` intent of
+  running work anywhere, local or on a peer, or at least two competing
+  scheduler-eligible destinations. It sets the `X-NVPAIR-Poll` intent of
   every outbound `/v1/node-info` GET: `scheduling` while true (the read renews the
-  target's five-second scheduling lease), `background` while false (the read renews
-  nothing, so the target keeps its ten-second idle cadence). Raising demand triggers a poll immediately, then polls approximately
+  target's six-second scheduling lease), `background` while false (the read renews
+  nothing, so a lone idle node keeps its ten-second idle cadence). Raising demand triggers a poll immediately, then polls approximately
   every two seconds; clearing demand returns polling to a 15-second interval. A freshly spawned daemon starts inactive, so an
   unrenewed lease — the safe direction — is the default until the broker pushes;
   on a cold start the next poll renews the lease, and until then the scheduler
