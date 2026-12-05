@@ -197,12 +197,15 @@ func waitForPushContaining(t *testing.T, msgs <-chan jsonrpc.Message, instance s
 func TestCrossProcessBrokerSubscription(t *testing.T) {
 	requireMulticast(t)
 	const (
-		inst1 = "xproc-broker-1"
-		inst2 = "xproc-broker-2"
-		inst3 = "xproc-broker-3"
-		port1 = 14401
-		port2 = 14402
-		port3 = 14403
+		// A newly advertised peer may arrive just after the steady-state 30 s scan.
+		// Allow one cadence, its 3 s observation window, and delivery slack.
+		discoverWithin = 40 * time.Second
+		inst1          = "xproc-broker-1"
+		inst2          = "xproc-broker-2"
+		inst3          = "xproc-broker-3"
+		port1          = 14401
+		port2          = 14402
+		port3          = 14403
 	)
 
 	// Advertise the first node before the broker starts so it is in the
@@ -217,7 +220,7 @@ func TestCrossProcessBrokerSubscription(t *testing.T) {
 
 	// Phase 1 — unsubscribed: the node must be visible via the on-demand
 	// snapshot, but the broker must push NOTHING.
-	pollNodeListed(t, stdin, msgs, inst1, 1, 25*time.Second, func([]availableNode) bool { return false })
+	pollNodeListed(t, stdin, msgs, inst1, 1, discoverWithin, func([]availableNode) bool { return false })
 	t.Log("phase 1 OK: node visible via get-nodes, no push while unsubscribed")
 
 	// Phase 2 — subscribe: expect an ack {subscribed:true} and an
@@ -258,7 +261,7 @@ func TestCrossProcessBrokerSubscription(t *testing.T) {
 
 	// Phase 3 — subscribed: a newly advertised node must be pushed.
 	registerNodeInfo(t, inst2, port2)
-	waitForPushContaining(t, msgs, inst2, 25*time.Second)
+	waitForPushContaining(t, msgs, inst2, discoverWithin)
 	t.Log("phase 3 OK: live push received for new node while subscribed")
 
 	// Phase 4 — unsubscribe: expect an ack {subscribed:false}.
@@ -294,7 +297,7 @@ func TestCrossProcessBrokerSubscription(t *testing.T) {
 	// the negative assertion on inst3 (which only exists from now on)
 	// makes it immune to any pre-unsubscribe push still draining.
 	registerNodeInfo(t, inst3, port3)
-	pollNodeListed(t, stdin, msgs, inst3, 300, 25*time.Second, func(nodes []availableNode) bool {
+	pollNodeListed(t, stdin, msgs, inst3, 300, discoverWithin, func(nodes []availableNode) bool {
 		return !containsNode(nodes, inst3)
 	})
 	t.Log("phase 5 OK: node discovered after unsubscribe with no push — gating confirmed")
