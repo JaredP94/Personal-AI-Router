@@ -698,6 +698,8 @@ func TestProbeNodeNoUpdateWhenStable(t *testing.T) {
 
 	m.probeNode(entry)
 	_ = readCaptureUntil(t, rw, methodIs("node/updated"))
+	// An age-only change is not a structural update.
+	m.nodes["lab"].status.MSSince++
 	m.probeNode(entry)
 
 	assertNoCaptureMethod(t, rw, "node/updated")

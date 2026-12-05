@@ -129,7 +129,7 @@ discovered node's is.
 
 ### `node/telemetry`
 
-Emitted on a per-node cadence (~2 s ± 250 ms jitter) for reachable manual nodes to deliver compact scheduling telemetry to the supervising broker.
+Emitted on a per-node cadence (15 s idle; ~2 s ± 250 ms jitter while scheduling demand is active, with an immediate poll on activation) for reachable manual nodes to deliver compact scheduling telemetry to the supervising broker.
 
 ```json
 {

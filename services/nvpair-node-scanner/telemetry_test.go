@@ -243,7 +243,7 @@ func TestTelemetryLoopKeepsHealthyNodeOnCadenceWhilePeerIsBlocked(t *testing.T) 
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { h.d.runTelemetryLoop(ctx, 20*time.Millisecond); close(done) }()
+	go func() { h.d.runTelemetryLoop(ctx, 20*time.Millisecond, 20*time.Millisecond); close(done) }()
 	defer func() { cancel(); close(release); <-done }()
 	select {
 	case <-blocked:
@@ -275,7 +275,7 @@ func TestTelemetryLoopDoesNotOverlapNodePolls(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { h.d.runTelemetryLoop(ctx, 10*time.Millisecond); close(done) }()
+	go func() { h.d.runTelemetryLoop(ctx, 10*time.Millisecond, 10*time.Millisecond); close(done) }()
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):

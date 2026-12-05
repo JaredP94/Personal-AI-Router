@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"nvpair-shared/clustertrust"
@@ -29,6 +28,7 @@ import (
 	"nvpair-shared/netpick"
 	"nvpair-shared/nodeid"
 	"nvpair-shared/noderec"
+	"nvpair-shared/pollcadence"
 	"nvpair-shared/reach"
 )
 
@@ -170,7 +170,7 @@ type daemon struct {
 	// without it, the read peeks as background and the target keeps its idle
 	// cadence. False until the broker says otherwise, so a daemon that has just
 	// (re)spawned never holds the fleet at a faster cadence on its own.
-	schedulingDemand atomic.Bool
+	schedulingDemand pollcadence.Demand
 }
 
 // nodeInfoFetchTimeout bounds each node-info enrichment HTTP(S) GET, shared by
@@ -1706,7 +1706,7 @@ func (d *daemon) refreshTelemetryLoop(ctx context.Context) {
 	if d.reg != nil {
 		hostUUID = d.reg.record().HostUUID
 	}
-	d.runTelemetryLoop(ctx, telemetryIntervalForNode(hostUUID))
+	d.runTelemetryLoop(ctx, telemetryIntervalForNode(hostUUID), pollcadence.IdleInterval)
 }
 
 func telemetryIntervalForNode(hostUUID string) time.Duration {
@@ -1723,24 +1723,15 @@ func telemetryIntervalForNode(hostUUID string) time.Duration {
 	return telemetryRefreshInterval + time.Duration(offsetMillis)*time.Millisecond
 }
 
-// runTelemetryLoop dispatches compact scheduler telemetry on a fixed cadence.
+// runTelemetryLoop dispatches compact scheduler telemetry at the current demand tier.
 // Requests may span ticks, but telemetryRetries excludes another request for
 // the same node and the loop-owned semaphore bounds total active work. Shutdown
 // cancels and drains every worker before returning.
-func (d *daemon) runTelemetryLoop(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+func (d *daemon) runTelemetryLoop(ctx context.Context, interval, idle time.Duration) {
 	sem := make(chan struct{}, telemetryRefreshConcurrency)
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			d.dispatchTelemetry(ctx, time.Now(), sem, &workers)
-		}
-	}
+	d.schedulingDemand.Run(ctx, interval, idle, func() { d.dispatchTelemetry(ctx, time.Now(), sem, &workers) })
 }
 
 // refreshTelemetryOnce synchronously dispatches one telemetry pass. Production
