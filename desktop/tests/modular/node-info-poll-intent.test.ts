@@ -2,18 +2,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+    MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS,
+    MODULAR_NODE_INFO_POLL_INTERVAL_MS,
+    MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS
+} from '@/shared/constants/modular-runtime'
 import type { getModularBridgeState } from '@/electron/service-bridge/modular-state'
 
 type BridgeState = ReturnType<typeof getModularBridgeState>
 
 /**
  * One Electron window as the poller reads it: Electron's own `BrowserWindow` is
- * three predicates for this decision, and a tray-only session is an empty list.
+ * four predicates for this decision, and a tray-only session is an empty list.
  */
 interface FakeWindow {
     isDestroyed: () => boolean
     isVisible: () => boolean
     isMinimized: () => boolean
+    isFocused: () => boolean
 }
 
 const mocks = vi.hoisted(() => {
@@ -50,20 +56,48 @@ vi.mock('@/shared/utils/log', () => ({
     })
 }))
 
-import { startNodeInfoPoller, stopNodeInfoPoller } from '@/electron/service-bridge/node-info-poller'
+import {
+    rescheduleNodeInfoPoller,
+    startNodeInfoPoller,
+    stopNodeInfoPoller
+} from '@/electron/service-bridge/node-info-poller'
 
 const fetchMock = vi.fn<typeof fetch>()
 
 function shown(): FakeWindow {
-    return { isDestroyed: () => false, isVisible: () => true, isMinimized: () => false }
+    return {
+        isDestroyed: () => false,
+        isVisible: () => true,
+        isMinimized: () => false,
+        isFocused: () => true
+    }
+}
+
+function unfocused(): FakeWindow {
+    return {
+        isDestroyed: () => false,
+        isVisible: () => true,
+        isMinimized: () => false,
+        isFocused: () => false
+    }
 }
 
 function hidden(): FakeWindow {
-    return { isDestroyed: () => false, isVisible: () => false, isMinimized: () => false }
+    return {
+        isDestroyed: () => false,
+        isVisible: () => false,
+        isMinimized: () => false,
+        isFocused: () => false
+    }
 }
 
 function minimized(): FakeWindow {
-    return { isDestroyed: () => false, isVisible: () => true, isMinimized: () => true }
+    return {
+        isDestroyed: () => false,
+        isVisible: () => true,
+        isMinimized: () => true,
+        isFocused: () => false
+    }
 }
 
 /** The `X-NVPAIR-Poll` header of one recorded fetch. */
@@ -122,14 +156,19 @@ describe('node info poll intent', () => {
         expect(await pollIntents()).toEqual(['background'])
     })
 
-    it('reads in the foreground while the overview window is visible', async () => {
+    it('reads in the background while the overview window is visible but unfocused', async () => {
+        mocks.windows = [unfocused()]
+        expect(await pollIntents()).toEqual(['background'])
+    })
+
+    it('reads in the foreground while the overview window is focused', async () => {
         mocks.windows = [shown()]
         expect(await pollIntents()).toEqual(['foreground'])
     })
 
-    it('reads in the foreground while the tray popup is shown', async () => {
+    it('reads in the foreground while the tray popup is shown and focused', async () => {
         // The tray popup is a real BrowserWindow; hidden it is only a renderer
-        // kept warm, so the shown window is the one that counts.
+        // kept warm, so the shown focused window is the one that counts.
         mocks.windows = [hidden(), shown()]
         expect(await pollIntents()).toEqual(['foreground'])
     })
@@ -148,8 +187,47 @@ describe('node info poll intent', () => {
 
     it('reads in the background for a destroyed window still listed', async () => {
         mocks.windows = [
-            { isDestroyed: () => true, isVisible: () => true, isMinimized: () => false }
+            {
+                isDestroyed: () => true,
+                isVisible: () => true,
+                isMinimized: () => false,
+                isFocused: () => true
+            }
         ]
         expect(await pollIntents()).toEqual(['background'])
+    })
+
+    it('uses 2s focused, 15s unfocused, and 30s hidden cadences and reschedules on blur', async () => {
+        mocks.windows = [shown()]
+        startNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+
+        await vi.advanceTimersByTimeAsync(MODULAR_NODE_INFO_POLL_INTERVAL_MS)
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+
+        // Transition to unfocused (e.g. Stage Manager): reschedule without firing immediately
+        mocks.windows = [unfocused()]
+        rescheduleNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(MODULAR_NODE_INFO_POLL_INTERVAL_MS)
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+
+        await vi.advanceTimersByTimeAsync(
+            MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS - MODULAR_NODE_INFO_POLL_INTERVAL_MS
+        )
+        expect(fetchMock).toHaveBeenCalledTimes(3)
+        expect(pollHeaderOf(fetchMock.mock.calls[2][1])).toBe('background')
+
+        // Transition to hidden: 30s idle cadence
+        mocks.windows = [hidden()]
+        rescheduleNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS)
+        expect(fetchMock).toHaveBeenCalledTimes(3)
+
+        await vi.advanceTimersByTimeAsync(
+            MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS - MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS
+        )
+        expect(fetchMock).toHaveBeenCalledTimes(4)
+        expect(pollHeaderOf(fetchMock.mock.calls[3][1])).toBe('background')
     })
 })
