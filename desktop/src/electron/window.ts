@@ -8,7 +8,6 @@ import { is } from '@electron-toolkit/utils'
 import type { OverviewCommand, OverviewMessage } from '@/shared/types/overview'
 import { createStructuredLogger } from '@/shared/utils/log'
 import { openExternalSafe } from '@/electron/open-external'
-import { flushHiddenWindowIfStale } from '@/electron/service-bridge/broadcaster'
 import {
     rescheduleNodeInfoPoller,
     wakeNodeInfoPoller
@@ -293,12 +292,10 @@ export function createOverviewWindow(): void {
     overviewWindow = window
 
     window.on('show', () => {
-        flushHiddenWindowIfStale(window)
         wakeNodeInfoPoller()
     })
 
     window.on('focus', () => {
-        flushHiddenWindowIfStale(window)
         wakeNodeInfoPoller()
     })
 
@@ -315,7 +312,6 @@ export function createOverviewWindow(): void {
     })
 
     window.on('restore', () => {
-        flushHiddenWindowIfStale(window)
         wakeNodeInfoPoller()
     })
 
@@ -376,12 +372,10 @@ export function createTrayWindow(): BrowserWindow {
     trayWindow = win
 
     win.on('show', () => {
-        flushHiddenWindowIfStale(win)
         wakeNodeInfoPoller()
     })
 
     win.on('focus', () => {
-        flushHiddenWindowIfStale(win)
         wakeNodeInfoPoller()
     })
 
