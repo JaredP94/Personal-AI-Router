@@ -12,15 +12,25 @@ import {
     MODULAR_NODE_INFO_POLL_INTERVAL_MS,
     MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS,
     MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS,
+    MODULAR_NODE_INFO_BATTERY_UNFOCUSED_POLL_INTERVAL_MS,
+    MODULAR_NODE_INFO_BATTERY_IDLE_POLL_INTERVAL_MS,
     MODULAR_NODE_INFO_POLL_TIMEOUT_MS,
     MODULAR_NODE_INFO_WALK_COOLDOWN_MS
 } from '@/shared/constants/modular-runtime'
+import {
+    isOnBatteryPower,
+    isScreenLocked,
+    isSystemSuspended,
+    subscribePowerEvents,
+    type PowerEvent
+} from '@/electron/power-state'
 
 const log = createStructuredLogger('service-bridge')
 const NODE_INFO_ERROR_BODY_DRAIN_LIMIT_BYTES = 64 * 1024
 const NODE_INFO_MAX_BYTES = 1024 * 1024
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
+let unsubscribePower: (() => void) | null = null
 
 /**
  * Aborted by {@link stopNodeInfoPoller}, which is how a poll already mid-fetch is
@@ -127,6 +137,7 @@ type UiPollTier = 'focused' | 'unfocused' | 'hidden'
  * is looking at the UI.
  */
 function currentUiPollTier(): UiPollTier {
+    if (isScreenLocked()) return 'hidden'
     try {
         let visibleUnminimized = false
         for (const w of BrowserWindow.getAllWindows()) {
@@ -141,13 +152,18 @@ function currentUiPollTier(): UiPollTier {
 }
 
 function pollIntervalForTier(tier: UiPollTier): number {
+    const onBattery = isOnBatteryPower()
     switch (tier) {
         case 'focused':
             return MODULAR_NODE_INFO_POLL_INTERVAL_MS
         case 'unfocused':
-            return MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS
+            return onBattery
+                ? MODULAR_NODE_INFO_BATTERY_UNFOCUSED_POLL_INTERVAL_MS
+                : MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS
         case 'hidden':
-            return MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS
+            return onBattery
+                ? MODULAR_NODE_INFO_BATTERY_IDLE_POLL_INTERVAL_MS
+                : MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS
     }
 }
 
@@ -156,6 +172,7 @@ function scheduleNextPoll(delayMs?: number): void {
         clearTimeout(pollTimer)
         pollTimer = null
     }
+    if (isSystemSuspended()) return
     const delay = delayMs !== undefined ? delayMs : pollIntervalForTier(currentUiPollTier())
     pollTimer = setTimeout(pollNodeInfoTick, delay)
 }
@@ -165,10 +182,30 @@ function pollNodeInfoTick(): void {
     scheduleNextPoll()
 }
 
+function handlePowerEvent(event: PowerEvent): void {
+    if (pollRun === null) return
+    if (event === 'suspend') {
+        if (pollTimer !== null) {
+            clearTimeout(pollTimer)
+            pollTimer = null
+        }
+        return
+    }
+    if (event === 'resume' || event === 'unlock-screen') {
+        if (currentUiPollTier() === 'focused') wakeNodeInfoPoller()
+        else rescheduleNodeInfoPoller()
+        return
+    }
+    if (event === 'lock-screen' || event === 'on-battery' || event === 'on-ac') {
+        rescheduleNodeInfoPoller()
+    }
+}
+
 export function startNodeInfoPoller(): void {
     if (pollTimer !== null || pollRun !== null) return
 
     pollRun = new AbortController()
+    unsubscribePower = subscribePowerEvents(handlePowerEvent)
     pollNodeInfoOnce()
     scheduleNextPoll()
 }
@@ -192,6 +229,8 @@ export function stopNodeInfoPoller(): void {
         clearTimeout(pollTimer)
         pollTimer = null
     }
+    unsubscribePower?.()
+    unsubscribePower = null
     // Runs even with no timer left: a poll can still be mid-fetch, and its outcome
     // must not land after the poller was told to stop.
     pollRun?.abort()
@@ -204,6 +243,7 @@ export function stopNodeInfoPoller(): void {
 }
 
 function pollNodeInfoOnce(): void {
+    if (isSystemSuspended()) return
     const run = pollRun
     if (!run) return
 

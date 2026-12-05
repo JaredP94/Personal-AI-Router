@@ -8,6 +8,7 @@ import { is } from '@electron-toolkit/utils'
 import type { OverviewCommand, OverviewMessage } from '@/shared/types/overview'
 import { createStructuredLogger } from '@/shared/utils/log'
 import { openExternalSafe } from '@/electron/open-external'
+import { flushHiddenWindowIfStale } from '@/electron/service-bridge/broadcaster'
 import {
     rescheduleNodeInfoPoller,
     wakeNodeInfoPoller
@@ -292,10 +293,12 @@ export function createOverviewWindow(): void {
     overviewWindow = window
 
     window.on('show', () => {
+        flushHiddenWindowIfStale(window)
         wakeNodeInfoPoller()
     })
 
     window.on('focus', () => {
+        flushHiddenWindowIfStale(window)
         wakeNodeInfoPoller()
     })
 
@@ -312,6 +315,7 @@ export function createOverviewWindow(): void {
     })
 
     window.on('restore', () => {
+        flushHiddenWindowIfStale(window)
         wakeNodeInfoPoller()
     })
 
@@ -354,7 +358,7 @@ export function createTrayWindow(): BrowserWindow {
         return trayWindow
     }
 
-    trayWindow = new BrowserWindow({
+    const win = new BrowserWindow({
         width: 380,
         height: 100,
         show: false,
@@ -369,38 +373,41 @@ export function createTrayWindow(): BrowserWindow {
         icon,
         webPreferences
     })
+    trayWindow = win
 
-    trayWindow.on('show', () => {
+    win.on('show', () => {
+        flushHiddenWindowIfStale(win)
         wakeNodeInfoPoller()
     })
 
-    trayWindow.on('focus', () => {
+    win.on('focus', () => {
+        flushHiddenWindowIfStale(win)
         wakeNodeInfoPoller()
     })
 
-    trayWindow.on('blur', () => {
+    win.on('blur', () => {
         rescheduleNodeInfoPoller()
     })
 
-    trayWindow.on('hide', () => {
+    win.on('hide', () => {
         rescheduleNodeInfoPoller()
     })
 
-    trayWindow.on('closed', () => {
-        trayWindow = null
+    win.on('closed', () => {
+        if (trayWindow === win) trayWindow = null
     })
 
-    guardExternalNavigation(trayWindow)
-    attachWebContentsDiagnostics(trayWindow)
+    guardExternalNavigation(win)
+    attachWebContentsDiagnostics(win)
 
     const query = '?window=tray'
     if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-        trayWindow.loadURL(process.env['ELECTRON_RENDERER_URL'] + query)
+        win.loadURL(process.env['ELECTRON_RENDERER_URL'] + query)
     } else {
-        trayWindow.loadFile(join(__dirname, '../ui/index.html'), {
+        win.loadFile(join(__dirname, '../ui/index.html'), {
             search: query
         })
     }
 
-    return trayWindow
+    return win
 }

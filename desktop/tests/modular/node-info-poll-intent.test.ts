@@ -3,6 +3,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+    MODULAR_NODE_INFO_BATTERY_IDLE_POLL_INTERVAL_MS,
+    MODULAR_NODE_INFO_BATTERY_UNFOCUSED_POLL_INTERVAL_MS,
     MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS,
     MODULAR_NODE_INFO_POLL_INTERVAL_MS,
     MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS
@@ -24,14 +26,37 @@ interface FakeWindow {
 
 const mocks = vi.hoisted(() => {
     const windows: FakeWindow[] = []
-    return {
+    const handlers = new Map<string, Set<() => void>>()
+    const state = {
         state: {
             getNodeInfoPollTargets: vi.fn<BridgeState['getNodeInfoPollTargets']>(),
             mergeNodeInfoResponse: vi.fn<BridgeState['mergeNodeInfoResponse']>()
         },
         windows,
-        windowQueryFailed: false
+        windowQueryFailed: false,
+        onBattery: false,
+        powerMonitor: {
+            on: (event: string, listener: () => void) => {
+                let set = handlers.get(event)
+                if (!set) {
+                    set = new Set()
+                    handlers.set(event, set)
+                }
+                set.add(listener)
+            },
+            removeListener: (event: string, listener: () => void) => {
+                handlers.get(event)?.delete(listener)
+            },
+            emit: (event: string) => {
+                for (const listener of [...(handlers.get(event) ?? [])]) listener()
+            },
+            removeAllListeners: () => {
+                handlers.clear()
+            },
+            isOnBatteryPower: () => state.onBattery
+        }
     }
+    return state
 })
 
 vi.mock('electron', () => ({
@@ -40,7 +65,8 @@ vi.mock('electron', () => ({
             if (mocks.windowQueryFailed) throw new Error('BrowserWindow unavailable')
             return mocks.windows
         }
-    }
+    },
+    powerMonitor: mocks.powerMonitor
 }))
 
 vi.mock('@/electron/service-bridge/modular-state', () => ({
@@ -139,6 +165,8 @@ describe('node info poll intent', () => {
         ])
         mocks.windows = []
         mocks.windowQueryFailed = false
+        mocks.onBattery = false
+        mocks.powerMonitor.removeAllListeners()
     })
 
     afterEach(() => {
@@ -229,5 +257,75 @@ describe('node info poll intent', () => {
         )
         expect(fetchMock).toHaveBeenCalledTimes(4)
         expect(pollHeaderOf(fetchMock.mock.calls[3][1])).toBe('background')
+    })
+
+    it('drops focused polling to hidden background on lock-screen and wakes immediately on unlock', async () => {
+        mocks.windows = [shown()]
+        startNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+        expect(pollHeaderOf(fetchMock.mock.calls[0][1])).toBe('foreground')
+
+        mocks.powerMonitor.emit('lock-screen')
+        await vi.advanceTimersByTimeAsync(MODULAR_NODE_INFO_POLL_INTERVAL_MS)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+
+        await vi.advanceTimersByTimeAsync(
+            MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS - MODULAR_NODE_INFO_POLL_INTERVAL_MS
+        )
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+        expect(pollHeaderOf(fetchMock.mock.calls[1][1])).toBe('background')
+
+        mocks.powerMonitor.emit('unlock-screen')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(fetchMock).toHaveBeenCalledTimes(3)
+        expect(pollHeaderOf(fetchMock.mock.calls[2][1])).toBe('foreground')
+    })
+
+    it('widens unfocused and hidden polling on battery while keeping focused at 2s', async () => {
+        mocks.onBattery = true
+        mocks.windows = [shown()]
+        startNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+
+        await vi.advanceTimersByTimeAsync(MODULAR_NODE_INFO_POLL_INTERVAL_MS)
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+
+        mocks.windows = [unfocused()]
+        mocks.powerMonitor.emit('on-battery')
+        await vi.advanceTimersByTimeAsync(MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS)
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(
+            MODULAR_NODE_INFO_BATTERY_UNFOCUSED_POLL_INTERVAL_MS -
+                MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS
+        )
+        expect(fetchMock).toHaveBeenCalledTimes(3)
+
+        mocks.windows = [hidden()]
+        rescheduleNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS)
+        expect(fetchMock).toHaveBeenCalledTimes(3)
+        await vi.advanceTimersByTimeAsync(
+            MODULAR_NODE_INFO_BATTERY_IDLE_POLL_INTERVAL_MS -
+                MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS
+        )
+        expect(fetchMock).toHaveBeenCalledTimes(4)
+    })
+
+    it('halts polling on system suspend and resumes cleanly on wake', async () => {
+        mocks.windows = [shown()]
+        startNodeInfoPoller()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+
+        mocks.powerMonitor.emit('suspend')
+        await vi.advanceTimersByTimeAsync(MODULAR_NODE_INFO_BATTERY_IDLE_POLL_INTERVAL_MS * 2)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+
+        mocks.powerMonitor.emit('resume')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+        expect(pollHeaderOf(fetchMock.mock.calls[1][1])).toBe('foreground')
     })
 })
