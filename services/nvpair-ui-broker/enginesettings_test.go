@@ -21,6 +21,45 @@ import (
 	"nvpair-ui-broker/relay"
 )
 
+func TestRefreshEngineSettingsOnProxyChange(t *testing.T) {
+	h := newSettingsHarness(t)
+	b := h.b
+	b.ollamaPortReady = make(chan struct{})
+	b.lmstudioPortReady = make(chan struct{})
+	close(b.ollamaPortReady)
+	close(b.lmstudioPortReady)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); b.refreshEngineSettings(ctx) }()
+	defer func() { cancel(); <-done }()
+	projectedPort := func() int {
+		t.Helper()
+		select {
+		case msg := <-h.notifications:
+			var all []settings.Snapshot
+			if msg.Method != "engine:settings-projection" || json.Unmarshal(msg.Params, &all) != nil {
+				t.Fatalf("unexpected projection: %v", msg.Method)
+			}
+			for _, st := range all {
+				if st.Engine == "omlx" {
+					return st.EffectiveProxyPort
+				}
+			}
+			t.Fatal("missing oMLX projection")
+		case <-time.After(time.Second):
+			t.Fatal("settings projection waited for periodic poll")
+		}
+		return -1
+	}
+	if projectedPort() == 0 {
+		t.Fatal("missing initial proxy port")
+	}
+	b.setOMLXProxy(nil)
+	if projectedPort() != 0 {
+		t.Fatal("projection retained removed proxy")
+	}
+}
+
 type settingsHarness struct {
 	b                *Broker
 	notifications    chan *Message

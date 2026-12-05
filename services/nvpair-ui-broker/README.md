@@ -66,8 +66,8 @@ lifecycle, and relay rules.
 
 These responsibilities live in the broker itself rather than in a worker:
 
-- **Engine advertising.** The broker polls local Ollama, LM Studio, oMLX and llama.cpp
-  availability and registers each running engine's port (`ol` / `lm` / `om` / `lc`)
+- **Engine advertising.** The broker checks local Ollama, LM Studio, oMLX and llama.cpp
+  availability on changes and registers each available engine's proxy port (`ol` / `lm` / `om` / `lc`)
   with discovery, carrying all four in this host's single `_nvpair-node` record. The
   model list is not part of that record — it is served over HTTP by
   `nvpair-engine-manager` on the `em` service and fetched by a peer's daemon
@@ -188,10 +188,12 @@ port-operation serialiser. Use the reported port, not a hardcoded endpoint.
 
 **`nvpair-node-info`** is spawned next. It's a server, not an event source: it stands up the local `/v1/node-info` HTTP endpoint (GPU/CPU/memory inventory). It does not advertise itself — the broker registers its `ni` port with the scanner daemon, which carries it in the node record, and a peer's daemon authenticates `/v1/node-info` over pinned cluster mTLS before using its hardware or service metadata. The broker consumes observed-address notifications and correlates health responses from node-info's stdout. Spawning it is **optional**: if the binary can't be resolved (and no `--node-info-path` override was given) the broker logs a warning and continues serving discovery without it.
 
-**Engine advertising.** The broker runs an internal 5 s poll loop against local Ollama at its configured backend port and LM Studio (`GET /v1/models`) and reconciles this node's engine registration with the scanner daemon:
+**Engine advertising.** Engine state and proxy readiness changes wake the broker's settings and advertising checks. A 30 s reconciliation catches changes without a notification. For Ollama, LM Studio, oMLX and llama.cpp:
 
-- engine **up** → register `ol` / `lm` at the engine's real port, never the proxy's own, to prevent a self-forward loop;
-- engine **down** → unregister it.
+- engine healthy and proxy ready → register the **proxy** port with discovery and give the proxy the distinct loopback engine port;
+- otherwise → unregister the service and clear the proxy's local engine target.
+
+An unchanged, acknowledged target is not pushed again. A failed push is retried at reconciliation; a replacement proxy receives its own initial target.
 
 The daemon folds those registrations into this host's single `_nvpair-node` record, so a peer discovers the engine through the shared channel. The model list is not part of that registration — it's served over HTTP by `nvpair-engine-manager` (the `em` service, `GET /v1/models`) and enriched onto each node by the peer's daemon. There is no separate advertiser subprocess and no manual-advertise RPC.
 

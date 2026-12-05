@@ -188,6 +188,8 @@ type Broker struct {
 	// restart so unrelated settings reads remain responsive. Port-op comes
 	// first; see portoperation.go for the complete lock/callback discipline.
 	portOperations            sync.Map             // engine -> *enginePortOperation; see portoperation.go
+	engineRefreshWakes        sync.Map             // loop name -> chan struct{}; notifications never block worker readers
+	engineProjectionWorker    *rpcWorker           // guarded by engineConfigMu; queued/delivered projection target
 	settingsPublication       *settingsPublication // guarded by engineConfigMu; full snapshots coalesce
 	settingsPublishing        bool                 // guarded by engineConfigMu
 	settingsApplyWorkDeadline atomic.Int64         // shared by journal reads while Apply owns settingsApplyMu
@@ -622,6 +624,9 @@ func (b *Broker) setProxy(p *proxyProcess) {
 	b.workersMu.Lock()
 	b.proxy = p
 	b.workersMu.Unlock()
+	if p == nil {
+		b.wakeEngineRefresh("ollama")
+	}
 }
 
 func (b *Broker) getProxy() *proxyProcess {
@@ -666,6 +671,7 @@ func (b *Broker) setEngineMgr(w *rpcWorker) {
 	b.workersMu.Lock()
 	b.engineMgr = w
 	b.workersMu.Unlock()
+	b.wakeEngineRefresh("")
 }
 
 func (b *Broker) getEngineMgr() *rpcWorker {
@@ -1473,7 +1479,16 @@ func (b *Broker) forwardEngineNotification(method string, params json.RawMessage
 	if b.dispatchErrorsNotif("engine-manager", method, params) {
 		return
 	}
+	if method == "engine:state-changed" {
+		var p struct {
+			Engine string `json:"engine"`
+		}
+		if json.Unmarshal(params, &p) == nil && engineSettingsService(p.Engine) != "" {
+			b.wakeEngineRefresh(p.Engine)
+		}
+	}
 	if method == "engine:ready" {
+		b.wakeEngineRefresh("")
 		b.reconcileLMStudioProxyAfterEngineManagerReady()
 	}
 	if method == noderec.MethodSubscribe {

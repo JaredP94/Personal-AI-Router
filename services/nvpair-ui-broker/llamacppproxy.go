@@ -27,6 +27,9 @@ func (b *Broker) setLlamaCPPProxy(p *proxyProcess) {
 	b.workersMu.Lock()
 	b.llamacppProxy = p
 	b.workersMu.Unlock()
+	if p == nil {
+		b.wakeEngineRefresh("llamacpp")
+	}
 }
 
 func (b *Broker) getLlamaCPPProxy() *proxyProcess {
@@ -144,6 +147,7 @@ func (b *Broker) reconcileLlamaCPPProxyPortOnReadyForGeneration(generation uint6
 	}
 	b.repushPriority("llamacpp")
 	b.reconcileAdvertiseLlamaCPP(http.DefaultClient)
+	b.wakeEngineRefresh("settings")
 }
 
 // Prepare accepted settings before spawning; implicit defaults may move to an

@@ -28,6 +28,78 @@ func (s *blockedSettingsSink) Write(frame []byte) (int, error) {
 	return len(frame), nil
 }
 
+func TestEngineManagerReplacementDuringSettingsPublication(t *testing.T) {
+	h := newSettingsHarness(t)
+	b := h.b
+	b.ollamaPortReady, b.lmstudioPortReady = make(chan struct{}), make(chan struct{})
+	close(b.ollamaPortReady)
+	close(b.lmstudioPortReady)
+	sink := &blockedSettingsSink{entered: make(chan struct{}), release: make(chan struct{}), frames: make(chan []byte, 10)}
+	b.codec = NewCodec(sink)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); b.refreshEngineSettings(ctx) }()
+	var release sync.Once
+	defer func() { release.Do(func() { close(sink.release) }); cancel(); <-done }()
+	select {
+	case <-sink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("initial projection not queued")
+	}
+
+	// Keep launch facts unchanged across replacement, but observe the new
+	// pipe independently. The original publication is still blocked at its
+	// desktop sink while the replacement is reconciled.
+	old := b.getEngineMgr()
+	replacement, reader := newTestRPCWorkerPipe(t)
+	reads := make(chan struct{}, 4)
+	projections := make(chan *Message, 1)
+	go func() {
+		for {
+			m, err := reader.Read()
+			if err != nil {
+				return
+			}
+			if m.Method == "engine:get-launch" {
+				raw, rpcErr, err := old.Call(ctx, m.Method, m.Params)
+				if err != nil || rpcErr != nil {
+					return
+				}
+				_ = reader.Respond(m.ID, raw)
+				reads <- struct{}{}
+			} else if m.Method == "engine:settings-projection" {
+				projections <- m
+			}
+		}
+	}()
+	b.setEngineMgr(replacement)
+	for range 4 {
+		select {
+		case <-reads:
+		case <-time.After(time.Second):
+			t.Fatal("replacement was not reconciled")
+		}
+	}
+	release.Do(func() { close(sink.release) })
+	select {
+	case m := <-projections:
+		var rows []settings.Snapshot
+		if json.Unmarshal(m.Params, &rows) != nil || len(rows) != 4 {
+			t.Fatal("replacement missed full projection")
+		}
+		select {
+		case initial := <-h.notifications:
+			if string(initial.Params) != string(m.Params) {
+				t.Fatal("replacement changed projection sequence")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing initial projection")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("old worker receipt suppressed replacement projection")
+	}
+}
+
 func TestSettingsProjectionBackpressureDoesNotHoldApplyMutex(t *testing.T) {
 	sink := &blockedSettingsSink{entered: make(chan struct{}), release: make(chan struct{}), frames: make(chan []byte, 10)}
 	var releaseOnce sync.Once
