@@ -23,6 +23,9 @@ func TestLlamaPeerInventoryIncludesStoppedCache(t *testing.T) {
 	if err := pullLlamaTest(ex, "peer-inventory"); err != nil {
 		t.Fatal(err)
 	}
+	if before := ex.ModelsResult(context.Background()); len(before.DownloadedByEngine["llamacpp"]) != 1 {
+		t.Fatalf("unexpected initial inventory: %+v", before)
+	}
 	if err := os.WriteFile(filepath.Join(cache, "manual.gguf"), llamaTestBytes(), 0600); err != nil {
 		t.Fatal(err)
 	}

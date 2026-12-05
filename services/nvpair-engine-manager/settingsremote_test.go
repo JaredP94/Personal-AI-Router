@@ -9,11 +9,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
-	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nvpair-shared/clustertrust"
@@ -138,7 +139,7 @@ func TestSettingsPairedMutationPushObserversAndRevocation(t *testing.T) {
 		return res, bufio.NewScanner(res.Body)
 	}
 	_, scanB := open(clientB)
-	resC, scanC := open(clientC)
+	_, scanC := open(clientC)
 	read := func(scan *bufio.Scanner, want uint64) {
 		t.Helper()
 		for scan.Scan() {
@@ -183,20 +184,84 @@ func TestSettingsPairedMutationPushObserversAndRevocation(t *testing.T) {
 	if response.StatusCode != 403 {
 		t.Fatal("unpinned mutation accepted")
 	}
+	nextFrame := make(chan bool, 1)
+	go func() { nextFrame <- scanC.Scan() }()
+	select {
+	case <-nextFrame:
+		t.Fatal("idle authorization check wrote to settings stream")
+	case <-time.After(1200 * time.Millisecond):
+	}
 	if err := os.Remove(filepath.Join(a, "trusted", "c.json")); err != nil {
 		t.Fatal(err)
 	}
-	mesh.Refresh()
-	ended := make(chan error, 1)
-	go func() { _, err := io.Copy(io.Discard, resC.Body); ended <- err }()
 	select {
-	case <-ended:
+	case ok := <-nextFrame:
+		if ok {
+			t.Fatal("frame delivered after revocation")
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("revoked peer stream did not close")
 	}
 	// A reconnected remaining peer atomically receives the latest full state.
 	_, again := open(clientB)
 	read(again, 2)
+}
+
+// HTTP/2 ends a stream when its write deadline expires, even if no write
+// is attempted then. Model that deadline without a 30-second wall-clock test.
+type settingsDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+	timer  *time.Timer
+	writes []time.Time
+}
+
+func (w *settingsDeadlineRecorder) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, time.Now())
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *settingsDeadlineRecorder) SetWriteDeadline(at time.Time) error {
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	if !at.IsZero() {
+		w.timer = time.AfterFunc(time.Until(at), w.cancel)
+	}
+	return nil
+}
+
+func TestSettingsIdleStreamSurvivesToKeepalive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir, _ := settingsMesh(t, "owner")
+		_, pemBytes := settingsMesh(t, "reader")
+		settingsPin(t, dir, "reader", pemBytes)
+		block, _ := pem.Decode(pemBytes)
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := httptest.NewRequestWithContext(ctx, "GET", settingsPath+"events", nil)
+		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+		ex := &Executor{settingsParent: func(context.Context, string, settings.Request, string) (json.RawMessage, error) { return nil, nil }}
+		rec := &settingsDeadlineRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+		server := &controlServer{exec: ex, mesh: clustertrust.Open(dir)}
+		done := make(chan struct{})
+		go func() { defer close(done); server.streamSettings(rec, req) }()
+		synctest.Wait()
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		cancel()
+		<-done
+		if len(rec.writes) != 2 || rec.writes[1].Sub(rec.writes[0]) != 30*time.Second {
+			t.Fatalf("unexpected idle write times: %v", rec.writes)
+		}
+		if got := rec.Body.String(); got != "[]\nnull\n" {
+			t.Fatalf("missing keepalive after idle interval: %q", got)
+		}
+	})
 }
 
 func TestPeerSettingsStreamIncludesLlamaCppUpdates(t *testing.T) {

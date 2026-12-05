@@ -16,6 +16,8 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
+const settingsKeepalive = 30 * time.Second
+
 const settingsPath = "/v1/engine-settings/"
 
 func (s *controlServer) settingsRoutes(mux *http.ServeMux) {
@@ -100,8 +102,16 @@ func (s *controlServer) streamSettings(w http.ResponseWriter, r *http.Request) {
 		if json.NewEncoder(w).Encode(value) != nil {
 			return false
 		}
-		return controller.Flush() == nil
+		if controller.Flush() != nil {
+			return false
+		}
+		// Bound a blocked write, not the idle interval until the next frame.
+		_ = controller.SetWriteDeadline(time.Time{})
+		return true
 	}
+	// Refresh disk-backed authorization on its original cadence, independently
+	// of idle network writes. Every data frame also rechecks the pin.
+	lastWrite := time.Now()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -116,13 +126,17 @@ func (s *controlServer) streamSettings(w http.ResponseWriter, r *http.Request) {
 			if !send(snapshot) {
 				return
 			}
+			lastWrite = time.Now()
 		case <-ticker.C:
 			s.mesh.Refresh()
 			if _, ok := s.mesh.VerifyClientPin(r); !ok {
 				return
 			}
-			if !send(nil) {
-				return
+			if time.Since(lastWrite) >= settingsKeepalive {
+				if !send(nil) {
+					return
+				}
+				lastWrite = time.Now()
 			}
 		}
 	}
@@ -236,12 +250,12 @@ func (m *Manager) consumeSettingsStream(parent context.Context, peer ecPeer) {
 	if response.StatusCode != http.StatusOK {
 		return
 	}
-	watchdog := time.AfterFunc(15*time.Second, cancel)
+	watchdog := time.AfterFunc(2*settingsKeepalive, cancel)
 	defer watchdog.Stop()
 	scanner := bufio.NewScanner(response.Body)
 	scanner.Buffer(make([]byte, 4096), 256*1024)
 	for scanner.Scan() {
-		watchdog.Reset(15 * time.Second)
+		watchdog.Reset(2 * settingsKeepalive)
 		var snapshots []settings.Snapshot
 		if json.Unmarshal(scanner.Bytes(), &snapshots) != nil {
 			return

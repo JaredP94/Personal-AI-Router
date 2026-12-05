@@ -42,6 +42,7 @@ type EngineStatus struct {
 
 // engineState is the per-engine runtime state.
 type engineState struct {
+	inventory      *modelInventoryCache // invalidate before model readers can skip this operation
 	manifest       *Manifest
 	plat           *Platform
 	logs           *logBuffer
@@ -102,6 +103,7 @@ func (st *engineState) platformSnapshot() (Platform, string) {
 func (st *engineState) lockOperation() {
 	st.opMu.Lock()
 	st.mu.Lock()
+	st.inventory.invalidate()
 	st.opDone = make(chan struct{})
 	st.revision++
 	st.mu.Unlock()
@@ -121,6 +123,7 @@ func (st *engineState) unlockOperation() {
 // layer runs the long ones (install, start) in goroutines so the read
 // loop stays responsive.
 type Executor struct {
+	inventory      modelInventoryCache
 	llamaHub       *llamaHub
 	llamaFreeSpace func(*os.File) (uint64, error)
 	llamaCommit    func(*os.File, string, string) error
@@ -281,6 +284,7 @@ func (e *Executor) state(engine string) (*engineState, error) {
 		return nil, fmt.Errorf("engine %q has no platform block for %s/%s", engine, runtime.GOOS, runtime.GOARCH)
 	}
 	st := &engineState{
+		inventory:  &e.inventory,
 		manifest:   m,
 		plat:       plat,
 		logs:       newLogBuffer(),

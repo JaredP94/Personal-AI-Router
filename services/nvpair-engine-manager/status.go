@@ -468,5 +468,6 @@ func (e *Executor) emitState(engine string) {
 	if err != nil {
 		return
 	}
+	e.inventory.invalidate()
 	e.notify("engine:state-changed", e.snapshot(engine, st))
 }

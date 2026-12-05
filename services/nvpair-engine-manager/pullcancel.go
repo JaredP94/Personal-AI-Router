@@ -116,6 +116,7 @@ func (e *Executor) trackedPull(ctx context.Context, engine, model, opID string, 
 	if stage == "error" {
 		percent = -1
 	}
+	e.inventory.invalidate()
 	e.emitPullProgress(ProgressEvent{Engine: engine, Model: model, OpID: opID, Op: "pull", Stage: stage, Message: message, Percent: percent})
 	return result, err
 }

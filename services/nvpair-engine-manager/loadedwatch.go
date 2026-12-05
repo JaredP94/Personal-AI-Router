@@ -85,7 +85,7 @@ func (e *Executor) watchLoaded(ctx context.Context) {
 // prevLoaded. Split out of watchLoaded so the diff logic is unit-testable
 // without goroutines or timers.
 func (e *Executor) sweepLoaded(ctx context.Context, prevLoaded map[string][]string) (changed []string, next map[string][]string, res ModelsResult) {
-	res = e.ModelsResult(ctx)
+	res, _ = e.readModelInventory(ctx, true)
 	changed = changedEngines(prevLoaded, res.LoadedByEngine)
 	next = make(map[string][]string, len(prevLoaded)+len(res.LoadedByEngine))
 	for name, ld := range prevLoaded {
@@ -101,6 +101,7 @@ func (e *Executor) sweepLoaded(ctx context.Context, prevLoaded map[string][]stri
 // Called after an action that may change residency (load/unload/pull/…) so the
 // engine:models-changed push doesn't wait up to a full poll interval.
 func (e *Executor) pokeLoaded() {
+	e.inventory.invalidate()
 	select {
 	case e.loadedPoke <- struct{}{}:
 	default:

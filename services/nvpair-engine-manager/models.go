@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"maps"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -79,10 +81,108 @@ func (e *Executor) ModelsResult(ctx context.Context) ModelsResult {
 // modelsResult also reports a canceled sweep to HTTP callers, which must not
 // replace a peer's last-good inventory with a successful partial response.
 func (e *Executor) modelsResult(ctx context.Context) (ModelsResult, error) {
+	return e.readModelInventory(ctx, false)
+}
+
+// A watcher tick must still observe external evictions on live engines. Idle
+// ticks and ordinary RPC/HTTP readers share the last complete inventory.
+func (e *Executor) readModelInventory(ctx context.Context, watching bool) (ModelsResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, modelsTimeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return ModelsResult{Models: []string{}}, err
+	}
+	stamp, usable := e.llamaDirectoryStamp()
+	cache := &e.inventory
+	cache.mu.Lock()
+	if usable && time.Now().Before(cache.expires) && sameDirectoryStamp(stamp, cache.stamp) &&
+		!(watching && len(cache.result.LoadedByEngine) > 0) {
+		res := cache.result
+		cache.mu.Unlock()
+		return res.clone(), ctx.Err()
+	}
+	// Don't borrow another caller's deadline or hold a lock across a sweep.
+	// A newer sweep or mutation must win over an older in-flight result.
+	cache.generation++
+	generation := cache.generation
+	cache.expires = time.Time{}
+	cache.mu.Unlock()
+	expires := time.Now().Add(30 * time.Second)
+	res, complete, err := e.sweepModelInventory(ctx)
+	if complete && usable && err == nil && ctx.Err() == nil {
+		cache.mu.Lock()
+		if generation == cache.generation {
+			cache.result, cache.stamp, cache.expires = res.clone(), stamp, expires
+		}
+		cache.mu.Unlock()
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	return res, err
+}
 
+type modelInventoryCache struct {
+	mu         sync.Mutex
+	generation uint64
+	result     ModelsResult
+	stamp      os.FileInfo
+	expires    time.Time
+}
+
+func (c *modelInventoryCache) invalidate() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.generation++
+	c.expires = time.Time{}
+	c.mu.Unlock()
+}
+
+// Use the same no-follow walk as the inventory itself. A missing directory
+// is cacheable; an inaccessible or unsafe path is not.
+func (e *Executor) llamaDirectoryStamp() (os.FileInfo, bool) {
+	st, err := e.state("llamacpp")
+	if err != nil {
+		return nil, true
+	}
+	dir, err := openLlamaCache(st.installDir+"-models", false)
+	if err != nil {
+		return nil, os.IsNotExist(err)
+	}
+	defer dir.Close()
+	info, err := dir.Stat()
+	return info, err == nil
+}
+
+func sameDirectoryStamp(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime())
+}
+
+func cloneInventoryRows[T any](rows map[string][]T) map[string][]T {
+	out := maps.Clone(rows)
+	for name, row := range out {
+		out[name] = slices.Clone(row)
+	}
+	return out
+}
+
+func (r ModelsResult) clone() ModelsResult {
+	r.Models = slices.Clone(r.Models)
+	r.ByEngine = cloneInventoryRows(r.ByEngine)
+	r.LoadedByEngine = cloneInventoryRows(r.LoadedByEngine)
+	r.DownloadedByEngine = cloneInventoryRows(r.DownloadedByEngine)
+	r.DownloadErrorsByEngine = maps.Clone(r.DownloadErrorsByEngine)
+	return r
+}
+
+func (e *Executor) sweepModelInventory(ctx context.Context) (ModelsResult, bool, error) {
 	type engineResult struct {
+		partial   bool
 		models    []string
 		modelsOK  bool
 		loaded    []string
@@ -169,6 +269,7 @@ func (e *Executor) modelsResult(ctx context.Context) (ModelsResult, error) {
 					slog.Debug("engine:models loaded_models returned an invalid inventory", "engine", name)
 				}
 			}
+			result.partial = listSpec != nil && !result.modelsOK || loadedSpec != nil && !result.loadedOK
 		}(i, name, listSpec, loadedSpec)
 	}
 	wg.Wait()
@@ -228,14 +329,16 @@ func (e *Executor) modelsResult(ctx context.Context) (ModelsResult, error) {
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return res, err
+		return res, false, err
 	}
+	complete := len(res.DownloadErrorsByEngine) == 0
 	for _, result := range results {
+		complete = complete && !result.partial
 		if result.statusErr != nil {
-			return res, result.statusErr
+			return res, false, result.statusErr
 		}
 	}
-	return res, nil
+	return res, complete, nil
 }
 
 // extractStrings is the value-only wrapper used by focused extractor tests.
