@@ -7,7 +7,6 @@ package main
 
 import (
 	"context"
-	"os/exec"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -122,13 +121,51 @@ func readSwap() (*uint64, *uint64) {
 	return &total, &used
 }
 
-func readThermalPressure(ctx context.Context) string {
-	collectCtx, cancel := context.WithTimeout(ctx, CollectionTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(collectCtx, "/usr/bin/notifyutil", "-g", "com.apple.system.thermalpressurelevel").Output()
+const thermalPressureNotifyKey = "com.apple.system.thermalpressurelevel"
+
+type thermalPressureReader struct {
+	mu         sync.Mutex
+	token      int32
+	registered bool
+}
+
+var darwinThermalPressure thermalPressureReader
+
+func (r *thermalPressureReader) read(ctx context.Context) string {
+	if ctx != nil && ctx.Err() != nil {
+		return ""
+	}
+	libs, err := getDarwinLibs()
 	if err != nil {
 		return ""
 	}
-	pressure, _ := parseThermalPressure(string(out))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.registered {
+		if libs.notifyRegisterCheck(thermalPressureNotifyKey, &r.token) != notifyStatusOK {
+			return ""
+		}
+		r.registered = true
+	}
+
+	var state uint64
+	if libs.notifyGetState(r.token, &state) != notifyStatusOK {
+		_ = libs.notifyCancel(r.token)
+		r.registered = false
+		if libs.notifyRegisterCheck(thermalPressureNotifyKey, &r.token) != notifyStatusOK {
+			return ""
+		}
+		r.registered = true
+		if libs.notifyGetState(r.token, &state) != notifyStatusOK {
+			return ""
+		}
+	}
+
+	pressure, _ := thermalPressureName(state)
 	return pressure
+}
+
+func readThermalPressure(ctx context.Context) string {
+	return darwinThermalPressure.read(ctx)
 }

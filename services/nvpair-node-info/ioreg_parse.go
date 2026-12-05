@@ -64,12 +64,15 @@ func parseIORegistryGPUs(data []byte, systemMemory uint64) ([]darwinGPURecord, e
 	if _, err := plist.Unmarshal(data, &roots); err != nil {
 		return nil, fmt.Errorf("decode ioreg plist: %w", err)
 	}
+	return recordsFromIORegistryEntries(roots, systemMemory), nil
+}
 
+func recordsFromIORegistryEntries(roots []ioRegistryEntry, systemMemory uint64) []darwinGPURecord {
 	records := make([]darwinGPURecord, 0, len(roots))
 	for _, root := range roots {
 		appendIORegistryGPUs(root, systemMemory, &records)
 	}
-	return records, nil
+	return records
 }
 
 func appendIORegistryGPUs(entry ioRegistryEntry, systemMemory uint64, records *[]darwinGPURecord) {

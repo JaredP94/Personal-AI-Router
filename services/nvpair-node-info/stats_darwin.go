@@ -153,7 +153,7 @@ func (c *statsCollector) collectGPU(ctx context.Context) {
 	if err != nil {
 		if ctx.Err() == nil {
 			c.gpuWarning.Do(func() {
-				slog.Warn("ioreg GPU metrics unavailable; retrying", "err", err)
+				slog.Warn("IOKit GPU metrics unavailable; retrying", "err", err)
 			})
 		}
 		return
@@ -270,14 +270,23 @@ func readDarwinMemoryUsed() (uint64, bool) {
 	return memory.Used, true
 }
 
+var darwinMemoryTotal atomic.Uint64
+
+func cachedDarwinMemoryTotal() uint64 {
+	if total := darwinMemoryTotal.Load(); total > 0 {
+		return total
+	}
+	total := detectMemoryTotal()
+	if total > 0 {
+		darwinMemoryTotal.Store(total)
+	}
+	return total
+}
+
 func readDarwinGPUStats(ctx context.Context) (darwinGPUReading, error) {
-	data, err := readDarwinIORegistryContext(ctx)
+	entries, err := readDarwinIOAcceleratorEntries(ctx)
 	if err != nil {
 		return darwinGPUReading{}, err
 	}
-	var systemMemory uint64
-	if memory, memoryErr := mem.VirtualMemory(); memoryErr == nil {
-		systemMemory = memory.Total
-	}
-	return dynamicGPUReadingFromIORegistry(data, systemMemory)
+	return dynamicGPUReadingFromEntries(entries, cachedDarwinMemoryTotal()), nil
 }

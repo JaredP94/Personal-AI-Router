@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -63,25 +64,33 @@ func parseMacmonLine(line []byte) (macmonSample, bool) {
 	return sample, sample.CPUTempC != nil || sample.GPUTempC != nil || sample.Fans != nil || sample.Power != nil
 }
 
+func thermalPressureName(level uint64) (string, bool) {
+	switch level {
+	case 0:
+		return "nominal", true
+	case 1:
+		return "moderate", true
+	case 2:
+		return "heavy", true
+	case 3:
+		return "trapping", true
+	case 4:
+		return "sleeping", true
+	default:
+		return "", false
+	}
+}
+
 func parseThermalPressure(notifyutilOut string) (string, bool) {
 	fields := strings.Fields(notifyutilOut)
 	if len(fields) != 2 || fields[0] != "com.apple.system.thermalpressurelevel" {
 		return "", false
 	}
-	switch fields[1] {
-	case "0":
-		return "nominal", true
-	case "1":
-		return "moderate", true
-	case "2":
-		return "heavy", true
-	case "3":
-		return "trapping", true
-	case "4":
-		return "sleeping", true
-	default:
+	level, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
 		return "", false
 	}
+	return thermalPressureName(level)
 }
 
 func memoryPressureName(level uint32) (string, bool) {

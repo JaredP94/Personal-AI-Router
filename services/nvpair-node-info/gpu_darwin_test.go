@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 )
 
 func TestStaticGPUsFromIORegistry(t *testing.T) {
@@ -38,12 +37,33 @@ func TestStaticGPUsFromIORegistry(t *testing.T) {
 	}
 }
 
-func TestReadDarwinIORegistryTimeout(t *testing.T) {
-	_, err := readDarwinIORegistryWithRunner(context.Background(), time.Millisecond, func(ctx context.Context) ([]byte, error) {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("error = %v, want context deadline exceeded", err)
+func TestReadDarwinIOAcceleratorEntriesCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := readDarwinIOAcceleratorEntries(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context canceled", err)
+	}
+}
+
+func TestReadDarwinIOAcceleratorEntriesLive(t *testing.T) {
+	entries, err := readDarwinIOAcceleratorEntries(context.Background())
+	if err != nil {
+		t.Fatalf("readDarwinIOAcceleratorEntries() error = %v", err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("expected at least one IOAccelerator entry on macOS")
+	}
+	for i, entry := range entries {
+		if entry.EntryID == 0 {
+			t.Fatalf("entry %d has zero EntryID", i)
+		}
+		if entry.Model == "" && entry.EntryName == "" && entry.ObjectClass == "" {
+			t.Fatalf("entry %d missing identity fields: %+v", i, entry)
+		}
+	}
+	reading := dynamicGPUReadingFromEntries(entries, cachedDarwinMemoryTotal())
+	if len(reading.inventory) == 0 || len(reading.stats) == 0 {
+		t.Fatalf("expected non-empty inventory and stats, got %+v", reading)
 	}
 }
