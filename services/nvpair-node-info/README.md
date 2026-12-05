@@ -100,6 +100,7 @@ Field notes:
   - missing or unknown headers behave as `foreground`.
   - When neither lease is active and `localExecution` is false, sampling relaxes to idle (10 s interval).
   - Leases have a 6 s TTL (`LeaseTTL`). Any renewal that raises the sampling mode wakes the collector immediately.
+  - When a macOS host is running on battery power, non-loopback `foreground` (and missing-header) requests peek without renewing the interactive lease, keeping idle cadence at 10 s unless the local UI is focused or local execution / scheduling demand is active.
 - The scanner and `nvpair-manual-nodes` send `scheduling` only while the broker reports scheduling demand via `telemetry/set-scheduling-demand` `{"active": bool}`; otherwise they poll as `background` and renew no lease. The broker sends true while any workload in its store is non-terminal (queued or running, local or peer-origin) and false when the last one finishes or is removed, re-asserting the value on every worker (re)spawn. Both workers default to inactive, so an idle fleet renews no scheduling lease. Because their poll cadence is fixed, a cold start or a fresh transition can leave up to one poll interval at `background` before the next poll renews the lease; a sample from that gap is never reported as fresher than its true age.
 - The parent broker pushes `stats/set-demand` with `{"localExecution": bool}` over stdin on start and on workload change. When `localExecution` is true (at least one active non-terminal workload is scheduled on this node), sampling stays in interactive mode (2 s) regardless of incoming poll headers.
 
@@ -181,9 +182,13 @@ the existing GPU fields are unchanged.
 
 Macmon readings and their `msSince` are dropped when older than 3 × the
 interval at which that sample was collected. Direct thermal pressure,
-memory pressure, and swap readings remain present independently. A `macmon`
-status of `available` whose sample is missing or stale is reported as `failed`.
-A missing sample has no `msSince`.
+memory pressure, and swap readings remain present independently. While a
+`darwin/arm64` node is in idle mode, `macmon` is suspended to eliminate
+background wakeups; stale macmon readings and `msSince` are omitted while
+preserving `"macmon": "available"`, and `macmon` restarts immediately when
+interactive or scheduling demand resumes. Otherwise, a `macmon` status of
+`available` whose sample is missing or stale is reported as `failed`. A missing
+sample has no `msSince`.
 
 ## Discovery
 
@@ -193,7 +198,7 @@ The service no longer advertises itself over mDNS. Its parent (the broker) regis
 
 - **Windows** (first-class): GPU inventory comes from DXGI (vendor-agnostic, includes dedicated capacity and shared budget). Dynamic CPU / dedicated and shared GPU usage / utilization / system-memory-used numbers come from a persistent PDH query plus `GlobalMemoryStatusEx`.
 - **Linux** (first-class): NVIDIA GPU inventory, dedicated VRAM usage, and utilization come from `nvidia-smi`; CPU and system-memory usage come from `/proc`. Unified-memory GPUs use the `/proc/meminfo` system-memory snapshot even when dynamic `nvidia-smi` collection is unavailable. Non-NVIDIA adapters fall back to names from `ghw` without dynamic GPU stats.
-- **macOS**: CPU and system-memory usage come from Mach through gopsutil's purego bindings. GPU identity, memory usage, and utilization come from the built-in, unprivileged `/usr/sbin/ioreg` command's `IOAccelerator` `PerformanceStatistics`; no sudo or private framework binding is required. Apple Silicon is supported directly. Intel/AMD fields are best-effort when their drivers expose the same dedicated-memory counters. The performance keys are undocumented and may change across macOS releases; a missing or changed key leaves only that metric out and does not stop CPU or memory collection.
+- **macOS**: CPU and system-memory usage come from Mach through gopsutil's purego bindings. GPU identity, memory usage, and utilization come in-process from IOKit `IOAccelerator` `PerformanceStatistics` via `purego`, and thermal pressure on `darwin/arm64` comes from `libsystem_notify` (`notify_register_check` / `notify_get_state`); no sudo, private framework binding, or `/usr/sbin/ioreg` / `/usr/bin/notifyutil` subprocess spawning is required. Apple Silicon is supported directly. Intel/AMD fields are best-effort when their drivers expose the same dedicated-memory counters. The performance keys are undocumented and may change across macOS releases; a missing or changed key leaves only that metric out and does not stop CPU or memory collection.
 - **Other platforms**: GPU names come from `ghw`; VRAM and dynamic stats are not reported.
 
 ## Shutdown

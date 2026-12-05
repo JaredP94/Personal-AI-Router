@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -308,6 +309,32 @@ func isBackgroundNodeInfoPoll(r *http.Request) bool {
 	return parsePollIntent(r.Header.Get("X-NVPAIR-Poll")) == PollIntentBackground
 }
 
+func isLoopbackRequest(r *http.Request) bool {
+	if r == nil || r.RemoteAddr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func effectivePollIntent(r *http.Request, onBattery bool) string {
+	if r == nil {
+		return PollIntentForeground
+	}
+	intent := parsePollIntent(r.Header.Get("X-NVPAIR-Poll"))
+	if intent == PollIntentForeground && onBattery && !isLoopbackRequest(r) {
+		return PollIntentBackground
+	}
+	return intent
+}
+
 // Version is stamped at build time via -ldflags "-X main.Version=...".
 // See versions.json at the repo root for the source of truth.
 var Version = "dev"
@@ -414,6 +441,7 @@ func main() {
 
 	collector := startStatsCollector()
 	defer collector.Stop()
+	powerMonitor := startPowerSourceMonitor()
 
 	// Membership has one source per deployment: the live mesh with a cluster
 	// directory, or the owning parent's explicit value without one.
@@ -437,7 +465,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/node-info", nodeInfoHandler(mesh, func(r *http.Request) []byte {
 		var snap statsSnapshot
-		intent := parsePollIntent(r.Header.Get("X-NVPAIR-Poll"))
+		intent := effectivePollIntent(r, powerMonitor.OnBattery())
 		switch intent {
 		case PollIntentBackground:
 			snap = collector.PeekSnapshot()
