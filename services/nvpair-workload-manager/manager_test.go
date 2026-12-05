@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"nvpair-shared/clustertrust"
+	"nvpair-shared/noderec"
 )
 
 // codecNop is a throwaway io.ReadWriter for a Manager whose broker side is
@@ -26,6 +27,53 @@ type codecNop struct{}
 
 func (codecNop) Read([]byte) (int, error)    { return 0, io.EOF }
 func (codecNop) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestDiscoverySnapshotsApplyImmediatelyAndBackfillActiveWork(t *testing.T) {
+	m := NewManager(NewCodec(codecNop{}), 0, "self", t.TempDir())
+	m.handleMessage(&Message{Method: MethodStarted, Params: lifecycleFrame("7", "running", MethodStarted, "self")})
+	select {
+	case <-m.broadcastCh: // original lifecycle event, before there were any peers
+	default:
+		t.Fatal("local lifecycle event was not queued")
+	}
+
+	peer := noderec.DirectoryNode{HostUUID: "peer", IP: "192.0.2.1",
+		Services: map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceWorkload: {Port: 14320}}}
+	apply := func(nodes ...noderec.DirectoryNode) {
+		m.handleMessage(&Message{Method: noderec.NotifyNodes, Params: mustJSON(noderec.GetNodesResult{Nodes: nodes})})
+	}
+	apply(peer)
+	if got := m.peers.targets(); len(got) != 1 || got[0].id != "peer" {
+		t.Fatalf("targets after discovery = %+v, want peer immediately", got)
+	}
+	select {
+	case frame := <-m.broadcastCh:
+		var msg Message
+		if err := json.Unmarshal(frame, &msg); err != nil {
+			t.Fatal(err)
+		}
+		var params struct {
+			Resync       bool
+			WorkloadInfo Workload
+		}
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Method != MethodStarted || !params.Resync || params.WorkloadInfo.ID != "7" {
+			t.Fatalf("unexpected backfill: %s", frame)
+		}
+	default:
+		t.Fatal("discovery did not enqueue active workload backfill")
+	}
+	apply(peer)
+	apply()
+	if got := m.peers.count(); got != 0 {
+		t.Fatalf("empty snapshot left %d targets", got)
+	}
+	if len(m.broadcastCh) != 0 {
+		t.Fatal("unchanged or removal-only snapshot enqueued redundant backfill")
+	}
+}
 
 type jSequence struct {
 	Seq int `json:"seq"`

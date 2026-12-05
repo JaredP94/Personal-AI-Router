@@ -7,8 +7,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"nvpair-shared/clustertrust"
@@ -243,6 +246,100 @@ func TestOnLocalChangeFiresForLocalNotPeer(t *testing.T) {
 	}
 }
 
+func TestHeartbeatsSkipOnlyPeersThatAcknowledgedClear(t *testing.T) {
+	selfCert, selfKey := genLeaf(t, "self")
+	pins := make(map[string][]byte)
+	type receiver struct {
+		node       RawNode
+		mgr        *Manager
+		posts      atomic.Int32
+		rejectNext atomic.Bool
+	}
+	start := func(id string) *receiver {
+		cert, key := genLeaf(t, id)
+		pins[id] = cert
+		mesh := clustertrust.Open(setupNode(t, cert, key, map[string][]byte{"self": selfCert}))
+		r := &receiver{mgr: managerForNode(id)}
+		r.mgr.upsert(localErr("stale", "self", 1))
+		mux := newErrorsMux(r.mgr, mesh)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			r.posts.Add(1)
+			if r.rejectNext.Swap(false) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			mux.ServeHTTP(w, req)
+		}))
+		srv.TLS = mesh.ServerTLSConfig()
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		addr := srv.Listener.Addr().(*net.TCPAddr)
+		r.node = RawNode{ID: id, Addresses: []string{addr.IP.String()}, Port: addr.Port, TXT: []string{"cluster-uuid=" + id}}
+		return r
+	}
+	a, b := start("peer-a"), start("peer-b")
+	mgr := managerForNode("self")
+	ps := NewPeerSync(mgr, clustertrust.Open(setupNode(t, selfCert, selfKey, pins)))
+	t.Cleanup(ps.clients.CloseIdle)
+	ctx := t.Context()
+	counts := func(wantA, wantB int32) {
+		t.Helper()
+		if x, y := a.posts.Load(), b.posts.Load(); x != wantA || y != wantB {
+			t.Fatalf("POSTs to A/B = %d/%d, want %d/%d", x, y, wantA, wantB)
+		}
+	}
+	b.rejectNext.Store(true)
+	for _, r := range []*receiver{a, b} {
+		ps.handleEvent(ctx, DiscoveryEvent{Type: "discovered", Node: r.node})
+	}
+	counts(1, 1)
+	if len(a.mgr.snapshot()) != 0 || len(b.mgr.snapshot()) != 1 {
+		t.Fatal("only the acknowledged first snapshot should have cleared stale errors")
+	}
+	heartbeat := func() { ps.pushAll(ctx, true) }
+	heartbeat()
+	counts(1, 2)
+	if len(b.mgr.snapshot()) != 0 {
+		t.Fatal("retry did not clear stale errors")
+	}
+	mgr.upsert(localErr("active", "self", 2))
+	heartbeat()
+	heartbeat()
+	counts(3, 4)
+	if len(a.mgr.snapshot()) != 1 || len(b.mgr.snapshot()) != 1 {
+		t.Fatal("nonempty heartbeat did not deliver the current error")
+	}
+	mgr.clearByID("active")
+	a.rejectNext.Store(true)
+	heartbeat()
+	counts(4, 5)
+	heartbeat()
+	counts(5, 5)
+	if len(a.mgr.snapshot()) != 0 || len(b.mgr.snapshot()) != 0 {
+		t.Fatal("clear did not converge")
+	}
+
+	// An updated destination gets a fresh sync even after an earlier empty
+	// ACK. If it fails, that old ACK cannot suppress the retry.
+	b.rejectNext.Store(true)
+	ps.handleEvent(ctx, DiscoveryEvent{Type: "updated", Node: b.node})
+	counts(5, 6)
+	heartbeat()
+	counts(5, 7)
+	heartbeat()
+	counts(5, 7)
+
+	// Local changes can coalesce back to empty between heartbeats. Even
+	// with an older empty ACK, a failed change-triggered clear must retry.
+	b.rejectNext.Store(true)
+	ps.pushAll(ctx, false)
+	counts(6, 8)
+	heartbeat()
+	counts(6, 9)
+	heartbeat()
+	counts(6, 9)
+}
+
 func mustJSON(t *testing.T, v any) json.RawMessage {
 	t.Helper()
 	b, err := json.Marshal(v)
@@ -298,8 +395,6 @@ func TestUnclusteredNodeKeepsNoPeers(t *testing.T) {
 		},
 	})
 
-	ps.mu.RLock()
-	defer ps.mu.RUnlock()
 	if len(ps.peers) != 0 {
 		t.Fatalf("unclustered node retained %d peer(s), want 0", len(ps.peers))
 	}

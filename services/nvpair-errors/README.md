@@ -278,9 +278,11 @@ A node pushes its local snapshot:
 
 1. when a local-origin error changes (report upsert / clear), via the
    manager's `onLocalChange` hook (coalesced),
-2. when a new peer is discovered (cold-start sync to just that peer),
-3. on a 30 s heartbeat (reconciliation backstop for dropped packets /
-   briefly-unreachable peers).
+2. when a peer is discovered or updated (sync to that peer, even if empty),
+3. on a 30 s heartbeat. Nonempty snapshots are always reasserted. For an
+   empty snapshot, only peers that have not acknowledged the latest clear
+   get a POST. A failed push leaves that peer eligible for retry; a 2xx
+   for an empty push suppresses its redundant heartbeats, not pin checks.
 
 ### Reconcile = replace-by-origin (handles clears + initial sync)
 
