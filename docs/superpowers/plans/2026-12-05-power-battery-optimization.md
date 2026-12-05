@@ -101,20 +101,20 @@ Measured on macOS `27.2.1` (`Darwin 27.2.0`, Apple Silicon M5 Max `ARM64_T6050`)
 
 **Target**: Eliminate 86,400 subprocess spawns/day (`/usr/sbin/ioreg` + `/usr/bin/notifyutil`), stop `macmon` in `ModeIdle`, wire `runSystem()`/`runDirect()` to `SamplingPolicy`, cap remote `foreground` leases on battery, and remove double JSON encoding.
 
-- [ ] **Task 3.1: In-process `purego` IOKit & `libsystem_notify` collectors (`CGO_ENABLED=0`)**
+- [x] **Task 3.1: In-process `purego` IOKit & `libsystem_notify` collectors (`CGO_ENABLED=0`)**
   - Modify: `services/nvpair-node-info/{go.mod,gpu_darwin.go,ioreg_parse.go,sensors_darwin_arm64.go}`
   - Details: Promote `github.com/ebitengine/purego` to direct dependency; replace `/usr/sbin/ioreg` with `IOKit.framework` + `CoreFoundation.framework` (`IOServiceMatching("IOAccelerator")`, `IOServiceGetMatchingServices`, `IORegistryEntryCreateCFProperties`, `IORegistryEntryGetRegistryEntryID`, explicit `CFRelease`/`IOObjectRelease`); replace `/usr/bin/notifyutil` with `libsystem_notify.dylib` (`notify_register_check` + `notify_get_state`).
-- [ ] **Task 3.2: Wire `runSystem()` & `runDirect()` to `SamplingPolicy` and remove double JSON encode**
+- [x] **Task 3.2: Wire `runSystem()` & `runDirect()` to `SamplingPolicy` and remove double JSON encode**
   - Modify: `services/nvpair-node-info/{stats_darwin.go,sensors_darwin_arm64.go,main.go,metadata.go}`
   - Details: Replace hardcoded 2 s tickers in `runSystem()` and `runDirect()` with `SamplingPolicy.Interval()` + wake signal; write metadata fields directly before a single `json.Marshal` per `/v1/node-info` request.
-- [ ] **Task 3.3: Event-driven `macmonSupervisor` & complete suspension in `ModeIdle`**
+- [x] **Task 3.3: Event-driven `macmonSupervisor` & complete suspension in `ModeIdle`**
   - Modify: `services/nvpair-node-info/{macmon_supervisor.go,sampling.go,sensors.go}`
   - Details: Replace 1 s `CheckEvery` polling ticker with mode-change wake channel + dynamic `3 * interval` stall timer; stop `macmon` child cleanly in `ModeIdle` (preserving `"macmon": "available"` status while paused) and restart immediately when mode rises to `ModeInteractive` / `ModeScheduling`.
-- [ ] **Task 3.4: Battery-safe remote peer `foreground` lease cap**
+- [x] **Task 3.4: Battery-safe remote peer `foreground` lease cap**
   - Create: `services/nvpair-node-info/power_darwin.go` (purego `IOPSCopyPowerSourcesInfo` / `IOPSGetProvidingPowerSourceType`, cached)
   - Modify: `services/nvpair-node-info/{sampling.go,main.go,README.md}`
   - Details: Cap non-loopback `X-NVPAIR-Poll: foreground` requests to `IdleInterval` (10 s) when on battery power unless local UI is focused or local workload/scheduling demand is active.
-- [ ] **Phase 3 Verification**: Bump `nvpair-node-info` in `services/versions.json`, `cd services/nvpair-node-info && go test -race ./...`, `make check && make test`, verify 0 `ioreg`/`notifyutil` spawns and `macmon` exit in `ModeIdle`.
+- [x] **Phase 3 Verification**: Bump `nvpair-node-info` in `services/versions.json`, `cd services/nvpair-node-info && go test -race ./...`, `make check && make test`, verify 0 `ioreg`/`notifyutil` spawns and `macmon` exit in `ModeIdle`.
 
 ---
 
