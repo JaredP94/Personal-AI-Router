@@ -217,4 +217,71 @@ describe('GPU memory semantics from node-info through metrics history', () => {
             0
         ])
     })
+
+    it('emits only metrics:update when live CPU/GPU/VRAM/RAM telemetry changes without topology changes', () => {
+        const channels: string[] = []
+        const stopTracking = subscribePush(event => {
+            channels.push(event.channel)
+        })
+
+        try {
+            getModularBridgeState().mergeNodeInfoResponse(nodeId, {
+                GPUs: [
+                    {
+                        name: 'Apple M5 Max',
+                        memory_kind: 'unified',
+                        vram_bytes: 64 * 1024 ** 3,
+                        vram_used_bytes: 2 * 1024 ** 3,
+                        utilization_percent: 5
+                    }
+                ],
+                cpu: { name: 'Apple M5 Max', cores: 18, utilization_percent: 10 },
+                memory: { total_bytes: 128 * 1024 ** 3, used_bytes: 36 * 1024 ** 3 }
+            })
+            expect(channels).toContain('nodes:upsert')
+
+            channels.length = 0
+            vi.advanceTimersByTime(2000)
+
+            getModularBridgeState().mergeNodeInfoResponse(nodeId, {
+                GPUs: [
+                    {
+                        name: 'Apple M5 Max',
+                        memory_kind: 'unified',
+                        vram_bytes: 64 * 1024 ** 3,
+                        vram_used_bytes: 4 * 1024 ** 3,
+                        utilization_percent: 42
+                    }
+                ],
+                cpu: { name: 'Apple M5 Max', cores: 18, utilization_percent: 25 },
+                memory: { total_bytes: 128 * 1024 ** 3, used_bytes: 40 * 1024 ** 3 }
+            })
+
+            expect(channels).toEqual(['metrics:update'])
+            expect(current().cpuUtilization).toBe(25)
+            expect(current().gpuUtilization[0].value).toBe(42)
+
+            channels.length = 0
+            vi.advanceTimersByTime(2000)
+
+            getModularBridgeState().mergeNodeInfoResponse(nodeId, {
+                GPUs: [
+                    {
+                        name: 'Apple M5 Max',
+                        memory_kind: 'unified',
+                        vram_bytes: 96 * 1024 ** 3,
+                        vram_used_bytes: 4 * 1024 ** 3,
+                        utilization_percent: 42
+                    }
+                ],
+                cpu: { name: 'Apple M5 Max', cores: 18, utilization_percent: 25 },
+                memory: { total_bytes: 128 * 1024 ** 3, used_bytes: 40 * 1024 ** 3 }
+            })
+
+            expect(channels).toContain('nodes:upsert')
+            expect(channels).toContain('metrics:update')
+        } finally {
+            stopTracking()
+        }
+    })
 })

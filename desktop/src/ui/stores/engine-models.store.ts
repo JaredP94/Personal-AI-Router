@@ -7,11 +7,53 @@
  */
 import { create } from 'zustand'
 import type { EngineInitialState } from '@/shared/types/engine-api'
-import type { EngineModels, EngineType } from '@/shared/types/engines'
+import type { EngineModels, EngineType, ModelItem } from '@/shared/types/engines'
 import { emptyEngineModels } from '@/shared/utils/engines'
 
 function modelsKey(nodeId: string, engineType: EngineType): string {
     return `${nodeId}:${engineType}`
+}
+
+function sameStringArray(left: string[], right: string[]): boolean {
+    if (left.length !== right.length) return false
+    for (let i = 0; i < left.length; i += 1) {
+        if (left[i] !== right[i]) return false
+    }
+    return true
+}
+
+function sameModelItem(left: ModelItem, right: ModelItem): boolean {
+    return (
+        left.name === right.name &&
+        left.size === right.size &&
+        left.downloaded === right.downloaded &&
+        left.status === right.status &&
+        left.parameterSize === right.parameterSize &&
+        left.quantization === right.quantization &&
+        left.family === right.family &&
+        left.digest === right.digest &&
+        left.sizeVram === right.sizeVram &&
+        left.expiresAt === right.expiresAt &&
+        left.expiry === right.expiry &&
+        left.pullKey === right.pullKey &&
+        sameStringArray(left.capabilities, right.capabilities)
+    )
+}
+
+function sameEngineModels(left: EngineModels | undefined, right: EngineModels): boolean {
+    if (!left) return false
+    if (
+        left.nodeId !== right.nodeId ||
+        left.engineType !== right.engineType ||
+        left.downloadError !== right.downloadError ||
+        left.models.length !== right.models.length
+    ) {
+        return false
+    }
+    for (let i = 0; i < left.models.length; i += 1) {
+        if (!sameModelItem(left.models[i], right.models[i])) return false
+    }
+    return true
 }
 
 interface EngineModelsState {
@@ -50,6 +92,7 @@ export const useEngineModelsStore = create<EngineModelsState>((set, get) => ({
                 const models = patch.models
                 if (!models) return
                 const key = modelsKey(models.nodeId, models.engineType)
+                if (sameEngineModels(get().models.get(key), models)) return
                 const map = new Map(get().models)
                 map.set(key, models)
                 set({ models: map })
