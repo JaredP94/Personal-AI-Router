@@ -65,6 +65,10 @@ function watchServiceRestart(): void {
 async function initializeAllStores(): Promise<void> {
     cleanupAllStores()
 
+    // Subscribe to inbound invites before fetching snapshots so an invite that
+    // arrives mid-bootstrap cannot be dropped between getInitial() and store init.
+    useClusterInvitationsStore.getState().subscribe()
+
     const appInitial = await fetchAppInitial()
     const clusterInitial = await fetchClusterInitial()
     const isOverview = activeWindowMode === 'overview'

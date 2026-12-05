@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Invite } from '@/shared/types/cluster'
 
 interface FakeWindow {
     isDestroyed: () => boolean
@@ -43,14 +44,15 @@ describe('broadcaster hidden/minimized window gating', () => {
         mocks.windows = []
     })
 
-    it('delivers invites and terminal transitions to minimized or hidden renderers without a resync', () => {
+    it('delivers invites and terminal transitions to minimized or hidden renderers while gating only metrics:update vs visible windows', () => {
         const hidden = fakeWindow({ visible: false })
         const minimized = fakeWindow({ visible: true, minimized: true })
-        mocks.windows = [hidden, minimized]
+        const visible = fakeWindow({ visible: true, minimized: false })
+        mocks.windows = [hidden, minimized, visible]
         const events: string[] = []
         const unsub = subscribePush(event => events.push(event.channel))
         try {
-            emitBridgePush('cluster:invite-received', {
+            const invite: Invite = {
                 inviteId: 'inv',
                 fromNodeId: 'sender',
                 fromNodeUuid: 'uuid',
@@ -63,9 +65,30 @@ describe('broadcaster hidden/minimized window gating', () => {
                 reason: '',
                 createdAt: 1,
                 respondedAt: null
-            })
+            }
+            emitBridgePush('cluster:pending-invites-changed', [invite])
+            emitBridgePush('cluster:invite-received', invite)
             emitBridgePush('errors:update', [])
             emitBridgePush('engines:state-changed', { nodeId: 'local', engineType: 'ollama' })
+            emitBridgePush('engines:settings-changed', {
+                nodeId: 'local',
+                engine: 'ollama',
+                revision: 2,
+                appliedRevision: 2,
+                sequence: 2,
+                epoch: 'ep-1',
+                settings: { serverPort: 11434, proxyPort: 11435, launchText: '' },
+                effectiveServerPort: 11434,
+                effectiveProxyPort: 11435,
+                running: true,
+                adopted: false,
+                editable: true,
+                reason: '',
+                format: 'raw',
+                phase: 'succeeded',
+                error: '',
+                requestId: 'req-1'
+            })
             emitBridgePush('metrics:update', {
                 id: 'local',
                 current: {
@@ -79,16 +102,19 @@ describe('broadcaster hidden/minimized window gating', () => {
                 historical: []
             })
             expect(events).toEqual([
+                'cluster:pending-invites-changed',
                 'cluster:invite-received',
                 'errors:update',
                 'engines:state-changed',
+                'engines:settings-changed',
                 'metrics:update'
             ])
-            for (const window of mocks.windows) {
+            for (const window of [hidden, minimized]) {
                 expect(window.webContents.send.mock.calls.map(call => call[1].channel)).toEqual(
-                    events.slice(0, 3)
+                    events.slice(0, 5)
                 )
             }
+            expect(visible.webContents.send.mock.calls.map(call => call[1].channel)).toEqual(events)
         } finally {
             unsub()
         }
