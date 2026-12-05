@@ -35,11 +35,13 @@ type browserNetwork struct {
 	ctx      context.Context
 }
 
-func newBrowserNetwork(ctx context.Context) *browserNetwork {
+func newBrowserNetwork(ctx context.Context, monitor *netmon.Monitor) *browserNetwork {
 	ctx, cancel := context.WithCancel(ctx)
 	// Watch currently always succeeds; its platform backend owns registration
 	// failures and its documented polling fallback.
-	monitor, _ := netmon.Watch(ctx)
+	if monitor == nil {
+		monitor, _ = netmon.Watch(ctx)
+	}
 	return &browserNetwork{monitor: monitor, changes: monitor.Subscribe(), cancel: cancel, ctx: ctx, packets: make(chan *dns.Msg, 128)}
 }
 

@@ -450,15 +450,20 @@ func newDaemon(codec *Codec, mesh *clustertrust.Mesh, clusterDir string, tlsHTTP
 // run starts the _nvpair-node responder and browser, folding browse events into
 // the directory and emitting discovery:node-* until ctx is cancelled.
 func (d *daemon) run(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	monitor, _ := netmon.Watch(ctx)
 	if d.responder != nil {
 		go func() {
-			if err := d.responder.Run(ctx); err != nil {
+			if err := d.responder.RunWithMonitor(ctx, monitor); err != nil {
 				slog.Warn("_nvpair-node responder exited", "err", err)
 			}
 		}()
 		// Keep the advertised ip= tracking the host's live network the same way
 		// the responder keeps its A records live (both via netmon).
-		go d.watchAddress(ctx)
+		if monitor != nil {
+			go d.watchAddress(monitor)
+		}
 	}
 	// Publish our own directory entry from the local registry BEFORE the browse
 	// loop runs. Self presence is registry-driven, not browse-driven: on Windows
@@ -469,7 +474,7 @@ func (d *daemon) run(ctx context.Context) {
 	d.publishSelf()
 
 	events := make(chan DiscoveryEvent, 32)
-	go d.browser.Run(ctx, events)
+	go d.browser.RunWithMonitor(ctx, events, monitor)
 	// Converge peer model inventories independently of mDNS change events: the
 	// browse-driven enrichment above only re-runs when the raw mDNS record
 	// changes, but models live off the record (engine-manager's em /v1/models),
@@ -946,13 +951,8 @@ func sameIgnoringLastSeen(a, b noderec.DirectoryNode) bool {
 // an address the node no longer holds; since consumers prefer ip= over the live A
 // records, a stale value would misroute them. netmon debounces, so a reload per
 // change is cheap. Best-effort: if the monitor can't start, ip= stays static
-// (the responder's A records still refresh on their own netmon watch).
-func (d *daemon) watchAddress(ctx context.Context) {
-	mon, err := netmon.Watch(ctx)
-	if err != nil {
-		slog.Warn("network monitor unavailable; advertised ip= is static", "err", err)
-		return
-	}
+// (the responder and browser share the same OS monitor).
+func (d *daemon) watchAddress(mon *netmon.Monitor) {
 	for range mon.Subscribe() {
 		d.reloadIdentity()
 	}
@@ -1391,8 +1391,7 @@ func (d *daemon) fetchNodeInfoWithin(ctx context.Context, ip string, port int) (
 		return NodeInfoResponse{}, false
 	}
 	// A scheduling read renews the target's scheduling lease; a background one
-	// renews nothing, so an idle fleet lets every node fall back to idle sampling
-	// while we keep this loop at its two-second cadence.
+	// renews nothing, so an idle fleet can fall back to idle sampling.
 	req.Header.Set("X-NVPAIR-Poll", d.pollIntent())
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1818,8 +1817,8 @@ type telemetrySample struct {
 
 // refreshNodeTelemetryCandidates is refreshNodeTelemetry with address failover.
 //
-// Healthy nodes are sampled every two seconds. Failed remote nodes back off, and
-// each due attempt goes through the same node-info memory the enrichment sweeps
+// Healthy nodes are sampled every two seconds under demand, every 15 seconds
+// otherwise. Failed remote nodes back off, and each due attempt goes through the same node-info memory the enrichment sweeps
 // use: the address that answered is asked by itself, and the rest of the list
 // only once it stops answering. Without that, a peer whose canonical address is
 // a link this host cannot reach reported no telemetry at all, and the scheduler
@@ -2018,7 +2017,8 @@ func (d *daemon) refreshModelsOnce() {
 	sem := make(chan struct{}, modelsRefreshConcurrency)
 	var wg sync.WaitGroup
 	for _, n := range d.dir.snapshot(noderec.ServiceEngineManager) {
-		if !n.ServicePeer() {
+		// refreshSelfOnce enriches the local registry entry on the same tick.
+		if d.localNode(n.HostUUID) || !n.ServicePeer() {
 			continue
 		}
 		em, ok := n.Services[noderec.ServiceEngineManager]

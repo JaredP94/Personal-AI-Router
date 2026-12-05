@@ -8,9 +8,35 @@ import (
 	"errors"
 	"github.com/miekg/dns"
 	"net"
+	"nvpair-shared/netmon"
 	"testing"
 	"time"
 )
+
+func TestSharedMonitorAndMissCadence(t *testing.T) {
+	mon, err := netmon.Watch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := newBrowserNetwork(t.Context(), mon)
+	defer n.close()
+	if n.monitor != mon {
+		t.Fatal("browser opened a private monitor")
+	}
+	b := New("test", "local", WithSteadyInterval(30*time.Second))
+	if b.nextInterval() != 30*time.Second {
+		t.Fatal("not using slow steady-state interval")
+	}
+	b.misses["peer"] = 1
+	if b.nextInterval() != 5*time.Second {
+		t.Fatal("missing peer must use the short scan interval")
+	}
+	delete(b.misses, "peer")
+	b.emptyScans = 1
+	if b.nextInterval() != 5*time.Second {
+		t.Fatal("empty-scan grace period must not stretch")
+	}
+}
 
 func TestBrowserReusesResolverAcrossScans(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -40,7 +66,7 @@ func TestBrowserReusesResolverAcrossScans(t *testing.T) {
 }
 
 func TestReceiverFailureRebuildsTransportWithoutAnInterfaceEvent(t *testing.T) {
-	n := newBrowserNetwork(context.Background())
+	n := newBrowserNetwork(context.Background(), nil)
 	defer n.close()
 	if err := n.prepare(); err != nil {
 		t.Fatal(err)
@@ -65,7 +91,7 @@ func TestReceiverFailureRebuildsTransportWithoutAnInterfaceEvent(t *testing.T) {
 func TestNetworkChangeRefreshesResolverAndSenders(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	n := newBrowserNetwork(ctx)
+	n := newBrowserNetwork(ctx, nil)
 	defer n.close()
 	if err := n.refresh(n.monitor.Snapshot()); err != nil {
 		t.Fatal(err)

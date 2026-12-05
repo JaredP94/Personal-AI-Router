@@ -227,7 +227,7 @@ anywhere, local or on a peer. It sets the `X-NVPAIR-Poll` intent of every
 outbound `/v1/node-info` probe — both the two-second telemetry poll and the
 ten-second health probe — to `scheduling` while true, and `background` while
 false, which renews no lease and lets the peer keep its ten-second idle cadence.
-Probe cadence is unchanged either way. A freshly spawned manager starts inactive
+Topology probe cadence is unchanged; telemetry polls wake on demand and use the faster interval above. A freshly spawned manager starts inactive
 until the broker pushes, so a respawn never pins a peer to a faster cadence on its
 own.
 

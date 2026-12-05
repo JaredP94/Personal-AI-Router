@@ -153,6 +153,7 @@ type Event struct {
 
 type options struct {
 	interval       time.Duration
+	steadyInterval time.Duration
 	scanTimeout    time.Duration
 	missThreshold  int
 	noEvict        bool
@@ -167,6 +168,9 @@ type options struct {
 
 // Option configures a Browser.
 type Option func(*options)
+
+// WithSteadyInterval sets a slower scan cadence while there are no unresolved misses.
+func WithSteadyInterval(d time.Duration) Option { return func(o *options) { o.steadyInterval = d } }
 
 // WithInterval sets the scan cadence for Run (default 5s).
 func WithInterval(d time.Duration) Option { return func(o *options) { o.interval = d } }
@@ -358,7 +362,15 @@ func (b *Browser) Nodes() []Node {
 // receives Discovered/Updated/Removed events and is closed on return; pass nil
 // to only maintain the map (query it via Nodes()).
 func (b *Browser) Run(ctx context.Context, events chan<- Event) {
+	b.RunWithMonitor(ctx, events, nil)
+}
+
+// RunWithMonitor shares a process-lifetime monitor with the scanner's responder.
+func (b *Browser) RunWithMonitor(ctx context.Context, events chan<- Event, monitor *netmon.Monitor) {
 	b.scanMu.Lock()
+	if monitor != nil {
+		b.network = newBrowserNetwork(ctx, monitor)
+	}
 	b.runCtx = ctx
 	b.scanMu.Unlock()
 	defer func() {
@@ -375,7 +387,8 @@ func (b *Browser) Run(ctx context.Context, events chan<- Event) {
 	}
 	b.scanEmit(ctx, events)
 
-	ticker := time.NewTicker(b.opt.interval)
+	interval := b.nextInterval()
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -383,8 +396,29 @@ func (b *Browser) Run(ctx context.Context, events chan<- Event) {
 			return
 		case <-ticker.C:
 			b.scanEmit(ctx, events)
+			if next := b.nextInterval(); next != interval {
+				interval = next
+				ticker.Reset(interval)
+			}
 		}
 	}
+}
+
+func (b *Browser) nextInterval() time.Duration {
+	if b.opt.steadyInterval <= b.opt.interval {
+		return b.opt.interval
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.emptyScans != 0 {
+		return b.opt.interval
+	}
+	for _, missed := range b.misses {
+		if missed > 0 {
+			return b.opt.interval
+		}
+	}
+	return b.opt.steadyInterval
 }
 
 // Poll performs one scan+reconcile and returns the current snapshot. It's the
@@ -609,7 +643,7 @@ func (b *Browser) browse(ctx context.Context) map[string]Node {
 		if owner == nil {
 			owner = ctx
 		}
-		network = newBrowserNetwork(owner)
+		network = newBrowserNetwork(owner, nil)
 		if b.runCtx != nil {
 			b.network = network
 		} else {

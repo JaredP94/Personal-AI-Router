@@ -17,6 +17,21 @@ import (
 	"nvpair-shared/noderec"
 )
 
+func TestRefreshPassReadsLocalModelsOnlyOnce(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); _, _ = w.Write([]byte(`{"models":["m"]}`)) }))
+	defer srv.Close()
+	d := newRefreshTestDaemon()
+	d.reg.register(noderec.RegisterParams{Service: noderec.ServiceEngineManager, Port: portFromURL(t, srv.URL)})
+	d.publishSelf()
+	calls.Store(0)
+	d.refreshModelsOnce()
+	d.refreshSelfOnce()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("local /v1/models calls = %d, want 1", got)
+	}
+}
+
 // The local node's discovery entry follows its own node-info on the refresh
 // tick, as every peer's does, and an unchanged entry emits nothing.
 func TestRefreshSelfFollowsTheLocalInventory(t *testing.T) {
