@@ -63,6 +63,8 @@ func (s *Store) Load() error {
 	}
 	s.pruneLocked(now.UnixMilli())
 	s.dirty = false
+	s.historySeq = 0
+	s.checkpointedSeq = 0
 	s.mu.Unlock()
 	return err
 }
@@ -96,26 +98,51 @@ func (s *Store) Flush() error {
 }
 
 // Checkpoint rotates the existing primary to a numbered backup and writes a
-// fresh primary, giving periodic rollovers so a single corrupt/oversized file
-// can't wipe all history. Independent of the dirty flag.
+// fresh primary when durable history changed since the last checkpoint (or
+// pruning expired records changed the persisted set). A no-op while idle.
 func (s *Store) Checkpoint() error {
 	if s.path == "" {
 		return nil
 	}
 	s.mu.Lock()
-	s.pruneLocked(s.now().UnixMilli())
+	if s.pruneLocked(s.now().UnixMilli()) {
+		s.dirty = true
+		s.historySeq++
+	}
+	if !s.dirty && s.historySeq == s.checkpointedSeq {
+		s.mu.Unlock()
+		return nil
+	}
 	infos := s.historyInfosLocked()
 	path, rotations := s.path, s.rotations
+	seq := s.historySeq
+	prevCheckpointed := s.checkpointedSeq
 	s.dirty = false
+	s.checkpointedSeq = seq
 	s.mu.Unlock()
 
 	rotate(path, rotations)
-	return writeSnapshotFile(path, infos)
+	if err := writeSnapshotFile(path, infos); err != nil {
+		s.mu.Lock()
+		s.dirty = true
+		if s.checkpointedSeq == seq {
+			s.checkpointedSeq = prevCheckpointed
+		}
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
-// Run drives the coalescing flusher until ctx is cancelled: a dirty flush every
-// flushInterval, a rotation checkpoint every dumpInterval, and a final flush on
-// shutdown. A no-op when persistence is off. Intervals ≤ 0 use the defaults.
+func (s *Store) isDirty() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dirty
+}
+
+// Run drives the coalescing flusher until ctx is cancelled: an on-demand dirty
+// flush armed after history changes, a rotation checkpoint every dumpInterval
+// (when changed), and a final flush on shutdown. Intervals ≤ 0 use the defaults.
 func (s *Store) Run(ctx context.Context, flushInterval, dumpInterval time.Duration) {
 	if s.path == "" {
 		return
@@ -126,10 +153,29 @@ func (s *Store) Run(ctx context.Context, flushInterval, dumpInterval time.Durati
 	if dumpInterval <= 0 {
 		dumpInterval = DefaultDumpInterval
 	}
-	flushT := time.NewTicker(flushInterval)
 	dumpT := time.NewTicker(dumpInterval)
-	defer flushT.Stop()
 	defer dumpT.Stop()
+
+	var flushTimer *time.Timer
+	var flushCh <-chan time.Time
+	armFlush := func() {
+		if flushTimer == nil {
+			flushTimer = time.NewTimer(flushInterval)
+			flushCh = flushTimer.C
+		}
+	}
+	stopFlush := func() {
+		if flushTimer != nil {
+			flushTimer.Stop()
+			flushTimer = nil
+			flushCh = nil
+		}
+	}
+	defer stopFlush()
+
+	if s.isDirty() {
+		armFlush()
+	}
 
 	for {
 		select {
@@ -138,9 +184,16 @@ func (s *Store) Run(ctx context.Context, flushInterval, dumpInterval time.Durati
 				slog.Warn("workload store final flush failed", "err", err)
 			}
 			return
-		case <-flushT.C:
+		case <-s.dirtyWake:
+			armFlush()
+		case <-flushCh:
+			flushTimer = nil
+			flushCh = nil
 			if err := s.Flush(); err != nil {
 				slog.Warn("workload store flush failed", "err", err)
+			}
+			if s.isDirty() {
+				armFlush()
 			}
 		case <-dumpT.C:
 			if err := s.Checkpoint(); err != nil {
@@ -171,18 +224,23 @@ func (s *Store) historyInfosLocked() []json.RawMessage {
 	return out
 }
 
-// pruneLocked enforces the age and count caps on historic (terminal) records.
-// Active records are never pruned. Caller holds s.mu.
-func (s *Store) pruneLocked(now int64) {
+// pruneLocked enforces the age and count caps on historic (terminal) records
+// and reports whether any durable record was removed. Active records are never
+// pruned. Caller holds s.mu.
+func (s *Store) pruneLocked(now int64) bool {
+	prunedDurable := false
 	if s.maxAgeMs > 0 {
 		for k, r := range s.records {
 			if r.Terminal && now-completionOrder(r) > s.maxAgeMs {
+				if !r.Inferred {
+					prunedDurable = true
+				}
 				delete(s.records, k)
 			}
 		}
 	}
 	if s.historyCap <= 0 {
-		return
+		return prunedDurable
 	}
 	type termEntry struct {
 		key Key
@@ -195,14 +253,18 @@ func (s *Store) pruneLocked(now int64) {
 		}
 	}
 	if len(term) <= s.historyCap {
-		return
+		return prunedDurable
 	}
 	sort.Slice(term, func(i, j int) bool {
 		return term[i].ord < term[j].ord // oldest first
 	})
 	for i := 0; i < len(term)-s.historyCap; i++ {
+		if r, ok := s.records[term[i].key]; ok && r.Terminal && !r.Inferred {
+			prunedDurable = true
+		}
 		delete(s.records, term[i].key)
 	}
+	return prunedDurable
 }
 
 // completionOrder is a record's sort/age key: its workload completedAt when
