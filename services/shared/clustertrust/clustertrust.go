@@ -102,6 +102,14 @@ type Trust struct {
 	dirChecked bool
 	dirStamp   fileStamp
 	fileStamps map[string]fileStamp
+	now        func() time.Time
+}
+
+func (t *Trust) clock() time.Time {
+	if t.now != nil {
+		return t.now()
+	}
+	return time.Now()
 }
 
 // newTrust opens clusterDir/trusted. The pins are read by the owning Mesh's
@@ -139,7 +147,7 @@ func (t *Trust) reload() bool {
 	t.reloadMu.Lock()
 	defer t.reloadMu.Unlock()
 
-	now := time.Now()
+	now := t.clock()
 	curDir, statErr := statFile(t.dir)
 	if statErr != nil {
 		return false
@@ -222,7 +230,7 @@ func (t *Trust) reload() bool {
 			ders[fileUUID] = prevDER
 			raw[fileUUID] = prevRaw
 			meta[fileUUID] = prevMeta
-			if fileStatErr == nil && curFile.exists {
+			if fileStatErr == nil && curFile.isSettled(now) {
 				nextStamps[fileUUID] = curFile
 			} else {
 				allClean = false
@@ -253,7 +261,7 @@ func (t *Trust) reload() bool {
 			notAfter:  notAfter,
 			rawSHA256: sha256.Sum256(data),
 		}
-		if fileStatErr == nil && curFile.exists {
+		if fileStatErr == nil && curFile.isSettled(now) {
 			nextStamps[fileUUID] = curFile
 		} else {
 			allClean = false
@@ -272,7 +280,7 @@ func (t *Trust) reload() bool {
 
 	t.fileStamps = nextStamps
 	t.dirStamp = curDir
-	t.dirChecked = allClean
+	t.dirChecked = allClean && curDir.isSettled(now)
 	return changed
 }
 

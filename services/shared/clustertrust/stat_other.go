@@ -38,9 +38,13 @@ func statFile(path string) (fileStamp, error) {
 	}, nil
 }
 
+func (s fileStamp) isSettled(at time.Time) bool {
+	return s.exists && at.Sub(time.Unix(0, s.modTimeNano)) > statTrustAge
+}
+
 func (s fileStamp) stableMatch(other fileStamp, now time.Time) bool {
 	if !s.exists || !other.exists || s != other {
 		return false
 	}
-	return now.Sub(time.Unix(0, other.modTimeNano)) > statTrustAge
+	return other.isSettled(now)
 }
