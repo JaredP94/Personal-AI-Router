@@ -141,6 +141,26 @@ describe('metrics store window scoping and visibility gating', () => {
         }
     )
 
+    it('ignores a stale in-flight getNodeMetrics response that resolves after a newer push', async () => {
+        let resolveRead!: (value: NodeInferenceMetricsSnapshot) => void
+        getNodeMetrics.mockReturnValueOnce(
+            new Promise<NodeInferenceMetricsSnapshot>(resolve => {
+                resolveRead = resolve
+            })
+        )
+        useMetricsStore.getState().initialize()
+        const pushed = snapshot({ ...zeroRates, decodeTokensPerSecond: 12 })
+        pushNodeMetrics(pushed)
+        const { generation } = useMetricsStore.getState()
+
+        resolveRead(snapshot())
+        await vi.advanceTimersByTimeAsync(0)
+        expect(useMetricsStore.getState().nodeInferenceMetrics.get('node-1')).toEqual(
+            pushed.nodes[0]
+        )
+        expect(useMetricsStore.getState().generation).toBe(generation)
+    })
+
     it('does not bump generation for an identical snapshot', async () => {
         getNodeMetrics.mockResolvedValue(snapshot())
         useMetricsStore.getState().initialize()
@@ -185,6 +205,30 @@ describe('metrics store window scoping and visibility gating', () => {
         setHidden(true)
         setHidden(false)
         expect(getNodeMetrics).toHaveBeenCalledTimes(2)
+    })
+
+    it('retries on show if the clearAll refresh fails', async () => {
+        getNodeMetrics.mockResolvedValueOnce(snapshot())
+        useMetricsStore.getState().initialize()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(useMetricsStore.getState().nodeInferenceMetrics.has('node-1')).toBe(true)
+
+        const fresh = snapshot({ ...zeroRates, prefillTokensPerSecond: 10 })
+        getNodeMetrics
+            .mockRejectedValueOnce(new Error('broker unavailable'))
+            .mockResolvedValue(fresh)
+        useMetricsStore.getState().clearAll()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(getNodeMetrics).toHaveBeenCalledTimes(2)
+        expect(useMetricsStore.getState().nodeInferenceMetrics.size).toBe(0)
+
+        setHidden(true)
+        setHidden(false)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(getNodeMetrics).toHaveBeenCalledTimes(3)
+        expect(useMetricsStore.getState().nodeInferenceMetrics.get('node-1')).toEqual(
+            fresh.nodes[0]
+        )
     })
 
     it('does not restart polling if an active read resolves after cleanup', async () => {

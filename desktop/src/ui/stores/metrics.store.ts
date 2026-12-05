@@ -194,7 +194,7 @@ function readNodeMetrics(): void {
     void window.pairApi.metrics
         .getNodeMetrics()
         .then(snapshot => {
-            // A late response must not re-arm the timer after cleanup or reinitialization.
+            // Ignore reads invalidated by a push, clear, cleanup, or reinitialization.
             if (session === metricsSession) applyNodeMetrics(snapshot)
         })
         .catch(() => {})
@@ -207,6 +207,8 @@ export const useMetricsStore = create<MetricsStore>((set, get) => ({
     generation: 0,
 
     clearAll: () => {
+        metricsSession++
+        initialNodeMetricsLoaded = false
         clearNodeMetricsTimer()
         set({
             nodeMetrics: new Map(),
@@ -242,7 +244,12 @@ export const useMetricsStore = create<MetricsStore>((set, get) => ({
                 })
                 .catch(() => {})
 
-            unsubs.push(window.pairApi.metrics.onNodeMetrics(applyNodeMetrics))
+            unsubs.push(
+                window.pairApi.metrics.onNodeMetrics(snapshot => {
+                    metricsSession++
+                    applyNodeMetrics(snapshot)
+                })
+            )
             readNodeMetrics()
 
             if (typeof document !== 'undefined') {
