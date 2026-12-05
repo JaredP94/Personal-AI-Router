@@ -89,7 +89,7 @@ Measured on macOS `27.2.1` (`Darwin 27.2.0`, Apple Silicon M5 Max `ARM64_T6050`)
 - [x] **Task 2.2: Screen-lock & battery-state polling adaptation**
   - Create: `desktop/src/electron/power-state.ts`
   - Modify: `desktop/src/electron/service-bridge/node-info-poller.ts`, `desktop/src/electron/service-bridge/broadcaster.ts`
-  - Details: Subscribe to `powerMonitor` `lock-screen`/`unlock-screen` and `on-battery`/`on-ac`; treat locked screen as `'hidden'`, widen unfocused/hidden polling intervals on battery (`30 s` unfocused / `60 s` hidden), suppress non-critical UI pushes to hidden windows in `broadcaster.ts`, and trigger `state:request-refresh` when a hidden window is shown.
+  - Details: Subscribe to `powerMonitor` `lock-screen`/`unlock-screen` and `on-battery`/`on-ac`; treat locked screen as `'hidden'`, widen unfocused/hidden polling intervals on battery (`30 s` unfocused / `60 s` hidden), suppress disposable `metrics:update` pushes to hidden/minimized windows in `broadcaster.ts` while preserving discrete invite and terminal operation events (and waking the hardware poller on show/restore without a destructive `state:request-refresh`).
 - [x] **Task 2.3: Lazy tray window & scoped tray renderer initialization**
   - Modify: `desktop/src/electron/tray.ts`, `desktop/src/electron/window.ts`, `desktop/src/ui/main.tsx`, `desktop/src/ui/stores/metrics.store.ts`
   - Details: Defer `createTrayWindow()` until first tray icon click (and destroy after an idle hidden grace period); skip full 15-store init and the 5 s `metrics:get-node-metrics` RPC poll in tray mode.
