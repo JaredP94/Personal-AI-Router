@@ -120,7 +120,9 @@ func main() {
 	// dialing without a restart.
 	mesh := clustertrust.Open(*clusterDir)
 	go mesh.Watch(ctx, nil)
+	trustHub := startTrustChangeHub(ctx, *clusterDir)
 	mgr := NewManager(codec, exec, mesh)
+	mgr.trustChanges = trustHub
 
 	// Optional LAN model-list surface (the em service, for peer discovery
 	// enrichment). Off unless the parent opts in with --http-port. A node's model
@@ -140,7 +142,7 @@ func main() {
 	// the process on a node that joins a cluster after engine-manager started —
 	// exactly the window in which the broker mints the identity.
 	if *controlPort > 0 {
-		go serveControl(ctx, *controlPort, exec, mesh)
+		go serveControl(ctx, *controlPort, exec, mesh, trustHub)
 	}
 
 	if err := mgr.Run(ctx); err != nil && ctx.Err() == nil {

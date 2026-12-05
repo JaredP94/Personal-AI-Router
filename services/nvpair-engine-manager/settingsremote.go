@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"nvpair-shared/clustertrust"
 	settings "nvpair-shared/enginesettings"
 )
 
@@ -111,37 +112,65 @@ func (s *controlServer) streamSettings(w http.ResponseWriter, r *http.Request) {
 		_ = controller.SetWriteDeadline(time.Time{})
 		return true
 	}
-	// Refresh disk-backed authorization on its original cadence, independently
-	// of idle network writes. Every data frame also rechecks the pin.
+	var trustCh <-chan struct{}
+	var poll, heartbeat <-chan time.Time
 	lastWrite := time.Now()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	var keepalive *time.Timer
+	if s.trustChanges != nil {
+		events, unsubscribe := s.trustChanges.Subscribe()
+		defer unsubscribe()
+		trustCh = events
+		keepalive = time.NewTimer(settingsKeepalive)
+		defer keepalive.Stop()
+		heartbeat = keepalive.C
+	} else {
+		// No native watcher: keep the original one-second authorization check.
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		poll = ticker.C
+	}
 	for {
+		var frame any // nil is the keepalive frame
+		write := true
 		select {
 		case <-r.Context().Done():
 			return
 		case snapshot := <-ch:
-			s.mesh.Refresh()
-			if _, ok := s.mesh.VerifyClientPin(r); !ok {
-				return
+			frame = snapshot
+		case _, ok := <-trustCh:
+			if !ok {
+				trustCh = nil
+				continue
 			}
-			if !send(snapshot) {
+			write = false
+		case <-poll:
+			write = time.Since(lastWrite) >= settingsKeepalive
+		case <-heartbeat:
+		}
+		s.mesh.Refresh()
+		if _, ok := s.mesh.VerifyClientPin(r); !ok {
+			return
+		}
+		if write {
+			if !send(frame) {
 				return
 			}
 			lastWrite = time.Now()
-		case <-ticker.C:
-			s.mesh.Refresh()
-			if _, ok := s.mesh.VerifyClientPin(r); !ok {
-				return
-			}
-			if time.Since(lastWrite) >= settingsKeepalive {
-				if !send(nil) {
-					return
-				}
-				lastWrite = time.Now()
+			if keepalive != nil {
+				resetSettingsKeepalive(keepalive)
 			}
 		}
 	}
+}
+
+func resetSettingsKeepalive(timer *time.Timer) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(settingsKeepalive)
 }
 
 func (m *Manager) remoteSettings(ctx context.Context, msg *Message) {
@@ -173,8 +202,17 @@ func (m *Manager) remoteSettings(ctx context.Context, msg *Message) {
 	m.respondOrErr(msg, result, err)
 }
 
-// Settings are pushed directly by each authority. Discovery polling here only
-// manages connection lifetimes; configuration itself is never polled from peers.
+const peerSettingsBackstopInterval = clustertrust.RefreshInterval
+
+func (m *Manager) wakePeerSettings() {
+	select {
+	case m.peerSettingsWake <- struct{}{}:
+	default:
+	}
+}
+
+// Discovery and trust changes manage connection lifetimes. Each authority pushes
+// its own configuration; the periodic backstop never polls peers for settings.
 func (m *Manager) watchPeerSettings(ctx context.Context) {
 	active := map[string]context.CancelFunc{}
 	defer func() {
@@ -182,53 +220,69 @@ func (m *Manager) watchPeerSettings(ctx context.Context) {
 			cancel()
 		}
 	}()
-	ticker := time.NewTicker(2 * time.Second)
+	reconcile := func() {
+		if m.mesh == nil {
+			return
+		}
+		m.mesh.Refresh()
+		m.peers.mu.RLock()
+		peers := make(map[string]ecPeer, len(m.peers.peers))
+		for k, v := range m.peers.peers {
+			peers[k] = v
+		}
+		m.peers.mu.RUnlock()
+		for node, cancel := range active {
+			p, exists := peers[node]
+			if !exists || !p.verified || !m.mesh.HasPin(p.clusterUUID) {
+				cancel()
+				delete(active, node)
+			}
+		}
+		for node, peer := range peers {
+			if active[node] != nil || len(active) >= 64 || !peer.verified || !m.mesh.HasPin(peer.clusterUUID) {
+				continue
+			}
+			streamCtx, cancel := context.WithCancel(ctx)
+			active[node] = cancel
+			go func(node string) {
+				for streamCtx.Err() == nil {
+					current, exists := m.peers.lookup(node)
+					if !exists || !current.verified {
+						return
+					}
+					m.consumeSettingsStream(streamCtx, current)
+					m.exec.notify("engine:settings-disconnected", map[string]string{"nodeId": node})
+					select {
+					case <-streamCtx.Done():
+						return
+					case <-time.After(3 * time.Second):
+					}
+				}
+			}(node)
+		}
+	}
+	var trustCh <-chan struct{}
+	if m.trustChanges != nil {
+		events, unsubscribe := m.trustChanges.Subscribe()
+		defer unsubscribe()
+		trustCh = events
+	}
+	ticker := time.NewTicker(m.peerSettingsInterval)
 	defer ticker.Stop()
+	reconcile()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if m.mesh == nil {
+		case <-m.peerSettingsWake:
+		case _, ok := <-trustCh:
+			if !ok {
+				trustCh = nil
 				continue
 			}
-			m.mesh.Refresh()
-			m.peers.mu.RLock()
-			peers := make(map[string]ecPeer, len(m.peers.peers))
-			for k, v := range m.peers.peers {
-				peers[k] = v
-			}
-			m.peers.mu.RUnlock()
-			for node, cancel := range active {
-				p, exists := peers[node]
-				if !exists || !p.verified || !m.mesh.HasPin(p.clusterUUID) {
-					cancel()
-					delete(active, node)
-				}
-			}
-			for node, peer := range peers {
-				if active[node] != nil || len(active) >= 64 || !peer.verified || !m.mesh.HasPin(peer.clusterUUID) {
-					continue
-				}
-				streamCtx, cancel := context.WithCancel(ctx)
-				active[node] = cancel
-				go func(node string) {
-					for streamCtx.Err() == nil {
-						current, exists := m.peers.lookup(node)
-						if !exists || !current.verified {
-							return
-						}
-						m.consumeSettingsStream(streamCtx, current)
-						m.exec.notify("engine:settings-disconnected", map[string]string{"nodeId": node})
-						select {
-						case <-streamCtx.Done():
-							return
-						case <-time.After(3 * time.Second):
-						}
-					}
-				}(node)
-			}
+		case <-ticker.C:
 		}
+		reconcile()
 	}
 }
 
