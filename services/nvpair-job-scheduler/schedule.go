@@ -38,25 +38,77 @@ type engineState struct {
 	lastEmittedAt int64
 }
 
-// scheduleLoop provides periodic reconciliation until ctx is cancelled. Workload
-// and discovery events recompute directly; this loop also services forced ticks.
-// It reads the mutable interval each iteration so scheduler:set-interval takes
-// effect on the next periodic pass.
+func (m *Manager) wakeScheduleLoop() {
+	select {
+	case m.scheduleChanged <- struct{}{}:
+	default:
+	}
+}
+
+// Events reconcile synchronously. This loop covers only forced ticks, the job
+// reconciliation cadence, and the exact instant a valid GPU observation ages
+// out. With no deadlines the nil timer channel leaves the goroutine parked.
 func (m *Manager) scheduleLoop(ctx context.Context) {
+	var jobTick time.Time
+	var lastInterval time.Duration
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
+		now := time.Now()
 		m.mu.Lock()
-		d := m.interval
+		if len(m.catalog) == 0 {
+			jobTick = time.Time{}
+		} else if jobTick.IsZero() || m.interval != lastInterval {
+			jobTick = now.Add(m.interval)
+		}
+		lastInterval = m.interval
+		due := jobTick
+		expired := false
+		for id, state := range m.telemetry {
+			if !state.valid {
+				continue
+			}
+			// The freshness window includes its upper bound.
+			end := state.receivedAt.Add(gpuTelemetryFreshness - state.ageAtReceipt + time.Nanosecond)
+			if !now.Before(end) {
+				state.valid = false
+				m.telemetry[id] = state
+				expired = true
+			} else if due.IsZero() || end.Before(due) {
+				due = end
+			}
+		}
 		m.mu.Unlock()
-		timer := time.NewTimer(d)
+		if expired || (!jobTick.IsZero() && !now.Before(jobTick)) {
+			if !jobTick.After(now) {
+				jobTick = time.Time{}
+			}
+			m.recomputeAll(false)
+			continue
+		}
+
+		var timeout <-chan time.Time
+		if !due.IsZero() {
+			if timer == nil {
+				timer = time.NewTimer(time.Until(due))
+			} else {
+				timer.Reset(time.Until(due))
+			}
+			timeout = timer.C
+		} else if timer != nil {
+			timer.Stop()
+		}
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return
 		case <-m.tickCh:
-			timer.Stop()
 			m.recomputeAll(true)
-		case <-timer.C:
-			m.recomputeAll(false)
+		case <-m.scheduleChanged:
+		case <-timeout:
 		}
 	}
 }

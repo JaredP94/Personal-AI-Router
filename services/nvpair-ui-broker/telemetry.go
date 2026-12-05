@@ -150,6 +150,13 @@ func observedTelemetryAt(observation telemetryObservation, now time.Time) nodere
 	return value
 }
 
+// schedulerTelemetryLive is evaluated under schedulerFeedMu against the
+// membership delivered to the scheduler. A proxy reserves before it reports a
+// workload, so competing destinations need live priorities even while idle.
+func (b *Broker) schedulerTelemetryLive() bool {
+	return b.lastSchedulingDemand.Load() || len(b.schedulerNodeIDs) > 1
+}
+
 func (b *Broker) ingestTelemetry(source nodeSource, value noderec.NodeTelemetry) {
 	b.ingestTelemetryAt(source, value, time.Now())
 }
@@ -158,12 +165,14 @@ func (b *Broker) ingestTelemetryAt(source nodeSource, value noderec.NodeTelemetr
 	if b.telemetry == nil {
 		return
 	}
+	b.schedulerFeedMu.Lock()
+	defer b.schedulerFeedMu.Unlock()
 	if !b.authorizedTelemetry(source, value.HostUUID, value.PeerRecordID) {
 		return
 	}
 	projected, ok := b.telemetry.Upsert(source, value, receivedAt)
-	if ok {
-		b.fanTelemetryToScheduler(projected)
+	if ok && b.schedulerTelemetryLive() {
+		b.fanTelemetryToScheduler(projected, receivedAt)
 	}
 }
 
@@ -171,20 +180,23 @@ func (b *Broker) removeTelemetry(source nodeSource, hostUUID string) {
 	if b.telemetry == nil {
 		return
 	}
-	projected, ok := b.telemetry.Remove(hostUUID, source, time.Now())
+	b.schedulerFeedMu.Lock()
+	defer b.schedulerFeedMu.Unlock()
+	now := time.Now()
+	projected, ok := b.telemetry.Remove(hostUUID, source, now)
 	if ok {
-		b.fanTelemetryToScheduler(projected)
+		// Source/proof withdrawal isn't a periodic sample. Revoke a previous
+		// ranking immediately, even during the last ten seconds after demand.
+		b.fanTelemetryToScheduler(projected, now)
 	}
 }
 
-func (b *Broker) fanTelemetryToScheduler(telemetry noderec.NodeTelemetry) {
-	queuedAt := time.Now()
-	b.schedulerFeedMu.Lock()
-	defer b.schedulerFeedMu.Unlock()
+// Caller holds schedulerFeedMu across both the cache mutation and this send.
+func (b *Broker) fanTelemetryToScheduler(telemetry noderec.NodeTelemetry, projectedAt time.Time) {
 	if !b.authorizedTelemetry(sourceScanner, telemetry.HostUUID, telemetry.PeerRecordID) && !b.authorizedTelemetry(sourceManual, telemetry.HostUUID, telemetry.PeerRecordID) {
 		telemetry = noderec.NodeTelemetry{HostUUID: telemetry.HostUUID}
 	}
-	telemetry = observedTelemetryAt(telemetryObservation{value: telemetry, receivedAt: queuedAt}, time.Now())
+	telemetry = observedTelemetryAt(telemetryObservation{value: telemetry, receivedAt: projectedAt}, time.Now())
 
 	scheduler := b.getScheduler()
 	if scheduler == nil {
@@ -195,7 +207,7 @@ func (b *Broker) fanTelemetryToScheduler(telemetry noderec.NodeTelemetry) {
 	}
 }
 
-// replayTelemetryToScheduler seeds a restarted scheduler from the cache. The
+// replayTelemetryToScheduler seeds a new scheduler or a new period of demand. The
 // caller holds schedulerFeedMu, so the replay is an ordered prefix of live
 // scanner and manual observations.
 func (b *Broker) replayTelemetryToScheduler(scheduler *rpcWorker) int {
@@ -205,10 +217,10 @@ func (b *Broker) replayTelemetryToScheduler(scheduler *rpcWorker) int {
 	replayed := 0
 	snapshotAt := time.Now()
 	for _, telemetry := range b.telemetry.Snapshot(snapshotAt) {
-		telemetry = observedTelemetryAt(telemetryObservation{value: telemetry, receivedAt: snapshotAt}, time.Now())
 		if !b.authorizedTelemetry(sourceScanner, telemetry.HostUUID, telemetry.PeerRecordID) && !b.authorizedTelemetry(sourceManual, telemetry.HostUUID, telemetry.PeerRecordID) {
 			continue
 		}
+		telemetry = observedTelemetryAt(telemetryObservation{value: telemetry, receivedAt: snapshotAt}, time.Now())
 		if err := scheduler.Notify(schedulerwire.MethodTelemetry, telemetry); err != nil {
 			slog.Warn("replay telemetry to scheduler failed", "host_uuid", telemetry.HostUUID, "err", err)
 			break

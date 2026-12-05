@@ -416,9 +416,11 @@ type Broker struct {
 	metricsSubscribed bool
 	// metricsDirty marks the snapshot as changed since the last push, so a
 	// burst of completions coalesces into a single push.
-	metricsDirty bool
+	metricsDirty  bool
+	metricsWake   chan struct{}
+	metricsExpiry time.Time // earliest change to rates in the last snapshot
 
-	// nodeMetricsPushInterval is the period of the metrics push ticker. It
+	// nodeMetricsPushInterval is the minimum spacing between pushes. It
 	// is a field so a test can drive the coalescing without waiting out a
 	// second; NewBroker defaults it to nodeMetricsPushIntervalDefault.
 	nodeMetricsPushInterval time.Duration
@@ -476,6 +478,8 @@ type Broker struct {
 	// and workload fanout. A restarted scheduler receives its active workload
 	// baseline before its discovery baseline, then only newer live events.
 	schedulerFeedMu sync.Mutex
+	// Sorted IDs from the last successful discovery push, under schedulerFeedMu.
+	schedulerNodeIDs []string
 }
 
 // workerPaths bundles the resolved binary paths for every worker the
@@ -558,6 +562,7 @@ func NewBroker(codec *Codec, paths workerPaths) *Broker {
 		workloads:               workloadstore.New(),
 		liveProgress:            newLiveProgressIndex(liveProgressCapacity),
 		nodeMetrics:             nodemetrics.NewStore(nodeMetricsWindow),
+		metricsWake:             make(chan struct{}, 1),
 		nodeMetricsPushInterval: nodeMetricsPushIntervalDefault,
 		ollamaPortReady:         make(chan struct{}),
 		lmstudioPortReady:       make(chan struct{}),
@@ -1100,9 +1105,7 @@ func (b *Broker) spawnJobScheduler() (supervisedHandle, error) {
 	b.setScheduler(w)
 	replayed := b.replayActiveWorkloadsToScheduler(w)
 	telemetryReplayed := b.replayTelemetryToScheduler(w)
-	if err := w.Notify("discovery:nodes-changed", b.schedulerNodes()); err != nil {
-		slog.Warn("push discovery baseline to scheduler failed", "err", err)
-	}
+	b.pushSchedulerNodes(w, true)
 	b.schedulerFeedMu.Unlock()
 	b.workloadEmitMu.Unlock()
 
@@ -1415,9 +1418,18 @@ func (b *Broker) pushDemandToNodeInfo(active bool) {
 // node-info on a fixed cadence.
 func (b *Broker) recomputeSchedulingDemand() {
 	active := b.workloads.HasActive()
-	if b.lastSchedulingDemand.Swap(active) == active {
+	if b.lastSchedulingDemand.Load() == active {
 		return
 	}
+	// Serialize the idle-to-active cache replay with live observations. No
+	// newer sample can sneak ahead of the baseline and then be overwritten.
+	b.schedulerFeedMu.Lock()
+	wasLive := b.schedulerTelemetryLive()
+	b.lastSchedulingDemand.Store(active)
+	if sc := b.getScheduler(); !wasLive && active && sc != nil {
+		b.replayTelemetryToScheduler(sc)
+	}
+	b.schedulerFeedMu.Unlock()
 	b.pushSchedulingDemand(active)
 }
 
@@ -2166,6 +2178,9 @@ func (b *Broker) Serve(ctx context.Context) error {
 	// per-session subscription flag inside emitNodesChanged.
 	b.store.SetOnChange(b.emitNodesChanged)
 	defer b.store.SetOnChange(nil)
+	// Discovery may have advanced between scheduler spawn and app:ready.
+	// Catch up under the same feed lock as all subsequent directory changes.
+	b.fanDiscoveryToScheduler()
 
 	err := b.readLoop(ctx)
 	beginTeardown() // include the heartbeat writer join in the shared budget
@@ -2243,9 +2258,7 @@ func (b *Broker) fanDiscoveryToScheduler() {
 	if sc == nil {
 		return
 	}
-	if err := sc.Notify("discovery:nodes-changed", b.schedulerNodes()); err != nil {
-		slog.Warn("fan discovery:nodes-changed to scheduler failed", "err", err)
-	}
+	b.pushSchedulerNodes(sc, false)
 }
 
 // pushNodesChanged takes a fresh snapshot and writes it to the peer as a

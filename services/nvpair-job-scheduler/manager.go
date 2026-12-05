@@ -59,6 +59,8 @@ type Manager struct {
 	// tickCh signals a forced recompute (scheduler:tick). Buffered so a tick
 	// request never blocks on the loop.
 	tickCh chan struct{}
+	// scheduleChanged wakes the loop to reconsider its timer, not to force an emission.
+	scheduleChanged chan struct{}
 }
 
 // NewManager builds a scheduler manager with the given recompute cadence
@@ -68,13 +70,14 @@ func NewManager(codec *Codec, interval time.Duration) *Manager {
 		interval = intervalFloor
 	}
 	return &Manager{
-		codec:     codec,
-		interval:  interval,
-		nodes:     make(map[string]bool),
-		catalog:   make(map[wlKey]workload),
-		telemetry: make(map[string]gpuTelemetryState),
-		emitted:   make(map[string]engineState),
-		tickCh:    make(chan struct{}, 1),
+		codec:           codec,
+		interval:        interval,
+		nodes:           make(map[string]bool),
+		catalog:         make(map[wlKey]workload),
+		telemetry:       make(map[string]gpuTelemetryState),
+		emitted:         make(map[string]engineState),
+		tickCh:          make(chan struct{}, 1),
+		scheduleChanged: make(chan struct{}, 1),
 	}
 }
 
@@ -148,10 +151,13 @@ func (m *Manager) handleMessage(msg *Message) {
 				changed = m.applyTelemetry(msg.Params)
 			default:
 				slog.Debug("ignoring notification", "method", msg.Method)
+				return
 			}
 			if changed {
 				m.recomputeAll(false)
 			}
+			// Even an unplaced job or an unchanged pressure band can move a deadline.
+			m.wakeScheduleLoop()
 		}
 		return
 	}
@@ -190,6 +196,7 @@ func (m *Manager) handleMessage(msg *Message) {
 		m.mu.Lock()
 		m.interval = d
 		m.mu.Unlock()
+		m.wakeScheduleLoop()
 		slog.Info("interval changed", "interval_ms", d.Milliseconds())
 		if err := m.codec.Respond(msg.ID, map[string]int64{"interval_ms": d.Milliseconds()}); err != nil {
 			log.Printf("failed to respond to scheduler:set-interval: %v", err)

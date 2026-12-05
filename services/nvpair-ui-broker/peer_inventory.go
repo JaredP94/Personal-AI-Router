@@ -8,6 +8,7 @@ import (
 	"nvpair-shared/noderec"
 	"nvpair-ui-broker/relay"
 	"os"
+	"slices"
 	"sort"
 )
 
@@ -72,6 +73,31 @@ func (b *Broker) decisionInventory(n EnrichedNode) bool {
 		return true
 	}
 	return n.IdentityVerification == "verified" && n.Trusted && n.HostUUID == n.ClusterUUID && b.currentPeerProof(n.ClusterUUID, n.PeerRecordID)
+}
+
+// pushSchedulerNodes runs under schedulerFeedMu. The scheduler consumes only
+// the sorted universe of host IDs. Preserve the existing wire payload when the
+// set changes, but don't resend it for utilization, model or timestamp churn.
+func (b *Broker) pushSchedulerNodes(sc *rpcWorker, baseline bool) {
+	nodes := b.schedulerNodes()
+	ids := make([]string, len(nodes))
+	for i, n := range nodes {
+		ids[i] = n.HostUUID
+	}
+	if !baseline && b.schedulerNodeIDs != nil && slices.Equal(ids, b.schedulerNodeIDs) {
+		return
+	}
+	// Seed before expanding the universe: even the first multi-node priority
+	// must see the cached pressure. Spawn already replays its own baseline.
+	if !baseline && len(ids) > 1 && !b.schedulerTelemetryLive() {
+		b.replayTelemetryToScheduler(sc)
+	}
+	if err := sc.Notify("discovery:nodes-changed", nodes); err != nil {
+		b.schedulerNodeIDs = nil // no proven baseline for this worker
+		slog.Warn("fan discovery:nodes-changed to scheduler failed", "err", err)
+		return
+	}
+	b.schedulerNodeIDs = ids
 }
 
 // schedulerNodes never uses the public preview projection as a node universe.

@@ -75,7 +75,10 @@ func (m *Manager) applyTelemetryAt(value noderec.NodeTelemetry, receivedAt time.
 		next.lastSampleSeq = value.SampleSeq
 	}
 	m.telemetry[value.HostUUID] = next
-	return previousPressure != effectiveGPUPressure(next, true, receivedAt)
+	// An invalid update can race the timer just after expiry. Reconcile a
+	// previously valid band even if its wall-clock effective value is already unknown.
+	nextPressure := effectiveGPUPressure(next, true, receivedAt)
+	return previousPressure != nextPressure || (previous.valid && previous.pressure != nextPressure)
 }
 
 func (m *Manager) gpuPressureAt(hostUUID string, now time.Time) int {

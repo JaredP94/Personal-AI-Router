@@ -79,8 +79,14 @@ These responsibilities live in the broker itself rather than in a worker:
   `workloads:remove` for subscribed clients.
 - **Scheduling telemetry.** Scanner and manual-node observations populate a
   source-aware cache keyed by `hostUuid`; scanner data takes precedence. The
-  broker advances sample age locally, feeds compact maximum-GPU telemetry to the
-  scheduler, and replays it after a scheduler restart.
+  broker advances sample age locally. Periodic samples reach the scheduler while
+  jobs are queued or running **or** the scheduler has at least two eligible nodes:
+  a proxy reserves its first destination before it reports a job. With fewer
+  nodes and no jobs, samples stay in the cache. When a choice first becomes
+  possible, the broker replays authorized observations *before* sending the
+  expanded node list. Starting work also resumes a paused feed, and every new
+  scheduler receives a baseline. Replay preserves sample age; source withdrawals
+  remain immediate. These forwarding rules do not raise the idle sampling rate.
 - **Per-node inference metrics.** The broker aggregates the engines' own
   prefill/decode measurements into a per-node accumulator — totals since the
   broker started, a 60-second rolling window of rates, presence counters and a
@@ -184,7 +190,7 @@ Inventory comes from `engine:configured-ports`, not a live status probe. Setting
 locks are released before worker calls; port writes retain the per-engine
 port-operation serialiser. Use the reported port, not a hardcoded endpoint.
 
-**`nvpair-node-scanner`** (the consolidated discovery daemon) is spawned first. It pushes `discovery:node-discovered`, `discovery:node-updated`, and `discovery:node-removed` notifications into the broker, which maintains them in an in-memory map keyed by `id`. Clients query that map via `discovery:get-nodes` and — once they've opted in via `discovery:subscribe` — receive a `discovery:nodes-changed` notification on every store mutation. The raw `discovery:node-*` notifications are never forwarded as-is. The scanner polls healthy node-info endpoints on a staggered two-second cadence, backs consecutive remote failures off to a 30-second cap, and emits compact `discovery:node-telemetry` observations containing maximum GPU utilization, validity, and age; these remain internal to broker scheduling. Those polls carry an `X-NVPAIR-Poll` intent the broker owns: `telemetry/set-scheduling-demand` tells the scanner (and `nvpair-manual-nodes`, which polls node-info on the same terms) whether any workload anywhere — queued, running, local, or a peer's — still needs fresh telemetry. While it does, the polls renew each node's five-second scheduling lease; when the last workload reaches a terminal state the broker pushes `{active:false}` and every poll becomes a background read that renews no lease, so each node falls back to its ten-second idle cadence. Both workers start inactive and are re-told on every respawn, so a restart cannot pin the fleet to a faster cadence by itself. The broker registers this node's local service ports (`ni`/`er`/`wl`/`cl`/`em`, plus `ol`/`lm`/`om` from the engine pollers) with the daemon over the same link, so the daemon can advertise them all in one `_nvpair-node` record.
+**`nvpair-node-scanner`** (the consolidated discovery daemon) is spawned first. It pushes `discovery:node-discovered`, `discovery:node-updated`, and `discovery:node-removed` notifications into the broker, which maintains them in an in-memory map keyed by `id`. Clients query that map via `discovery:get-nodes` and — once they've opted in via `discovery:subscribe` — receive a `discovery:nodes-changed` notification on every store mutation. The raw `discovery:node-*` notifications are never forwarded as-is. The scanner polls healthy node-info endpoints every 15 seconds while idle, waking immediately and switching to a staggered two-second cadence on scheduling demand. It backs consecutive remote failures off to a 30-second cap, and emits compact `discovery:node-telemetry` observations containing maximum GPU utilization, validity, and age; these remain internal to broker scheduling. Those polls carry an `X-NVPAIR-Poll` intent the broker owns: `telemetry/set-scheduling-demand` tells the scanner (and `nvpair-manual-nodes`, which polls node-info on the same terms) whether any workload anywhere — queued, running, local, or a peer's — still needs fresh telemetry. While it does, the polls renew each node's five-second scheduling lease; when the last workload reaches a terminal state the broker pushes `{active:false}` and every poll becomes a background read that renews no lease, so each node falls back to its ten-second idle cadence. Both workers start inactive and are re-told on every respawn, so a restart cannot pin the fleet to a faster cadence by itself. The broker registers this node's local service ports (`ni`/`er`/`wl`/`cl`/`em`, plus `ol`/`lm`/`om` from the engine pollers) with the daemon over the same link, so the daemon can advertise them all in one `_nvpair-node` record.
 
 **`nvpair-node-info`** is spawned next. It's a server, not an event source: it stands up the local `/v1/node-info` HTTP endpoint (GPU/CPU/memory inventory). It does not advertise itself — the broker registers its `ni` port with the scanner daemon, which carries it in the node record, and a peer's daemon authenticates `/v1/node-info` over pinned cluster mTLS before using its hardware or service metadata. The broker consumes observed-address notifications and correlates health responses from node-info's stdout. Spawning it is **optional**: if the binary can't be resolved (and no `--node-info-path` override was given) the broker logs a warning and continues serving discovery without it.
 
@@ -451,7 +457,7 @@ never sees a job's terminal event cannot accumulate them forever.
 
 **Opt-in.** Only delivered to a peer that has called `metrics:subscribe`; silent otherwise. The per-node inference-metrics snapshot: for every node that has served traffic, its totals since the broker started, its current rates over the broker's 60-second rolling window, and the same totals broken down per model. The payload is the **full snapshot, never a delta** — a client that missed a push recovers by re-reading everything rather than by accumulating differences it never saw.
 
-The broker coalesces the pushes: at most one snapshot per second, carrying the newest state, however many completions arrived in between. A push per completion would put the broker's write path under load for no benefit.
+The broker coalesces the pushes: at most one snapshot per second, carrying the newest state, however many completions arrived in between. The broker also schedules a push when a sample leaves the rolling window, so rates can fall to zero without another completion. With no subscriber, or no pending change or expiry, the push loop waits without a timer.
 
 The numbers are the engines' own measurements, aggregated by the broker; the broker never estimates a phase it cannot observe. See [`nvpair-ui-broker/nodemetrics`](nodemetrics/store.go) for the aggregation rules, and the `metrics:get-node-metrics` request below for the exact shape.
 
@@ -732,7 +738,7 @@ Returns `{ "workloads": [Workload, ...] }`, the broker's full-fidelity current a
 
 Returns `{ "nodes": [NodeSnapshot, ...] }`, the broker's full per-node inference-metrics snapshot. It is the same object the `metrics:node-metrics` push carries, and is how a client hydrates after subscribing.
 
-The request is safe to call on a cadence: it is a pure read of the broker's current state, and it returns the broker's own windowed rates rather than the last pushed ones. The desktop re-reads it every five seconds, because the push is measurement-driven — a node's rate decays toward zero as its 60-second window empties, and that decay is never pushed because nothing was measured, so a push-only client would show the last pushed rate indefinitely.
+The request returns current windowed rates. Subscribed clients get coalesced snapshots on completions and when samples expire from the 60-second window, including the transition to zero; an empty window needs no periodic push. The visible Overview also re-reads the snapshot every five seconds.
 
 Each entry holds:
 

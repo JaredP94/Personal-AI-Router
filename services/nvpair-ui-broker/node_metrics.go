@@ -115,8 +115,21 @@ func (b *Broker) recordNodeMetrics(info json.RawMessage) {
 // markNodeMetricsDirty records that the snapshot changed since the last push.
 func (b *Broker) markNodeMetricsDirty() {
 	b.metricsMu.Lock()
-	b.metricsDirty = true
+	if !b.metricsDirty {
+		b.metricsDirty = true
+		if b.metricsSubscribed {
+			b.wakeMetricsPush()
+		}
+	}
 	b.metricsMu.Unlock()
+}
+
+// wakeMetricsPush coalesces changes while the loop is already runnable.
+func (b *Broker) wakeMetricsPush() {
+	select {
+	case b.metricsWake <- struct{}{}:
+	default:
+	}
 }
 
 // getNodeMetrics returns the current per-node metrics snapshot: the totals
@@ -142,43 +155,76 @@ func (b *Broker) getNodeMetrics() NodeMetricsResult {
 // — and it pushes the newest state, not a delta. A client that is not
 // subscribed is skipped, and the snapshot stays dirty so the first flush
 // after it subscribes still delivers the current state.
-func (b *Broker) flushNodeMetrics() {
+func (b *Broker) flushNodeMetrics() bool {
 	b.metricsMu.Lock()
-	if !b.metricsDirty || !b.metricsSubscribed {
+	expired := !b.metricsExpiry.IsZero() && !time.Now().Before(b.metricsExpiry)
+	if (!b.metricsDirty && !expired) || !b.metricsSubscribed {
 		b.metricsMu.Unlock()
-		return
+		return false
 	}
 	b.metricsDirty = false
 	b.metricsMu.Unlock()
 
 	// A hand-built broker (a test that exercises another path) may have no
 	// codec: there is no transport to push to, so there is nothing to do.
-	if b.codec == nil {
-		return
+	if b.codec == nil || b.nodeMetrics == nil {
+		return false
 	}
-	if err := b.codec.Notify("metrics:node-metrics", b.getNodeMetrics()); err != nil {
+	nodes, expiry := b.nodeMetrics.SnapshotWithExpiry()
+	b.metricsMu.Lock()
+	b.metricsExpiry = expiry
+	b.metricsMu.Unlock()
+	if err := b.codec.Notify("metrics:node-metrics", NodeMetricsResult{Nodes: nodes}); err != nil {
 		slog.Warn("emit metrics:node-metrics failed", "err", err)
 	}
+	return true
 }
 
-// runNodeMetricsPush pushes the per-node metrics snapshot on a fixed cadence.
-//
-// The cadence is the coalescing: at most one push per interval, carrying the
-// newest state, however many completions arrived in between. A push per
-// completion would put the broker's write path under load for no benefit.
+// Wait without a timer until a subscribed client needs a push. A burst of
+// records shares a deadline; after that, rates can change on sample expiry
+// alone. Once the last sample ages out no follow-up timer is needed.
 func (b *Broker) runNodeMetricsPush(ctx context.Context) {
 	interval := b.nodeMetricsPushInterval
 	if interval <= 0 {
 		interval = nodeMetricsPushIntervalDefault
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	var lastPush time.Time
 	for {
+		var due time.Time
+		b.metricsMu.Lock()
+		if b.metricsSubscribed {
+			due = b.metricsExpiry
+			if b.metricsDirty {
+				coalesce := time.Now().Add(interval)
+				if due.IsZero() || coalesce.Before(due) {
+					due = coalesce
+				}
+			}
+		}
+		b.metricsMu.Unlock()
+		var timer *time.Timer
+		var timeout <-chan time.Time
+		if !due.IsZero() {
+			if earliest := lastPush.Add(interval); due.Before(earliest) {
+				due = earliest
+			}
+			timer = time.NewTimer(time.Until(due))
+			timeout = timer.C
+		}
 		select {
 		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
 			return
-		case <-ticker.C:
-			b.flushNodeMetrics()
+		case <-b.metricsWake:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-timeout:
+			if b.flushNodeMetrics() {
+				lastPush = time.Now()
+			}
 		}
 	}
 }
@@ -208,7 +254,10 @@ func (b *Broker) subscribeNodeMetrics(msg *Message) {
 		return
 	}
 	b.metricsMu.Lock()
-	b.metricsSubscribed = true
+	if !b.metricsSubscribed {
+		b.metricsSubscribed = true
+		b.wakeMetricsPush()
+	}
 	b.metricsMu.Unlock()
 	if err := b.codec.Respond(msg.ID, SubscriptionResult{Subscribed: true}); err != nil {
 		log.Printf("failed to respond to metrics:subscribe: %v", err)
@@ -221,7 +270,10 @@ func (b *Broker) unsubscribeNodeMetrics(msg *Message) {
 		return
 	}
 	b.metricsMu.Lock()
-	b.metricsSubscribed = false
+	if b.metricsSubscribed {
+		b.metricsSubscribed = false
+		b.wakeMetricsPush()
+	}
 	b.metricsMu.Unlock()
 	if err := b.codec.Respond(msg.ID, SubscriptionResult{Subscribed: false}); err != nil {
 		log.Printf("failed to respond to metrics:unsubscribe: %v", err)
