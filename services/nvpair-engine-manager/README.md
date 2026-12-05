@@ -474,8 +474,10 @@ outside the state mutex.
 A complete inventory is reused for up to 30 seconds. Engine lifecycle and model
 mutations invalidate it, as does a change to the llama.cpp cache directory's
 identity or modification time. The loaded-model watcher still checks live
-resident sets at its configured interval. Incomplete sweeps remain best-effort
-for the current request but do not seed the cache.
+resident sets at its configured interval, reusing unchanged downloaded-model
+rows without extending their original 30-second lifetime. A successful disk scan
+can be reused even if a live engine query failed; the partial aggregate is
+returned for that request only.
 
 The five-second model sweep budget includes status probes and operation waits.
 `GET /v1/models` returns HTTP 503 if the sweep cannot complete in time, rather
