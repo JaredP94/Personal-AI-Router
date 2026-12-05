@@ -234,17 +234,19 @@ func (m *Manager) wakePeerSettings() {
 func (m *Manager) watchPeerSettings(ctx context.Context) {
 	type activeSettingsStream struct {
 		cancel      context.CancelFunc
+		done        chan struct{}
 		clusterUUID string
 		client      *http.Client
 	}
 	active := map[string]activeSettingsStream{}
 	defer func() {
+		// On shutdown ctx has canceled every stream; drain in-flight notifications.
 		for _, stream := range active {
-			stream.cancel()
+			<-stream.done
 		}
 	}()
 	reconcile := func() {
-		if m.mesh == nil || m.remoteHTTP == nil {
+		if ctx.Err() != nil || m.mesh == nil || m.remoteHTTP == nil {
 			return
 		}
 		m.mesh.Refresh()
@@ -256,6 +258,12 @@ func (m *Manager) watchPeerSettings(ctx context.Context) {
 		}
 		m.peers.mu.RUnlock()
 		for node, stream := range active {
+			select {
+			case <-stream.done:
+				delete(active, node)
+				continue
+			default:
+			}
 			p, exists := peers[node]
 			if clustered && exists && p.verified && p.clusterUUID == stream.clusterUUID {
 				// The pool replaces the client when either side's certificate rotates.
@@ -263,8 +271,9 @@ func (m *Manager) watchPeerSettings(ctx context.Context) {
 					continue
 				}
 			}
+			// Keep this node's slot until its last notification has returned.
+			// Its exit wakes reconciliation; other nodes never wait for it.
 			stream.cancel()
-			delete(active, node)
 		}
 		if !clustered {
 			return
@@ -278,14 +287,25 @@ func (m *Manager) watchPeerSettings(ctx context.Context) {
 				continue
 			}
 			streamCtx, cancel := context.WithCancel(ctx)
-			active[node] = activeSettingsStream{cancel: cancel, clusterUUID: peer.clusterUUID, client: client}
+			done := make(chan struct{})
+			active[node] = activeSettingsStream{cancel: cancel, done: done, clusterUUID: peer.clusterUUID, client: client}
 			go func(node string) {
+				defer func() {
+					cancel()
+					close(done)
+					if ctx.Err() == nil {
+						m.wakePeerSettings()
+					}
+				}()
 				for streamCtx.Err() == nil {
 					current, exists := m.peers.lookup(node)
-					if !exists || !current.verified {
+					if !exists || !current.verified || current.clusterUUID != peer.clusterUUID {
 						return
 					}
 					m.consumeSettingsStream(streamCtx, current)
+					if ctx.Err() != nil {
+						return // The manager is shutting down, not losing one peer.
+					}
 					m.exec.notify("engine:settings-disconnected", map[string]string{"nodeId": node})
 					select {
 					case <-streamCtx.Done():
@@ -351,12 +371,18 @@ func (m *Manager) consumeSettingsStream(parent context.Context, peer ecPeer) {
 	scanner := bufio.NewScanner(response.Body)
 	scanner.Buffer(make([]byte, 4096), 256*1024)
 	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return // Scan may still return a buffered frame after cancellation.
+		}
 		watchdog.Reset(2 * settingsKeepalive)
 		var snapshots []settings.Snapshot
 		if json.Unmarshal(scanner.Bytes(), &snapshots) != nil {
 			return
 		}
 		for _, snapshot := range snapshots {
+			if ctx.Err() != nil {
+				return
+			}
 			if snapshot.Engine != "ollama" && snapshot.Engine != "lmstudio" && snapshot.Engine != "omlx" && snapshot.Engine != "llamacpp" {
 				continue
 			}

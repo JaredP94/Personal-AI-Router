@@ -140,7 +140,11 @@ func (m *Manager) Run(ctx context.Context) error {
 	// on change (load/unload, JIT auto-load, TTL eviction). Bound to ctx: stops
 	// when the read loop exits below.
 	go m.exec.watchLoaded(ctx)
-	go m.watchPeerSettings(ctx)
+	settingsDone := make(chan struct{})
+	go func() {
+		defer close(settingsDone)
+		m.watchPeerSettings(ctx)
+	}()
 
 	err := m.readLoop(ctx)
 	// Cancel first so any in-flight start aborts at its readiness wait,
@@ -148,6 +152,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.exec.shuttingDown.Store(true)
 	cancel()
 	m.exec.shutdown()
+	<-settingsDone
 	m.remoteHTTP.CloseIdle()
 	m.readyHTTP.CloseIdle()
 	m.settingsHTTP.CloseIdle()
