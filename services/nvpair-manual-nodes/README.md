@@ -224,7 +224,7 @@ Changes the log level at runtime. Accepted as either a request (answered with `{
 
 Broker → manager, as a notification: whether there is queued or running work
 anywhere, local or on a peer. It sets the `X-NVPAIR-Poll` intent of every
-outbound `/v1/node-info` probe — both the two-second telemetry poll and the
+outbound `/v1/node-info` probe — both the demand-driven telemetry poll and the
 ten-second health probe — to `scheduling` while true, and `background` while
 false, which renews no lease and lets the peer keep its ten-second idle cadence.
 Topology probe cadence is unchanged; telemetry polls wake on demand and use the faster interval above. A freshly spawned manager starts inactive

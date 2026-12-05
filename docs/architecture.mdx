@@ -330,8 +330,9 @@ available in the broker snapshot. Successful response bodies are limited to
 1 MiB before parsing. Oversized, malformed, or interrupted samples do not replace
 the last good display data; the poller can try an alternate address. This HTTP
 read does not authenticate hardware data or supply routing or scheduling inputs.
-Healthy-node polling runs every two seconds with a visible UI, or every 30 seconds when all windows
-are hidden/minimized; failures use capped backoff. This is the one place Electron
+Healthy-node UI polling runs every 2 seconds with a focused window, every 15 seconds with only
+unfocused windows, and every 30 seconds when hidden, minimized, or locked. On battery the latter
+two intervals widen to 30 and 60 seconds. Polling pauses during suspend; failures use capped backoff. This is the one place Electron
 makes service-data HTTP calls of its own.
 
 GPU memory classification is owned by Go. Each adapter carries `memory_kind`
@@ -365,8 +366,8 @@ and invalid/stale telemetry retains neutral pressure, not a capacity estimate.
 
 Local hardware GPU and CPU telemetry is lease-driven via `X-NVPAIR-Poll` request
 headers:
-- `foreground` (visible UI or local active workload) renews the interactive lease,
-  sampling every 2 seconds.
+- `foreground` (focused UI) renews the interactive lease, sampling every 2 seconds.
+  On battery, a non-loopback foreground read does not renew that lease.
 - `scheduling` renews the scheduling lease, sampling every 5 seconds. The broker
   reports this intent via `telemetry/set-scheduling-demand`; the discovery scanner
   and manual-node telemetry use it only while that demand is active and poll as
@@ -385,19 +386,16 @@ workloads are queued, active, or complete. Separately, it pushes
 and `nvpair-manual-nodes` whenever the fleet-wide demand changes: true on the
 first non-terminal workload in its store (queued or running, local or
 peer-origin) and false when the last one finishes or is removed. Both workers
-start inactive and are re-told the current value on every (re)spawn. Because they
-poll on a fixed cadence, a transition can leave at most one poll interval where
-an active fleet still peeks; the next poll renews the lease and the scheduler
-treats that gap like any other stale sample, never as fresher than it is. A
-1-second collection timeout bounds sampling latency. At the scheduler's decision
-point, sample age across all lease transitions is mathematically and empirically
-proven <= 8.5 seconds, strictly within the scheduler's 10-second freshness
-budget. Each sample carries a monotonic `sampleSeq` counter; repeated
+start inactive and are re-told the current value on every (re)spawn. Idle telemetry
+polls run every 15 seconds. Raising demand wakes the polling loops immediately,
+then healthy nodes are polled about every 2 seconds. Slow or failed peers can
+still return stale data: the scheduler evaluates the source sample age and does
+not use samples older than its 10-second freshness budget as current pressure. Each sample carries a monotonic `sampleSeq` counter; repeated
 observations carrying an identical sequence number do not re-weight the
 scheduler's EWMA.
 
 Separately, `nvpair-manual-nodes` delivers compact scheduling telemetry via
-`node/telemetry` notifications every ~2 seconds (± 250 ms jitter) over persistent
+`node/telemetry` notifications every ~2 seconds (± 250 ms jitter) under demand, or every 15 seconds idle, over persistent
 HTTP connections with honest age accounting (including network probe latency and
 collection age), decoupled from the slower 10-second node topology and model probes.
 The broker relays telemetry straight to the job scheduler; routing never depends
