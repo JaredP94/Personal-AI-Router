@@ -53,9 +53,10 @@ func (b *Broker) initWorkerRegistry() {
 		{"scheduler", "nvpair-job-scheduler", &b.schedulerPath, &b.schedulerSup, b.spawnJobScheduler, func() { b.setScheduler(nil) }},
 	}
 	interval := b.workerHealthInterval
-	if interval == 0 {
+	if interval <= 0 {
 		interval = 30 * time.Second
 	}
+	sweep := &healthSweep{interval: interval}
 	for _, spec := range specs {
 		binary := spec.binary
 		if runtime.GOOS == "windows" {
@@ -72,7 +73,7 @@ func (b *Broker) initWorkerRegistry() {
 			status.LastError = "binary not found: " + expected
 		}
 		sup := newSupervisor(spec.name, defaultRestartPolicy(), spec.spawn)
-		sup.hang = hangPolicy{interval: interval, deadline: min(5*time.Second, interval), restart: eligible, probe: func(ctx context.Context) error { return b.probeWorker(ctx, spec.name) }}
+		sup.hang = hangPolicy{sweep: sweep, deadline: min(5*time.Second, interval), restart: eligible, probe: func(ctx context.Context) error { return b.probeWorker(ctx, spec.name) }}
 		sup.onState = b.updateWorker
 		sup.onCrash, sup.onRecovered = b.supervisedWorkerCallbacks(spec.name, spec.clear)
 		*spec.target = sup

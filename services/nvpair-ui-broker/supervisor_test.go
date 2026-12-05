@@ -39,7 +39,7 @@ func TestWatchCancelsInFlightProbeOnExit(t *testing.T) {
 			h := newFakeHandle()
 			started := make(chan context.Context, 1)
 			sup.hang = hangPolicy{
-				interval: time.Millisecond, deadline: time.Hour,
+				sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Hour,
 				probe: func(ctx context.Context) error {
 					started <- ctx
 					<-ctx.Done()
@@ -125,7 +125,7 @@ func TestSupervisorSurfacesAndRestartsThenRecovers(t *testing.T) {
 
 	// healthyReset short enough to observe recovery quickly.
 	sup := newSupervisor("test", fastPolicy(5, 50*time.Millisecond), spawn)
-	sup.hang = hangPolicy{probe: func(context.Context) error { return nil }, interval: time.Millisecond, deadline: time.Second}
+	sup.hang = hangPolicy{probe: func(context.Context) error { return nil }, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second}
 	sup.onCrash = func(attempt int) { crashes <- attempt }
 	sup.onRecovered = func() { recovered <- struct{}{} }
 	if err := sup.Start(); err != nil {
@@ -490,7 +490,7 @@ func TestHangDegradesThenRestarts(t *testing.T) {
 	probe, calls := controlledProbe()
 	// Leave thresholds unset to exercise the default two-failure degrade and
 	// three-failure restart, while injecting only the slow production timings.
-	sup.hang = hangPolicy{probe: probe, interval: time.Millisecond, deadline: time.Second, restart: true}
+	sup.hang = hangPolicy{probe: probe, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second, restart: true}
 	states := captureStates(sup)
 	crashes := make(chan int, 4)
 	sup.onCrash = func(attempt int) { crashes <- attempt }
@@ -527,7 +527,7 @@ func TestHangWithoutRestartOnlyDegrades(t *testing.T) {
 	h := newFakeHandle()
 	sup := newSupervisor("test", fastPolicy(5, 0), func() (supervisedHandle, error) { return h, nil })
 	probe, calls := controlledProbe()
-	sup.hang = hangPolicy{probe: probe, interval: time.Millisecond, deadline: time.Second, degradeAfter: 2, restartAfter: 3}
+	sup.hang = hangPolicy{probe: probe, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second, degradeAfter: 2, restartAfter: 3}
 	states := captureStates(sup)
 	if err := sup.Start(); err != nil {
 		t.Fatal(err)
@@ -565,7 +565,7 @@ func TestBusyProbeSuccessKeepsRunning(t *testing.T) {
 	h := newFakeHandle()
 	sup := newSupervisor("test", fastPolicy(5, 0), func() (supervisedHandle, error) { return h, nil })
 	probe, calls := controlledProbe()
-	sup.hang = hangPolicy{probe: probe, interval: time.Millisecond, deadline: time.Second, degradeAfter: 2, restartAfter: 3, restart: true}
+	sup.hang = hangPolicy{probe: probe, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second, degradeAfter: 2, restartAfter: 3, restart: true}
 	states := captureStates(sup)
 	if err := sup.Start(); err != nil {
 		t.Fatal(err)
@@ -591,7 +591,7 @@ func TestRepeatedHangExhausts(t *testing.T) {
 		spawns.Add(1)
 		return &stopRecordingHandle{fakeHandle: newFakeHandle(), stops: stops}, nil
 	})
-	sup.hang = hangPolicy{probe: func(context.Context) error { return errors.New("wedged") }, interval: time.Millisecond, deadline: time.Second, degradeAfter: 2, restartAfter: 3, restart: true}
+	sup.hang = hangPolicy{probe: func(context.Context) error { return errors.New("wedged") }, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second, degradeAfter: 2, restartAfter: 3, restart: true}
 	states := captureStates(sup)
 	if err := sup.Start(); err != nil {
 		t.Fatal(err)
@@ -641,7 +641,7 @@ func TestHealthyResetRequiresProbe(t *testing.T) {
 				return h, nil
 			})
 			if probing {
-				sup.hang = hangPolicy{probe: func(context.Context) error { return errors.New("not responsive") }, interval: time.Millisecond, deadline: time.Second, degradeAfter: 2}
+				sup.hang = hangPolicy{probe: func(context.Context) error { return errors.New("not responsive") }, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second, degradeAfter: 2}
 			}
 			crashes := make(chan int, 4)
 			recovered := make(chan struct{}, 4)
@@ -677,7 +677,7 @@ func TestHealthyResetAfterLateProbeSuccess(t *testing.T) {
 		return h, nil
 	})
 	probe, calls := controlledProbe()
-	sup.hang = hangPolicy{probe: probe, interval: time.Millisecond, deadline: time.Second, degradeAfter: 2}
+	sup.hang = hangPolicy{probe: probe, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second, degradeAfter: 2}
 	states := captureStates(sup)
 	recovered := make(chan struct{}, 1)
 	sup.onRecovered = func() { recovered <- struct{}{} }
@@ -715,7 +715,7 @@ func TestHealthyResetClearsCrashAfterRetryFromExhausted(t *testing.T) {
 		return h, nil
 	})
 	probe, calls := controlledProbe()
-	sup.hang = hangPolicy{probe: probe, interval: time.Millisecond, deadline: time.Second}
+	sup.hang = hangPolicy{probe: probe, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second}
 	states := captureStates(sup)
 	recovered := make(chan struct{}, 1)
 	sup.onRecovered = func() { recovered <- struct{}{} }
@@ -764,7 +764,7 @@ func TestHealthyResetIgnoresPreviousHandleProbe(t *testing.T) {
 			return nil
 		}
 		return probe(ctx)
-	}, interval: time.Millisecond, deadline: time.Second}
+	}, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second}
 	states := captureStates(sup)
 	recovered := make(chan struct{}, 4)
 	sup.onRecovered = func() { recovered <- struct{}{} }
@@ -804,7 +804,7 @@ func TestSupervisorProbeDeadlineAndStop(t *testing.T) {
 		<-ctx.Done()
 		cancelled <- struct{}{}
 		return ctx.Err()
-	}, interval: time.Millisecond, deadline: 20 * time.Millisecond, degradeAfter: 1}
+	}, sweep: &healthSweep{interval: time.Millisecond}, deadline: 20 * time.Millisecond, degradeAfter: 1}
 	states := captureStates(sup)
 	if err := sup.Start(); err != nil {
 		t.Fatal(err)
@@ -845,7 +845,7 @@ func TestSupervisorNoProbesDuringBackoff(t *testing.T) {
 	policy.baseDelay, policy.maxDelay = time.Hour, time.Hour
 	sup := newSupervisor("test", policy, func() (supervisedHandle, error) { return h, nil })
 	var calls atomic.Int32
-	sup.hang = hangPolicy{probe: func(context.Context) error { calls.Add(1); return nil }, interval: time.Millisecond, deadline: time.Second}
+	sup.hang = hangPolicy{probe: func(context.Context) error { calls.Add(1); return nil }, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second}
 	states := captureStates(sup)
 	if err := sup.Start(); err != nil {
 		t.Fatal(err)
@@ -906,7 +906,7 @@ func TestRetryRunningOrDegradedDoesNotCountCrash(t *testing.T) {
 				return h, nil
 			})
 			if degraded {
-				sup.hang = hangPolicy{probe: func(context.Context) error { return errors.New("wedged") }, interval: time.Millisecond, deadline: time.Second, degradeAfter: 2}
+				sup.hang = hangPolicy{probe: func(context.Context) error { return errors.New("wedged") }, sweep: &healthSweep{interval: time.Millisecond}, deadline: time.Second, degradeAfter: 2}
 			}
 			states := captureStates(sup)
 			crashes := make(chan int, 4)
