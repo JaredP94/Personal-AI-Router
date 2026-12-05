@@ -947,7 +947,10 @@ func (m *Manager) probeNode(entry ManualEntry) {
 	}
 	curFails := tn.consecutiveFails
 
-	changed := prev.IdentityVerification != newStatus.IdentityVerification || prev.PeerRecordID != newStatus.PeerRecordID || prev.OllamaUp != newStatus.OllamaUp ||
+	changed := prev.IdentityVerification != newStatus.IdentityVerification || prev.PeerRecordID != newStatus.PeerRecordID ||
+		!reflect.DeepEqual(prev.PeerMetadata, newStatus.PeerMetadata) ||
+		prev.OllamaPort != newStatus.OllamaPort || prev.LMStudioPort != newStatus.LMStudioPort ||
+		prev.OllamaUp != newStatus.OllamaUp ||
 		prev.LMStudioUp != newStatus.LMStudioUp ||
 		prev.OMLXUp != newStatus.OMLXUp ||
 		prev.LlamaCPPUp != newStatus.LlamaCPPUp ||
