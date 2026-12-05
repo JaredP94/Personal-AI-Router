@@ -21,16 +21,19 @@ package clustertrust
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 // nodeURISANPrefix is the URI SAN scheme nvpair-cluster-manager embeds in every
@@ -41,8 +44,11 @@ const nodeURISANPrefix = "urn:nvpair:node:"
 // Identity is this node's mTLS leaf loaded from the cluster dir. Read-only:
 // minting lives in nvpair-cluster-manager.
 type Identity struct {
-	NodeUUID string
-	Cert     tls.Certificate
+	NodeUUID   string
+	Cert       tls.Certificate
+	notBefore  time.Time
+	notAfter   time.Time
+	leafSHA256 [32]byte
 }
 
 // LoadIdentity reads node.crt + node.key from clusterDir and returns the leaf
@@ -65,7 +71,19 @@ func LoadIdentity(clusterDir string) (*Identity, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse node leaf: %w", err)
 	}
-	return &Identity{NodeUUID: UUIDFromCert(leaf), Cert: cert}, nil
+	return &Identity{
+		NodeUUID:   UUIDFromCert(leaf),
+		Cert:       cert,
+		notBefore:  leaf.NotBefore,
+		notAfter:   leaf.NotAfter,
+		leafSHA256: sha256.Sum256(cert.Certificate[0]),
+	}, nil
+}
+
+type pinMeta struct {
+	notBefore time.Time
+	notAfter  time.Time
+	rawSHA256 [32]byte
 }
 
 // Trust is a reloadable, read-only view of clusterDir/trusted/*.json: the set of
@@ -77,6 +95,13 @@ type Trust struct {
 	mu   sync.RWMutex
 	ders map[string][]byte
 	raw  map[string][]byte
+	meta map[string]pinMeta
+	gen  uint64
+
+	reloadMu   sync.Mutex
+	dirChecked bool
+	dirStamp   fileStamp
+	fileStamps map[string]fileStamp
 }
 
 // newTrust opens clusterDir/trusted. The pins are read by the owning Mesh's
@@ -87,6 +112,7 @@ func newTrust(clusterDir string) *Trust {
 		dir:  filepath.Join(clusterDir, "trusted"),
 		ders: map[string][]byte{},
 		raw:  map[string][]byte{},
+		meta: map[string]pinMeta{},
 	}
 }
 
@@ -106,44 +132,101 @@ func newTrust(clusterDir string) *Trust {
 // Teardown is unaffected: a successful read that no longer lists a pin removes
 // it immediately, which is how a removal is meant to propagate.
 func (t *Trust) Reload() {
+	t.reload()
+}
+
+func (t *Trust) reload() bool {
+	t.reloadMu.Lock()
+	defer t.reloadMu.Unlock()
+
+	now := time.Now()
+	curDir, statErr := statFile(t.dir)
+	if statErr != nil {
+		return false
+	}
+	if !curDir.exists {
+		if t.dirChecked && !t.dirStamp.exists {
+			return false
+		}
+		t.mu.Lock()
+		changed := len(t.ders) > 0 || len(t.raw) > 0
+		if changed {
+			t.ders = map[string][]byte{}
+			t.raw = map[string][]byte{}
+			t.meta = map[string]pinMeta{}
+			t.gen++
+		}
+		t.mu.Unlock()
+		t.fileStamps = nil
+		t.dirStamp = fileStamp{}
+		t.dirChecked = true
+		return changed
+	}
+
+	if t.dirChecked && t.dirStamp.stableMatch(curDir, now) && t.allPinStampsMatch(now) {
+		return false
+	}
+
 	entries, err := os.ReadDir(t.dir)
 	if err != nil && !os.IsNotExist(err) {
-		return
+		return false
 	}
 	// A missing dir leaves entries nil, so the loop below is a no-op and the
 	// empty set is published — the authoritative "no peers trusted".
 	ders := make(map[string][]byte, len(entries))
 	raw := make(map[string][]byte, len(entries))
+	meta := make(map[string]pinMeta, len(entries))
+	nextStamps := make(map[string]fileStamp, len(entries))
+	allClean := true
 	for _, e := range entries {
 		name := e.Name()
 		if e.IsDir() || !strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".tmp") {
 			continue
 		}
 		fileUUID := strings.TrimSuffix(name, ".json")
-		data, err := os.ReadFile(filepath.Join(t.dir, name))
+		pinPath := filepath.Join(t.dir, name)
+		curFile, fileStatErr := statFile(pinPath)
+
+		t.mu.RLock()
+		prevDER, hadDER := t.ders[fileUUID]
+		prevRaw, hadRaw := t.raw[fileUUID]
+		prevMeta, hadMeta := t.meta[fileUUID]
+		t.mu.RUnlock()
+
+		if fileStatErr == nil && hadDER && hadRaw && hadMeta {
+			if prevStamp, ok := t.fileStamps[fileUUID]; ok && prevStamp.stableMatch(curFile, now) {
+				ders[fileUUID] = prevDER
+				raw[fileUUID] = prevRaw
+				meta[fileUUID] = prevMeta
+				nextStamps[fileUUID] = curFile
+				continue
+			}
+		}
+
+		data, err := os.ReadFile(pinPath)
 		if err != nil {
+			allClean = false
 			// The pin is listed but momentarily unreadable. Carry the value we
 			// already hold for the same reason the whole set is kept when the
 			// dir won't read: the file's presence says the peer is still
 			// trusted, so failing to open it is missing information rather than
 			// a revocation. A pin we have never read stays absent.
-			t.mu.RLock()
-			prevDER, ok := t.ders[fileUUID]
-			prevRaw := t.raw[fileUUID]
-			t.mu.RUnlock()
-			if ok {
+			if hadDER {
 				ders[fileUUID] = prevDER
 				raw[fileUUID] = prevRaw
+				meta[fileUUID] = prevMeta
 			}
 			continue
 		}
-		t.mu.RLock()
-		prevRaw, hadRaw := t.raw[fileUUID]
-		prevDER, hadDER := t.ders[fileUUID]
-		t.mu.RUnlock()
-		if hadRaw && hadDER && bytes.Equal(data, prevRaw) {
+		if hadRaw && hadDER && hadMeta && bytes.Equal(data, prevRaw) {
 			ders[fileUUID] = prevDER
 			raw[fileUUID] = prevRaw
+			meta[fileUUID] = prevMeta
+			if fileStatErr == nil && curFile.exists {
+				nextStamps[fileUUID] = curFile
+			} else {
+				allClean = false
+			}
 			continue
 		}
 		var pin struct {
@@ -155,19 +238,58 @@ func (t *Trust) Reload() {
 		// can no longer verify the provenance of is the one failure this store
 		// exists to prevent.
 		if err := json.Unmarshal(data, &pin); err != nil {
+			allClean = false
 			continue
 		}
-		der, err := pinDER(pin.NodeUUID, pin.CertPem, fileUUID)
+		der, notBefore, notAfter, err := pinInfo(pin.NodeUUID, pin.CertPem, fileUUID)
 		if err != nil {
+			allClean = false
 			continue
 		}
 		ders[fileUUID] = der
 		raw[fileUUID] = data
+		meta[fileUUID] = pinMeta{
+			notBefore: notBefore,
+			notAfter:  notAfter,
+			rawSHA256: sha256.Sum256(data),
+		}
+		if fileStatErr == nil && curFile.exists {
+			nextStamps[fileUUID] = curFile
+		} else {
+			allClean = false
+		}
 	}
+
 	t.mu.Lock()
+	changed := !maps.EqualFunc(t.raw, raw, bytes.Equal) || !maps.EqualFunc(t.ders, ders, bytes.Equal)
 	t.ders = ders
 	t.raw = raw
+	t.meta = meta
+	if changed {
+		t.gen++
+	}
 	t.mu.Unlock()
+
+	t.fileStamps = nextStamps
+	t.dirStamp = curDir
+	t.dirChecked = allClean
+	return changed
+}
+
+func (t *Trust) allPinStampsMatch(now time.Time) bool {
+	for fileUUID, prevStamp := range t.fileStamps {
+		curFile, err := statFile(filepath.Join(t.dir, fileUUID+".json"))
+		if err != nil || !prevStamp.stableMatch(curFile, now) {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *Trust) generation() uint64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.gen
 }
 
 // pinDER validates that a pin file's inner nodeUuid, filename, and embedded
@@ -175,21 +297,26 @@ func (t *Trust) Reload() {
 // as another UUID) and returns the certificate DER. Mirrors
 // nvpair-cluster-manager/truststore.go validatePin.
 func pinDER(innerUUID, certPem, fileUUID string) ([]byte, error) {
+	der, _, _, err := pinInfo(innerUUID, certPem, fileUUID)
+	return der, err
+}
+
+func pinInfo(innerUUID, certPem, fileUUID string) ([]byte, time.Time, time.Time, error) {
 	if innerUUID != fileUUID {
-		return nil, fmt.Errorf("inner nodeUuid %q != filename %q", innerUUID, fileUUID)
+		return nil, time.Time{}, time.Time{}, fmt.Errorf("inner nodeUuid %q != filename %q", innerUUID, fileUUID)
 	}
 	block, _ := pem.Decode([]byte(certPem))
 	if block == nil || block.Type != "CERTIFICATE" {
-		return nil, fmt.Errorf("no CERTIFICATE block")
+		return nil, time.Time{}, time.Time{}, fmt.Errorf("no CERTIFICATE block")
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return nil, fmt.Errorf("parse cert: %w", err)
+		return nil, time.Time{}, time.Time{}, fmt.Errorf("parse cert: %w", err)
 	}
 	if got := UUIDFromCert(cert); got != fileUUID {
-		return nil, fmt.Errorf("cert principal %q != filename %q", got, fileUUID)
+		return nil, time.Time{}, time.Time{}, fmt.Errorf("cert principal %q != filename %q", got, fileUUID)
 	}
-	return block.Bytes, nil
+	return block.Bytes, cert.NotBefore, cert.NotAfter, nil
 }
 
 // MatchDER reports whether der byte-for-byte matches the pinned cert for uuid.

@@ -74,16 +74,22 @@ type Mesh struct {
 	// dir is the cluster subtree nvpair-cluster-manager owns (node.key/node.crt,
 	// admission.json, trusted/). Empty means this service was given no cluster
 	// dir and is unclustered for its whole life.
-	dir       string
-	refreshMu sync.Mutex
-	admission admissionRecord
+	dir              string
+	refreshMu        sync.Mutex
+	idCertChecked    bool
+	idCertStamp      fileStamp
+	admissionChecked bool
+	admissionStamp   fileStamp
+	admission        admissionRecord
 
 	// mu guards the identity and the derived membership answer. trust carries
 	// its own lock and is replaced only in Open.
-	mu        sync.RWMutex
-	id        *Identity
-	idCertPEM []byte
-	clustered bool
+	mu             sync.RWMutex
+	id             *Identity
+	idCertPEM      []byte
+	clustered      bool
+	recordCacheGen uint64
+	recordCache    map[string]string
 
 	trust *Trust
 }
@@ -128,28 +134,93 @@ func (m *Mesh) Refresh() {
 	}
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
-	m.trust.Reload()
 
-	certPEM, certErr := os.ReadFile(filepath.Join(m.dir, "node.crt"))
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	// Re-parse only when the leaf on disk differs from the one we hold: the
-	// certificate changes whenever the keypair does (a rejoin can mint a fresh
-	// identity in place), so comparing its PEM is both a complete rotation
-	// detector and cheaper than an X.509 parse on every refresh.
-	if certErr == nil && !bytes.Equal(certPEM, m.idCertPEM) {
-		if id, err := LoadIdentity(m.dir); err == nil {
-			m.id, m.idCertPEM = id, certPEM
+	trustChanged := m.trust.reload()
+	now := time.Now()
+
+	certPath := filepath.Join(m.dir, "node.crt")
+	curCert, certStatErr := statFile(certPath)
+	certUnchanged := certStatErr == nil && m.idCertChecked &&
+		((curCert.exists && m.idCertStamp.stableMatch(curCert, now)) || (!curCert.exists && !m.idCertStamp.exists))
+
+	admPath := filepath.Join(m.dir, admissionFileName)
+	curAdm, admStatErr := statFile(admPath)
+	admUnchanged := admStatErr == nil && m.admissionChecked &&
+		((curAdm.exists && m.admissionStamp.stableMatch(curAdm, now)) || (!curAdm.exists && !m.admissionStamp.exists))
+
+	if !trustChanged && certUnchanged && admUnchanged {
+		return
+	}
+
+	var (
+		newID      *Identity
+		newCertPEM []byte
+		haveNewID  bool
+	)
+	if !certUnchanged {
+		if certStatErr == nil && !curCert.exists {
+			m.idCertChecked = true
+			m.idCertStamp = fileStamp{}
+		} else if certPEM, err := os.ReadFile(certPath); err == nil {
+			m.mu.RLock()
+			samePEM := bytes.Equal(certPEM, m.idCertPEM)
+			m.mu.RUnlock()
+			if samePEM {
+				if certStatErr == nil {
+					m.idCertStamp = curCert
+					m.idCertChecked = true
+				}
+			} else if id, err := LoadIdentity(m.dir); err == nil {
+				newID, newCertPEM, haveNewID = id, certPEM, true
+				if certStatErr == nil {
+					m.idCertStamp = curCert
+					m.idCertChecked = true
+				}
+			} else {
+				m.idCertChecked = false
+			}
+		} else {
+			m.idCertChecked = false
 		}
 	}
-	// Membership is a usable identity AND either a live admission (authoritative
-	// and durable across restarts, including a cluster of one with no peers) or
-	// at least one pinned peer (a confirmed peer means clustered even on a
-	// cluster dir written before admission.json existed).
-	if admission, err := readAdmission(m.dir); err == nil {
-		m.admission = admission
+
+	var (
+		newAdm     admissionRecord
+		haveNewAdm bool
+	)
+	if !admUnchanged {
+		if admStatErr == nil && !curAdm.exists {
+			newAdm = admissionRecord{}
+			haveNewAdm = true
+			m.admissionStamp = fileStamp{}
+			m.admissionChecked = true
+		} else if admission, err := readAdmission(m.dir); err == nil {
+			newAdm = admission
+			haveNewAdm = true
+			if admStatErr == nil && curAdm.exists {
+				m.admissionStamp = curAdm
+				m.admissionChecked = true
+			}
+		} else {
+			m.admissionChecked = false
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prevID := m.id
+	prevAdm := m.admission
+	prevClustered := m.clustered
+	if haveNewID {
+		m.id, m.idCertPEM = newID, newCertPEM
+	}
+	if haveNewAdm {
+		m.admission = newAdm
 	}
 	m.clustered = m.id != nil && ((m.admission.ClusterID != "" && m.admission.Epoch != 0) || m.trust.Count() > 0)
+	if trustChanged || m.id != prevID || m.admission != prevAdm || m.clustered != prevClustered {
+		m.recordCache = nil
+	}
 }
 
 // Clustered reports whether this node is CURRENTLY a cluster member, as of the
@@ -252,27 +323,89 @@ func (m *Mesh) PeerRecordID(uuid string) string {
 	if m == nil || uuid == "" {
 		return ""
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if !m.clustered || m.id == nil || m.admission.ClusterID == "" || m.admission.Epoch == 0 || m.admission.Retired {
-		return ""
-	}
 	now := time.Now()
-	if !validLeafDER(selfLeafDER(m.id), now) {
+	m.mu.RLock()
+	if !m.clustered || m.id == nil || m.admission.ClusterID == "" || m.admission.Epoch == 0 || m.admission.Retired {
+		m.mu.RUnlock()
 		return ""
 	}
-	peer := selfLeafDER(m.id)
-	if uuid != m.id.NodeUUID {
+	id := m.id
+	adm := m.admission
+	trustGen := m.trust.generation()
+	var cached string
+	var haveCached bool
+	if m.recordCache != nil && m.recordCacheGen == trustGen {
+		cached, haveCached = m.recordCache[uuid]
+	}
+	m.mu.RUnlock()
+
+	if !identityLeafValid(id, now) {
+		return ""
+	}
+	if uuid != id.NodeUUID && !m.trustPeerValid(uuid, now) {
+		return ""
+	}
+	if haveCached {
+		return cached
+	}
+
+	selfHash := id.leafSHA256
+	if id.notAfter.IsZero() {
+		selfHash = sha256.Sum256(selfLeafDER(id))
+	}
+	peerHash := selfHash
+	if uuid != id.NodeUUID {
 		m.trust.mu.RLock()
-		peer = bytes.Clone(m.trust.raw[uuid])
-		valid := validLeafDER(m.trust.ders[uuid], now)
+		pm, okMeta := m.trust.meta[uuid]
+		raw := m.trust.raw[uuid]
 		m.trust.mu.RUnlock()
-		if len(peer) == 0 || !valid {
+		if len(raw) == 0 {
 			return ""
 		}
+		if okMeta {
+			peerHash = pm.rawSHA256
+		} else {
+			peerHash = sha256.Sum256(raw)
+		}
 	}
-	binding := fmt.Sprintf("%x:%x:%s:%d", sha256.Sum256(selfLeafDER(m.id)), sha256.Sum256(peer), m.admission.ClusterID, m.admission.Epoch)
-	return fmt.Sprintf("peer:%s:%x", uuid, sha256.Sum256([]byte(binding)))
+	binding := fmt.Sprintf("%x:%x:%s:%d", selfHash, peerHash, adm.ClusterID, adm.Epoch)
+	recordID := fmt.Sprintf("peer:%s:%x", uuid, sha256.Sum256([]byte(binding)))
+
+	m.mu.Lock()
+	if m.clustered && m.id == id && m.admission == adm && m.trust.generation() == trustGen {
+		if m.recordCache == nil || m.recordCacheGen != trustGen {
+			m.recordCache = make(map[string]string)
+			m.recordCacheGen = trustGen
+		}
+		m.recordCache[uuid] = recordID
+	}
+	m.mu.Unlock()
+	return recordID
+}
+
+func identityLeafValid(id *Identity, now time.Time) bool {
+	if id == nil {
+		return false
+	}
+	if !id.notAfter.IsZero() {
+		return !now.Before(id.notBefore) && !now.After(id.notAfter)
+	}
+	return validLeafDER(selfLeafDER(id), now)
+}
+
+func (m *Mesh) trustPeerValid(uuid string, now time.Time) bool {
+	if m.trust == nil {
+		return false
+	}
+	m.trust.mu.RLock()
+	defer m.trust.mu.RUnlock()
+	if len(m.trust.raw[uuid]) == 0 {
+		return false
+	}
+	if pm, ok := m.trust.meta[uuid]; ok {
+		return !now.Before(pm.notBefore) && !now.After(pm.notAfter)
+	}
+	return validLeafDER(m.trust.ders[uuid], now)
 }
 
 // VerifyPeerCertificate rechecks the current exact pin after a response, since
@@ -310,7 +443,11 @@ func (m *Mesh) ServerTLSConfig() *tls.Config {
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 			id, ok := m.identity()
 			if !ok || !m.Clustered() {
-				return nil, ErrNotClustered
+				m.Refresh()
+				id, ok = m.identity()
+				if !ok || !m.Clustered() {
+					return nil, ErrNotClustered
+				}
 			}
 			return ServerTLSConfig(id.Cert), nil
 		},
@@ -320,8 +457,15 @@ func (m *Mesh) ServerTLSConfig() *tls.Config {
 // VerifyClientPin is the per-request server gate: the authenticated client must
 // present a cert pinned for its claimed UUID (or this node's own leaf, for a
 // self-read). Returns (uuid, true) when accepted; ("", false) → caller answers
-// 403.
+// 403. On a miss, it refreshes the trust store once so a newly paired peer is
+// admitted immediately without waiting for the background watch interval.
 func (m *Mesh) VerifyClientPin(r *http.Request) (string, bool) {
+	if m.Clustered() {
+		if uuid, ok := VerifyClientPin(r, m.matchDER); ok {
+			return uuid, true
+		}
+	}
+	m.Refresh()
 	if !m.Clustered() {
 		return "", false
 	}

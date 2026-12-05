@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 // TestReloadKeepsPinsWhenDirUnreadable is the anti-flap guard. Consumers poll
@@ -107,5 +108,49 @@ func TestReloadDropsUnparseablePin(t *testing.T) {
 	trust.Reload()
 	if _, ok := trust.DER("uuid-peer"); ok {
 		t.Fatal("a pin that no longer parses was carried forward")
+	}
+}
+
+func TestTrustReloadStatFastPathAndInvalidation(t *testing.T) {
+	clusterDir := t.TempDir()
+	certPEM, _, der := genLeaf(t, "uuid-peer")
+	writePin(t, clusterDir, "uuid-peer", string(certPEM))
+
+	// Age both pin file and trusted/ dir past statTrustAge so Reload uses the stat fast path.
+	past := time.Now().Add(-10 * time.Second)
+	pinPath := filepath.Join(clusterDir, "trusted", "uuid-peer.json")
+	trustedDir := filepath.Join(clusterDir, "trusted")
+	if err := os.Chtimes(pinPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(trustedDir, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	trust := newTrust(clusterDir)
+	trust.Reload()
+	genAfterLoad := trust.generation()
+	if genAfterLoad == 0 {
+		t.Fatal("initial Reload did not advance generation")
+	}
+
+	// Second reload hits stat fast path: pin retained and generation unchanged.
+	trust.Reload()
+	if trust.generation() != genAfterLoad {
+		t.Fatalf("stat fast path unexpectedly bumped gen %d -> %d", genAfterLoad, trust.generation())
+	}
+	if got, ok := trust.DER("uuid-peer"); !ok || string(got) != string(der) {
+		t.Fatal("stat fast path lost pinned DER")
+	}
+
+	// Rotating the pin (or removing it) invalidates the fast path immediately.
+	secondPEM, _, secondDER := genLeaf(t, "uuid-peer")
+	writePin(t, clusterDir, "uuid-peer", string(secondPEM))
+	trust.Reload()
+	if trust.generation() == genAfterLoad {
+		t.Fatal("pin update did not invalidate stat cache")
+	}
+	if got, ok := trust.DER("uuid-peer"); !ok || string(got) != string(secondDER) {
+		t.Fatal("updated pin DER not picked up")
 	}
 }
