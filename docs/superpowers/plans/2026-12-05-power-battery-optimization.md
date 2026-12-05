@@ -47,31 +47,31 @@ Measured on macOS `27.2.1` (`Darwin 27.2.0`, Apple Silicon M5 Max `ARM64_T6050`)
 
 **Target**: Eliminate `PAIR-GPU` Metal/blur thrash (`132–450 MB`), stop Stage Manager unfocused polling at `2 s`, eliminate 7-message IPC amplification per telemetry tick, unmount hidden SVG line charts, and gate Electron production debug flags.
 
-- [ ] **Task 1.1: `GpuRadialChartSvg` focus-gated / no-op-safe RAF, remove per-frame SVG blur filter, remove forced `#root` GPU layer**
+- [x] **Task 1.1: `GpuRadialChartSvg` focus-gated / no-op-safe RAF, remove per-frame SVG blur filter, remove forced `#root` GPU layer**
   - Modify: `desktop/src/ui/components/GpuRadialChartSvg.tsx`, `desktop/src/ui/styles/index.css`
   - Test: `desktop/tests/modular/gpu-radial-chart-focus.test.ts`
   - Details: Gate `requestAnimationFrame` on `useWindowFocused()` and `!document.hidden`; short-circuit when values are unchanged or already settled (`<= 0.5`); remove `<filter><feGaussianBlur /></filter>` and `glowMask` in favor of unblurred soft outer stroke; remove `transform: translateZ(0); backface-visibility: hidden;` from `#root`.
   - Verify: `cd desktop && npx vitest run tests/modular/gpu-radial-chart-focus.test.ts tests/modular/NodeChartLegend-NodePerformance-radial-TrayNodeRow.test.ts`
 
-- [ ] **Task 1.2: Three-tier window-state polling (`focused` 2 s / `unfocused` 15 s / `hidden` 30 s) in `node-info-poller.ts`**
+- [x] **Task 1.2: Three-tier window-state polling (`focused` 2 s / `unfocused` 15 s / `hidden` 30 s) in `node-info-poller.ts`**
   - Modify: `desktop/src/shared/constants/modular-runtime.ts`, `desktop/src/electron/service-bridge/node-info-poller.ts`, `desktop/src/electron/window.ts`
   - Test: `desktop/tests/modular/node-info-poll-intent.test.ts`, `desktop/tests/modular/node-info-poll-cycle.test.ts`
   - Details: Add `MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS = 15_000`; replace `hasVisibleUiWindow()` with `currentUiPollTier()` (`'focused' | 'unfocused' | 'hidden'`); send `X-NVPAIR-Poll: foreground` only when `'focused'`; export `rescheduleNodeInfoPoller()` for `blur`/`hide`/`minimize` and keep `wakeNodeInfoPoller()` for `focus`/`show`/`restore`.
   - Verify: `cd desktop && npx vitest run tests/modular/node-info-poll-intent.test.ts tests/modular/node-info-poll-cycle.test.ts tests/modular/window-reveal-stall.test.ts`
 
-- [ ] **Task 1.3: Decouple live telemetry from structural node upserts & add store equality guards**
+- [x] **Task 1.3: Decouple live telemetry from structural node upserts & add store equality guards**
   - Modify: `desktop/src/electron/service-bridge/modular-state.ts`, `desktop/src/ui/stores/engine-status.store.ts`, `desktop/src/ui/stores/engine-models.store.ts`, `desktop/src/ui/stores/discovered-nodes.store.ts`
   - Test: `desktop/tests/modular/modular-state-gpu-metrics.test.ts`, `desktop/tests/modular/store-equality-guards.test.ts`
   - Details: Compare topology-only fields (`sameNodeTopology`) in `mergeNodeInfoResponse()` so live CPU/GPU/VRAM/RAM/sensor changes emit only `metrics:update`; add explicit equality guards to `useEngineStatusStore`, `useEngineModelsStore`, and `useDiscoveredNodesStore`.
   - Verify: `cd desktop && npx vitest run tests/modular/modular-state-gpu-metrics.test.ts tests/modular/modular-state-sensors.test.ts tests/modular/store-equality-guards.test.ts tests/modular/engine-state.test.ts`
 
-- [ ] **Task 1.4: Unmount collapsed `<NodePerformance>` and `<NodeSensors>` in `NodeCardDetails.tsx`**
+- [x] **Task 1.4: Unmount collapsed `<NodePerformance>` and `<NodeSensors>` in `NodeCardDetails.tsx`**
   - Modify: `desktop/src/ui/components/NodeList/NodeCardDetails.tsx`
   - Test: `desktop/tests/modular/node-sensors.test.ts` (or dedicated collapsed-mount test)
   - Details: Conditionally mount `<NodePerformance>` only when `isExpanded && metricsReady` and `<NodeSensors>` only when `isSensorsExpanded`.
   - Verify: `cd desktop && npx vitest run tests/modular/node-sensors.test.ts tests/modular/inference-metrics-rendering.test.ts tests/modular/peer-verification-rendering.test.ts`
 
-- [ ] **Task 1.5: Gate production Electron debug switches & slow hidden event-loop monitor**
+- [x] **Task 1.5: Gate production Electron debug switches & slow hidden event-loop monitor**
   - Modify: `desktop/src/electron/main.ts`, `desktop/src/electron/window.ts`, `desktop/src/electron/event-loop-monitor.ts`
   - Test: `desktop/tests/modular/event-loop-monitor.test.ts`
   - Details: Gate `--enable-logging`, `--disable-http-cache`, and `devTools = true` behind `is.dev || process.env.NVPAIR_DEBUG_ELECTRON === '1'`; convert `event-loop-monitor.ts` to adaptive `setTimeout` (`500 ms` while a window is visible and unminimized, `2_000 ms` when hidden).
