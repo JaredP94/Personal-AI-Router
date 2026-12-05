@@ -27,6 +27,7 @@ import (
 
 	"nvpair-shared/applog"
 	"nvpair-shared/clustertrust"
+	"nvpair-shared/dirwatch"
 	"nvpair-shared/enginenative"
 	"nvpair-shared/errors"
 	"nvpair-shared/jsonrpc"
@@ -318,8 +319,9 @@ type Manager struct {
 	// port so the probe can be exercised without binding the fixed one.
 	emPort int
 
-	clusterDir       string
-	lastMembersMtime time.Time
+	clusterDir            string
+	probeIntervalOverride time.Duration
+	lastMembersMtime      time.Time
 
 	now func() time.Time
 
@@ -497,18 +499,36 @@ func (m *Manager) Run(ctx context.Context) error {
 	return m.readLoop(m.ctx)
 }
 
-func (m *Manager) probeLoop(ctx context.Context) {
-	ticker := time.NewTicker(probeInterval)
-	defer ticker.Stop()
+func (m *Manager) probeEvery() time.Duration {
+	if m.probeIntervalOverride > 0 {
+		return m.probeIntervalOverride
+	}
+	return probeInterval
+}
 
-	clusterTicker := time.NewTicker(2 * time.Second)
-	defer clusterTicker.Stop()
+func (m *Manager) probeLoop(ctx context.Context) {
+	var clusterEvents <-chan struct{}
+	if m.clusterDir != "" {
+		clusterEvents, _ = dirwatch.Watch(ctx, m.clusterDir)
+		// Catch any replacement between Run's initial snapshot and watch setup.
+		m.syncClusterMembers()
+	}
+	m.probeLoopWithEvents(ctx, clusterEvents)
+}
+
+func (m *Manager) probeLoopWithEvents(ctx context.Context, clusterEvents <-chan struct{}) {
+	ticker := time.NewTicker(m.probeEvery())
+	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-clusterTicker.C:
+		case _, ok := <-clusterEvents:
+			if !ok {
+				clusterEvents = nil
+				continue
+			}
 			m.syncClusterMembers()
 		case <-ticker.C:
 			m.syncClusterMembers()
