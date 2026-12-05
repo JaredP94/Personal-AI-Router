@@ -322,6 +322,7 @@ type Manager struct {
 	clusterDir            string
 	probeIntervalOverride time.Duration
 	lastMembersMtime      time.Time
+	lastMembersInfo       os.FileInfo
 
 	now func() time.Time
 
@@ -529,7 +530,7 @@ func (m *Manager) probeLoopWithEvents(ctx context.Context, clusterEvents <-chan 
 				clusterEvents = nil
 				continue
 			}
-			m.syncClusterMembers()
+			m.syncClusterMembersWithForce(true)
 		case <-ticker.C:
 			m.syncClusterMembers()
 			m.probeAll(ctx)
@@ -538,24 +539,40 @@ func (m *Manager) probeLoopWithEvents(ctx context.Context, clusterEvents <-chan 
 }
 
 func (m *Manager) syncClusterMembers() {
+	m.syncClusterMembersWithForce(false)
+}
+
+func (m *Manager) syncClusterMembersWithForce(force bool) {
 	if m.clusterDir == "" {
 		return
 	}
 	membersPath := filepath.Join(m.clusterDir, "members.json")
-	fi, err := os.Stat(membersPath)
-	if err != nil {
-		return
-	}
-	m.mu.Lock()
-	if !fi.ModTime().After(m.lastMembersMtime) {
+	if !force {
+		fi, err := os.Stat(membersPath)
+		if err != nil {
+			return
+		}
+		m.mu.Lock()
+		last := m.lastMembersInfo
+		unchanged := last != nil && os.SameFile(last, fi) && fi.ModTime().Equal(last.ModTime()) && fi.Size() == last.Size()
 		m.mu.Unlock()
+		if unchanged {
+			return
+		}
+	}
+
+	// Take the stamp and the bytes from the same file, even across a rename.
+	f, err := os.Open(membersPath)
+	if err != nil {
 		return
 	}
-	m.lastMembersMtime = fi.ModTime()
-	m.mu.Unlock()
-
-	data, err := os.ReadFile(membersPath)
+	fi, err := f.Stat()
 	if err != nil {
+		f.Close()
+		return
+	}
+	data, err := io.ReadAll(f)
+	if closeErr := f.Close(); err != nil || closeErr != nil {
 		return
 	}
 	var members []clusterMemberEntry
@@ -596,6 +613,8 @@ func (m *Manager) syncClusterMembers() {
 	}
 
 	m.mu.Lock()
+	m.lastMembersInfo = fi
+	m.lastMembersMtime = fi.ModTime()
 	var toProbe []*trackedNode
 	var toRemove []string
 
@@ -1523,6 +1542,7 @@ func (m *Manager) removeNode(id string) bool {
 			tn.cancelTelemetry()
 		}
 		delete(m.nodes, id)
+		m.lastMembersInfo = nil
 		m.lastMembersMtime = time.Time{}
 		m.codec.Notify("node/removed", ManualNodeStatus{ID: id})
 		// Defensive clear: if this node had a probe-failed entry it

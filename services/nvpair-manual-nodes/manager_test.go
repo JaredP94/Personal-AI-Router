@@ -1183,6 +1183,77 @@ func TestProbeLoopSyncsClusterMembersOnProbeBackstop(t *testing.T) {
 	})
 }
 
+func TestProbeLoopReloadsUnchangedRosterMetadataOnEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, _ := newTestManager(t)
+		m.clusterDir = t.TempDir()
+		stamp := time.Unix(1700000000, 0)
+		empty := "[]" + strings.Repeat(" ", len(probeLoopRoster)-2)
+		replaceMembers(t, m.clusterDir, empty, stamp)
+		m.syncClusterMembers()
+		events := make(chan struct{})
+		ctx, cancel := context.WithCancel(m.ctx)
+		defer cancel()
+		go m.probeLoopWithEvents(ctx, events)
+		// An in-place edit on a coarse filesystem can leave every stat field
+		// used by the periodic backstop unchanged.
+		path := filepath.Join(m.clusterDir, "members.json")
+		if err := os.WriteFile(path, []byte(probeLoopRoster), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		events <- struct{}{}
+		synctest.Wait()
+		if nodes := m.listNodes(); len(nodes) != 1 || nodes[0].Address != "192.0.2.1" {
+			t.Fatalf("roster event did not discover peer: %+v", nodes)
+		}
+	})
+}
+
+func TestSyncClusterMembersHandlesEqualOrOlderMtimeReplacement(t *testing.T) {
+	m, _, _ := newTestManager(t)
+	m.clusterDir = t.TempDir()
+	stamp := time.Unix(1700000000, 0)
+	// Use equal sizes too: only file identity distinguishes this replacement.
+	empty := "[]" + strings.Repeat(" ", len(probeLoopRoster)-2)
+	replaceMembers(t, m.clusterDir, empty, stamp)
+	m.syncClusterMembers()
+	replaceMembers(t, m.clusterDir, probeLoopRoster, stamp)
+	m.syncClusterMembers()
+	if nodes := m.listNodes(); len(nodes) != 1 || nodes[0].Address != "192.0.2.1" {
+		t.Fatalf("equal-mtime replacement did not discover peer: %+v", nodes)
+	}
+	replaceMembers(t, m.clusterDir, "[]", stamp.Add(-time.Hour))
+	m.syncClusterMembers()
+	if nodes := m.listNodes(); len(nodes) != 0 {
+		t.Fatalf("older replacement did not remove peer: %+v", nodes)
+	}
+}
+
+func TestSyncClusterMembersRecoversAfterMalformedRoster(t *testing.T) {
+	m, _, _ := newTestManager(t)
+	m.clusterDir = t.TempDir()
+	stamp := time.Unix(1700000000, 0)
+	replaceMembers(t, m.clusterDir, "!"+probeLoopRoster[1:], stamp)
+	m.syncClusterMembers()
+	if m.lastMembersInfo != nil || !m.lastMembersMtime.IsZero() {
+		t.Error("committed metadata for a malformed roster")
+	}
+	path := filepath.Join(m.clusterDir, "members.json")
+	if err := os.WriteFile(path, []byte(probeLoopRoster), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	m.syncClusterMembers()
+	if nodes := m.listNodes(); len(nodes) != 1 || nodes[0].Address != "192.0.2.1" {
+		t.Fatalf("corrected roster did not discover peer: %+v", nodes)
+	}
+}
+
 func TestSyncClusterMembers(t *testing.T) {
 	clusterDir := t.TempDir()
 	selfUUID := "11111111-1111-1111-1111-111111111111"
