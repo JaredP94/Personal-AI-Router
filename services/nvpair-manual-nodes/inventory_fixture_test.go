@@ -102,13 +102,15 @@ func newInventoryPeer(t *testing.T, m *Manager, rt *fakeRoundTripper, alias, pri
 			if p.enginePort != 0 {
 				emPort = p.enginePort
 			}
-			info.PeerMetadata = &noderec.PeerMetadataParams{HostUUID: principal, Services: map[noderec.ServiceKey]int{
-				noderec.ServiceNodeInfo:      p.entry.TLSPort,
-				noderec.ServiceEngineManager: emPort,
-				noderec.ServiceOllama:        11434,
-				noderec.ServiceLMStudio:      1234,
-				noderec.ServiceOMLX:          1236,
-			}}
+			if info.PeerMetadata == nil {
+				info.PeerMetadata = &noderec.PeerMetadataParams{HostUUID: principal, Services: map[noderec.ServiceKey]int{
+					noderec.ServiceNodeInfo:      p.entry.TLSPort,
+					noderec.ServiceEngineManager: emPort,
+					noderec.ServiceOllama:        11434,
+					noderec.ServiceLMStudio:      1234,
+					noderec.ServiceOMLX:          1236,
+				}}
+			}
 			_ = json.NewEncoder(w).Encode(info)
 			return
 		}

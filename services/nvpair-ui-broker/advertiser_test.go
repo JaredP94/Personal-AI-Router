@@ -4,9 +4,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nvpair-ui-broker/relay"
@@ -115,6 +118,85 @@ func TestProxyListenPortNoProxy(t *testing.T) {
 	if got := b.proxyListenPort(); got != 0 {
 		t.Errorf("no proxy: proxyListenPort = %d, want 0", got)
 	}
+}
+
+func TestLocalBackendDiffRetriesAndSeedsReplacement(t *testing.T) {
+	b := &Broker{}
+	var calls atomic.Int32
+	var reject atomic.Bool
+	peer := func() *proxyProcess {
+		return newTelemetryProxyPeer(t, func(c *Codec, m *Message) {
+			calls.Add(1)
+			if reject.Swap(false) {
+				_ = c.RespondError(m.ID, -32000, "not ready")
+				return
+			}
+			_ = c.Respond(m.ID, true)
+		})
+	}
+	p := peer()
+	push := func(port int) { b.setProxyLocalBackend(p, "ollama", port, true) }
+	push(1234)
+	push(1234)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("unchanged backend pushed %d times", got)
+	}
+	reject.Store(true)
+	push(1235)
+	push(1235)
+	push(1235)
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("failed backend push not retried exactly once: %d", got)
+	}
+	p = peer()
+	push(1235)
+	if calls.Load() != 4 {
+		t.Fatal("replacement did not receive unchanged backend")
+	}
+}
+
+func TestAdvertiserWakesOnEngineStateChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &Broker{regCache: relay.NewRegistrationCache()}
+		worker, codec := newTestRPCWorkerPipe(t)
+		b.setEngineMgr(worker)
+		statusReads := make(chan struct{}, 4)
+		go func() {
+			for {
+				m, err := codec.Read()
+				if err != nil {
+					return
+				}
+				if m.Method == "engine:status" {
+					statusReads <- struct{}{}
+					_ = codec.Respond(m.ID, map[string]bool{"running": false})
+				}
+			}
+		}()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); b.runAutoAdvertiseLlamaCPP(ctx) }()
+		defer func() { cancel(); <-done }()
+		await := func() {
+			t.Helper()
+			select {
+			case <-statusReads:
+			case <-time.After(time.Second):
+				t.Fatal("advertiser missed state change")
+			}
+		}
+		await()
+		b.forwardEngineNotification("engine:state-changed", json.RawMessage(`{"engine":"llamacpp"}`))
+		await()
+		time.Sleep(29 * time.Second)
+		select {
+		case <-statusReads:
+			t.Fatal("idle reconciliation ran early")
+		default:
+		}
+		time.Sleep(time.Second)
+		await()
+	})
 }
 
 func TestOllamaFacadeIsPendingBackend(t *testing.T) {

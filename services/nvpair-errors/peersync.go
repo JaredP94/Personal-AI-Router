@@ -10,7 +10,8 @@ package main
 //
 // Push (not pull) is the chosen model: a node sends its full
 // local-origin list to every peer whenever that list changes, when a
-// new peer appears, and on a periodic heartbeat. The receiver treats
+// new peer appears, and on a heartbeat until that peer acknowledges an
+// empty snapshot. Nonempty snapshots always get a heartbeat. The receiver treats
 // each push as authoritative for the sender's nodeId (see
 // Manager.ReconcilePeer), so the full-snapshot payload makes report,
 // clear, and initial-sync collapse into one idempotent, self-healing
@@ -35,11 +36,7 @@ import (
 )
 
 const (
-	// heartbeatInterval is the periodic full re-push cadence. It is the
-	// backstop that repairs any state divergence from a dropped push or
-	// a peer that was briefly unreachable. Kept well above the discovery
-	// scanInterval so a freshly-seen peer is normally synced by the
-	// discovered-event push long before the first heartbeat.
+	// heartbeatInterval is the retry and nonempty snapshot cadence.
 	heartbeatInterval = 30 * time.Second
 	pushTimeout       = 3 * time.Second
 	// maxDrainBytes bounds how much of a peer's response body we read purely to
@@ -48,9 +45,6 @@ const (
 	maxDrainBytes = 8 << 10
 )
 
-// PeerSync owns the discovered-peer set and the push transport. One
-// instance per process; its Run loop is the single writer of the peers
-// map, so reads from the (goroutine-spawned) pushers take the mutex.
 // peerTarget is a discovered peer's push destination: every host:port it
 // published, in its own ranked order, plus its cluster principal (uuid), which
 // selects the pinned mTLS client. Only peers this node holds a pin for are ever
@@ -62,6 +56,9 @@ const (
 type peerTarget struct {
 	candidates []string // "host:port", the peer's own order
 	uuid       string   // peer cluster uuid
+	// The pooled client that received a 2xx for our last empty push. A new
+	// pin or local leaf gets a new client and therefore requires a fresh sync.
+	emptyAck *http.Client
 }
 
 type PeerSync struct {
@@ -84,8 +81,9 @@ type PeerSync struct {
 	// here stops costing a push timeout per round.
 	addrs *reach.Chooser
 
-	mu    sync.RWMutex
-	peers map[string]peerTarget // nodeId -> push destination
+	// Run owns the map and joins each push round before processing another
+	// event. Within a round, each pusher updates only its own target.
+	peers map[string]*peerTarget // nodeId -> push destination
 
 	// trigger coalesces local-change notifications: the Manager's
 	// onLocalChange callback does a non-blocking send, and the Run loop
@@ -101,7 +99,7 @@ func NewPeerSync(mgr *Manager, mesh *clustertrust.Mesh) *PeerSync {
 		mesh:        mesh,
 		clients:     clustertrust.NewPeerClientPool(mesh, pushTimeout),
 		addrs:       reach.NewChooser(),
-		peers:       make(map[string]peerTarget),
+		peers:       make(map[string]*peerTarget),
 		trigger:     make(chan struct{}, 1),
 	}
 }
@@ -133,9 +131,9 @@ func (ps *PeerSync) Run(ctx context.Context, events <-chan DiscoveryEvent) {
 			}
 			ps.handleEvent(ctx, ev)
 		case <-ps.trigger:
-			ps.pushAll(ctx)
+			ps.pushAll(ctx, false)
 		case <-heartbeat.C:
-			ps.pushAll(ctx)
+			ps.pushAll(ctx, true)
 		}
 	}
 }
@@ -161,9 +159,7 @@ func (ps *PeerSync) handleEvent(ctx context.Context, ev DiscoveryEvent) {
 		// empty peer set and pushes nothing rather than falling back to plaintext.
 		ps.mesh.Refresh()
 		if !ps.mesh.HasPin(uuid) {
-			ps.mu.Lock()
 			delete(ps.peers, ev.Node.ID)
-			ps.mu.Unlock()
 			slog.Debug("errors peer is not a pinned cluster member; not syncing",
 				"nodeId", ev.Node.ID, "uuid", uuid)
 			return
@@ -173,19 +169,15 @@ func (ps *PeerSync) handleEvent(ctx context.Context, ev DiscoveryEvent) {
 			slog.Warn("peer has no reachable address", "nodeId", ev.Node.ID)
 			return
 		}
-		target := peerTarget{candidates: candidates, uuid: uuid}
-		ps.mu.Lock()
+		target := &peerTarget{candidates: candidates, uuid: uuid}
 		ps.peers[ev.Node.ID] = target
-		ps.mu.Unlock()
 		slog.Info("errors peer discovered", "nodeId", ev.Node.ID, "addresses", candidates, "event", ev.Type)
 		// Cold-start sync: immediately hand the new peer our current
 		// state so it doesn't have to wait for our next local change.
-		ps.pushOne(ctx, ev.Node.ID, target)
+		ps.pushSnapshot(ctx, map[string]*peerTarget{ev.Node.ID: target}, false)
 
 	case "removed":
-		ps.mu.Lock()
 		delete(ps.peers, ev.Node.ID)
-		ps.mu.Unlock()
 		slog.Info("errors peer removed", "nodeId", ev.Node.ID)
 		// The departed node's errors are no longer current; drop them
 		// from the merged view so a node that goes offline stops
@@ -195,28 +187,24 @@ func (ps *PeerSync) handleEvent(ctx context.Context, ev DiscoveryEvent) {
 }
 
 // pushAll fans out the current snapshot to every known peer. Each push
-// runs in its own goroutine so one slow/unreachable peer can't stall
-// the others or the Run loop; we wait for the batch so heartbeat/
-// trigger cadence reflects real completion.
-func (ps *PeerSync) pushAll(ctx context.Context) {
+// runs in its own goroutine so one slow peer can't stall the others.
+func (ps *PeerSync) pushAll(ctx context.Context, periodic bool) {
 	// Re-derive membership and pins so a cluster joined or left, and a
 	// newly-paired (or unpinned) peer, are reflected before we fan out this round,
 	// then retire pooled clients those fresh pins no longer cover.
 	ps.mesh.Refresh()
 	ps.clients.DropUnpinned()
+	ps.pushSnapshot(ctx, ps.peers, periodic)
+}
 
-	ps.mu.RLock()
-	targets := make(map[string]peerTarget, len(ps.peers))
-	for id, t := range ps.peers {
-		targets[id] = t
-	}
-	ps.mu.RUnlock()
-
+func (ps *PeerSync) pushSnapshot(ctx context.Context, targets map[string]*peerTarget, periodic bool) {
 	if len(targets) == 0 {
 		return
 	}
 
-	body, err := ps.snapshotBody()
+	snapshot := ps.mgr.LocalSnapshot()
+	empty := len(snapshot) == 0
+	body, err := json.Marshal(errors.SyncEnvelope{NodeID: ps.localNodeID, Errors: snapshot})
 	if err != nil {
 		slog.Warn("push: marshal snapshot failed", "err", err)
 		return
@@ -224,65 +212,42 @@ func (ps *PeerSync) pushAll(ctx context.Context) {
 
 	var wg sync.WaitGroup
 	for id, t := range targets {
-		wg.Add(1)
-		go func(id string, t peerTarget) {
-			defer wg.Done()
-			ps.post(ctx, id, t, body)
-		}(id, t)
+		client, ok := ps.clients.Client(t.uuid)
+		if !ok {
+			t.emptyAck = nil
+			slog.Debug("push: peer not pinned; skipping", "nodeId", id, "uuid", t.uuid)
+			continue
+		}
+		if periodic && empty && t.emptyAck == client {
+			continue
+		}
+		// Even a failed POST may have changed the receiver's state. Only a
+		// new successful clear can re-establish this acknowledgment.
+		t.emptyAck = nil
+		wg.Go(func() {
+			if ps.post(ctx, id, t, client, body) && empty {
+				t.emptyAck = client
+			}
+		})
 	}
 	wg.Wait()
 }
 
-// pushOne sends the current snapshot to a single peer (used for the
-// cold-start sync on discovery).
-func (ps *PeerSync) pushOne(ctx context.Context, nodeID string, target peerTarget) {
-	body, err := ps.snapshotBody()
-	if err != nil {
-		slog.Warn("push: marshal snapshot failed", "err", err)
-		return
-	}
-	ps.post(ctx, nodeID, target, body)
-}
-
-// snapshotBody marshals the local-origin snapshot into a SyncEnvelope
-// once per push round so a fan-out reuses the same bytes.
-func (ps *PeerSync) snapshotBody() ([]byte, error) {
-	env := errors.SyncEnvelope{
-		NodeID: ps.localNodeID,
-		Errors: ps.mgr.LocalSnapshot(),
-	}
-	return json.Marshal(env)
-}
-
-// post delivers one snapshot to one peer. Failures are logged and
-// dropped — the heartbeat (and the next local change) will retry, which
-// is the whole point of an idempotent full-snapshot push.
-func (ps *PeerSync) post(ctx context.Context, nodeID string, target peerTarget, body []byte) {
-	// Take this peer's pooled client: it presents our cluster leaf and pins the
-	// peer's exact server cert, and it is reused across pushes so a heartbeat
-	// doesn't re-handshake. A peer without a current pin can't be dialed — skip
-	// it (the cluster gate, enforced client-side too). There is no plaintext
-	// alternative: while this node belongs to no cluster no client resolves and
-	// nothing is pushed.
-	client, ok := ps.clients.Client(target.uuid)
-	if !ok {
-		slog.Debug("push: peer not pinned; skipping", "nodeId", nodeID, "uuid", target.uuid)
-		return
-	}
-
+// post reports whether the peer acknowledged this authoritative snapshot.
+func (ps *PeerSync) post(ctx context.Context, nodeID string, target *peerTarget, client *http.Client, body []byte) bool {
 	// Error sync is periodic background work, so confirm the address before
 	// spending this round's push on it.
 	hostport := ps.addrs.ChooseWithin(ctx, nodeID, target.candidates)
 	if hostport == "" {
 		slog.Warn("push: peer has no reachable address", "nodeId", nodeID)
-		return
+		return false
 	}
 	url := "https://" + hostport + "/v1/errors"
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		slog.Warn("push: build request failed", "nodeId", nodeID, "url", url, "err", err)
-		return
+		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -294,7 +259,7 @@ func (ps *PeerSync) post(ctx context.Context, nodeID string, target peerTarget, 
 		// the peer is answering, so it is left alone.
 		ps.addrs.Forget(nodeID)
 		slog.Warn("push failed", "nodeId", nodeID, "url", url, "err", err)
-		return
+		return false
 	}
 	// Drain before closing: an unread body cannot return its connection to the
 	// idle pool, so the next push would re-handshake. Bounded — this endpoint
@@ -304,11 +269,12 @@ func (ps *PeerSync) post(ctx context.Context, nodeID string, target peerTarget, 
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 		_ = resp.Body.Close()
 	}()
-	if resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		slog.Warn("push non-2xx", "nodeId", nodeID, "url", url, "status", resp.StatusCode)
-		return
+		return false
 	}
 	slog.Debug("push ok", "nodeId", nodeID, "url", url, "status", resp.StatusCode)
+	return true
 }
 
 // peerHostPorts builds every "host:port" worth pushing to for a discovered node,

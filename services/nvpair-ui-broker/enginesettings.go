@@ -261,14 +261,30 @@ type settingsPublication struct {
 // off the lock before either Notify. A slow sink retains at most one pending
 // full projection. Coalescing never reverses any engine's sequence.
 func (b *Broker) publishSettingsLocked() {
+	b.queueSettingsPublicationLocked(true)
+}
+
+// A replacement worker needs the current full projection, not a new revision
+// or a desktop event. Normal state publications retain their sequencing.
+func (b *Broker) queueSettingsPublicationLocked(changed bool) {
 	all := make([]settings.Snapshot, 0, len(b.engineSettings))
 	for _, engine := range []string{"ollama", "lmstudio", "omlx", "llamacpp"} {
 		if record := b.engineSettings[engine]; record != nil {
-			record.Snapshot.Sequence++
+			if changed {
+				record.Snapshot.Sequence++
+			}
 			all = append(all, record.Snapshot)
 		}
 	}
-	b.settingsPublication = &settingsPublication{all: all, codec: b.codec, worker: b.getEngineMgr()}
+	publication := &settingsPublication{all: all, worker: b.getEngineMgr()}
+	if changed {
+		publication.codec = b.codec
+	} else if pending := b.settingsPublication; pending != nil {
+		// Replacing the worker must not drop a queued desktop state change.
+		publication.codec = pending.codec
+	}
+	b.engineProjectionWorker = publication.worker
+	b.settingsPublication = publication
 	if !b.settingsPublishing {
 		b.settingsPublishing = true
 		go b.sendSettingsPublications()
@@ -291,8 +307,13 @@ func (b *Broker) sendSettingsPublications() {
 				_ = publication.codec.Notify("engine:settings-changed", snapshot)
 			}
 		}
-		if publication.worker != nil {
-			_ = publication.worker.Notify("engine:settings-projection", publication.all)
+		if publication.worker != nil && publication.worker.Notify("engine:settings-projection", publication.all) != nil {
+			b.engineConfigMu.Lock()
+			// Retry on reconciliation, unless a newer projection is queued.
+			if b.settingsPublication == nil && b.engineProjectionWorker == publication.worker {
+				b.engineProjectionWorker = nil
+			}
+			b.engineConfigMu.Unlock()
 		}
 	}
 }
@@ -798,38 +819,31 @@ func (b *Broker) rebindSettingsProxyOn(ctx context.Context, p *proxyProcess, eng
 }
 
 func (b *Broker) refreshEngineSettings(ctx context.Context) {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if !b.managedPortOwnershipReady() {
-				continue
-			}
-			func() {
-				b.engineConfigMu.Lock()
-				defer b.engineConfigMu.Unlock()
-				readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				changed := false
-				for _, engine := range []string{"ollama", "lmstudio", "omlx", "llamacpp"} {
-					var before settings.Snapshot
-					if r := b.engineSettings[engine]; r != nil {
-						before = r.Snapshot
-					}
-					after, err := b.settingsSnapshotLocked(readCtx, engine)
-					if err == nil && before != after {
-						changed = true
-					}
-				}
-				if changed {
-					b.publishSettingsLocked()
-				}
-			}()
-		}
+	if !b.waitForManagedPortOwnership(ctx) {
+		return
 	}
+	b.runEngineRefresh(ctx, "settings", func() {
+		b.engineConfigMu.Lock()
+		defer b.engineConfigMu.Unlock()
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		changed := false
+		for _, engine := range []string{"ollama", "lmstudio", "omlx", "llamacpp"} {
+			var before settings.Snapshot
+			if r := b.engineSettings[engine]; r != nil {
+				before = r.Snapshot
+			}
+			after, err := b.settingsSnapshotLocked(readCtx, engine)
+			if err == nil && before != after {
+				changed = true
+			}
+		}
+		if changed {
+			b.publishSettingsLocked()
+		} else if worker := b.getEngineMgr(); worker != nil && worker != b.engineProjectionWorker && len(b.engineSettings) != 0 {
+			b.queueSettingsPublicationLocked(false)
+		}
+	})
 }
 
 func engineSettingsService(engine string) noderec.ServiceKey {

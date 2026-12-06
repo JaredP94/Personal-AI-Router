@@ -129,9 +129,8 @@ func TestSelfNotEvictedByBrowse(t *testing.T) {
 	}
 }
 
-// The scanner polls every node every two seconds whether or not anything is
-// scheduling, so its poll intent — not its cadence — is what decides whether the
-// target's GPU collector keeps sampling at five seconds. With no scheduling
+// The scanner sets the poll intent as well as its cadence so the target's
+// GPU collector can follow scheduling demand. With no scheduling
 // demand it must peek as a background read and hand the node its idle cadence.
 func TestFetchNodeInfoPollIntentFollowsSchedulingDemand(t *testing.T) {
 	for _, tc := range []struct {

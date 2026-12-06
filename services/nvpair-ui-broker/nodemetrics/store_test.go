@@ -90,6 +90,31 @@ func TestWindowExpiryZeroesRatesButKeepsTotals(t *testing.T) {
 	}
 }
 
+// A caller's stamp ahead of the store clock can enter the window later.
+// A subscriber needs both that transition and the ordinary inclusive expiry.
+func TestWindowDeadlineIncludesFutureSampleEnteringWindow(t *testing.T) {
+	s := NewStore(5 * time.Second)
+	t0 := time.Unix(1700000000, 0)
+	now := t0
+	s.now = func() time.Time { return now }
+	s.Record("n", "m", inferencemetrics.Measurement{TtftMs: inferencemetrics.Int64Ptr(42)}, t0.Add(10*time.Second))
+	for _, step := range []struct {
+		elapsed  time.Duration
+		wantRate float64
+		next     time.Time
+	}{
+		{0, 0, t0.Add(5 * time.Second)},
+		{5 * time.Second, 42, t0.Add(15*time.Second + time.Nanosecond)},
+		{15*time.Second + time.Nanosecond, 0, time.Time{}},
+	} {
+		now = t0.Add(step.elapsed)
+		nodes, next := s.SnapshotWithExpiry()
+		if nodes[0].Rates.MeanTtftMs != step.wantRate || !next.Equal(step.next) {
+			t.Fatalf("at %s: rates %+v, next %s; want %v, %s", step.elapsed, nodes[0].Rates, next, step.wantRate, step.next)
+		}
+	}
+}
+
 func TestZeroDenominatorYieldsZeroRate(t *testing.T) {
 	s := NewStore(60 * time.Second)
 	s.Record("node-a", "m", inferencemetrics.Measurement{DecodeTokens: inferencemetrics.IntPtr(5)}, time.Unix(1700000000, 0))

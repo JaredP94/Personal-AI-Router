@@ -53,20 +53,42 @@ type WorkerStatus struct {
 	Since         time.Time   `json:"since"`
 }
 
+// healthSweep broadcasts one timer expiry to all watching generations. The
+// next interval is armed on demand, so no ticker goroutine needs to outlive
+// the watches (including when every worker is stopped or in backoff).
+type healthSweep struct {
+	interval time.Duration
+	mu       sync.Mutex
+	pulse    chan struct{}
+}
+
+func (s *healthSweep) next() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pulse == nil {
+		s.pulse = make(chan struct{})
+		time.AfterFunc(s.interval, func() {
+			s.mu.Lock()
+			close(s.pulse)
+			s.pulse = nil
+			s.mu.Unlock()
+		})
+	}
+	return s.pulse
+}
+
 // hangPolicy probes the live worker's control loop, not its domain operations.
 // The probe should honour ctx; its result is also bounded by deadline in watch.
 // A nil probe disables probing. restartAfter is ignored when restart is false.
 type hangPolicy struct {
 	probe                      func(ctx context.Context) error
-	interval, deadline         time.Duration
+	sweep                      *healthSweep
+	deadline                   time.Duration
 	degradeAfter, restartAfter int
 	restart                    bool
 }
 
 func (p hangPolicy) withDefaults() hangPolicy {
-	if p.interval <= 0 {
-		p.interval = 30 * time.Second
-	}
 	if p.deadline <= 0 {
 		p.deadline = 5 * time.Second
 	}
@@ -82,10 +104,21 @@ func (p hangPolicy) withDefaults() hangPolicy {
 // startProbe transfers cancellation ownership to watch, which cancels on
 // completion, deadline, or any exit. A buffered result lets a late probe finish
 // without blocking after watch has moved on to a replacement handle.
-func (p hangPolicy) startProbe() (context.Context, context.CancelFunc, <-chan error) {
+func (p hangPolicy) startProbe(slot chan struct{}) (context.Context, context.CancelFunc, <-chan error) {
 	ctx, cancel := context.WithTimeout(context.Background(), p.deadline)
 	result := make(chan error, 1)
-	go func() { result <- p.probe(ctx) }()
+	go func() {
+		// A timed-out RPC can still be unwinding. Bound actual calls to one
+		// per generation; waiting for the slot uses this sweep's deadline.
+		select {
+		case slot <- struct{}{}:
+			defer func() { <-slot }()
+			if ctx.Err() == nil {
+				result <- p.probe(ctx)
+			}
+		case <-ctx.Done():
+		}
+	}()
 	return ctx, cancel, result
 }
 
@@ -482,11 +515,14 @@ func (s *supervisor) watch(h supervisedHandle, onStable func(), onHealth func(er
 		healthyC = t.C
 	}
 	policy := s.hang.withDefaults()
-	var tickC <-chan time.Time
+	// Preserve the first probe deadline relative to this spawn. Once it
+	// fires, all subsequent probes use the common broker cadence.
+	var firstC <-chan time.Time
+	var sweepC <-chan struct{}
 	if policy.probe != nil {
-		ticker := time.NewTicker(policy.interval)
-		defer ticker.Stop()
-		tickC = ticker.C
+		first := time.NewTimer(policy.sweep.interval)
+		defer first.Stop()
+		firstC = first.C
 	}
 	var probeC <-chan error
 	var deadlineC <-chan struct{}
@@ -497,6 +533,15 @@ func (s *supervisor) watch(h supervisedHandle, onStable func(), onHealth func(er
 			cancel()
 		}
 	}()
+
+	probeSlot := make(chan struct{}, 1)
+	nextSweep := func() {
+		sweepC = policy.sweep.next()
+		if probeC == nil {
+			probeCtx, cancel, probeC = policy.startProbe(probeSlot)
+			deadlineC = probeCtx.Done()
+		}
+	}
 
 	failures := 0
 	degraded, uptimeMet, probeSucceeded, stable := false, false, false, false
@@ -541,12 +586,11 @@ func (s *supervisor) watch(h supervisedHandle, onStable func(), onHealth func(er
 			healthyC = nil
 			uptimeMet = true
 			markStable()
-		case <-tickC:
-			if probeC != nil {
-				continue // Never overlap probes for the same live handle.
-			}
-			probeCtx, cancel, probeC = policy.startProbe()
-			deadlineC = probeCtx.Done()
+		case <-firstC:
+			firstC = nil
+			nextSweep()
+		case <-sweepC:
+			nextSweep()
 		case err := <-probeC:
 			if probeCtx.Err() != nil {
 				err = probeCtx.Err() // A late success cannot beat the deadline.

@@ -69,8 +69,11 @@ stable node ID. Pending counts include **both** engines together, so Ollama load
 affects the LM Studio ordering and vice versa.
 
 Rankings are recomputed when the node set, catalog, or effective pressure
-changes, and reconciled on the interval timer. A ranking is only emitted when
-the order, pending counts, or pressure actually changed.
+changes. While a job is queued or running, the configured interval also
+triggers reconciliation. Fresh GPU samples have their own expiry deadline,
+independent of that interval. With neither pending jobs nor fresh samples, the
+scheduler waits for input without a timer. Except for a forced `scheduler:tick`,
+a ranking is emitted only when the order, pending counts, or pressure changes.
 
 ## Output
 

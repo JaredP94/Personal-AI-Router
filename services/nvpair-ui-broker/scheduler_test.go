@@ -30,7 +30,10 @@ func TestSchedulerFeedBaselinePrecedesConcurrentLiveWorkload(t *testing.T) {
 	worker := &rpcWorker{peer: NewPeer(NewCodec(brokerSide))}
 	b := &Broker{nodeID: "a", store: newDiscoveryStore(), workloads: workloadstore.New(), telemetry: newTelemetryCache()}
 	b.store.Upsert(EnrichedNode{HostUUID: "a", IdentityVerification: "local"}, sourceScanner)
-	b.workloads.Apply(storeIncoming("active", "host", "ollama", "run", "running", "a"))
+	b.emitWorkloadEvent("workloads:upsert", upsertJSON(t, map[string]any{
+		"id": "active", "originatedFrom": "host", "engine": "ollama", "runId": "run",
+		"state": "running", "scheduledOn": "a", "createdAt": 1,
+	}))
 	b.workloads.Apply(storeIncoming("historic", "host", "ollama", "run", "completed", "a"))
 	b.telemetry.Upsert(sourceScanner, noderec.NodeTelemetry{
 		HostUUID:          "a",
@@ -49,7 +52,7 @@ func TestSchedulerFeedBaselinePrecedesConcurrentLiveWorkload(t *testing.T) {
 		close(feedLocked)
 		replayed := b.replayActiveWorkloadsToScheduler(worker)
 		b.replayTelemetryToScheduler(worker)
-		_ = worker.Notify("discovery:nodes-changed", b.schedulerNodes())
+		b.pushSchedulerNodes(worker, true)
 		b.schedulerFeedMu.Unlock()
 		b.workloadEmitMu.Unlock()
 		initDone <- replayed

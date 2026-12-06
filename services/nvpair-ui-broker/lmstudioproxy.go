@@ -28,6 +28,9 @@ func (b *Broker) setLMStudioProxy(p *proxyProcess) {
 	b.workersMu.Lock()
 	b.lmstudioProxy = p
 	b.workersMu.Unlock()
+	if p == nil {
+		b.wakeEngineRefresh("lmstudio")
+	}
 }
 
 func (b *Broker) getLMStudioProxy() *proxyProcess {

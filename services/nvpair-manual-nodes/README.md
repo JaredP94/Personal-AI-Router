@@ -129,7 +129,7 @@ discovered node's is.
 
 ### `node/telemetry`
 
-Emitted on a per-node cadence (~2 s ± 250 ms jitter) for reachable manual nodes to deliver compact scheduling telemetry to the supervising broker.
+Emitted on a per-node cadence (15 s idle; ~2 s ± 250 ms jitter while scheduling demand is active, with an immediate poll on activation) for reachable manual nodes to deliver compact scheduling telemetry to the supervising broker.
 
 ```json
 {
@@ -223,11 +223,13 @@ Changes the log level at runtime. Accepted as either a request (answered with `{
 ### `telemetry/set-scheduling-demand`
 
 Broker → manager, as a notification: whether there is queued or running work
-anywhere, local or on a peer. It sets the `X-NVPAIR-Poll` intent of every
-outbound `/v1/node-info` probe — both the two-second telemetry poll and the
+anywhere, local or on a peer, or at least two competing scheduler-eligible
+destinations. It sets the `X-NVPAIR-Poll` intent of every
+outbound `/v1/node-info` probe — both the demand-driven telemetry poll and the
 ten-second health probe — to `scheduling` while true, and `background` while
-false, which renews no lease and lets the peer keep its ten-second idle cadence.
-Probe cadence is unchanged either way. A freshly spawned manager starts inactive
+false, which renews no lease and lets a lone idle peer keep its ten-second idle
+cadence.
+Topology probe cadence is unchanged; telemetry polls wake on demand and use the faster interval above. A freshly spawned manager starts inactive
 until the broker pushes, so a respawn never pins a peer to a faster cadence on its
 own.
 

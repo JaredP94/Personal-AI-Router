@@ -37,7 +37,10 @@ Two channels:
   bounded retry.
 
 Peers are discovered through the broker's node records rather than by this
-component browsing the network itself.
+component browsing the network itself. Each `discovery:nodes` snapshot replaces
+the broadcast targets immediately; absent peers are removed. When a peer is
+added, the manager queues active and recently terminal local workloads for
+backfill. The separate 30 s workload heartbeat remains unchanged.
 
 ## CLI flags
 

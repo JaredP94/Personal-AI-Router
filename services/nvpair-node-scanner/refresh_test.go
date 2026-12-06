@@ -513,6 +513,8 @@ func TestRefreshOnceConcurrentSlowPeers(t *testing.T) {
 	d := newRefreshTestDaemon()
 	seedEMNode(d, "peer-1", "127.0.0.1", portFromURL(t, s1.URL))
 	seedEMNode(d, "peer-2", "127.0.0.1", portFromURL(t, s2.URL))
+	// Neither fixture represents this scanner in the peer-only sweep.
+	d.reg = newRegistry("self", "", nil)
 
 	done := make(chan struct{})
 	go func() { d.refreshModelsOnce(); close(done) }()

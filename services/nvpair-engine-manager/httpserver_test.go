@@ -69,6 +69,8 @@ func TestModelsHandler_EnforcesDeadlinesDuringEngineOperation(t *testing.T) {
 				enableModelInventory(t, ex)
 				st, err := ex.state("fake")
 				require.NoError(t, err)
+				_, err = ex.modelsResult(context.Background()) // prime the cache before the lifecycle transition
+				require.NoError(t, err)
 				st.lockOperation()
 				defer st.unlockOperation()
 				ctx := context.Background()
@@ -99,6 +101,45 @@ func TestModelsHandler_EnforcesDeadlinesDuringEngineOperation(t *testing.T) {
 	}
 	test("honors shorter caller deadline", 50*time.Millisecond, 50*time.Millisecond)
 	test("enforces service deadline without caller deadline", 0, 5*time.Second)
+}
+
+func TestModelInventoryPartialRetriesAndCompleteExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := testEngineManifest(filepath.Join(t.TempDir(), "missing"+exeExt()))
+		p := m.Platforms[runtime.GOOS+"/"+runtime.GOARCH]
+		p.Runtime.Ready, p.Runtime.Health = nil, nil
+		m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = p
+		ex := newTestExecutor(t, m)
+		enableModelInventory(t, ex)
+		m.Actions["loaded_models"] = Action{HTTP: &ActionHTTP{Method: "GET", Path: "/loaded"}, Result: &ActionResult{Array: "models", Field: "name"}}
+		st, err := ex.state("fake")
+		require.NoError(t, err)
+		st.running, st.healthy, st.adopted = true, true, true
+		list, loaded := `{"models":[{"name":"first"}]}`, `{}`
+		ex.client = &http.Client{Transport: healthProbeTransport(func(req *http.Request) (*http.Response, error) {
+			body := list
+			if req.URL.Path == "/loaded" {
+				body = loaded
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		read := func() ModelsResult {
+			r, err := ex.modelsResult(context.Background())
+			require.NoError(t, err)
+			return r
+		}
+		partial := read()
+		require.Equal(t, []string{"first"}, partial.Models)
+		require.NotContains(t, partial.LoadedByEngine, "fake")
+		loaded = `{"models":[]}`
+		full := read()
+		require.Equal(t, []string{}, full.LoadedByEngine["fake"])
+		list = `{"models":[{"name":"second"}]}`
+		full.Models[0] = "caller mutation"
+		require.Equal(t, []string{"first"}, read().Models)
+		time.Sleep(30 * time.Second)
+		require.Equal(t, []string{"second"}, read().Models)
+	})
 }
 
 // Keep the operation active until synctest confirms the model request is

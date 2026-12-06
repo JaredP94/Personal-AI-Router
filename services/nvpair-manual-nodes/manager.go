@@ -32,6 +32,7 @@ import (
 	"nvpair-shared/jsonrpc"
 	"nvpair-shared/nodeid"
 	"nvpair-shared/noderec"
+	"nvpair-shared/pollcadence"
 	"nvpair-shared/workerhealth"
 )
 
@@ -330,7 +331,7 @@ type Manager struct {
 	// without it the read peeks as background and the target keeps its idle
 	// cadence. False until the broker says otherwise, so a worker that has just
 	// (re)spawned never pins a peer to a faster cadence on its own.
-	schedulingDemand atomic.Bool
+	schedulingDemand pollcadence.Demand
 
 	mu    sync.RWMutex
 	nodes map[string]*trackedNode
@@ -343,11 +344,12 @@ func (m *Manager) clockNow() time.Time {
 	return time.Now()
 }
 
-func (m *Manager) getTelemetryInterval(nodeKey string) time.Duration {
+func (m *Manager) getTelemetryIntervals(nodeKey string) (time.Duration, time.Duration) {
 	if m.telemetryInterval != nil {
-		return m.telemetryInterval(nodeKey)
+		d := m.telemetryInterval(nodeKey)
+		return d, d
 	}
-	return telemetryIntervalForNode(nodeKey)
+	return telemetryIntervalForNode(nodeKey), pollcadence.IdleInterval
 }
 
 func (m *Manager) getTelemetryClient() *http.Client {
@@ -945,7 +947,10 @@ func (m *Manager) probeNode(entry ManualEntry) {
 	}
 	curFails := tn.consecutiveFails
 
-	changed := prev.IdentityVerification != newStatus.IdentityVerification || prev.PeerRecordID != newStatus.PeerRecordID || prev.OllamaUp != newStatus.OllamaUp ||
+	changed := prev.IdentityVerification != newStatus.IdentityVerification || prev.PeerRecordID != newStatus.PeerRecordID ||
+		!reflect.DeepEqual(prev.PeerMetadata, newStatus.PeerMetadata) ||
+		prev.OllamaPort != newStatus.OllamaPort || prev.LMStudioPort != newStatus.LMStudioPort ||
+		prev.OllamaUp != newStatus.OllamaUp ||
 		prev.LMStudioUp != newStatus.LMStudioUp ||
 		prev.OMLXUp != newStatus.OMLXUp ||
 		prev.LlamaCPPUp != newStatus.LlamaCPPUp ||
@@ -967,7 +972,6 @@ func (m *Manager) probeNode(entry ManualEntry) {
 		!cpuEqual(prev.CPU, newStatus.CPU) ||
 		!memoryEqual(prev.Memory, newStatus.Memory) ||
 		prev.TelemetryValid != newStatus.TelemetryValid ||
-		prev.MSSince != newStatus.MSSince ||
 		prev.SampleSeq != newStatus.SampleSeq ||
 		!enginenative.SameView(prev.EngineNative, newStatus.EngineNative)
 
@@ -1326,30 +1330,19 @@ func (m *Manager) startTelemetryLoopLocked(id string, tn *trackedNode) {
 	}
 	ctx, cancel := context.WithCancel(base)
 	tn.cancelTelemetry = cancel
-	interval := m.getTelemetryInterval(id)
+	interval, idle := m.getTelemetryIntervals(id)
 	entry := tn.entry
-	go m.runTelemetryLoop(ctx, id, entry, interval)
+	go m.runTelemetryLoop(ctx, id, entry, interval, idle)
 }
 
-func (m *Manager) runTelemetryLoop(ctx context.Context, id string, entry ManualEntry, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
+func (m *Manager) runTelemetryLoop(ctx context.Context, id string, entry ManualEntry, interval, idle time.Duration) {
 	var inFlight atomic.Bool
-	for {
-		select {
-		case <-ctx.Done():
+	m.schedulingDemand.Run(ctx, interval, idle, func() {
+		if !inFlight.CompareAndSwap(false, true) {
 			return
-		case <-ticker.C:
-			if !inFlight.CompareAndSwap(false, true) {
-				continue
-			}
-			go func() {
-				defer inFlight.Store(false)
-				m.probeNodeTelemetry(ctx, id, entry)
-			}()
 		}
-	}
+		go func() { defer inFlight.Store(false); m.probeNodeTelemetry(ctx, id, entry) }()
+	})
 }
 
 func (m *Manager) probeNodeTelemetry(ctx context.Context, id string, entry ManualEntry) {

@@ -60,6 +60,7 @@ func (d *daemon) knownCandidate(n noderec.DirectoryNode) bool {
 
 func (d *daemon) newCandidateBrowser() *Discovery {
 	return NewDiscovery(noderec.ServiceType, noderec.Domain,
+		discovery.WithSteadyInterval(30*time.Second),
 		WithLivenessProbe(func(n RawNode) bool { return d.reachable(n) }),
 		WithKeyFunc(discovery.AdvertisementKey),
 		discovery.WithCandidateLimits(candidatePerClaimLimit, candidateTotalLimit, func(raw RawNode) bool {

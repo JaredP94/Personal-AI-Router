@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"maps"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -79,10 +81,155 @@ func (e *Executor) ModelsResult(ctx context.Context) ModelsResult {
 // modelsResult also reports a canceled sweep to HTTP callers, which must not
 // replace a peer's last-good inventory with a successful partial response.
 func (e *Executor) modelsResult(ctx context.Context) (ModelsResult, error) {
+	return e.readModelInventory(ctx, false)
+}
+
+// A watcher tick must still observe external evictions on live engines. Idle
+// ticks and ordinary RPC/HTTP readers share the last complete inventory.
+func (e *Executor) readModelInventory(ctx context.Context, watching bool) (ModelsResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, modelsTimeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return ModelsResult{Models: []string{}}, err
+	}
+	stamp, usable := e.llamaDirectoryStamp()
+	cache := &e.inventory
+	cache.mu.Lock()
+	if cache.liveValid && usable && cache.freshFor(stamp) &&
+		!(watching && len(cache.result.LoadedByEngine) > 0) {
+		res := cache.result
+		cache.mu.Unlock()
+		return res.clone(), ctx.Err()
+	}
+	// Don't borrow another caller's deadline or hold a lock across a sweep.
+	// A newer sweep or mutation must win over an older in-flight result.
+	cache.generation++
+	generation := cache.generation
+	cache.liveValid = false
+	cache.mu.Unlock()
+	expires := time.Now().Add(30 * time.Second)
+	res, complete, err := e.sweepLiveInventory(ctx)
+	var downloads []noderec.DownloadedModel
+	if _, stateErr := e.state("llamacpp"); stateErr == nil {
+		// Revalidate after live I/O: a mutation or directory swap could have
+		// happened during the residency query, or the disk snapshot expired.
+		stamp, usable = e.llamaDirectoryStamp()
+		if usable && ctx.Err() == nil {
+			if rows, until := cache.downloadsFor(generation, stamp); rows != nil {
+				downloads = rows
+				expires = until // refreshing residency never renews the disk TTL
+			}
+		}
+		if downloads == nil {
+			var diskErr error
+			downloads, diskErr = e.readDownloadedModels(ctx)
+			if diskErr != nil {
+				res.DownloadErrorsByEngine = map[string]string{"llamacpp": "cache_unavailable"}
+				complete = false
+			}
+		}
+		if downloads != nil {
+			res.DownloadedByEngine = map[string][]noderec.DownloadedModel{"llamacpp": downloads}
+		}
+	}
+	if usable {
+		cache.mu.Lock()
+		if generation == cache.generation && ctx.Err() == nil {
+			cache.downloads, cache.stamp, cache.expires = downloads, stamp, expires
+			if complete && err == nil {
+				cache.result = res
+				cache.liveValid = true
+			}
+		}
+		cache.mu.Unlock()
+	}
+	// The aggregate and the independent disk snapshot can share immutable
+	// rows. Hand callers their own copy after releasing the cache lock.
+	res = res.clone()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return res, ctxErr
+	}
+	return res, err
+}
 
+type modelInventoryCache struct {
+	mu         sync.Mutex
+	generation uint64
+	liveValid  bool // only complete sweeps can satisfy aggregate reads
+	result     ModelsResult
+	downloads  []noderec.DownloadedModel // nil on disk failure; non-nil empty is authoritative
+	stamp      os.FileInfo
+	expires    time.Time
+}
+
+// Caller holds mu. Mutation invalidation zeros expires for both inventories.
+func (c *modelInventoryCache) freshFor(stamp os.FileInfo) bool {
+	return time.Now().Before(c.expires) && sameDirectoryStamp(stamp, c.stamp)
+}
+
+// The stored snapshot is immutable. Readers can clone its rows off the lock.
+func (c *modelInventoryCache) downloadsFor(generation uint64, stamp os.FileInfo) ([]noderec.DownloadedModel, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if generation != c.generation || !c.freshFor(stamp) {
+		return nil, time.Time{}
+	}
+	return c.downloads, c.expires
+}
+
+func (c *modelInventoryCache) invalidate() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.generation++
+	c.expires = time.Time{}
+	c.mu.Unlock()
+}
+
+// Use the same no-follow walk as the inventory itself. A missing directory
+// is cacheable; an inaccessible or unsafe path is not.
+func (e *Executor) llamaDirectoryStamp() (os.FileInfo, bool) {
+	st, err := e.state("llamacpp")
+	if err != nil {
+		return nil, true
+	}
+	dir, err := openLlamaCache(st.installDir+"-models", false)
+	if err != nil {
+		return nil, os.IsNotExist(err)
+	}
+	defer dir.Close()
+	info, err := dir.Stat()
+	return info, err == nil
+}
+
+func sameDirectoryStamp(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime())
+}
+
+func cloneInventoryRows[T any](rows map[string][]T) map[string][]T {
+	out := maps.Clone(rows)
+	for name, row := range out {
+		out[name] = slices.Clone(row)
+	}
+	return out
+}
+
+func (r ModelsResult) clone() ModelsResult {
+	r.Models = slices.Clone(r.Models)
+	r.ByEngine = cloneInventoryRows(r.ByEngine)
+	r.LoadedByEngine = cloneInventoryRows(r.LoadedByEngine)
+	r.DownloadedByEngine = cloneInventoryRows(r.DownloadedByEngine)
+	r.DownloadErrorsByEngine = maps.Clone(r.DownloadErrorsByEngine)
+	return r
+}
+
+func (e *Executor) sweepLiveInventory(ctx context.Context) (ModelsResult, bool, error) {
 	type engineResult struct {
+		partial   bool
 		models    []string
 		modelsOK  bool
 		loaded    []string
@@ -169,6 +316,7 @@ func (e *Executor) modelsResult(ctx context.Context) (ModelsResult, error) {
 					slog.Debug("engine:models loaded_models returned an invalid inventory", "engine", name)
 				}
 			}
+			result.partial = listSpec != nil && !result.modelsOK || loadedSpec != nil && !result.loadedOK
 		}(i, name, listSpec, loadedSpec)
 	}
 	wg.Wait()
@@ -207,35 +355,38 @@ func (e *Executor) modelsResult(ctx context.Context) (ModelsResult, error) {
 			res.LoadedByEngine[engineNames[i]] = ld
 		}
 	}
-	// Cache inventory is available even while the engine is stopped. Keep it
-	// separate from served models: proxies use the latter to choose owners.
-	if _, err := e.state("llamacpp"); err == nil {
-		raw, err := e.listLlamaModels(ctx)
-		var cache struct {
-			Models []llamaOwnedModel `json:"models"`
-		}
-		if err == nil {
-			err = json.Unmarshal(raw, &cache)
-		}
-		if err != nil {
-			res.DownloadErrorsByEngine = map[string]string{"llamacpp": "cache_unavailable"}
-		} else {
-			rows := make([]noderec.DownloadedModel, 0, len(cache.Models))
-			for _, model := range cache.Models {
-				rows = append(rows, noderec.DownloadedModel{ID: model.ID, File: model.File, Size: model.Size, SHA256: model.SHA256, Owned: model.SHA256 != ""})
-			}
-			res.DownloadedByEngine = map[string][]noderec.DownloadedModel{"llamacpp": rows}
-		}
-	}
+
 	if err := ctx.Err(); err != nil {
-		return res, err
+		return res, false, err
 	}
+	complete := true
 	for _, result := range results {
+		complete = complete && !result.partial
 		if result.statusErr != nil {
-			return res, result.statusErr
+			return res, false, result.statusErr
 		}
 	}
-	return res, nil
+	return res, complete, nil
+}
+
+// Downloaded GGUFs are available even while the engine is stopped. They
+// never participate in served-model ownership or the resident set.
+func (e *Executor) readDownloadedModels(ctx context.Context) ([]noderec.DownloadedModel, error) {
+	raw, err := e.listLlamaModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var cache struct {
+		Models []llamaOwnedModel `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &cache); err != nil {
+		return nil, err
+	}
+	rows := make([]noderec.DownloadedModel, 0, len(cache.Models))
+	for _, model := range cache.Models {
+		rows = append(rows, noderec.DownloadedModel{ID: model.ID, File: model.File, Size: model.Size, SHA256: model.SHA256, Owned: model.SHA256 != ""})
+	}
+	return rows, nil
 }
 
 // extractStrings is the value-only wrapper used by focused extractor tests.

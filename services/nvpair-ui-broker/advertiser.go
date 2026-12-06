@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -40,38 +41,45 @@ const (
 	// clustered. Next free after em in the 143xx range.
 	engineControlPort = 14323
 
-	// autoAdvertiseInterval is how often the broker polls a local engine to
-	// decide whether to register it with (or unregister it from) the discovery
-	// daemon (a 5s cadence).
-	autoAdvertiseInterval = 5 * time.Second
+	// Bound convergence for changes outside PAIR that have no notification.
+	engineReconcileInterval = 30 * time.Second
 )
 
-// runAutoAdvertise is the broker's ollama engine-registration loop. It polls
-// the local ollama server on a fixed cadence and reconciles this node's ol
-// service registration in the discovery daemon against it: register (with the
-// served model list) when ollama is up, unregister when it goes away. The
-// daemon folds the registration into this node's single _nvpair-node record, so
-// peers discover the engine through the shared channel. Runs until ctx is
-// cancelled (broker shutdown).
-//
-// (Pre-cutover this loop also spawned a nvpair-advertiser subprocess to publish an
-// _nvpair-ollama record; that per-service advertisement was retired when the
-// discovery consolidation landed and the binary was deleted.)
-func (b *Broker) runAutoAdvertise(ctx context.Context) {
-	client := &http.Client{Timeout: 2 * time.Second}
-	ticker := time.NewTicker(autoAdvertiseInterval)
+// Wake the settings projection and the affected advertiser, or all loops on
+// manager replacement. Loops read authoritative state; a pending wake covers
+// any number of events. Never do RPCs on a worker notification goroutine.
+func (b *Broker) wakeEngineRefresh(engine string) {
+	b.engineRefreshWakes.Range(func(key, value any) bool {
+		if engine == "" || key == engine || key == "settings" {
+			select {
+			case value.(chan struct{}) <- struct{}{}:
+			default:
+			}
+		}
+		return true
+	})
+}
+
+func (b *Broker) runEngineRefresh(ctx context.Context, key string, refresh func()) {
+	wake := make(chan struct{}, 1)
+	b.engineRefreshWakes.Store(key, wake)
+	defer b.engineRefreshWakes.Delete(key)
+	ticker := time.NewTicker(engineReconcileInterval)
 	defer ticker.Stop()
-
-	b.reconcileAdvertise(client)
-
-	for {
+	for ctx.Err() == nil {
+		refresh()
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			b.reconcileAdvertise(client)
+		case <-wake:
 		}
 	}
+}
+
+func (b *Broker) runAutoAdvertise(ctx context.Context) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	b.runEngineRefresh(ctx, "ollama", func() { b.reconcileAdvertise(client) })
 }
 
 // reconcileAdvertise checks local ollama and brings this node's ol registration
@@ -133,27 +141,9 @@ func (b *Broker) ollamaFacadeIsPendingBackend() bool {
 	return b.managedOllamaFacade.Load() || b.proxyListenPort() == managedOllamaFacadePort
 }
 
-// runAutoAdvertiseLMStudio is the LM Studio sibling of runAutoAdvertise: it
-// polls the local LM Studio server and reconciles this node's lm service
-// registration against it, so an LM Studio host appears on the cluster the same
-// way an Ollama host does. Kept parallel to the Ollama path rather than folded
-// into it: the two are a deliberate temporary pair, to be unified when the
-// proxies are.
 func (b *Broker) runAutoAdvertiseLMStudio(ctx context.Context) {
 	client := &http.Client{Timeout: 2 * time.Second}
-	ticker := time.NewTicker(autoAdvertiseInterval)
-	defer ticker.Stop()
-
-	b.reconcileAdvertiseLMStudio(client)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			b.reconcileAdvertiseLMStudio(client)
-		}
-	}
+	b.runEngineRefresh(ctx, "lmstudio", func() { b.reconcileAdvertiseLMStudio(client) })
 }
 
 // reconcileAdvertiseLMStudio brings this node's lm registration into line with
@@ -210,20 +200,25 @@ type proxyLocalBackend struct {
 	Healthy bool   `json:"healthy"`
 }
 
-// setProxyLocalBackend hands the proxy its local (loopback) engine endpoint, or
-// clears it (healthy=false) when the engine is down / unresolved. Best-effort
-// and idempotent — re-sent on every reconcile so a freshly (re)spawned proxy
-// re-learns its backend within one poll interval. A nil proxy is a no-op.
+// Remember only an acknowledged write. Ambiguous failures retry even if the
+// desired state changes back; a new process starts with no acknowledged state.
 func (b *Broker) setProxyLocalBackend(p *proxyProcess, engine string, port int, healthy bool) {
 	if p == nil {
 		return
 	}
-	b.callProxyManual(p, engine, "node/set-local-backend", proxyLocalBackend{
-		Engine:  engine,
-		Host:    "127.0.0.1",
-		Port:    port,
-		Healthy: healthy,
-	}, "local-backend")
+	want := proxyLocalBackend{Engine: engine, Host: "127.0.0.1", Port: port, Healthy: healthy}
+	p.backendMu.Lock()
+	defer p.backendMu.Unlock()
+	if p.appliedBackend != nil && *p.appliedBackend == want {
+		return
+	}
+	_, rpcErr, err := p.Call(context.Background(), "node/set-local-backend", settingsJSON(want))
+	if err != nil || rpcErr != nil {
+		p.appliedBackend = nil
+		slog.Warn("local backend push failed", "engine", engine, "err", err, "rpcError", rpcErr)
+		return
+	}
+	p.appliedBackend = &want
 }
 
 // localEnginePort asks engine-manager for the port the named engine is actually
@@ -307,24 +302,9 @@ func checkLMStudioHealth(client *http.Client, port int) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// runAutoAdvertiseOMLX is the oMLX counterpart of runAutoAdvertise: it polls
-// the local oMLX server and reconciles this node's om service registration
-// against it, so an oMLX host appears on the cluster.
 func (b *Broker) runAutoAdvertiseOMLX(ctx context.Context) {
 	client := &http.Client{Timeout: 2 * time.Second}
-	ticker := time.NewTicker(autoAdvertiseInterval)
-	defer ticker.Stop()
-
-	b.reconcileAdvertiseOMLX(client)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			b.reconcileAdvertiseOMLX(client)
-		}
-	}
+	b.runEngineRefresh(ctx, "omlx", func() { b.reconcileAdvertiseOMLX(client) })
 }
 
 // reconcileAdvertiseOMLX brings this node's om registration into line with
@@ -355,24 +335,9 @@ func (b *Broker) reconcileAdvertiseOMLX(client *http.Client) {
 	}
 }
 
-// runAutoAdvertiseLlamaCPP is the llama.cpp counterpart of runAutoAdvertise: it polls
-// the local llama.cpp server and reconciles this node's om service registration
-// against it, so an llama.cpp host appears on the cluster.
 func (b *Broker) runAutoAdvertiseLlamaCPP(ctx context.Context) {
 	client := &http.Client{Timeout: 2 * time.Second}
-	ticker := time.NewTicker(autoAdvertiseInterval)
-	defer ticker.Stop()
-
-	b.reconcileAdvertiseLlamaCPP(client)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			b.reconcileAdvertiseLlamaCPP(client)
-		}
-	}
+	b.runEngineRefresh(ctx, "llamacpp", func() { b.reconcileAdvertiseLlamaCPP(client) })
 }
 
 // reconcileAdvertiseLlamaCPP brings this node's om registration into line with

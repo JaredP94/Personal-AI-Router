@@ -27,6 +27,9 @@ func (b *Broker) setOMLXProxy(p *proxyProcess) {
 	b.workersMu.Lock()
 	b.omlxProxy = p
 	b.workersMu.Unlock()
+	if p == nil {
+		b.wakeEngineRefresh("omlx")
+	}
 }
 
 func (b *Broker) getOMLXProxy() *proxyProcess {
@@ -144,6 +147,7 @@ func (b *Broker) reconcileOMLXProxyPortOnReadyForGeneration(generation uint64, b
 	}
 	b.repushPriority("omlx")
 	b.reconcileAdvertiseOMLX(http.DefaultClient)
+	b.wakeEngineRefresh("settings")
 }
 
 // prepareOMLXProxyPort runs before omlx-proxy is spawned. When port 1234

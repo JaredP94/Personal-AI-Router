@@ -356,6 +356,7 @@ func (b *Broker) reconcileLMStudioProxyPortOnReady(boundPort int) {
 }
 
 func (b *Broker) reconcileLMStudioProxyPortOnReadyForGeneration(generation uint64, boundPort int) {
+	defer b.wakeEngineRefresh("lmstudio")
 	finish := b.beginPortOperation("lmstudio")
 	defer finish()
 	b.engineConfigMu.Lock()

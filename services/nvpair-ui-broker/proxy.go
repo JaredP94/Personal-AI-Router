@@ -39,6 +39,10 @@ type proxyProcess struct {
 	// readyMu guards ready, port, and readyParams, written by the read pump
 	// when the proxy's "ready" notification arrives and read by the broker to
 	// answer proxy:get-status / replay the baseline on a fresh subscribe.
+	// Successful local-backend delivery belongs to this process, not its port.
+	backendMu      sync.Mutex
+	appliedBackend *proxyLocalBackend
+
 	readyMu           sync.Mutex
 	portWritesRetired bool
 	ready             bool

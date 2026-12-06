@@ -184,16 +184,27 @@ func (r *Responder) currentTXT() []string {
 // don't re-join the multicast group on a newly appeared interface here, so
 // queries arriving on it aren't answered until restart; the periodic and
 // on-change announcements still publish our current addresses on it.
-func (r *Responder) watchAddrs(ctx context.Context) {
-	mon, err := netmon.Watch(ctx)
-	if err != nil {
-		slog.Warn("mdns: network monitor unavailable; advertised addresses are static", "err", err)
-		return
+func (r *Responder) watchAddrs(ctx context.Context, mon *netmon.Monitor) {
+	if mon == nil {
+		var err error
+		mon, err = netmon.Watch(ctx)
+		if err != nil {
+			slog.Warn("mdns: network monitor unavailable; advertised addresses are static", "err", err)
+			return
+		}
 	}
 	changes := mon.Subscribe()
 	r.refreshInterfaces(mon.Snapshot())
-	for range changes {
-		r.refreshInterfaces(mon.Snapshot())
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-changes:
+			if !ok {
+				return
+			}
+			r.refreshInterfaces(mon.Snapshot())
+		}
 	}
 }
 
@@ -243,7 +254,10 @@ func ifaceAddrsEqual(a, b map[int][]net.IP) bool {
 // The receive socket binds the real mDNS group 224.0.0.251:5353 with
 // SO_REUSEADDR (see setReuseAddr) so multiple responders — and the browser's
 // receive sockets — coexist on 5353 on the same host.
-func (r *Responder) Run(ctx context.Context) error {
+func (r *Responder) Run(ctx context.Context) error { return r.RunWithMonitor(ctx, nil) }
+
+// RunWithMonitor reuses the scanner's monitor instead of opening another OS watcher.
+func (r *Responder) RunWithMonitor(ctx context.Context, monitor *netmon.Monitor) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer r.sender.Close()
@@ -290,7 +304,7 @@ func (r *Responder) Run(ctx context.Context) error {
 
 	go func() {
 		defer wg.Done()
-		r.watchAddrs(ctx)
+		r.watchAddrs(ctx, monitor)
 	}()
 
 	stop := context.AfterFunc(ctx, func() { _ = udpConn.Close() })

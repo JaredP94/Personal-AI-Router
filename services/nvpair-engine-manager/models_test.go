@@ -263,14 +263,42 @@ func TestModelsResultLoaded(t *testing.T) {
 		t.Fatalf("LoadedByEngine = %v, want %v", res.LoadedByEngine, want)
 	}
 
-	// Evict everything: the key stays with an empty list.
+	// Explicitly evict everything: the key stays with an empty list.
 	setLoaded(t, ex, nil)
+	ex.pokeLoaded()
 	res = ex.ModelsResult(ctx)
 	if want := map[string][]string{"fake": {}}; !reflect.DeepEqual(res.LoadedByEngine, want) {
 		t.Fatalf("LoadedByEngine after evict = %v, want %v", res.LoadedByEngine, want)
 	}
 	if want := []string{"llama3.2:1b"}; !reflect.DeepEqual(res.Models, want) {
 		t.Fatalf("Models after evict = %v, want %v (residency must not change the installed list)", res.Models, want)
+	}
+}
+
+// A second reader reuses a complete sweep. An explicit mutation and the
+// loaded watcher must still be able to see a new resident set immediately.
+func TestModelInventoryCache(t *testing.T) {
+	ex := newTestExecutor(t, loadedActionManifest(t))
+	ctx := context.Background()
+	t.Cleanup(func() { _ = ex.Stop("fake") })
+	if err := ex.Start(ctx, "fake"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ex.ModelsResult(ctx); len(got.LoadedByEngine["fake"]) != 1 {
+		t.Fatal(got)
+	}
+	setLoaded(t, ex, nil) // external change; no PAIR mutation event yet
+	if got := ex.ModelsResult(ctx); len(got.LoadedByEngine["fake"]) != 1 {
+		t.Fatal("repeated inventory swept the engine again")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ex.modelsResult(canceled); err != context.Canceled {
+		t.Fatalf("cache hit ignored cancellation: %v", err)
+	}
+	ex.pokeLoaded()
+	if got := ex.ModelsResult(ctx); len(got.LoadedByEngine["fake"]) != 0 {
+		t.Fatal("mutation did not invalidate cached inventory")
 	}
 }
 

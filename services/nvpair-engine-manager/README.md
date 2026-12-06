@@ -471,6 +471,14 @@ the state mutex before detection, actions, profile observations or health work;
 settings rollback cannot race those reads. Filesystem capability checks also run
 outside the state mutex.
 
+A complete inventory is reused for up to 30 seconds. Engine lifecycle and model
+mutations invalidate it, as does a change to the llama.cpp cache directory's
+identity or modification time. The loaded-model watcher still checks live
+resident sets at its configured interval, reusing unchanged downloaded-model
+rows without extending their original 30-second lifetime. A successful disk scan
+can be reused even if a live engine query failed; the partial aggregate is
+returned for that request only.
+
 The five-second model sweep budget includes status probes and operation waits.
 `GET /v1/models` returns HTTP 503 if the sweep cannot complete in time, rather
 than a successful partial or empty list; peers retain their last-good inventory.

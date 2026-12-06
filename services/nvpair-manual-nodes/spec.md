@@ -126,8 +126,9 @@ adapts the behavior of NVIDIA/Personal-AI-Router@692950c
 ## Cadence, failure and process controls
 
 Topology probes run every 10 seconds with 3-second per-request deadlines. Pinned
-telemetry refresh runs at roughly 2 seconds with bounded per-node jitter and a
-1.5-second deadline. Engine-native counters refresh at a slower 60-second cadence.
+telemetry refresh runs every 15 seconds while idle. Scheduling demand wakes it
+immediately and switches to roughly 2 seconds with bounded per-node jitter.
+Telemetry requests have a 1.5-second deadline. Engine-native counters refresh at a slower 60-second cadence.
 Clients disable keep-alives for direct probes to permit fresh DNS resolution.
 Three consecutive unreachable topology probes emit one `errors:report`; recovery
 or removal clears it. Probe failures never delete the durable configuration.
@@ -135,7 +136,7 @@ or removal clears it. Probe failures never delete the durable configuration.
 Node-info reads are bounded to 1 MiB, models to 16 MiB, and engine-native stats to
 1 MiB. A malformed/oversized answer does not establish inventory. `worker/health`
 is answered inline on the control loop and measures control responsiveness only.
-`telemetry/set-scheduling-demand` controls poll intent, not probe cadence. `shutdown`,
+`telemetry/set-scheduling-demand` controls poll intent and telemetry cadence, not topology probe cadence. `shutdown`,
 stdin EOF or termination cancels work. `log/set-level` changes verbosity. Prompt,
 completion, credential and key material must never enter logs.
 

@@ -270,10 +270,8 @@ func engineNativeNode(view *enginenative.Stats) noderec.DirectoryNode {
 }
 
 // TestDirectoryEngineNativeChangeDetection pins the relay's change detection
-// for the engine's own view: the engine's numbers moved, or the observation
-// is newer. Both are worth delivering — the numbers are the engine's account
-// of its work, and the stamp is what tells a consumer how old that account is.
-// A reading that is identical in both respects is not a change.
+// for worker subscribers. A newer stamp alone updates the cache, not the
+// worker feed. The separate client-facing stream still reports fresh readings.
 func TestDirectoryEngineNativeChangeDetection(t *testing.T) {
 	d := NewDirectory()
 	sub := &recordingSub{}
@@ -297,13 +295,12 @@ func TestDirectoryEngineNativeChangeDetection(t *testing.T) {
 		t.Fatalf("expected no delivery for the same reading, got %d", len(sub.snaps)-1)
 	}
 
-	// The same numbers read again, at a later stamp: a newer observation is a
-	// change, because the stamp is the freshness signal.
+	// The same numbers read again refresh the queryable snapshot.
 	newer := *view
 	newer.ObservedAt = 2000
 	d.ApplySource(SourceScanner, noderec.NotifyNodeUpdated, engineNativeNode(&newer))
-	if len(sub.snaps) != 2 {
-		t.Fatalf("expected a delivery for the newer observation, got %d", len(sub.snaps)-1)
+	if len(sub.snaps) != 1 || d.Snapshot("")[0].EngineNative.ObservedAt != 2000 {
+		t.Fatal("a stamp-only update must refresh the cache without a worker delivery")
 	}
 
 	// The model list in a different order is the same reading: the engine
@@ -311,7 +308,7 @@ func TestDirectoryEngineNativeChangeDetection(t *testing.T) {
 	reordered := newer
 	reordered.Models = []enginenative.Model{{Model: "b", Loaded: true}, {Model: "a", Loaded: true}}
 	d.ApplySource(SourceScanner, noderec.NotifyNodeUpdated, engineNativeNode(&reordered))
-	if len(sub.snaps) != 2 {
+	if len(sub.snaps) != 1 {
 		t.Fatalf("expected no delivery for a reordered model list, got %d", len(sub.snaps)-1)
 	}
 
@@ -319,7 +316,7 @@ func TestDirectoryEngineNativeChangeDetection(t *testing.T) {
 	moved := reordered
 	moved.Totals.Requests = 3
 	d.ApplySource(SourceScanner, noderec.NotifyNodeUpdated, engineNativeNode(&moved))
-	if len(sub.snaps) != 3 {
-		t.Fatalf("expected a delivery for the moved counters, got %d", len(sub.snaps)-2)
+	if len(sub.snaps) != 2 {
+		t.Fatalf("expected a delivery for the moved counters, got %d", len(sub.snaps)-1)
 	}
 }

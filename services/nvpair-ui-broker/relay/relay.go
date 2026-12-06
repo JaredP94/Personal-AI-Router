@@ -16,6 +16,7 @@
 package relay
 
 import (
+	"maps"
 	"slices"
 	"sort"
 	"sync"
@@ -176,20 +177,34 @@ func directoryNodeEqual(a, b noderec.DirectoryNode) bool {
 			return false
 		}
 	}
-	if !slices.EqualFunc(a.GPUs, b.GPUs, noderec.GPUInfo.Equal) {
+	if !maps.EqualFunc(a.DownloadedByEngine, b.DownloadedByEngine, slices.Equal[[]noderec.DownloadedModel]) || !maps.Equal(a.DownloadErrorsByEngine, b.DownloadErrorsByEngine) {
 		return false
 	}
-	if (a.CPU == nil) != (b.CPU == nil) || (a.CPU != nil && *a.CPU != *b.CPU) {
+	// Routing and peer-directory workers need topology, inventory and hardware
+	// capacity, not utilization samples. The full projection is still stored.
+	if !slices.EqualFunc(a.GPUs, b.GPUs, func(a, b noderec.GPUInfo) bool {
+		// Presence is a capability (including measured zero vs unavailable).
+		if (a.UtilizationPercent == nil) != (b.UtilizationPercent == nil) ||
+			(a.VRAMUsedBytes == nil) != (b.VRAMUsedBytes == nil) ||
+			(a.SharedUsedBytes == nil) != (b.SharedUsedBytes == nil) {
+			return false
+		}
+		a.UtilizationPercent = b.UtilizationPercent
+		a.VRAMUsedBytes = b.VRAMUsedBytes
+		a.SharedUsedBytes = b.SharedUsedBytes
+		return a.Equal(b)
+	}) {
 		return false
 	}
-	if (a.Memory == nil) != (b.Memory == nil) || (a.Memory != nil && *a.Memory != *b.Memory) {
+	if (a.CPU == nil) != (b.CPU == nil) || (a.CPU != nil && (a.CPU.Name != b.CPU.Name || a.CPU.Cores != b.CPU.Cores)) {
 		return false
 	}
-	// The engine's own view is compared as a reading: the same engine
-	// numbers observed at the same moment. A fresher reading is not the
-	// same as the one it replaces, because the stamp is what tells a
-	// consumer how old the reading is.
-	if !enginenative.SameView(a.EngineNative, b.EngineNative) {
+	if (a.Memory == nil) != (b.Memory == nil) || (a.Memory != nil && a.Memory.TotalBytes != b.Memory.TotalBytes) {
+		return false
+	}
+	// The client stream tracks observation age; this internal feed need not
+	// wake every worker merely because unchanged numbers were sampled again.
+	if !enginenative.SameNumbers(a.EngineNative, b.EngineNative) {
 		return false
 	}
 	return true

@@ -45,15 +45,14 @@ Concretely, the daemon:
   at most 16 MiB. A JSON value that extends past its limit fails enrichment and
   leaves the last-good cache intact.
 - **Carries the engine's own view** of every node: the engine-native counters and rates the node's `em` (engine-manager) port publishes at `GET /v1/engine-stats`, read over the same transport as the model list (cluster mTLS for a pinned peer, loopback in plaintext for this node's own engine-manager) and folded onto the node's directory entry as `engineNative`. It runs on its own, slower cadence (a minute) than the model sweep, because the engine's counters move slowly, and it reuses the same per-peer client pool, so it costs no extra connections to a peer. Every sweep is a new observation, so the view's `observedAt` stamp advances even when the engine's counters do not move, and a client can compute staleness as `now - observedAt`. A node with no engine-native view is a normal state, not a failure: a peer this node holds no pin for, an engine with no admin API, and an unreachable engine all leave the field absent. A node that has never produced a view has none; a node whose fetch fails keeps the view it had (the last-good rule the model list follows too), and a view that is already stored survives the mDNS browse path replacing the record.
-- **Samples scheduling telemetry** from healthy nodes every two seconds with
-  stable per-node jitter. Consecutive remote failures back off to 4, 8, 16, then
+- **Samples scheduling telemetry** from healthy nodes every 15 seconds while idle. Scheduling demand wakes the loop immediately and selects a two-second interval with stable per-node jitter. Consecutive remote failures back off to 4, 8, 16, then
   30 seconds and reset on success; local loopback sampling stays at the healthy
   cadence. It emits only host UUID, maximum GPU utilization, validity, and
   source-reported sample age; it does not mutate the public directory for each
   telemetry sample.
 - **Grants trust only after proof:** `trusted` requires a completed pinned mTLS inventory read. `peerRecordId` binds the proof to an active, non-retired local admission, local certificate and exact peer pin record. Retained pins after admission withdrawal cannot authorize fresh or cached inventory, even over an existing connection. Both local and peer certificates must be within their validity windows when accepting or rechecking proofs; expiry also disqualifies cached inventory and telemetry. A pin by itself never promotes a claim. Trust changes withdraw the verified record using its original token rather than clearing the token and turning it into a preview under the host key. Expiry atomically removes only the exact observed record; verified publication, enrichment updates and withdrawal notifications are ordered so a stale expiry cannot delete or withdraw a refreshed peer.
 - **Advertises live membership:** the same reload re-derives this node's own `cluster-uuid=` from the cluster dir and re-advertises when it differs from what is being published, so joining or leaving a cluster takes effect without a restart.
-- **Public-preview anti-flap:** a candidate has to be absent from every scan for the browser's full miss threshold (twelve scans at 5s, a full minute) before it is evicted, and from ~15s in it is TCP-probed on its advertised service ports on *every* scan — any answer resets the counter and recovers it outright. So neither a momentary multicast gap nor a sustained one drops a healthy node, and eviction rests on a run of ~10 consecutive failures rather than one dial on the deadline. The window is sized deliberately: a node saturated by its own inference load starves its control plane, so it stops answering mDNS *and* stops accepting probe connections for as long as the load runs, while still serving requests. Two signals can also vouch for a node without any probe — a node-info enrichment in the last 10s, and inference response bytes from it in the last 60s (`discovery:node-activity`, relayed by the broker from whichever proxy saw the bytes). The second is the only liveness evidence that gets stronger the busier a node is.
+- **Public-preview anti-flap:** the browser scans every 30s in steady state. After the first missed scan it returns to 5s intervals, retaining the twelve-miss eviction threshold. From the third miss it is TCP-probed on its advertised service ports on *every* scan — any answer resets the counter and recovers it outright. So neither a momentary multicast gap nor a sustained one drops a healthy node, and eviction rests on a run of ~10 consecutive failures rather than one dial on the deadline. The window is sized deliberately: a node saturated by its own inference load starves its control plane, so it stops answering mDNS *and* stops accepting probe connections for as long as the load runs, while still serving requests. Two signals can also vouch for a node without any probe — a node-info enrichment in the last 10s, and inference response bytes from it in the last 60s (`discovery:node-activity`, relayed by the broker from whichever proxy saw the bytes). The second is the only liveness evidence that gets stronger the busier a node is.
 - **A scan that loses everything is treated as our own fault:** when more than one node is known and a scan returns *none* of them, no node is penalized for it — for up to six consecutive scans (~30s), after which they count normally. Independent machines do not leave the network in the same five-second window, but a process too starved to drain its multicast socket within `scanTimeout` hears silence from all of them at once; without this, one saturated machine dropped its entire cluster, idle peers included, in a single reconcile. The suppression needs two or more known nodes to engage: losing a lone peer looks the same whether it left or we stopped listening, so that case falls through to the ordinary threshold.
 - **Converges without mDNS:** every 15s, pending candidates retry authentication and verified peers refresh their authenticated inventory before model refresh. Candidate removal affects only its preview. A verified peer expires after 45s without authenticated inventory unless recent inference activity proves it is busy; authorization changes withdraw it immediately. Older peers lacking authenticated service metadata remain untrusted previews until upgraded, with no plaintext downgrade.
 
@@ -116,7 +115,7 @@ The shared browser's default key and optional custom-key API remain unchanged.
 
 Periodic browsing reuses IPv4/IPv6 receive sockets and source-bound UDP 5353
 senders between scans. Interface metadata comes from `netmon` snapshots, refreshed
-on interface-change notifications rather than re-enumerated on every five-second
+on interface-change notifications rather than re-enumerated on every
 scan. The responder reuses per-interface senders for announcements and replies;
 removed or re-addressed interfaces retire their cached senders, including when
 all eligible interfaces disappear. Shutdown sends the goodbye before closing them.
@@ -183,11 +182,12 @@ nothing to answer and the caller must not wait:
   id-bearing call would cost it a pending entry and a blocked goroutine per
   report in exchange for an ack nobody reads.
 - `telemetry/set-scheduling-demand` `{active}` — whether the broker has queued or
-  running work anywhere, local or on a peer. It sets the `X-NVPAIR-Poll` intent of
+  running work anywhere, local or on a peer, or at least two competing
+  scheduler-eligible destinations. It sets the `X-NVPAIR-Poll` intent of
   every outbound `/v1/node-info` GET: `scheduling` while true (the read renews the
-  target's five-second scheduling lease), `background` while false (the read renews
-  nothing, so the target keeps its ten-second idle cadence). The poll cadence stays
-  two seconds either way. A freshly spawned daemon starts inactive, so an
+  target's six-second scheduling lease), `background` while false (the read renews
+  nothing, so a lone idle node keeps its ten-second idle cadence). Raising demand triggers a poll immediately, then polls approximately
+  every two seconds; clearing demand returns polling to a 15-second interval. A freshly spawned daemon starts inactive, so an
   unrenewed lease — the safe direction — is the default until the broker pushes;
   on a cold start the next poll renews the lease, and until then the scheduler
   treats a sample of up to ten seconds as it treats any other: neutral pressure

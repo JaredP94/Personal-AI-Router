@@ -34,7 +34,7 @@ func TestWorkersSnapshotOrderAndEligibility(t *testing.T) {
 		}
 		eligible := name != "engine-manager" && name != "proxy" && name != "lmstudio-proxy" && name != "omlx-proxy" && name != "llamacpp-proxy"
 		policy := b.workerEntries[i].sup.hang.withDefaults()
-		if policy.interval != 30*time.Second || policy.deadline != 5*time.Second || policy.degradeAfter != 2 || policy.restartAfter != 3 {
+		if policy.sweep.interval != 30*time.Second || policy.deadline != 5*time.Second || policy.degradeAfter != 2 || policy.restartAfter != 3 {
 			t.Fatalf("policy = %+v", policy)
 		}
 		if got[i].RestartOnHang != eligible {

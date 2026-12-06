@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"nvpair-shared/noderec"
 	"nvpair-ui-broker/relay"
@@ -333,5 +334,136 @@ func TestManualNodesSpawnReassertsSchedulingDemand(t *testing.T) {
 	}
 	if got := decodeDemandFrames(t, sink); !slices.Equal(got, []bool{true}) {
 		t.Fatalf("manual-nodes received %v after spawn, want [true]", got)
+	}
+}
+
+func TestSchedulingDemandTracksCompetingIdleNodes(t *testing.T) {
+	b := inventoryTestBroker(t)
+	scannerBuf := &lockedBuffer{}
+	manualBuf := &lockedBuffer{}
+	b.setScanner(&scannerProcess{peer: NewPeer(NewCodec(writeOnlyReadWriter{scannerBuf}))})
+	b.setManualNodes(&rpcWorker{peer: NewPeer(NewCodec(writeOnlyReadWriter{manualBuf}))})
+	b.store.SetOnChange(b.emitNodesChanged)
+
+	drain := func(want ...bool) {
+		t.Helper()
+		gotScanner := decodeDemandFrames(t, scannerBuf)
+		gotManual := decodeDemandFrames(t, manualBuf)
+		if !slices.Equal(gotScanner, want) {
+			t.Fatalf("scanner demand = %v, want %v", gotScanner, want)
+		}
+		if !slices.Equal(gotManual, want) {
+			t.Fatalf("manual-nodes demand = %v, want %v", gotManual, want)
+		}
+	}
+
+	// Single eligible node stays idle; unverified previews do not create competition.
+	b.store.Upsert(EnrichedNode{ID: "self", HostUUID: "self", IdentityVerification: "local"}, sourceScanner)
+	b.pushSchedulingDemandOnStart()
+	drain(false)
+
+	b.store.Upsert(EnrichedNode{ID: "preview-1", PeerRecordID: "preview-1", IdentityVerification: "unverified"}, sourceScanner)
+	drain()
+
+	// Verified peer makes two eligible destinations -> immediate demand raise with no workloads.
+	peer := verifiedDirectoryForTest(b)
+	b.store.Upsert(directoryToEnriched(peer), sourceScanner)
+	drain(true)
+
+	// Starting and completing a workload while two destinations remain keeps demand active.
+	b.emitWorkloadEvent("workloads:upsert", upsertJSON(t, map[string]any{
+		"id":             "w1",
+		"originatedFrom": "self",
+		"state":          "queued",
+		"createdAt":      100,
+	}))
+	b.emitWorkloadEvent("workloads:upsert", upsertJSON(t, map[string]any{
+		"id":             "w1",
+		"originatedFrom": "self",
+		"state":          "completed",
+		"createdAt":      100,
+		"completedAt":    200,
+	}))
+	drain()
+
+	// Respawning scanner/manual-nodes while two idle nodes compete re-asserts active demand.
+	b.pushSchedulingDemandOnStart()
+	drain(true)
+
+	// Dropping back to a lone eligible node clears demand.
+	b.store.Remove("peer", sourceScanner)
+	drain(false)
+
+	// A manual bare engine alongside self also creates competing destinations.
+	b.upsertManualNode(manualNodeStatus{
+		Kind:                 "engine",
+		IdentityVerification: "manual",
+		ID:                   "manual:engine",
+		Address:              "192.0.2.3",
+		OMLXUp:               true,
+		OMLXPort:             1236,
+		OMLXModels:           []string{"bare-model"},
+	})
+	drain(true)
+	b.removeManualNode("manual:engine")
+	drain(false)
+}
+
+func TestSchedulingDemandConcurrentDiscoveryAndWorkloadTransitions(t *testing.T) {
+	b := inventoryTestBroker(t)
+	scannerBuf := &lockedBuffer{}
+	manualBuf := &lockedBuffer{}
+	b.setScanner(&scannerProcess{peer: NewPeer(NewCodec(writeOnlyReadWriter{scannerBuf}))})
+	b.setManualNodes(&rpcWorker{peer: NewPeer(NewCodec(writeOnlyReadWriter{manualBuf}))})
+	b.store.SetOnChange(b.emitNodesChanged)
+	b.store.Upsert(EnrichedNode{ID: "self", HostUUID: "self", IdentityVerification: "local"}, sourceScanner)
+	peer := verifiedDirectoryForTest(b)
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			b.store.Upsert(directoryToEnriched(peer), sourceScanner)
+			b.store.Remove("peer", sourceScanner)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			b.emitWorkloadEvent("workloads:upsert", upsertJSON(t, map[string]any{
+				"id":             "w-race",
+				"originatedFrom": "self",
+				"state":          "queued",
+				"createdAt":      int64(i + 1),
+			}))
+			b.emitWorkloadEvent("workloads:upsert", upsertJSON(t, map[string]any{
+				"id":             "w-race",
+				"originatedFrom": "self",
+				"state":          "completed",
+				"createdAt":      int64(i + 1),
+				"completedAt":    int64(i + 2),
+			}))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			b.pushSchedulingDemandOnStart()
+			time.Sleep(100 * time.Microsecond)
+		}
+	}()
+	wg.Wait()
+
+	// Converge on a clean two-node idle state and assert final demand is true.
+	b.store.Upsert(directoryToEnriched(peer), sourceScanner)
+	b.pushSchedulingDemandOnStart()
+	scannerFrames := decodeDemandFrames(t, scannerBuf)
+	manualFrames := decodeDemandFrames(t, manualBuf)
+	if len(scannerFrames) == 0 || !scannerFrames[len(scannerFrames)-1] {
+		t.Fatalf("final scanner demand = %v, want true", scannerFrames)
+	}
+	if len(manualFrames) == 0 || !manualFrames[len(manualFrames)-1] {
+		t.Fatalf("final manual demand = %v, want true", manualFrames)
 	}
 }

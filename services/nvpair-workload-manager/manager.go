@@ -21,11 +21,6 @@ import (
 	"nvpair-shared/workerhealth"
 )
 
-// discoveryInterval is how often we refresh the peer set from the discovery
-// seam. Matches the scanner's cadence so membership tracks node churn at a
-// comparable rate.
-const discoveryInterval = 5 * time.Second
-
 // resyncInterval is how often each node re-asserts its own active + recently-
 // terminal workloads to peers (the anti-entropy heartbeat). A later
 // re-assertion can repair a missed lifecycle event or a peer's wrong node-loss
@@ -77,15 +72,14 @@ type ReadyParams struct {
 }
 
 // Manager owns the local interface (stdin/stdout JSON-RPC) and ties together
-// the peer set, broadcaster, inter-node server, and mDNS advertise/discover.
+// the relay-fed peer set, broadcaster, and inter-node server.
 type Manager struct {
 	codec       *Codec
 	dedup       *dedupIndex
 	peers       *peerSet
 	broadcaster *Broadcaster
 	server      *Server
-	peerSource  PeerSource
-	relaySource *relayPeerSource // relay-fed peer set; the concrete peerSource
+	selfUUID    string
 	mesh        *clustertrust.Mesh
 
 	// activeLocal is this node's re-sync set: the latest event per local-origin
@@ -129,16 +123,14 @@ func NewManager(codec *Codec, port int, selfUUID, clusterDir string) *Manager {
 	// Peers come solely from the broker's discovery relay. This service runs no
 	// mDNS of its own: the node-scanner daemon advertises this node on its single
 	// _nvpair-node record (wl=<port>), and peers arrive as discovery:nodes
-	// snapshots. selfUUID drives the relay source's self-filter.
-	relaySource := newRelayPeerSource(selfUUID)
+	// snapshots. selfUUID keeps our own record out of the broadcast set.
 	m := &Manager{
 		codec:       codec,
 		dedup:       dedup,
 		peers:       peers,
 		mesh:        mesh,
 		broadcaster: NewBroadcaster(peers, mesh),
-		peerSource:  relaySource,
-		relaySource: relaySource,
+		selfUUID:    selfUUID,
 		activeLocal: make(map[workloadKey]workloadEvent),
 		broadcastCh: make(chan []byte, broadcastQueueDepth),
 	}
@@ -172,7 +164,6 @@ func (m *Manager) Run(ctx context.Context) error {
 		}
 	}()
 
-	go m.discoveryLoop(ctx)
 	go m.resyncLoop(ctx)
 	// The single ordered broadcast consumer: frames go out in the order the
 	// read loop produced them, so a queued remove cannot overtake the
@@ -229,40 +220,6 @@ func (m *Manager) emitRemove(workloadID, nodeID string) error {
 // job.
 func (m *Manager) emitProgress(params json.RawMessage) error {
 	return m.codec.Notify(MethodProgressRelay, params)
-}
-
-func (m *Manager) discoveryLoop(ctx context.Context) {
-	m.refreshPeers(ctx)
-	ticker := time.NewTicker(discoveryInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			m.refreshPeers(ctx)
-		}
-	}
-}
-
-func (m *Manager) refreshPeers(ctx context.Context) {
-	nodes, err := m.peerSource.Nodes(ctx)
-	if err != nil {
-		slog.Debug("discovery refresh failed", "err", err)
-		return
-	}
-	added, removed := m.peers.Replace(nodes)
-	if len(added) > 0 || len(removed) > 0 {
-		slog.Info("peer set changed",
-			"added", added, "removed", removed, "total", m.peers.count(), "source", "relay")
-	}
-	// A newly-discovered peer (e.g. a node just joining the cluster) never saw
-	// our currently in-flight workloads start, so it can't route/load-balance
-	// against them. Backfill it by re-broadcasting our active local-origin set;
-	// peers dedup, so nodes that already have these ignore the re-push.
-	if len(added) > 0 {
-		m.pushActiveSnapshot()
-	}
 }
 
 func (m *Manager) readLoop(ctx context.Context) error {
@@ -353,16 +310,22 @@ func (m *Manager) handleMessage(msg *Message) {
 	}
 }
 
-// applyDiscovery replaces the relay-fed peer source from a discovery:nodes
-// snapshot pushed down by the broker relay. The next discovery tick reconciles
-// the broadcast target set against the new peer set.
+// applyDiscovery replaces the broadcast targets directly from the broker's
+// authoritative discovery:nodes snapshot. Backfill is queued, not network I/O.
 func (m *Manager) applyDiscovery(msg *Message) {
 	var res noderec.GetNodesResult
 	if err := json.Unmarshal(msg.Params, &res); err != nil {
 		slog.Debug("invalid discovery:nodes snapshot", "err", err)
 		return
 	}
-	m.relaySource.set(res.Nodes)
+	added, removed := m.peers.Replace(relayPeers(res.Nodes, m.selfUUID))
+	if len(added) > 0 || len(removed) > 0 {
+		slog.Info("peer set changed",
+			"added", added, "removed", removed, "total", m.peers.count(), "source", "relay")
+	}
+	if len(added) > 0 {
+		m.pushActiveSnapshot()
+	}
 }
 
 // handleLocalLifecycle validates a Broker-originated lifecycle notification

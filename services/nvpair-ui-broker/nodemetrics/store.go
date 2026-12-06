@@ -226,21 +226,34 @@ func (s *Store) Record(nodeID, model string, m inferencemetrics.Measurement, now
 // totals since the broker started intact: "idle now" is different from "never
 // served". A node that never served anything does not appear at all.
 func (s *Store) Snapshot() []NodeSnapshot {
+	nodes, _ := s.SnapshotWithExpiry()
+	return nodes
+}
+
+// SnapshotWithExpiry also returns the earliest time this same snapshot could
+// have different rates without another record. Both come from the same sample
+// set and instant so a boundary crossed during delivery cannot be missed.
+func (s *Store) SnapshotWithExpiry() ([]NodeSnapshot, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	end := s.now()
+	var nextExpiry time.Time
 	out := make([]NodeSnapshot, 0, len(s.nodes))
 	for _, id := range s.nodeIDsLocked() {
 		n := s.nodes[id]
+		rates, expiry := s.ratesFor(n, end)
+		if !expiry.IsZero() && (nextExpiry.IsZero() || expiry.Before(nextExpiry)) {
+			nextExpiry = expiry
+		}
 		out = append(out, NodeSnapshot{
 			NodeId: id,
 			Totals: n.totals,
-			Rates:  s.ratesFor(n, end),
+			Rates:  rates,
 			Models: s.modelsFor(n),
 		})
 	}
-	return out
+	return out, nextExpiry
 }
 
 // nodeIDsLocked returns the node ids in order. Caller holds s.mu.
@@ -274,14 +287,28 @@ func (s *Store) modelsFor(n *nodeState) []ModelTotals {
 //
 // The token rates are weighted sums over the window, the weighting oMLX uses
 // itself; the mean TTFT is a mean over the requests that reported one.
-func (s *Store) ratesFor(n *nodeState, end time.Time) Rates {
+func (s *Store) ratesFor(n *nodeState, end time.Time) (Rates, time.Time) {
 	var r Rates
+	var nextExpiry time.Time
 	var prefillTokens, decodeTokens int
 	var prefillMs, decodeMs, ttftMs int64
 	var ttftRequests int
 
 	for _, sm := range n.samples {
-		if _, ok := s.inWindow(end, sm.at); !ok {
+		_, inside := s.inWindow(end, sm.at)
+		// Both bounds are inclusive. A too-far-ahead sample enters when
+		// the local clock catches up; a past expiry is final.
+		expiry := sm.at.Add(s.window).Add(time.Nanosecond)
+		if !inside {
+			if s.window <= 0 || !sm.at.After(end) {
+				continue
+			}
+			expiry = sm.at.Add(-s.window)
+		}
+		if nextExpiry.IsZero() || expiry.Before(nextExpiry) {
+			nextExpiry = expiry
+		}
+		if !inside {
 			continue
 		}
 		prefillTokens += sm.prefillTokens
@@ -299,7 +326,7 @@ func (s *Store) ratesFor(n *nodeState, end time.Time) Rates {
 	if ttftRequests > 0 {
 		r.MeanTtftMs = float64(ttftMs) / float64(ttftRequests)
 	}
-	return r
+	return r, nextExpiry
 }
 
 // inWindow reports whether a sample stamped at belongs to the window that

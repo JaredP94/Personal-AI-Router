@@ -23,6 +23,9 @@ import (
 // Action runs a manifest-declared action against the engine and, when the
 // action declares restart_after, restarts the engine on success.
 func (e *Executor) Action(ctx context.Context, engine, action string, params json.RawMessage) (json.RawMessage, error) {
+	if !residencyNeutralActions[action] {
+		defer e.inventory.invalidate()
+	}
 	st, err := e.state(engine)
 	if err != nil {
 		return nil, err

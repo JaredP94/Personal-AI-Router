@@ -4,7 +4,6 @@
 package main
 
 import (
-	"context"
 	"slices"
 	"testing"
 
@@ -13,20 +12,16 @@ import (
 
 // TestSameNameDistinctUUIDPeersSurviveReplace: two peers
 // that share a hostname but hold distinct hostUuids must remain two broadcast
-// targets. relayPeerSource keys its map by hostUuid, but peerSet.Replace re-keys
-// by PeerNode.ID — so PeerNode.ID must carry the hostUuid, not the (colliding)
+// targets. peerSet.Replace keys by PeerNode.ID — so PeerNode.ID must carry the hostUuid, not the (colliding)
 // hostname, or one peer silently misses every workload broadcast.
 func TestSameNameDistinctUUIDPeersSurviveReplace(t *testing.T) {
-	src := newRelayPeerSource("self-uuid")
 	node := func(uuid, ip string) noderec.DirectoryNode {
 		return noderec.DirectoryNode{
 			HostUUID: uuid, Name: "samehost", IP: ip, IPs: []string{ip, "192.168.1." + ip[len(ip)-1:]},
 			Services: map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceWorkload: {Port: 14320}},
 		}
 	}
-	src.set([]noderec.DirectoryNode{node("uuid-1", "10.0.0.1"), node("uuid-2", "10.0.0.2")})
-
-	nodes, _ := src.Nodes(context.Background())
+	nodes := relayPeers([]noderec.DirectoryNode{node("uuid-1", "10.0.0.1"), node("uuid-2", "10.0.0.2")}, "self-uuid")
 	if len(nodes) != 2 {
 		t.Fatalf("relay source kept %d peers, want 2", len(nodes))
 	}
@@ -66,13 +61,11 @@ func TestSameNameDistinctUUIDPeersSurviveReplace(t *testing.T) {
 // TestSelfFilteredByUUID confirms the self-filter drops our own record by
 // hostUuid, keeping a same-named peer that holds a different UUID.
 func TestSelfFilteredByUUID(t *testing.T) {
-	src := newRelayPeerSource("self-uuid")
 	svc := map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceWorkload: {Port: 14320}}
-	src.set([]noderec.DirectoryNode{
+	nodes := relayPeers([]noderec.DirectoryNode{
 		{HostUUID: "self-uuid", Name: "host", IP: "10.0.0.1", Services: svc}, // us
 		{HostUUID: "peer-uuid", Name: "host", IP: "10.0.0.2", Services: svc}, // same name, different machine
-	})
-	nodes, _ := src.Nodes(context.Background())
+	}, "self-uuid")
 	if len(nodes) != 1 || nodes[0].ID != "peer-uuid" {
 		t.Fatalf("self-filter should drop only our own UUID, kept %+v", nodes)
 	}

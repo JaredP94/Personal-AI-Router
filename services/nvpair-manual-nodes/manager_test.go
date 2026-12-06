@@ -698,9 +698,31 @@ func TestProbeNodeNoUpdateWhenStable(t *testing.T) {
 
 	m.probeNode(entry)
 	_ = readCaptureUntil(t, rw, methodIs("node/updated"))
+	// An age-only change is not a structural update.
+	m.nodes["lab"].status.MSSince++
 	m.probeNode(entry)
 
 	assertNoCaptureMethod(t, rw, "node/updated")
+}
+
+func TestProbePublishesVerifiedPortChanges(t *testing.T) {
+	m, rw, rt := newTestManager(t)
+	peer := newInventoryPeer(t, m, rt, "node.local", "node-uuid")
+	entry := peer.track(m, "lab")
+	for _, port := range []int{11434, 12121, 0} {
+		info := sampleInfo()
+		services := map[noderec.ServiceKey]int{noderec.ServiceNodeInfo: entry.TLSPort, noderec.ServiceEngineManager: entry.TLSPort}
+		if port != 0 {
+			services[noderec.ServiceOllama] = port
+		}
+		info.PeerMetadata = &noderec.PeerMetadataParams{HostUUID: peer.principal, Services: services}
+		configureHealthyNode(rt, "node.local", []string{"m"}, info)
+		m.probeNode(entry)
+		status := decodeParams[ManualNodeStatus](t, readCaptureUntil(t, rw, methodIs("node/updated")))
+		if got := status.PeerMetadata.Services[noderec.ServiceOllama]; got != port {
+			t.Fatalf("advertised port = %d, want %d", got, port)
+		}
+	}
 }
 
 func TestProbeFailuresClearAvailability(t *testing.T) {

@@ -4,7 +4,6 @@
 package main
 
 import (
-	"context"
 	"net"
 	"strconv"
 	"sync"
@@ -34,16 +33,6 @@ func (n PeerNode) addresses() []string {
 		return []string{n.Host}
 	}
 	return nil
-}
-
-// PeerSource supplies the current set of peer nodes to broadcast to.
-//
-// THIS IS THE DISCOVERY SEAM. The implementation is relayPeerSource, fed by the
-// broker's discovery relay (discovery:nodes snapshots for the wl service). It
-// replaced the former mDNS browser at the discovery-consolidation cutover without
-// touching the broadcast, server, or dedup paths — the whole point of the seam.
-type PeerSource interface {
-	Nodes(ctx context.Context) ([]PeerNode, error)
 }
 
 // peerEntry is a discovered peer's broadcast destination: all dialable

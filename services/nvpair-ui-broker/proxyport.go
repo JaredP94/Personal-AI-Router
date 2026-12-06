@@ -337,6 +337,7 @@ func (b *Broker) reconcileProxyPortOnReady(boundPort int) {
 }
 
 func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
+	defer b.wakeEngineRefresh("ollama")
 	b.engineConfigMu.Lock()
 	retry := false
 	defer func() {
