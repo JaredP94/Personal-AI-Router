@@ -33,6 +33,7 @@ import { engineManagerEngineName } from './empty-handlers'
 import { isFirstRun } from '@/electron/config/ui-config'
 import { parseClusterNodes, parseInvite, parseNodeIdentity } from './cluster-json'
 import { startNodeInfoPoller, stopNodeInfoPoller } from './node-info-poller'
+import { subscribePowerEvents, type PowerEvent } from '@/electron/power-state'
 import {
     MODULAR_DEFAULT_LOG_LEVEL,
     MODULAR_MODEL_ACTION_TIMEOUT_MS,
@@ -450,6 +451,7 @@ class ModularSupervisor {
     private resyncLifecycle = 0
     private workersRevision = 0
     private activeResync: EpochResyncPass | null = null
+    private unsubscribePowerEvents: (() => void) | null = null
 
     get ready(): boolean {
         return this.isReady && this.brokerReady
@@ -611,6 +613,8 @@ class ModularSupervisor {
         this.brokerReady = false
         this.brokerHydrationDone = false
         this.readinessReported = false
+        this.unsubscribePowerEvents?.()
+        this.unsubscribePowerEvents = subscribePowerEvents(event => this.handlePowerEvent(event))
 
         // Clear any workloads carried over from a previous run so stale entries
         // from before a restart/crash never linger. `onBrokerReady` then re-seeds
@@ -707,6 +711,8 @@ class ModularSupervisor {
      */
     private abandonPartialStart(spawned: SpawnedChild[]): void {
         this.shuttingDown = true
+        this.unsubscribePowerEvents?.()
+        this.unsubscribePowerEvents = null
         stopNodeInfoPoller()
         this.isReady = false
         this.brokerReady = false
@@ -741,6 +747,8 @@ class ModularSupervisor {
         // Mark teardown first so the broker's exit during stop() is treated as a
         // deliberate shutdown, not a crash.
         this.shuttingDown = true
+        this.unsubscribePowerEvents?.()
+        this.unsubscribePowerEvents = null
         stopNodeInfoPoller()
         if (this.remoteStatusDebounceTimer) {
             clearTimeout(this.remoteStatusDebounceTimer)
@@ -1074,6 +1082,25 @@ class ModularSupervisor {
                 this.onBrokerCrash?.({ code: event.code })
             }
         })
+    }
+
+    private handlePowerEvent(event: PowerEvent): void {
+        const broker = this.processes.get('broker')
+        if (event === 'suspend') {
+            broker?.pauseSilenceDeadline()
+            log.info({
+                sublevel: 'lifecycle',
+                message: 'System suspending; pausing broker silence watchdog'
+            })
+            return
+        }
+        if (event === 'resume') {
+            broker?.resumeSilenceDeadline()
+            log.info({
+                sublevel: 'lifecycle',
+                message: 'System resumed; re-arming broker silence watchdog'
+            })
+        }
     }
 
     private logLevelArgs(): string[] {

@@ -16,6 +16,7 @@ interface ClusterInvitationsStore {
     activeInviteId: string | null
     /** Full cluster membership (members + pending), driven by `nodes:changed`. */
     members: ClusterNode[]
+    subscribe: () => void
     initialize: (initial?: ClusterInitialSnapshot) => Promise<void>
     hydrate: (snapshot: ClusterInitialSnapshot) => void
     refresh: () => Promise<void>
@@ -29,6 +30,10 @@ interface ClusterInvitationsStore {
 }
 
 let unsubs: Array<() => void> = []
+let pendingPushSeq = 0
+let membersPushSeq = 0
+let subscribedPendingSeq = 0
+let subscribedMembersSeq = 0
 
 /** Drop `activeInviteId` if the invite it points at is no longer pending. */
 function stillActive(activeInviteId: string | null, invites: Invite[]): string | null {
@@ -49,14 +54,10 @@ export const useClusterInvitationsStore = create<ClusterInvitationsStore>((set, 
         }))
     },
 
-    initialize: async initial => {
-        if (initial) {
-            get().hydrate(initial)
-        } else {
-            await get().refresh()
-        }
-
-        if (!window.pairApi) return
+    subscribe: () => {
+        if (!window.pairApi || unsubs.length > 0) return
+        subscribedPendingSeq = pendingPushSeq
+        subscribedMembersSeq = membersPushSeq
         unsubs.push(
             // A fresh arrival: surface it in the modal. Main also emits the full
             // list via `cluster:pending-invites-changed`, so this only picks which
@@ -65,33 +66,77 @@ export const useClusterInvitationsStore = create<ClusterInvitationsStore>((set, 
                 if (invite.state === 'pending') set({ activeInviteId: invite.inviteId })
             }),
             window.pairApi.cluster.onPendingInvitesChanged(invites => {
+                pendingPushSeq += 1
                 set(state => ({
                     pendingInvites: invites,
                     activeInviteId: stillActive(state.activeInviteId, invites)
                 }))
             }),
             window.pairApi.nodes.onMembersChanged(members => {
+                membersPushSeq += 1
                 set({ members })
             })
         )
     },
 
+    initialize: async initial => {
+        get().subscribe()
+        if (initial) {
+            set(state => {
+                const pendingInvites =
+                    pendingPushSeq === subscribedPendingSeq
+                        ? initial.pendingInvites
+                        : state.pendingInvites
+                const members =
+                    membersPushSeq === subscribedMembersSeq ? initial.members : state.members
+                return {
+                    pendingInvites,
+                    members,
+                    activeInviteId: stillActive(state.activeInviteId, pendingInvites)
+                }
+            })
+        } else {
+            await get().refresh()
+        }
+    },
+
     refresh: async () => {
+        const pendingBefore = pendingPushSeq
+        const membersBefore = membersPushSeq
         try {
             const snapshot = await window.pairApi.cluster.getInitial()
-            set(state => ({
-                pendingInvites: snapshot.pendingInvites,
-                members: snapshot.members,
-                activeInviteId: stillActive(state.activeInviteId, snapshot.pendingInvites)
-            }))
+            set(state => {
+                const pendingInvites =
+                    pendingPushSeq === pendingBefore
+                        ? snapshot.pendingInvites
+                        : state.pendingInvites
+                const members = membersPushSeq === membersBefore ? snapshot.members : state.members
+                return {
+                    pendingInvites,
+                    members,
+                    activeInviteId: stillActive(state.activeInviteId, pendingInvites)
+                }
+            })
         } catch {
-            set({ pendingInvites: [], members: [], activeInviteId: null })
+            set(state => {
+                const pendingInvites = pendingPushSeq === pendingBefore ? [] : state.pendingInvites
+                const members = membersPushSeq === membersBefore ? [] : state.members
+                return {
+                    pendingInvites,
+                    members,
+                    activeInviteId: stillActive(state.activeInviteId, pendingInvites)
+                }
+            })
         }
     },
 
     cleanup: () => {
         unsubs.forEach(u => u())
         unsubs = []
+        pendingPushSeq = 0
+        membersPushSeq = 0
+        subscribedPendingSeq = 0
+        subscribedMembersSeq = 0
         set({ pendingInvites: [], members: [], activeInviteId: null })
     },
 

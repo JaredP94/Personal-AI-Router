@@ -19,15 +19,22 @@ import { useClusterInvitationsStore } from '@/ui/stores/cluster-invitations.stor
 import { useInferenceDemoStore } from '@/ui/stores/inference-demo.store'
 import { useServiceStatusStore } from '@/ui/stores/service-status.store'
 
+type RendererWindowMode = 'overview' | 'tray'
+
 let unsubStateRefresh: (() => void) | null = null
 let unsubServiceStatus: (() => void) | null = null
+let activeWindowMode: RendererWindowMode = 'overview'
 
-export async function connectAndInitialize(): Promise<void> {
+export async function connectAndInitialize(mode: RendererWindowMode = 'overview'): Promise<void> {
+    activeWindowMode = mode
+
     // Backed by `windowApi`, not the service bridge, so it initializes before
     // the `pairApi` guard and stays out of `initializeAllStores`/
     // `cleanupAllStores` — those cycle with the cluster connection, and a
     // node-local demo must survive that cycle and remain stoppable.
-    useInferenceDemoStore.getState().initialize()
+    if (mode === 'overview') {
+        useInferenceDemoStore.getState().initialize()
+    }
 
     // Also `windowApi`-backed, and seeded before the watcher below so that
     // reading an already-connected service is not mistaken for a restart.
@@ -58,16 +65,25 @@ function watchServiceRestart(): void {
 async function initializeAllStores(): Promise<void> {
     cleanupAllStores()
 
+    // Subscribe to inbound invites before fetching snapshots so an invite that
+    // arrives mid-bootstrap cannot be dropped between getInitial() and store init.
+    useClusterInvitationsStore.getState().subscribe()
+
     const appInitial = await fetchAppInitial()
     const clusterInitial = await fetchClusterInitial()
+    const isOverview = activeWindowMode === 'overview'
 
     await useConnectionStore.getState().initialize(appInitial, clusterInitial)
-    await useErrorsStore.getState().initialize()
-    await useWorkersStore.getState().initialize()
+    if (isOverview) {
+        await useErrorsStore.getState().initialize()
+        await useWorkersStore.getState().initialize()
+    }
     await useNodesStore.getState().initialize()
-    await useDiscoveredNodesStore.getState().initialize()
+    if (isOverview) {
+        await useDiscoveredNodesStore.getState().initialize()
+    }
     await useClusterInvitationsStore.getState().initialize(clusterInitial)
-    useMetricsStore.getState().initialize()
+    useMetricsStore.getState().initialize({ includeInferenceMetrics: isOverview })
 
     let engineInitial: EngineInitialState | undefined
     if (window.pairApi) {
@@ -84,10 +100,12 @@ async function initializeAllStores(): Promise<void> {
         }
     }
     await useEngineStatusStore.getState().initialize(engineInitial)
-    await useEngineModelsStore.getState().initialize(engineInitial)
-    await useEngineProgressStore.getState().initialize(engineInitial)
-    await useEngineUpdateAvailableStore.getState().initialize(engineInitial)
-    usePendingActionsStore.getState().initialize()
+    if (isOverview) {
+        await useEngineModelsStore.getState().initialize(engineInitial)
+        await useEngineProgressStore.getState().initialize(engineInitial)
+        await useEngineUpdateAvailableStore.getState().initialize(engineInitial)
+        usePendingActionsStore.getState().initialize()
+    }
     await useWorkloadsStore.getState().initialize()
 
     if (window.pairApi) {
@@ -127,18 +145,23 @@ function cleanupAllStores(): void {
 async function resyncAllStores(): Promise<void> {
     const appInitial = await fetchAppInitial()
     const clusterInitial = await fetchClusterInitial()
+    const isOverview = activeWindowMode === 'overview'
 
     await useConnectionStore.getState().initialize(appInitial, clusterInitial)
     await useNodesStore.getState().refresh()
-    await useDiscoveredNodesStore.getState().refresh()
+    if (isOverview) {
+        await useDiscoveredNodesStore.getState().refresh()
+    }
     if (clusterInitial) {
         useClusterInvitationsStore.getState().hydrate(clusterInitial)
     } else {
         await useClusterInvitationsStore.getState().refresh()
     }
     await useWorkloadsStore.getState().refresh()
-    useErrorsStore.getState().refresh()
-    await useWorkersStore.getState().refresh()
+    if (isOverview) {
+        useErrorsStore.getState().refresh()
+        await useWorkersStore.getState().refresh()
+    }
     useMetricsStore.getState().clearAll()
 
     let engineInitial: EngineInitialState | undefined
@@ -155,10 +178,12 @@ async function resyncAllStores(): Promise<void> {
         }
     }
     useEngineStatusStore.getState().initialize(engineInitial)
-    useEngineModelsStore.getState().initialize(engineInitial)
-    useEngineProgressStore.getState().initialize(engineInitial)
-    useEngineUpdateAvailableStore.getState().initialize(engineInitial)
-    usePendingActionsStore.getState().initialize()
+    if (isOverview) {
+        useEngineModelsStore.getState().initialize(engineInitial)
+        useEngineProgressStore.getState().initialize(engineInitial)
+        useEngineUpdateAvailableStore.getState().initialize(engineInitial)
+        usePendingActionsStore.getState().initialize()
+    }
 }
 
 async function fetchAppInitial(): Promise<AppInitialSnapshot | undefined> {

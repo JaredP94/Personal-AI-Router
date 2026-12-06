@@ -50,6 +50,10 @@ export interface NodeMetricsHistory {
     sensors: NodeSensors | null
 }
 
+interface MetricsInitializeOptions {
+    includeInferenceMetrics?: boolean
+}
+
 interface MetricsStore {
     routingMetrics: RoutingMetrics[]
     nodeMetrics: Map<string, NodeMetricsHistory>
@@ -62,13 +66,14 @@ interface MetricsStore {
      */
     nodeInferenceMetrics: Map<string, NodeInferenceMetrics>
     generation: number
-    initialize: () => void
+    initialize: (options?: MetricsInitializeOptions) => void
     clearAll: () => void
     cleanup: () => void
 }
 
 let unsubs: Array<() => void> = []
 let nodeMetricsTimer: ReturnType<typeof setInterval> | null = null
+let inferenceMetricsEnabled = true
 
 function pushMetric(arr: PerformanceMetric[], value: number | null, timestamp: number): void {
     if (arr.length >= MAX_DATA_POINTS) {
@@ -127,38 +132,60 @@ export const useMetricsStore = create<MetricsStore>((set, get) => ({
         // The snapshot is the broker's current state, not a history: drop it
         // and read it back rather than leaving the view empty until the next
         // interval tick.
-        readNodeMetrics()
+        if (inferenceMetricsEnabled) readNodeMetrics()
     },
 
-    initialize: () => {
+    initialize: (options?: MetricsInitializeOptions) => {
+        unsubs.forEach(u => u())
+        unsubs = []
+        if (nodeMetricsTimer) {
+            clearInterval(nodeMetricsTimer)
+            nodeMetricsTimer = null
+        }
+
+        inferenceMetricsEnabled = options?.includeInferenceMetrics ?? true
         if (!window.pairApi) return
 
-        let receivedRoutingUpdate = false
-        unsubs.push(
-            window.pairApi.metrics.onRoutingUpdate(routingMetrics => {
-                receivedRoutingUpdate = true
-                set({ routingMetrics })
-            })
-        )
-        void window.pairApi.metrics
-            .getRouting()
-            .then(routingMetrics => {
-                if (!receivedRoutingUpdate) set({ routingMetrics })
-            })
-            .catch(() => {})
+        if (inferenceMetricsEnabled) {
+            let receivedRoutingUpdate = false
+            unsubs.push(
+                window.pairApi.metrics.onRoutingUpdate(routingMetrics => {
+                    receivedRoutingUpdate = true
+                    set({ routingMetrics })
+                })
+            )
+            void window.pairApi.metrics
+                .getRouting()
+                .then(routingMetrics => {
+                    if (!receivedRoutingUpdate) set({ routingMetrics })
+                })
+                .catch(() => {})
 
-        // Per-node inference metrics. The push keeps the view current when a
-        // measurement lands; the interval below keeps the rates honest,
-        // because the broker's push is measurement-driven and the rates it
-        // computes decay between measurements.
-        unsubs.push(
-            window.pairApi.metrics.onNodeMetrics(snapshot => {
-                applyNodeMetrics(snapshot)
-            })
-        )
-        readNodeMetrics()
-        if (nodeMetricsTimer) clearInterval(nodeMetricsTimer)
-        nodeMetricsTimer = setInterval(() => readNodeMetrics(), NODE_METRICS_REFRESH_MS)
+            // Per-node inference metrics. The push keeps the view current when a
+            // measurement lands; the interval below keeps the rates honest,
+            // because the broker's push is measurement-driven and the rates it
+            // computes decay between measurements.
+            unsubs.push(
+                window.pairApi.metrics.onNodeMetrics(snapshot => {
+                    applyNodeMetrics(snapshot)
+                })
+            )
+            readNodeMetrics()
+            nodeMetricsTimer = setInterval(() => {
+                if (typeof document !== 'undefined' && document.hidden) return
+                readNodeMetrics()
+            }, NODE_METRICS_REFRESH_MS)
+
+            if (typeof document !== 'undefined') {
+                const onVisibilityChange = (): void => {
+                    if (!document.hidden) readNodeMetrics()
+                }
+                document.addEventListener('visibilitychange', onVisibilityChange)
+                unsubs.push(() =>
+                    document.removeEventListener('visibilitychange', onVisibilityChange)
+                )
+            }
+        }
 
         unsubs.push(
             window.pairApi.nodes.onRemove((nodeId: string) => {
@@ -220,6 +247,7 @@ export const useMetricsStore = create<MetricsStore>((set, get) => ({
     cleanup: () => {
         unsubs.forEach(u => u())
         unsubs = []
+        inferenceMetricsEnabled = true
         if (nodeMetricsTimer) {
             clearInterval(nodeMetricsTimer)
             nodeMetricsTimer = null

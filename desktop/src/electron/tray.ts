@@ -5,6 +5,7 @@ import { app, BrowserWindow, Menu, nativeImage, screen, Tray } from 'electron'
 import { getTrayWindow, createTrayWindow, createOverviewWindow } from '@/electron/window'
 import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
 import { wakeNodeInfoPoller } from '@/electron/service-bridge/node-info-poller'
+import { subscribePush } from '@/electron/service-bridge/push-bus'
 import { startTrayBadge, type TrayBadgeSink } from '@/electron/tray-badge'
 import { renderTrayBadgeMap, type TrayBadgeMap } from '@/shared/utils/tray-badge-map'
 import { createStructuredLogger } from '@/shared/utils/log'
@@ -21,6 +22,7 @@ const BLUR_GRACE_MS = 500
 const RETRY_DELAY = 1000
 const MAX_RETRIES = 3
 const VISIBILITY_CHECK_INTERVAL = 5000
+const TRAY_WINDOW_IDLE_DESTROY_MS = 60_000
 
 class TrayManager {
     private tray: Tray | null = null
@@ -36,6 +38,8 @@ class TrayManager {
     private displayChangeListener: (() => void) | undefined
     private visibilityInterval: ReturnType<typeof setInterval> | undefined
     private stopBadge: (() => void) | null = null
+    private stopInviteWatcher: (() => void) | null = null
+    private idleDestroyTimer: ReturnType<typeof setTimeout> | null = null
     private lastBadgeMap: TrayBadgeMap | null = null
 
     /**
@@ -124,9 +128,6 @@ class TrayManager {
             this.setupVisibilityCheck()
             this.setupDisplayChangeListeners()
 
-            const win = createTrayWindow()
-            this.setupTrayWindowEvents(win)
-
             // A recreated Tray is a new native object, so only the first init
             // subscribes; a recreation re-applies what the badge already decided.
             if (this.stopBadge === null) {
@@ -137,6 +138,17 @@ class TrayManager {
                 )
             } else {
                 this.applyBadgeMap(this.lastBadgeMap ?? idle)
+            }
+
+            if (this.stopInviteWatcher === null) {
+                this.stopInviteWatcher = subscribePush(event => {
+                    if (
+                        event.channel === 'cluster:invite-received' &&
+                        event.payload.state === 'pending'
+                    ) {
+                        this.showOrCreateMainWindow()
+                    }
+                })
             }
 
             this.isVisible = true
@@ -239,8 +251,16 @@ class TrayManager {
         }, 400)
     }
 
+    private clearIdleDestroyTimer(): void {
+        if (this.idleDestroyTimer !== null) {
+            clearTimeout(this.idleDestroyTimer)
+            this.idleDestroyTimer = null
+        }
+    }
+
     private setupTrayWindowEvents(win: BrowserWindow): void {
         win.on('show', () => {
+            this.clearIdleDestroyTimer()
             wakeNodeInfoPoller()
             if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
                 win.webContents.send('tray:visibility', true)
@@ -250,6 +270,18 @@ class TrayManager {
             if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
                 win.webContents.send('tray:visibility', false)
             }
+            this.clearIdleDestroyTimer()
+            this.idleDestroyTimer = setTimeout(() => {
+                this.idleDestroyTimer = null
+                const current = getTrayWindow()
+                if (current && !current.isDestroyed() && !current.isVisible()) {
+                    current.destroy()
+                }
+            }, TRAY_WINDOW_IDLE_DESTROY_MS)
+            this.idleDestroyTimer.unref()
+        })
+        win.on('closed', () => {
+            this.clearIdleDestroyTimer()
         })
         win.on('blur', () => {
             if (this.blurHidingDisabled) return
@@ -410,6 +442,9 @@ class TrayManager {
 
     destroy(): void {
         log.info({ sublevel: 'lifecycle', message: 'Destroying tray' })
+        this.clearIdleDestroyTimer()
+        this.stopInviteWatcher?.()
+        this.stopInviteWatcher = null
         this.stopBadge?.()
         this.stopBadge = null
         if (this.visibilityInterval) clearInterval(this.visibilityInterval)

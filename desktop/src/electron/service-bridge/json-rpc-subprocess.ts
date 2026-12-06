@@ -109,6 +109,7 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
     private silenceTimer: ReturnType<typeof setTimeout> | null = null
     private silenceGeneration = 0
     private silenceEnabled = false
+    private silencePaused = false
     private silenceExpired = false
 
     constructor(name: string, binaryPath: string) {
@@ -135,6 +136,7 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
         this.writeTail = Promise.resolve()
         this.silenceExpired = false
         this.silenceEnabled = true
+        this.silencePaused = false
         this.armSilenceDeadline(child)
 
         readline.createInterface({ input: child.stdout }).on('line', line => {
@@ -416,7 +418,7 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
             return
         }
 
-        if (this.child) this.armSilenceDeadline(this.child)
+        if (this.child && !this.silencePaused) this.armSilenceDeadline(this.child)
 
         const message = frame.message
         if (message.id !== undefined && message.id !== null && message.method) {
@@ -476,13 +478,37 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
 
     private cancelSilenceDeadline(): void {
         this.silenceEnabled = false
+        this.silencePaused = false
         this.silenceGeneration++
         if (this.silenceTimer) clearTimeout(this.silenceTimer)
         this.silenceTimer = null
     }
 
+    /**
+     * Pause the inbound silence watchdog while the host OS is asleep so wake
+     * does not immediately tear down and respawn the broker and all workers.
+     */
+    pauseSilenceDeadline(): void {
+        if (!this.silenceEnabled || this.silencePaused) return
+        this.silencePaused = true
+        this.silenceGeneration++
+        if (this.silenceTimer) clearTimeout(this.silenceTimer)
+        this.silenceTimer = null
+    }
+
+    /**
+     * Re-arm a fresh inbound silence deadline once the host OS resumes.
+     */
+    resumeSilenceDeadline(): void {
+        if (!this.silencePaused) return
+        this.silencePaused = false
+        if (this.child && this.silenceEnabled && !this.silenceExpired) {
+            this.armSilenceDeadline(this.child)
+        }
+    }
+
     private armSilenceDeadline(child: ChildProcessWithoutNullStreams): void {
-        if (!this.silenceEnabled) return
+        if (!this.silenceEnabled || this.silencePaused) return
         if (this.silenceTimer) clearTimeout(this.silenceTimer)
         const generation = ++this.silenceGeneration
         this.silenceTimer = setTimeout(() => {

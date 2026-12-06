@@ -15,7 +15,9 @@ export function emitBridgePush<C extends WsPushChannel>(
     const message: ServiceBridgePushMessage<C> = { channel, payload }
     for (const window of BrowserWindow.getAllWindows()) {
         if (window.isDestroyed() || window.webContents.isDestroyed()) continue
-        if (channel === 'metrics:update' && !window.isVisible()) continue
+        // Hardware samples are disposable; a reveal wakes the poller. Invites and
+        // terminal operation events cannot be reconstructed by a visibility refresh.
+        if (channel === 'metrics:update' && (!window.isVisible() || window.isMinimized())) continue
         window.webContents.send(PUSH_CHANNEL, message)
     }
     // Mirror to in-process subscribers so non-window consumers see the same

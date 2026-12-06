@@ -83,17 +83,17 @@ Measured on macOS `27.2.1` (`Darwin 27.2.0`, Apple Silicon M5 Max `ARM64_T6050`)
 
 **Target**: Eliminate full 14-process broker/worker restarts on macOS sleep/wake, adapt polling on battery and lock-screen, and remove the always-hot hidden Tray Renderer (`PAIR-Renderer-5`, ~38 MB RSS, doubled 5 s RPCs).
 
-- [ ] **Task 2.1: Sleep/wake-safe broker silence watchdog (`powerMonitor`)**
+- [x] **Task 2.1: Sleep/wake-safe broker silence watchdog (`powerMonitor`)**
   - Modify: `desktop/src/electron/service-bridge/json-rpc-subprocess.ts`, `desktop/src/electron/service-bridge/modular-supervisor.ts`
   - Details: Pause/clear `silenceTimer` on `powerMonitor` `'suspend'`, re-arm cleanly with a fresh 45 s deadline on `'resume'` and verify broker health/`broker:resync` without killing/respawning all 14 Go processes.
-- [ ] **Task 2.2: Screen-lock & battery-state polling adaptation**
+- [x] **Task 2.2: Screen-lock & battery-state polling adaptation**
   - Create: `desktop/src/electron/power-state.ts`
   - Modify: `desktop/src/electron/service-bridge/node-info-poller.ts`, `desktop/src/electron/service-bridge/broadcaster.ts`
-  - Details: Subscribe to `powerMonitor` `lock-screen`/`unlock-screen` and `on-battery`/`on-ac`; treat locked screen as `'hidden'`, widen unfocused/hidden polling intervals on battery (`30 s` unfocused / `60 s` hidden), suppress non-critical UI pushes to hidden windows in `broadcaster.ts`, and trigger `state:request-refresh` when a hidden window is shown.
-- [ ] **Task 2.3: Lazy tray window & scoped tray renderer initialization**
+  - Details: Subscribe to `powerMonitor` `lock-screen`/`unlock-screen` and `on-battery`/`on-ac`; treat locked screen as `'hidden'`, widen unfocused/hidden polling intervals on battery (`30 s` unfocused / `60 s` hidden), suppress disposable `metrics:update` pushes to hidden/minimized windows in `broadcaster.ts` while preserving discrete invite and terminal operation events (and waking the hardware poller on show/restore without a destructive `state:request-refresh`).
+- [x] **Task 2.3: Lazy tray window & scoped tray renderer initialization**
   - Modify: `desktop/src/electron/tray.ts`, `desktop/src/electron/window.ts`, `desktop/src/ui/main.tsx`, `desktop/src/ui/stores/metrics.store.ts`
   - Details: Defer `createTrayWindow()` until first tray icon click (and destroy after an idle hidden grace period); skip full 15-store init and the 5 s `metrics:get-node-metrics` RPC poll in tray mode.
-- [ ] **Phase 2 Verification**: `node scripts/spdx-headers.mjs`, `cd desktop && npm run lint && npm run typecheck && npm run test:unit && npm run dead-code:check && npm run service-contracts:check`, plus live wake/tray benchmark.
+- [x] **Phase 2 Verification**: `node scripts/spdx-headers.mjs`, `cd desktop && npm run lint && npm run typecheck && npm run test:unit && npm run dead-code:check && npm run service-contracts:check`, plus live wake/tray benchmark.
 
 ---
 
