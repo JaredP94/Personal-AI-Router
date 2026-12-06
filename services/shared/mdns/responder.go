@@ -301,13 +301,9 @@ func (r *Responder) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
-		_ = udpConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		n, cm, from, err := pc.ReadFrom(buf)
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
-			}
-			if errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				break
 			}
 			slog.Debug("mdns: read error", "err", err)

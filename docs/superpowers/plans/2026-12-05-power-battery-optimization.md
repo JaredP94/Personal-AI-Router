@@ -122,19 +122,19 @@ Measured on macOS `27.2.1` (`Darwin 27.2.0`, Apple Silicon M5 Max `ARM64_T6050`)
 
 **Target**: Bring all idle proxies + `errors` + `workload-manager` toward the `nvpair-node-settings` `0.02 s` baseline, fix both idle SSD write bugs (`members.json` 30 s + `workloads-history.json` 5 m), and remove the 500 ms mDNS deadline spin.
 
-- [ ] **Task 4.1: `clustertrust` stat-fingerprint fast path & cached `PeerRecordID`**
+- [x] **Task 4.1: `clustertrust` stat-fingerprint fast path & cached `PeerRecordID`**
   - Modify: `services/shared/clustertrust/{clustertrust.go,mesh.go,membership.go,watch.go}`
   - Details: Cache stat fingerprints (`mtime`, `size`, `ino`) for `trusted/`, `node.crt`, and `admission.json` so unchanged refreshes do zero `ReadDir`/`ReadFile`/`json.Unmarshal`; cache parsed leaf validity window & `PeerRecordID` binding hashes so `PeerRecordID()` avoids `x509.ParseCertificate()`; widen `RefreshInterval` from `2 s` to `10 s` with immediate refresh on auth error or `cluster:changed` hint.
-- [ ] **Task 4.2: Fix `nvpair-cluster-manager` 30 s `members.json` SSD write bug**
+- [x] **Task 4.2: Fix `nvpair-cluster-manager` 30 s `members.json` SSD write bug**
   - Modify: `services/nvpair-cluster-manager/{addresses.go,roster_http.go,invite_expiry.go}`
   - Details: Exclude timestamp-only `LastSuccess` refreshes from dirty-check/persistence (rate-limit `LastSuccess` disk flushes to >= 1 h unless IP/port/candidate order changed); cache `localRosterAddresses` via `netmon`; arm `inviteExpiryLoop` only while active invites/sessions exist.
-- [ ] **Task 4.3: Fix `nvpair-ui-broker` 5 m unconditional `workloads-history.json` rewrite/rotation**
+- [x] **Task 4.3: Fix `nvpair-ui-broker` 5 m unconditional `workloads-history.json` rewrite/rotation**
   - Modify: `services/nvpair-ui-broker/{broker.go,workloadmanager_test.go}` (and history store helper)
   - Details: Persist/rotate `workloads-history.json` only when a dirty flag/sequence indicates workload history changed.
-- [ ] **Task 4.4: Remove 500 ms mDNS `SetReadDeadline` spin**
+- [x] **Task 4.4: Remove 500 ms mDNS `SetReadDeadline` spin**
   - Modify: `services/shared/mdns/responder.go`
   - Details: Remove `_ = udpConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))` (existing `context.AfterFunc` closes `udpConn` on cancel).
-- [ ] **Phase 4 Verification**: Bump modified Go components in `services/versions.json`, run `make check && make test`, and verify `members.json` / `workloads-history.json` mtimes remain static while idle.
+- [x] **Phase 4 Verification**: Bump modified Go components in `services/versions.json`, run `make check && make test`, and verify `members.json` / `workloads-history.json` mtimes remain static while idle.
 
 ---
 

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -147,5 +148,58 @@ func TestRoamingLearnsSelfReportFromPinnedResponseOnly(t *testing.T) {
 	n, _ := m.memberByNodeID(b.identity.NodeUUID)
 	if !slices.Contains(m.resolvePeerAddrs(*n), hint) {
 		t.Fatal("pinned response self-report not learned")
+	}
+}
+
+func TestLearnPeerAddressesSkipsFrequentLastSuccessWrites(t *testing.T) {
+	m, b := newTestManager(t), newTestManager(t)
+	roamingMember(t, m, b)
+	m.persistMembers()
+
+	infoBefore, err := os.Stat(m.membersPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-2 * time.Hour)
+	primary := "10.0.0.10:14999"
+	secondary := "10.0.0.11:14999"
+
+	// First observation learns primary and requires persistence.
+	m.rosterMu.Lock()
+	changed := m.learnPeerAddressesLocked(b.identity.NodeUUID, "", nil, primary, base)
+	m.rosterMu.Unlock()
+	if !changed {
+		t.Fatal("initial success should report changed=true")
+	}
+
+	// Repeating the exact same top proven endpoint 30s later must NOT dirty or rewrite.
+	m.rosterMu.Lock()
+	changedRepeat := m.learnPeerAddressesLocked(b.identity.NodeUUID, "", nil, primary, base.Add(30*time.Second))
+	m.rosterMu.Unlock()
+	if changedRepeat {
+		t.Fatal("30s heartbeat on top proven candidate must not report changed=true")
+	}
+	infoAfterRepeat, err := os.Stat(m.membersPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !infoAfterRepeat.ModTime().Equal(infoBefore.ModTime()) {
+		t.Fatalf("members.json mtime changed on repeated LastSuccess refresh")
+	}
+
+	// Once lastSuccessPersistInterval elapses, the TTL refresh DOES report changed=true.
+	m.rosterMu.Lock()
+	changedAfterHour := m.learnPeerAddressesLocked(b.identity.NodeUUID, "", nil, primary, base.Add(lastSuccessPersistInterval))
+	m.rosterMu.Unlock()
+	if !changedAfterHour {
+		t.Fatal("LastSuccess refresh after 1h should report changed=true")
+	}
+
+	// Discovering or succeeding on a new endpoint immediately reports changed=true.
+	m.rosterMu.Lock()
+	changedNew := m.learnPeerAddressesLocked(b.identity.NodeUUID, "", nil, secondary, base.Add(lastSuccessPersistInterval+time.Second))
+	m.rosterMu.Unlock()
+	if !changedNew {
+		t.Fatal("new proven endpoint must immediately report changed=true")
 	}
 }

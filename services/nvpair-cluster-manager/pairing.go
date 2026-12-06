@@ -206,8 +206,9 @@ type pairingSession struct {
 
 func (m *Manager) putSession(s *pairingSession) {
 	m.sessMu.Lock()
-	defer m.sessMu.Unlock()
 	m.sessions[s.inviteID] = s
+	m.sessMu.Unlock()
+	m.wakeInviteExpiry()
 }
 
 func (m *Manager) getSession(inviteID string) (*pairingSession, bool) {
@@ -259,6 +260,7 @@ func (m *Manager) registerJoinerSession(session *pairingSession) (registered, at
 		return false, true
 	}
 	m.sessions[session.inviteID] = session
+	m.wakeInviteExpiry()
 	return true, false
 }
 

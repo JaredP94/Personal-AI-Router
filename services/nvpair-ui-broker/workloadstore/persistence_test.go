@@ -4,6 +4,7 @@
 package workloadstore
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -221,5 +222,142 @@ func TestDisabledPersistenceNoops(t *testing.T) {
 	}
 	if err := s.Load(); err != nil {
 		t.Fatalf("load with persistence off should be a no-op: %v", err)
+	}
+}
+
+func TestCheckpointNoopsWhenHistoryUnchanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wl.json")
+	s := newStoreAt(path, testNow)
+	s.Apply(mkTerm("1", "a", testNow-1000, testNow-100))
+	if err := s.Flush(); err != nil {
+		t.Fatalf("seed flush: %v", err)
+	}
+
+	// Reload from disk: nothing changed since Load -> Checkpoint must not write or rotate.
+	reloaded := newStoreAt(path, testNow)
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if err := reloaded.Checkpoint(); err != nil {
+		t.Fatalf("idle checkpoint after Load: %v", err)
+	}
+	if _, err := os.Stat(path + ".1"); !os.IsNotExist(err) {
+		t.Fatalf("idle checkpoint created unexpected rotation .1: %v", err)
+	}
+
+	// Apply + Flush clears dirty but advances historySeq past checkpointedSeq -> one checkpoint runs.
+	reloaded.Apply(mkTerm("2", "a", testNow-1000, testNow-50))
+	if err := reloaded.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if err := reloaded.Checkpoint(); err != nil {
+		t.Fatalf("post-change checkpoint: %v", err)
+	}
+	if _, err := os.Stat(path + ".1"); err != nil {
+		t.Fatalf("post-change checkpoint should create rotation .1: %v", err)
+	}
+
+	// Subsequent idle Checkpoint must leave both primary and .1 mtime untouched.
+	past := time.Now().Add(-10 * time.Second)
+	_ = os.Chtimes(path, past, past)
+	_ = os.Chtimes(path+".1", past, past)
+	if err := reloaded.Checkpoint(); err != nil {
+		t.Fatalf("second idle checkpoint: %v", err)
+	}
+	primaryInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotInfo, err := os.Stat(path + ".1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !primaryInfo.ModTime().Equal(past) || !rotInfo.ModTime().Equal(past) {
+		t.Fatalf("idle checkpoint rewrote/rotated unchanged files")
+	}
+}
+
+func TestCheckpointPrunesAndWritesExpiredRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wl.json")
+	nowMs := int64(1_700_000_000_000)
+	s := New().WithPersistence(path)
+	s.maxAgeMs = 1000
+	s.now = func() time.Time { return time.UnixMilli(nowMs) }
+	s.Apply(mkTerm("old", "a", nowMs-1000, nowMs-500))
+	if err := s.Checkpoint(); err != nil {
+		t.Fatalf("initial checkpoint: %v", err)
+	}
+
+	// Advance clock past maxAgeMs: pruning expired record must persist smaller snapshot once.
+	nowMs += 2000
+	if err := s.Checkpoint(); err != nil {
+		t.Fatalf("expiry checkpoint: %v", err)
+	}
+	if s.Len() != 0 {
+		t.Fatalf("expired record not pruned: len=%d", s.Len())
+	}
+
+	// Next checkpoint with no further expirations is a no-op again.
+	past := time.Now().Add(-10 * time.Second)
+	_ = os.Chtimes(path, past, past)
+	if err := s.Checkpoint(); err != nil {
+		t.Fatalf("post-expiry idle checkpoint: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(past) {
+		t.Fatal("idle post-expiry checkpoint unexpectedly rewrote file")
+	}
+}
+
+func TestRunCoalescesDirtyFlushAndSkipsIdleWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wl.json")
+	seed := newStoreAt(path, testNow)
+	seed.Apply(mkTerm("1", "a", testNow-1000, testNow-100))
+	if err := seed.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newStoreAt(path, testNow)
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-10 * time.Second)
+	_ = os.Chtimes(path, past, past)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Run(ctx, 20*time.Millisecond, 40*time.Millisecond)
+	}()
+
+	// Let several flush and dump intervals elapse while clean; mtime must remain untouched.
+	time.Sleep(110 * time.Millisecond)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(past) {
+		cancel()
+		<-done
+		t.Fatal("Run rewrote clean workloads-history file while idle")
+	}
+
+	// Applying a new terminal record wakes the coalescing flush and checkpoint.
+	s.Apply(mkTerm("2", "a", testNow-1000, testNow-50))
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path + ".1"); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if _, err := os.Stat(path + ".1"); err != nil {
+		t.Fatalf("Run did not flush and checkpoint after change: %v", err)
 	}
 }

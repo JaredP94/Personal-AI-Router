@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"sort"
 	"time"
@@ -50,6 +51,10 @@ func (s *Store) Load() error {
 	now := s.now()
 
 	s.mu.Lock()
+	s.dirty = false
+	s.historySeq = 0
+	s.checkpointedSeq = 0
+	s.backupCheckAt = 0
 	for _, info := range infos {
 		in, ok := ParseIncoming(info)
 		if !ok {
@@ -61,8 +66,9 @@ func (s *Store) Load() error {
 		}
 		s.records[keyOf(in)] = rec
 	}
-	s.pruneLocked(now.UnixMilli())
-	s.dirty = false
+	if s.pruneLocked(now.UnixMilli()) {
+		s.markDirtyLocked()
+	}
 	s.mu.Unlock()
 	return err
 }
@@ -80,7 +86,9 @@ func (s *Store) Flush() error {
 		s.mu.Unlock()
 		return nil
 	}
-	s.pruneLocked(s.now().UnixMilli())
+	if s.pruneLocked(s.now().UnixMilli()) {
+		s.historySeq++
+	}
 	infos := s.historyInfosLocked()
 	s.dirty = false
 	path := s.path
@@ -96,26 +104,159 @@ func (s *Store) Flush() error {
 }
 
 // Checkpoint rotates the existing primary to a numbered backup and writes a
-// fresh primary, giving periodic rollovers so a single corrupt/oversized file
-// can't wipe all history. Independent of the dirty flag.
+// fresh primary when durable history changed since the last checkpoint (or
+// pruning expired records changed the persisted set). A no-op while idle.
 func (s *Store) Checkpoint() error {
 	if s.path == "" {
 		return nil
 	}
 	s.mu.Lock()
-	s.pruneLocked(s.now().UnixMilli())
+	now := s.now().UnixMilli()
+	if s.pruneLocked(now) {
+		s.dirty = true
+		s.historySeq++
+	}
+	if !s.dirty && s.historySeq == s.checkpointedSeq {
+		due := now >= s.backupCheckAt
+		s.mu.Unlock()
+		if due {
+			return s.pruneBackups(now)
+		}
+		return nil
+	}
 	infos := s.historyInfosLocked()
 	path, rotations := s.path, s.rotations
+	seq := s.historySeq
+	prevCheckpointed := s.checkpointedSeq
 	s.dirty = false
+	s.checkpointedSeq = seq
+	// Reset before rotating so a transient pruneBackups failure still retries on the next checkpoint.
+	s.backupCheckAt = 0
 	s.mu.Unlock()
 
 	rotate(path, rotations)
-	return writeSnapshotFile(path, infos)
+	if err := writeSnapshotFile(path, infos); err != nil {
+		s.mu.Lock()
+		s.dirty = true
+		if s.checkpointedSeq == seq {
+			s.checkpointedSeq = prevCheckpointed
+		}
+		s.mu.Unlock()
+		return err
+	}
+	return s.pruneBackups(now)
 }
 
-// Run drives the coalescing flusher until ctx is cancelled: a dirty flush every
-// flushInterval, a rotation checkpoint every dumpInterval, and a final flush on
-// shutdown. A no-op when persistence is off. Intervals ≤ 0 use the defaults.
+// Check rotations on first use, after a rotation, and at the next expiry.
+// Preserve unexpired backups for recovery, without rewriting them on idle ticks.
+func (s *Store) pruneBackups(now int64) error {
+	s.mu.Lock()
+	path, rotations, maxAgeMs, historyCap := s.path, s.rotations, s.maxAgeMs, s.historyCap
+	s.mu.Unlock()
+
+	if path == "" || (maxAgeMs <= 0 && historyCap <= 0) {
+		s.mu.Lock()
+		s.backupCheckAt = math.MaxInt64
+		s.mu.Unlock()
+		return nil
+	}
+
+	type backupEntry struct {
+		raw json.RawMessage
+		ord int64
+	}
+
+	next := int64(math.MaxInt64)
+	var firstErr error
+	hadIOErr := false
+
+	for i := 1; i <= rotations; i++ {
+		rotPath := fmt.Sprintf("%s.%d", path, i)
+		data, err := os.ReadFile(rotPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			hadIOErr = true
+			continue
+		}
+		var infos []json.RawMessage
+		if err := json.Unmarshal(data, &infos); err != nil {
+			// Corrupt backup JSON cannot be pruned and will not self-heal on retry;
+			// skip it without stalling backupCheckAt or blocking older rotations.
+			continue
+		}
+		fi, err := os.Stat(rotPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			hadIOErr = true
+			continue
+		}
+		entries := make([]backupEntry, 0, len(infos))
+		for _, info := range infos {
+			in, ok := ParseIncoming(info)
+			if !ok {
+				continue
+			}
+			rec := recordFrom(in, fi.ModTime())
+			if !rec.Terminal {
+				continue
+			}
+			ord := completionOrder(rec)
+			if maxAgeMs > 0 && now-ord > maxAgeMs {
+				continue
+			}
+			entries = append(entries, backupEntry{raw: info, ord: ord})
+		}
+		if historyCap > 0 && len(entries) > historyCap {
+			sort.SliceStable(entries, func(a, b int) bool {
+				return entries[a].ord < entries[b].ord
+			})
+			entries = entries[len(entries)-historyCap:]
+		}
+		if maxAgeMs > 0 {
+			for _, e := range entries {
+				next = min(next, e.ord+maxAgeMs+1)
+			}
+		}
+		if len(entries) != len(infos) {
+			kept := make([]json.RawMessage, len(entries))
+			for idx, e := range entries {
+				kept[idx] = e.raw
+			}
+			if err := writeSnapshotFile(rotPath, kept); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				hadIOErr = true
+			}
+		}
+	}
+	if !hadIOErr {
+		s.mu.Lock()
+		s.backupCheckAt = next
+		s.mu.Unlock()
+	}
+	return firstErr
+}
+
+func (s *Store) isDirty() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dirty
+}
+
+// Run drives the coalescing flusher until ctx is cancelled: an on-demand dirty
+// flush armed after history changes, a rotation checkpoint every dumpInterval
+// (when changed), and a final flush on shutdown. Intervals ≤ 0 use the defaults.
 func (s *Store) Run(ctx context.Context, flushInterval, dumpInterval time.Duration) {
 	if s.path == "" {
 		return
@@ -126,10 +267,29 @@ func (s *Store) Run(ctx context.Context, flushInterval, dumpInterval time.Durati
 	if dumpInterval <= 0 {
 		dumpInterval = DefaultDumpInterval
 	}
-	flushT := time.NewTicker(flushInterval)
 	dumpT := time.NewTicker(dumpInterval)
-	defer flushT.Stop()
 	defer dumpT.Stop()
+
+	var flushTimer *time.Timer
+	var flushCh <-chan time.Time
+	armFlush := func() {
+		if flushTimer == nil {
+			flushTimer = time.NewTimer(flushInterval)
+			flushCh = flushTimer.C
+		}
+	}
+	stopFlush := func() {
+		if flushTimer != nil {
+			flushTimer.Stop()
+			flushTimer = nil
+			flushCh = nil
+		}
+	}
+	defer stopFlush()
+
+	if s.isDirty() {
+		armFlush()
+	}
 
 	for {
 		select {
@@ -138,9 +298,16 @@ func (s *Store) Run(ctx context.Context, flushInterval, dumpInterval time.Durati
 				slog.Warn("workload store final flush failed", "err", err)
 			}
 			return
-		case <-flushT.C:
+		case <-s.dirtyWake:
+			armFlush()
+		case <-flushCh:
+			flushTimer = nil
+			flushCh = nil
 			if err := s.Flush(); err != nil {
 				slog.Warn("workload store flush failed", "err", err)
+			}
+			if s.isDirty() {
+				armFlush()
 			}
 		case <-dumpT.C:
 			if err := s.Checkpoint(); err != nil {
@@ -171,18 +338,23 @@ func (s *Store) historyInfosLocked() []json.RawMessage {
 	return out
 }
 
-// pruneLocked enforces the age and count caps on historic (terminal) records.
-// Active records are never pruned. Caller holds s.mu.
-func (s *Store) pruneLocked(now int64) {
+// pruneLocked enforces the age and count caps on historic (terminal) records
+// and reports whether any durable record was removed. Active records are never
+// pruned. Caller holds s.mu.
+func (s *Store) pruneLocked(now int64) bool {
+	prunedDurable := false
 	if s.maxAgeMs > 0 {
 		for k, r := range s.records {
 			if r.Terminal && now-completionOrder(r) > s.maxAgeMs {
+				if !r.Inferred {
+					prunedDurable = true
+				}
 				delete(s.records, k)
 			}
 		}
 	}
 	if s.historyCap <= 0 {
-		return
+		return prunedDurable
 	}
 	type termEntry struct {
 		key Key
@@ -195,14 +367,18 @@ func (s *Store) pruneLocked(now int64) {
 		}
 	}
 	if len(term) <= s.historyCap {
-		return
+		return prunedDurable
 	}
 	sort.Slice(term, func(i, j int) bool {
 		return term[i].ord < term[j].ord // oldest first
 	})
 	for i := 0; i < len(term)-s.historyCap; i++ {
+		if r, ok := s.records[term[i].key]; ok && r.Terminal && !r.Inferred {
+			prunedDurable = true
+		}
 		delete(s.records, term[i].key)
 	}
+	return prunedDurable
 }
 
 // completionOrder is a record's sort/age key: its workload completedAt when

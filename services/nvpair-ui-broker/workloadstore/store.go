@@ -123,18 +123,34 @@ type Store struct {
 	// persistence is disabled (path == ""). dirty is set whenever the historic
 	// (terminal) set changes, so the coalescing flusher only writes on a real
 	// change.
-	path       string
-	rotations  int
-	historyCap int
-	maxAgeMs   int64
-	dirty      bool
+	path            string
+	rotations       int
+	historyCap      int
+	maxAgeMs        int64
+	dirty           bool
+	historySeq      uint64
+	backupCheckAt   int64 // next retention deadline across rotation files; zero means scan on next checkpoint
+	checkpointedSeq uint64
+	dirtyWake       chan struct{}
 }
 
 // New returns an empty store.
 func New() *Store {
 	return &Store{
-		records: make(map[Key]Record),
-		now:     time.Now,
+		records:   make(map[Key]Record),
+		now:       time.Now,
+		dirtyWake: make(chan struct{}, 1),
+	}
+}
+
+func (s *Store) markDirtyLocked() {
+	s.dirty = true
+	s.historySeq++
+	if s.dirtyWake != nil {
+		select {
+		case s.dirtyWake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -310,7 +326,7 @@ func (s *Store) Remove(origin, id string) bool {
 		}
 		delete(s.records, k)
 		if rec.Terminal && !rec.Inferred {
-			s.dirty = true
+			s.markDirtyLocked()
 		}
 		removed = true
 	}
@@ -559,7 +575,7 @@ func (s *Store) putLocked(key Key, in Incoming, inferred bool) {
 	}
 	s.records[key] = rec
 	if (rec.Terminal && !rec.Inferred) || prevPersistable {
-		s.dirty = true
+		s.markDirtyLocked()
 	}
 }
 

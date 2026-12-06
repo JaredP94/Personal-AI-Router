@@ -4,10 +4,15 @@
 package clustertrust
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // writeAdmission drops an admission.json into dir carrying the given active
@@ -199,5 +204,89 @@ func TestMesh_RotatedKeypairIsPickedUp(t *testing.T) {
 	}
 	if m.HasPin("uuid-first") {
 		t.Fatal("the retired principal must no longer be self-trusted")
+	}
+}
+
+func TestPeerRecordIDUsesCachedValidityAndMatchesFormat(t *testing.T) {
+	dir := t.TempDir()
+	selfPEM, selfKey, selfDER := genLeaf(t, "uuid-self")
+	peerPEM, _, _ := genLeaf(t, "uuid-peer")
+	writeIdentity(t, dir, selfPEM, selfKey)
+	writeAdmission(t, dir, "cluster-abc", 3)
+	writePin(t, dir, "uuid-peer", string(peerPEM))
+
+	// Backdate files past statTrustAge to exercise stat-fast-path Refresh too.
+	past := time.Now().Add(-10 * time.Second)
+	for _, p := range []string{
+		filepath.Join(dir, "node.crt"),
+		filepath.Join(dir, "admission.json"),
+		filepath.Join(dir, "trusted", "uuid-peer.json"),
+		filepath.Join(dir, "trusted"),
+	} {
+		_ = os.Chtimes(p, past, past)
+	}
+
+	m := Open(dir)
+	m.Refresh()
+
+	peerRaw, err := os.ReadFile(filepath.Join(dir, "trusted", "uuid-peer.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBinding := fmt.Sprintf("%x:%x:%s:%d", sha256.Sum256(selfDER), sha256.Sum256(peerRaw), "cluster-abc", 3)
+	want := fmt.Sprintf("peer:%s:%x", "uuid-peer", sha256.Sum256([]byte(wantBinding)))
+
+	if got := m.PeerRecordID("uuid-peer"); got != want {
+		t.Fatalf("PeerRecordID = %q, want %q", got, want)
+	}
+	// Repeated lookup hits cache cleanly and stays identical.
+	if got := m.PeerRecordID("uuid-peer"); got != want {
+		t.Fatalf("cached PeerRecordID = %q, want %q", got, want)
+	}
+}
+
+func TestMeshServerImmediateRefreshOnAuthMiss(t *testing.T) {
+	selfDir := t.TempDir()
+	peerDir := t.TempDir()
+
+	selfPEM, selfKey, _ := genLeaf(t, "uuid-self")
+	peerPEM, peerKey, _ := genLeaf(t, "uuid-peer")
+
+	// Start self server while cluster dir is still empty.
+	selfMesh := Open(selfDir)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := selfMesh.VerifyClientPin(r); !ok {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.TLS = selfMesh.ServerTLSConfig()
+	srv.StartTLS()
+	defer srv.Close()
+
+	writeIdentity(t, peerDir, peerPEM, peerKey)
+	writeAdmission(t, peerDir, "cluster-abc", 1)
+	writePin(t, peerDir, "uuid-self", string(selfPEM))
+	peerMesh := Open(peerDir)
+
+	// Populate self's cluster dir without calling selfMesh.Refresh(); the inbound
+	// handshake + VerifyClientPin miss should refresh immediately.
+	writeIdentity(t, selfDir, selfPEM, selfKey)
+	writeAdmission(t, selfDir, "cluster-abc", 1)
+	writePin(t, selfDir, "uuid-peer", string(peerPEM))
+
+	cfg, ok := peerMesh.ClientTLSConfig("uuid-self")
+	if !ok {
+		t.Fatal("peer missing client TLS config")
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("request after join without prior Refresh failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 }

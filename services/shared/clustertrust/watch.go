@@ -9,27 +9,16 @@ import (
 	"time"
 )
 
-// RefreshInterval is the cadence at which a cluster-scoped service re-derives
-// its membership from the cluster dir. It bounds how long a service can lag a
-// create/join/leave, so it is deliberately short.
+// RefreshInterval is the polling backstop at which a cluster-scoped service
+// re-derives its membership from the cluster dir. File stat-fingerprinting keeps
+// unchanged refreshes metadata-only (zero ReadDir/ReadFile/X.509 work), while
+// inbound mTLS handshakes and pin checks refresh immediately on a miss so a
+// create/join converges on first contact.
 //
-// One Refresh is the pin-set reload these services already performed per request
-// (a trusted/ directory read plus one read per pin file), plus two small reads:
-// node.crt and admission.json. The certificate is only re-parsed when its bytes
-// change, so the steady-state cost is I/O against warm page cache rather than
-// X.509 work. It is not free, though: the proxies call Refresh while resolving
-// candidates, which puts those two extra reads on the inference request path, so
-// if that ever shows up in a profile the fix is to coalesce refreshes within a
-// short window rather than to lengthen this interval — a stale membership answer
-// is the failure this package exists to prevent.
-//
-// This poll is the single mechanism by which a service notices a membership
-// change. There is intentionally no second push-based path: the service that
-// writes the cluster dir (nvpair-cluster-manager) is a sibling process, so any
-// notification it sent would be one more thing that can be missed or arrive
-// before the write lands — which is the failure this design removes. Convergence
-// here depends only on the durable state on disk.
-const RefreshInterval = 2 * time.Second
+// This poll is the background mechanism by which a service notices a
+// membership change written by sibling process nvpair-cluster-manager, so
+// convergence still depends only on durable state on disk.
+const RefreshInterval = 10 * time.Second
 
 // Watch re-derives membership every RefreshInterval until ctx is done, calling
 // onChange with the new answer whenever it flips. onChange runs on the watch

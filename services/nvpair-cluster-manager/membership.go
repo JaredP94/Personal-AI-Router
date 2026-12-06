@@ -242,8 +242,11 @@ func (m *Manager) snapshotNodes() []ClusterNode {
 // putInvite records (or replaces) a pairing session's Broker-facing view.
 func (m *Manager) putInvite(inv *Invite) {
 	m.memMu.Lock()
-	defer m.memMu.Unlock()
 	m.invites[inv.InviteID] = cloneInvite(inv)
+	m.memMu.Unlock()
+	if inv.State == inviteStatePending {
+		m.wakeInviteExpiry()
+	}
 }
 
 // getInvite returns a copy of the invite for an id.
