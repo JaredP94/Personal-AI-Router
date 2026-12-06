@@ -1095,16 +1095,30 @@ function normalizeLastSeen(value: number): number {
     return value < 10_000_000_000 ? value * 1000 : value
 }
 
-function sameGpu(left: ModularGpu, right: ModularGpu): boolean {
+function sameGpuTopology(left: ModularGpu, right: ModularGpu): boolean {
     return (
         left.name === right.name &&
         left.memoryKind === right.memoryKind &&
         left.vramBytes === right.vramBytes &&
+        left.sharedBytes === right.sharedBytes
+    )
+}
+
+function sameGpu(left: ModularGpu, right: ModularGpu): boolean {
+    return (
+        sameGpuTopology(left, right) &&
         left.vramUsedBytes === right.vramUsedBytes &&
-        left.sharedBytes === right.sharedBytes &&
         left.sharedUsedBytes === right.sharedUsedBytes &&
         left.utilizationPercent === right.utilizationPercent
     )
+}
+
+function sameGpuTopologyList(left: ModularGpu[], right: ModularGpu[]): boolean {
+    if (left.length !== right.length) return false
+    for (let index = 0; index < left.length; index += 1) {
+        if (!sameGpuTopology(left[index], right[index])) return false
+    }
+    return true
 }
 
 function sameGpuList(left: ModularGpu[], right: ModularGpu[]): boolean {
@@ -1115,24 +1129,45 @@ function sameGpuList(left: ModularGpu[], right: ModularGpu[]): boolean {
     return true
 }
 
+function sameCpuTopology(left: ModularCpu | null, right: ModularCpu | null): boolean {
+    if (!left || !right) return left === right
+    return left.name === right.name && left.cores === right.cores
+}
+
 function sameCpu(left: ModularCpu | null, right: ModularCpu | null): boolean {
     if (!left || !right) return left === right
-    return (
-        left.name === right.name &&
-        left.cores === right.cores &&
-        left.utilizationPercent === right.utilizationPercent
-    )
+    return sameCpuTopology(left, right) && left.utilizationPercent === right.utilizationPercent
+}
+
+function sameMemoryTopology(left: ModularMemory | null, right: ModularMemory | null): boolean {
+    if (!left || !right) return left === right
+    return left.totalBytes === right.totalBytes
 }
 
 function sameMemory(left: ModularMemory | null, right: ModularMemory | null): boolean {
     if (!left || !right) return left === right
-    return left.totalBytes === right.totalBytes && left.usedBytes === right.usedBytes
+    return sameMemoryTopology(left, right) && left.usedBytes === right.usedBytes
 }
 
 function sameInferenceHardwareIds(left?: string[], right?: string[]): boolean {
     // Preserve absent (undefined) vs empty ([]) — they mean different things.
     if (!left || !right) return left === right
     return sameStringList(left, right)
+}
+
+function sameNodeTopology(
+    node: ModularNode,
+    gpus: ModularGpu[],
+    cpu: ModularCpu | null,
+    memory: ModularMemory | null,
+    inferenceHardwareIds: string[] | undefined
+): boolean {
+    return (
+        sameGpuTopologyList(node.gpus, gpus) &&
+        sameCpuTopology(node.cpu, cpu) &&
+        sameMemoryTopology(node.memory, memory) &&
+        sameInferenceHardwareIds(node.inferenceHardwareIds, inferenceHardwareIds)
+    )
 }
 
 function sameTelemetry(
@@ -1907,10 +1942,11 @@ class ModularBridgeState {
         const memory = memoryValue(obj.memory)
         const inferenceHardwareIds = optionalStringArrayValue(obj.inference_hardware_ids)
         const sensors = sensorsValue(obj.sensors)
-        if (node.nodeInfoUp && sameTelemetry(node, gpus, cpu, memory, inferenceHardwareIds)) {
-            // Sensors change on almost every poll. Keep them current without
-            // upserting the node and re-rendering its entire card.
-            const updated = { ...node, sensors }
+        if (node.nodeInfoUp && sameNodeTopology(node, gpus, cpu, memory, inferenceHardwareIds)) {
+            // Live CPU/GPU/VRAM/RAM/sensor readings belong on `metrics:update` only.
+            // Keep the stored node current for snapshots without re-broadcasting
+            // unchanged topology/discovery/engine pushes every poll tick.
+            const updated = { ...node, gpus, cpu, memory, sensors }
             this.nodes.set(nodeId, updated)
             emitBridgePush('metrics:update', toMetrics(updated))
             return

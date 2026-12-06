@@ -36,7 +36,12 @@ vi.mock('@/electron/service-bridge/modular-state', () => ({
 vi.mock('electron', () => ({
     BrowserWindow: {
         getAllWindows: () => [
-            { isDestroyed: () => false, isVisible: () => true, isMinimized: () => false }
+            {
+                isDestroyed: () => false,
+                isVisible: () => true,
+                isMinimized: () => false,
+                isFocused: () => true
+            }
         ]
     }
 }))

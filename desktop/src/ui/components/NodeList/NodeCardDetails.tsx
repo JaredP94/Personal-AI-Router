@@ -347,7 +347,9 @@ function PeerNodeCardDetails({ node }: NodeCardDetailsProps) {
                     }}
                 >
                     <div className="overflow-hidden min-h-0">
-                        <NodePerformance node={node} className="mt-5" />
+                        {isExpanded && metricsReady && (
+                            <NodePerformance node={node} className="mt-5" />
+                        )}
                     </div>
                 </div>
                 {sensors !== null && (
@@ -360,7 +362,9 @@ function PeerNodeCardDetails({ node }: NodeCardDetailsProps) {
                         inert={!isSensorsExpanded}
                     >
                         <div className="overflow-hidden min-h-0">
-                            <NodeSensors node={node} sensors={sensors} isLocal={isLocal} />
+                            {isSensorsExpanded && (
+                                <NodeSensors node={node} sensors={sensors} isLocal={isLocal} />
+                            )}
                         </div>
                     </div>
                 )}

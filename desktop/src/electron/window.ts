@@ -8,7 +8,10 @@ import { is } from '@electron-toolkit/utils'
 import type { OverviewCommand, OverviewMessage } from '@/shared/types/overview'
 import { createStructuredLogger } from '@/shared/utils/log'
 import { openExternalSafe } from '@/electron/open-external'
-import { wakeNodeInfoPoller } from '@/electron/service-bridge/node-info-poller'
+import {
+    rescheduleNodeInfoPoller,
+    wakeNodeInfoPoller
+} from '@/electron/service-bridge/node-info-poller'
 
 const MIN_DIMENSION = 420
 
@@ -183,7 +186,7 @@ function attachWebContentsDiagnostics(window: BrowserWindow): void {
 
 const iconPath = join(__dirname, '../resources/icons/logo.png')
 const icon = nativeImage.createFromPath(iconPath)
-const devTools = true
+const devTools = is.dev || process.env.NVPAIR_DEBUG_ELECTRON === '1'
 
 let overviewWindow: BrowserWindow | null = null
 let overviewReady = false
@@ -292,6 +295,22 @@ export function createOverviewWindow(): void {
         wakeNodeInfoPoller()
     })
 
+    window.on('focus', () => {
+        wakeNodeInfoPoller()
+    })
+
+    window.on('blur', () => {
+        rescheduleNodeInfoPoller()
+    })
+
+    window.on('hide', () => {
+        rescheduleNodeInfoPoller()
+    })
+
+    window.on('minimize', () => {
+        rescheduleNodeInfoPoller()
+    })
+
     window.on('restore', () => {
         wakeNodeInfoPoller()
     })
@@ -349,6 +368,22 @@ export function createTrayWindow(): BrowserWindow {
         backgroundColor: '#000000',
         icon,
         webPreferences
+    })
+
+    trayWindow.on('show', () => {
+        wakeNodeInfoPoller()
+    })
+
+    trayWindow.on('focus', () => {
+        wakeNodeInfoPoller()
+    })
+
+    trayWindow.on('blur', () => {
+        rescheduleNodeInfoPoller()
+    })
+
+    trayWindow.on('hide', () => {
+        rescheduleNodeInfoPoller()
     })
 
     trayWindow.on('closed', () => {

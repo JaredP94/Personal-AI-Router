@@ -10,6 +10,7 @@ import {
     MODULAR_NODE_INFO_PATH,
     MODULAR_NODE_INFO_POLL_BACKOFF_MAX_MS,
     MODULAR_NODE_INFO_POLL_INTERVAL_MS,
+    MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS,
     MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS,
     MODULAR_NODE_INFO_POLL_TIMEOUT_MS,
     MODULAR_NODE_INFO_WALK_COOLDOWN_MS
@@ -114,29 +115,39 @@ interface ReportedOutage {
  */
 const failingNodes = new Map<string, ReportedOutage>()
 
+type UiPollTier = 'focused' | 'unfocused' | 'hidden'
+
 /**
- * Whether any window is actually in front of the user.
+ * Tier the UI window state into focused (2s interactive), visible-unfocused
+ * (15s background, e.g. beside another app or in macOS Stage Manager), or
+ * hidden/minimized (30s idle background).
  *
- * It decides two things, and they pull in opposite directions: the poll cadence a
- * visible window justifies, and whether the poll renews node-info's interactive
- * GPU sampling lease. A tray-only session has no window at all — the tray icon is
- * not one — and reading that as visible kept the hardware collector at its
- * two-second rate for a UI nobody had open. The tray popup is a real window and
- * counts only while it is shown: hidden, it is a renderer kept warm at
- * `show: false`, and nothing on screen is reading the numbers.
- *
- * A failed window query fails toward background for the same reason. Electron's
- * window list is unavailable in some environments, and a wrong `foreground` buys
- * collection the user did not ask for, while a wrong `background` only means the
- * next poll is later than it could have been.
+ * A failed window query fails toward hidden for safety: a wrong `foreground`
+ * keeps the hardware collector at its two-second interactive rate while nobody
+ * is looking at the UI.
  */
-function hasVisibleUiWindow(): boolean {
+function currentUiPollTier(): UiPollTier {
     try {
-        return BrowserWindow.getAllWindows().some(
-            w => !w.isDestroyed() && w.isVisible() && !w.isMinimized()
-        )
+        let visibleUnminimized = false
+        for (const w of BrowserWindow.getAllWindows()) {
+            if (w.isDestroyed() || !w.isVisible() || w.isMinimized()) continue
+            if (w.isFocused()) return 'focused'
+            visibleUnminimized = true
+        }
+        return visibleUnminimized ? 'unfocused' : 'hidden'
     } catch {
-        return false
+        return 'hidden'
+    }
+}
+
+function pollIntervalForTier(tier: UiPollTier): number {
+    switch (tier) {
+        case 'focused':
+            return MODULAR_NODE_INFO_POLL_INTERVAL_MS
+        case 'unfocused':
+            return MODULAR_NODE_INFO_UNFOCUSED_POLL_INTERVAL_MS
+        case 'hidden':
+            return MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS
     }
 }
 
@@ -145,12 +156,7 @@ function scheduleNextPoll(delayMs?: number): void {
         clearTimeout(pollTimer)
         pollTimer = null
     }
-    const delay =
-        delayMs !== undefined
-            ? delayMs
-            : hasVisibleUiWindow()
-              ? MODULAR_NODE_INFO_POLL_INTERVAL_MS
-              : MODULAR_NODE_INFO_IDLE_POLL_INTERVAL_MS
+    const delay = delayMs !== undefined ? delayMs : pollIntervalForTier(currentUiPollTier())
     pollTimer = setTimeout(pollNodeInfoTick, delay)
 }
 
@@ -170,6 +176,15 @@ export function startNodeInfoPoller(): void {
 export function wakeNodeInfoPoller(): void {
     if (pollRun === null) return
     scheduleNextPoll(0)
+}
+
+/**
+ * Re-arm the poll timer at the current window tier without triggering an
+ * immediate fetch (used when a window blurs, hides, or minimizes).
+ */
+export function rescheduleNodeInfoPoller(): void {
+    if (pollRun === null) return
+    scheduleNextPoll()
 }
 
 export function stopNodeInfoPoller(): void {
@@ -467,7 +482,7 @@ async function fetchNodeInfo(host: string, port: number, run: AbortSignal): Prom
 
     try {
         const headers: Record<string, string> = {
-            'X-NVPAIR-Poll': hasVisibleUiWindow() ? 'foreground' : 'background'
+            'X-NVPAIR-Poll': currentUiPollTier() === 'focused' ? 'foreground' : 'background'
         }
         const response = await fetch(url, { signal, headers })
         if (!response.ok) {

@@ -9,6 +9,7 @@
  */
 
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useWindowFocused } from '@/ui/hooks/useWindowFocused'
 import {
     clampPercent,
     donutSegmentOuterEdgePath,
@@ -46,6 +47,7 @@ export default function GpuRadialChartSvg({
     valueCornerRadius = 0.25
 }: GpuRadialChartSvgProps) {
     const baseId = `glow-${useId().replace(/:/g, '')}`
+    const windowFocused = useWindowFocused()
 
     const currentRef = useRef<(number | null)[]>(metrics.map(m => m.value))
     const [animatedValues, setAnimatedValues] = useState<(number | null)[]>(() =>
@@ -55,10 +57,20 @@ export default function GpuRadialChartSvg({
     useEffect(() => {
         const targets = metrics.map(m => m.value)
         const curr = currentRef.current
+        const sameTargets =
+            curr.length === targets.length && targets.every((target, i) => curr[i] === target)
+        if (sameTargets) return
+
         while (curr.length < targets.length) curr.push(targets[curr.length])
         curr.length = targets.length
 
-        if (typeof document !== 'undefined' && document.hidden) {
+        const isHidden = typeof document !== 'undefined' && document.hidden
+        const needsAnimation = targets.some((target, i) => {
+            const current = curr[i]
+            return target !== null && current !== null && Math.abs(target - current) > 0.5
+        })
+
+        if (!windowFocused || isHidden || !needsAnimation) {
             for (let i = 0; i < targets.length; i++) {
                 curr[i] = targets[i]
             }
@@ -95,7 +107,7 @@ export default function GpuRadialChartSvg({
             cancelled = true
             if (rafId !== undefined) cancelAnimationFrame(rafId)
         }
-    }, [metrics])
+    }, [metrics, windowFocused])
 
     const visible = useMemo(
         () =>
@@ -230,22 +242,8 @@ export default function GpuRadialChartSvg({
                     style={{ overflow: 'visible' }}
                 >
                     <defs>
-                        <filter
-                            id={`${baseId}-strokeGlow`}
-                            x="-30%"
-                            y="-30%"
-                            width="160%"
-                            height="160%"
-                        >
-                            <feGaussianBlur in="SourceGraphic" stdDeviation="3" result="blur" />
-                        </filter>
                         {rings.map((ring, i) => (
                             <React.Fragment key={i}>
-                                {ring.valuePath ? (
-                                    <mask id={`${baseId}-glowMask-${i}`}>
-                                        <path d={ring.valuePath} fill="white" />
-                                    </mask>
-                                ) : null}
                                 {/* Fill gradient: darker at start → bright at outer end corner (futuristic) */}
                                 <linearGradient
                                     id={`${baseId}-fillGrad-${i}`}
@@ -364,16 +362,14 @@ export default function GpuRadialChartSvg({
                                         style={{ opacity: 0.65 }}
                                     />
                                 )}
-                                {/* Inner glow: blurred stroke with gradient, masked so only inside shows; brightest at end corner */}
+                                {/* Soft outer-edge highlight without per-frame Gaussian blur filter */}
                                 {ring.outerEdgePath && ring.valuePath && (
                                     <path
                                         d={ring.outerEdgePath}
                                         fill="none"
                                         stroke={`url(#${baseId}-strokeGrad-${i})`}
                                         strokeWidth={2}
-                                        filter={`url(#${baseId}-strokeGlow)`}
-                                        mask={`url(#${baseId}-glowMask-${i})`}
-                                        style={{ opacity: 0.5 }}
+                                        style={{ opacity: 0.25 }}
                                     />
                                 )}
                                 {/* Sharp stroke on outer + end edges with same gradient (full intensity at end corner) */}

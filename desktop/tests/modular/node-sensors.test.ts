@@ -485,3 +485,24 @@ it('renders no badges without sensors', async () => {
     await render(createElement(NodeSensorBadges, { sensors: null }))
     expect(container.textContent).toBe('')
 })
+
+it('mounts performance charts and sensors only while their drawers are expanded', async () => {
+    setMetrics(readings({ thermalPressure: 'moderate', memoryPressure: 'warning' }))
+    await render(createElement(NodeCardDetails, { node }))
+
+    // Collapsed by default: neither performance line chart nor sensors drawer should mount.
+    expect(container.querySelector('section[aria-label="Temperature"]')).toBeNull()
+    expect(text()).not.toContain('Cores')
+
+    await click(button('Expand performance metrics'))
+    expect(text()).toContain('Cores')
+    expect(container.querySelector('section[aria-label="Temperature"]')).toBeNull()
+
+    await click(button('Expand sensors'))
+    expect(container.querySelector('section[aria-label="Temperature"]')).not.toBeNull()
+    expect(text()).not.toContain('Cores')
+
+    await click(button('Collapse sensors'))
+    expect(container.querySelector('section[aria-label="Temperature"]')).toBeNull()
+    expect(text()).not.toContain('Cores')
+})

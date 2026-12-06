@@ -23,6 +23,34 @@ interface EngineStatusState {
 
 let unsubs: Array<() => void> = []
 
+function sameCapabilities(
+    left: EngineStatusData['capabilities'],
+    right: EngineStatusData['capabilities']
+): boolean {
+    return (
+        left.listModels === right.listModels &&
+        left.pullModel === right.pullModel &&
+        left.deleteModel === right.deleteModel &&
+        left.deleteRestartsEngine === right.deleteRestartsEngine &&
+        left.setPort === right.setPort &&
+        left.install === right.install &&
+        left.uninstall === right.uninstall
+    )
+}
+
+function sameEngineStatus(left: EngineStatusData | undefined, right: EngineStatusData): boolean {
+    if (!left) return false
+    return (
+        left.engineType === right.engineType &&
+        left.nodeId === right.nodeId &&
+        left.processStatus === right.processStatus &&
+        left.enginePort === right.enginePort &&
+        left.proxyPort === right.proxyPort &&
+        left.installedVersion === right.installedVersion &&
+        sameCapabilities(left.capabilities, right.capabilities)
+    )
+}
+
 export const useEngineStatusStore = create<EngineStatusState>((set, get) => ({
     statusByNode: new Map(),
 
@@ -55,6 +83,8 @@ export const useEngineStatusStore = create<EngineStatusState>((set, get) => ({
                 const status = patch.status
                 if (!status) return
                 const { nodeId, engineType } = status
+                const prev = get().statusByNode.get(nodeId)?.get(engineType)
+                if (sameEngineStatus(prev, status)) return
                 const outer = new Map(get().statusByNode)
                 const inner = new Map(outer.get(nodeId) ?? new Map<EngineType, EngineStatusData>())
                 inner.set(engineType, status)
