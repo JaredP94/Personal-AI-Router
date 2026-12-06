@@ -176,3 +176,40 @@ func TestSensorWireOmitsUnknownPowerFields(t *testing.T) {
 		t.Fatalf("wire JSON = %s, want %s", body, want)
 	}
 }
+
+func TestSensorWirePausedPreservesAvailableAndOmitsStaleReadings(t *testing.T) {
+	now := time.Unix(100, 0)
+	cpu := 41.2
+	power := 5.0
+	stateStale := &sensorState{
+		Macmon: MacmonAvailable, Paused: true, Interval: 2 * time.Second,
+		Direct: directSensors{ThermalPressure: "nominal", MemoryPressure: "normal"},
+		Sample: &macmonSample{
+			CPUTempC: &cpu, Power: &SensorPower{SystemW: &power},
+			SampledAt: now.Add(-15 * time.Second),
+		},
+	}
+	got := stateStale.wire(now)
+	if got.Macmon != MacmonAvailable || got.ThermalPressure != "nominal" || got.MemoryPressure != "normal" {
+		t.Fatalf("paused stale wire = %+v, want available with direct readings", got)
+	}
+	if got.CPUTempC != nil || got.Power != nil || got.MSSince != nil {
+		t.Fatalf("paused stale wire leaked stale macmon readings: %+v", got)
+	}
+
+	stateNilSample := &sensorState{
+		Macmon: MacmonAvailable, Paused: true, Interval: 10 * time.Second,
+		Direct: directSensors{MemoryPressure: "normal"},
+	}
+	gotNil := stateNilSample.wire(now)
+	if gotNil.Macmon != MacmonAvailable || gotNil.MSSince != nil {
+		t.Fatalf("paused nil-sample wire = %+v, want available without msSince", gotNil)
+	}
+
+	for _, status := range []MacmonStatus{MacmonMissing, MacmonFailed} {
+		s := &sensorState{Macmon: status, Paused: true}
+		if g := s.wire(now); g.Macmon != status {
+			t.Fatalf("paused %q wire became %q", status, g.Macmon)
+		}
+	}
+}

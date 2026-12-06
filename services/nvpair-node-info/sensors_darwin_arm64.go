@@ -7,7 +7,6 @@ package main
 
 import (
 	"context"
-	"os/exec"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +19,7 @@ type sensorCollector struct {
 	latest     atomic.Pointer[directSensors]
 	supervisor *macmonSupervisor
 	policy     *SamplingPolicy
+	wakeDirect chan struct{}
 	cancel     context.CancelFunc
 	done       sync.WaitGroup
 	stopOnce   sync.Once
@@ -27,14 +27,40 @@ type sensorCollector struct {
 
 func startSensorCollector(policy *SamplingPolicy) *sensorCollector {
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &sensorCollector{policy: policy, cancel: cancel}
-	c.supervisor = newMacmonSupervisor(macmonConfig{
+	c := &sensorCollector{
+		policy:     policy,
+		wakeDirect: make(chan struct{}, 1),
+		cancel:     cancel,
+	}
+	if policy != nil {
+		policy.SubscribeRaise(func() {
+			select {
+			case c.wakeDirect <- struct{}{}:
+			default:
+			}
+		})
+	}
+	cfg := macmonConfig{
 		Paths:      []string{"/opt/homebrew/bin/macmon", "/usr/local/bin/macmon"},
 		Interval:   func() time.Duration { return c.interval(time.Now()) },
 		BackoffMin: time.Second,
 		BackoffMax: 30 * time.Second,
 		CheckEvery: time.Second,
-	})
+	}
+	if policy != nil {
+		wakeMacmon := make(chan struct{}, 1)
+		policy.SubscribeChange(func() {
+			select {
+			case wakeMacmon <- struct{}{}:
+			default:
+			}
+		})
+		cfg.Paused = func() bool { return policy.Mode(time.Now()) == ModeIdle }
+		cfg.NextTransition = func() (time.Duration, bool) { return policy.NextTransition(time.Now()) }
+		cfg.Wake = wakeMacmon
+		cfg.CheckEvery = 0
+	}
+	c.supervisor = newMacmonSupervisor(cfg)
 	c.done.Add(2)
 	go c.runDirect(ctx)
 	go func() {
@@ -53,27 +79,26 @@ func (c *sensorCollector) interval(now time.Time) time.Duration {
 
 func (c *sensorCollector) runDirect(ctx context.Context) {
 	defer c.done.Done()
-	ticker := time.NewTicker(statsTickInterval)
-	defer ticker.Stop()
-	var lastThermal time.Time
-	var thermal string
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		now := time.Now()
-		direct := directSensors{MemoryPressure: readMemoryPressure()}
-		direct.SwapTotalBytes, direct.SwapUsedBytes = readSwap()
-		if lastThermal.IsZero() || now.Sub(lastThermal) >= c.interval(now) {
-			thermal = readThermalPressure(ctx)
-			lastThermal = now
+		direct := directSensors{
+			MemoryPressure:  readMemoryPressure(),
+			ThermalPressure: readThermalPressure(ctx),
 		}
-		direct.ThermalPressure = thermal
+		direct.SwapTotalBytes, direct.SwapUsedBytes = readSwap()
 		c.latest.Store(&direct)
+
+		timer := time.NewTimer(c.interval(now))
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
+		case <-c.wakeDirect:
+			timer.Stop()
 		}
 	}
 }
@@ -82,8 +107,8 @@ func (c *sensorCollector) state() *sensorState {
 	if c == nil {
 		return nil
 	}
-	status, sample, interval := c.supervisor.Latest()
-	state := &sensorState{Macmon: status, Sample: sample, Interval: interval}
+	status, sample, interval, paused := c.supervisor.LatestState()
+	state := &sensorState{Macmon: status, Paused: paused, Sample: sample, Interval: interval}
 	if direct := c.latest.Load(); direct != nil {
 		state.Direct = *direct
 	}
@@ -122,13 +147,51 @@ func readSwap() (*uint64, *uint64) {
 	return &total, &used
 }
 
-func readThermalPressure(ctx context.Context) string {
-	collectCtx, cancel := context.WithTimeout(ctx, CollectionTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(collectCtx, "/usr/bin/notifyutil", "-g", "com.apple.system.thermalpressurelevel").Output()
+const thermalPressureNotifyKey = "com.apple.system.thermalpressurelevel"
+
+type thermalPressureReader struct {
+	mu         sync.Mutex
+	token      int32
+	registered bool
+}
+
+var darwinThermalPressure thermalPressureReader
+
+func (r *thermalPressureReader) read(ctx context.Context) string {
+	if ctx != nil && ctx.Err() != nil {
+		return ""
+	}
+	libs, err := getDarwinLibs()
 	if err != nil {
 		return ""
 	}
-	pressure, _ := parseThermalPressure(string(out))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.registered {
+		if libs.notifyRegisterCheck(thermalPressureNotifyKey, &r.token) != notifyStatusOK {
+			return ""
+		}
+		r.registered = true
+	}
+
+	var state uint64
+	if libs.notifyGetState(r.token, &state) != notifyStatusOK {
+		_ = libs.notifyCancel(r.token)
+		r.registered = false
+		if libs.notifyRegisterCheck(thermalPressureNotifyKey, &r.token) != notifyStatusOK {
+			return ""
+		}
+		r.registered = true
+		if libs.notifyGetState(r.token, &state) != notifyStatusOK {
+			return ""
+		}
+	}
+
+	pressure, _ := thermalPressureName(state)
 	return pressure
+}
+
+func readThermalPressure(ctx context.Context) string {
+	return darwinThermalPressure.read(ctx)
 }

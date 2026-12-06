@@ -341,3 +341,44 @@ func TestDarwinCollectorSampleSeqIncrementsOnUsableSampleAndPreservesOnRead(t *t
 		t.Fatalf("second GPUSampleSeq = %d, want 2", snap2.GPUSampleSeq)
 	}
 }
+
+func TestDarwinCollectorAdaptiveSystemInterval(t *testing.T) {
+	var sysReads atomic.Uint64
+	readCPU := func() darwinCPUTimes {
+		n := float64(sysReads.Add(1))
+		return darwinCPUTimes{idle: n * 20, total: n * 100, valid: true}
+	}
+
+	interval := 10 * time.Millisecond
+	c := newDarwinStatsCollector(
+		readCPU,
+		func() (uint64, bool) { return 8 << 30, true },
+		func(context.Context) (darwinGPUReading, error) { return darwinGPUReading{}, nil },
+		interval,
+	)
+	defer c.Stop()
+
+	// Wait past initial lease TTL (3 * 10ms = 30ms) so policy falls back to idle (50ms).
+	time.Sleep(65 * time.Millisecond)
+	if c.policy.Mode(time.Now()) != ModeIdle {
+		t.Fatalf("expected ModeIdle after lease expiry, got %v", c.policy.Mode(time.Now()))
+	}
+	idleReads := sysReads.Load()
+
+	// PeekSnapshot must not wake runSystem from idle.
+	c.PeekSnapshot()
+	time.Sleep(5 * time.Millisecond)
+	if peekReads := sysReads.Load(); peekReads != idleReads {
+		t.Fatalf("PeekSnapshot() woke system collector: idleReads=%d, peekReads=%d", idleReads, peekReads)
+	}
+
+	// Snapshot raises mode to interactive and wakes runSystem immediately (before 50ms idle interval).
+	c.Snapshot()
+	deadline := time.Now().Add(25 * time.Millisecond)
+	for sysReads.Load() <= idleReads && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if sysReads.Load() <= idleReads {
+		t.Fatalf("expected Snapshot() to wake system collector from idle: idleReads=%d, got=%d", idleReads, sysReads.Load())
+	}
+}

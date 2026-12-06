@@ -3,6 +3,7 @@ module nvpair-node-info
 go 1.25.0
 
 require (
+	github.com/ebitengine/purego v0.10.2
 	github.com/jaypipes/ghw v0.24.0
 	github.com/shirou/gopsutil/v4 v4.26.7
 	golang.org/x/sys v0.47.0
@@ -13,7 +14,6 @@ require (
 replace nvpair-shared => ../shared
 
 require (
-	github.com/ebitengine/purego v0.10.2 // indirect
 	github.com/go-ole/go-ole v1.2.6 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/jaypipes/pcidb v1.1.1 // indirect

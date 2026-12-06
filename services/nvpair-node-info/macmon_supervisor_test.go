@@ -663,3 +663,146 @@ func TestMacmonSupervisorStderrIsDebugOnly(t *testing.T) {
 		t.Fatalf("stderr severity or stdout logging violated: %s", output)
 	}
 }
+
+func TestMacmonSupervisorPausesInIdleAndResumesOnWake(t *testing.T) {
+	path := fakeMacmon(t, `printf '%s\n' "$$" > "$DIR/pid"
+if [ ! -e "$DIR/resumed" ]; then
+	printf '%s\n' "$LINE"
+	exec sleep 30
+fi
+exec /bin/cat "$DIR/lines"`)
+	fifo := filepath.Join(filepath.Dir(path), "lines")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := os.OpenFile(fifo, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lines.Close() })
+
+	var paused atomic.Bool
+	wake := make(chan struct{}, 1)
+	cfg := macmonTestConfig(path)
+	cfg.Interval = func() time.Duration { return time.Hour }
+	cfg.Paused = paused.Load
+	cfg.Wake = wake
+	cfg.CheckEvery = 0
+	cfg.BackoffMin = time.Second
+	cfg.BackoffMax = time.Second
+
+	s := newMacmonSupervisor(cfg)
+	runMacmonSupervisor(t, s)
+
+	waitFor(t, func() bool {
+		status, sample, _, isPaused := s.LatestState()
+		return status == MacmonAvailable && sample != nil && !isPaused
+	})
+	pidBytes, err := os.ReadFile(filepath.Join(filepath.Dir(path), "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstPID, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil || firstPID <= 0 {
+		t.Fatalf("invalid first PID %q: %v", pidBytes, err)
+	}
+
+	// Transition to idle: child exits immediately and paused status remains available.
+	paused.Store(true)
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+	waitFor(t, func() bool {
+		status, _, _, isPaused := s.LatestState()
+		if !isPaused || status != MacmonAvailable {
+			return false
+		}
+		return errors.Is(syscall.Kill(firstPID, 0), syscall.ESRCH)
+	})
+
+	// Resume on wake: child restarts promptly without backoff and preserves available during warmup.
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "resumed"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	paused.Store(false)
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+	waitFor(t, func() bool { return len(macmonArgs(path)) == 2 })
+	status, _, _, isPaused := s.LatestState()
+	if status != MacmonAvailable || !isPaused {
+		t.Fatalf("resuming warmup state = (%q, paused=%v), want (available, true)", status, isPaused)
+	}
+
+	if _, err := lines.WriteString(macmonTestLine + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		status, sample, _, isPaused := s.LatestState()
+		return status == MacmonAvailable && sample != nil && !isPaused
+	})
+}
+
+func TestMacmonSupervisorPausedWithMissingBinaryReportsMissing(t *testing.T) {
+	var paused atomic.Bool
+	paused.Store(true)
+	wake := make(chan struct{}, 1)
+	cfg := macmonTestConfig(filepath.Join(t.TempDir(), "absent-macmon"))
+	cfg.Interval = func() time.Duration { return 10 * time.Second }
+	cfg.Paused = paused.Load
+	cfg.Wake = wake
+	cfg.CheckEvery = 0
+
+	s := newMacmonSupervisor(cfg)
+	runMacmonSupervisor(t, s)
+	waitFor(t, func() bool {
+		status, sample, interval, isPaused := s.LatestState()
+		return status == MacmonMissing && sample == nil && interval == 10*time.Second && isPaused
+	})
+}
+
+func TestMacmonSupervisorStopsAtNextTransitionWithoutCheckEvery(t *testing.T) {
+	path := fakeMacmon(t, `printf '%s\n' "$$" > "$DIR/pid"; printf '%s\n' "$LINE"; exec sleep 30`)
+	var paused atomic.Bool
+	transitionAt := time.Now().Add(40 * time.Millisecond)
+
+	cfg := macmonTestConfig(path)
+	cfg.Interval = func() time.Duration { return time.Hour }
+	cfg.Paused = func() bool {
+		if paused.Load() {
+			return true
+		}
+		if time.Now().After(transitionAt) {
+			paused.Store(true)
+			return true
+		}
+		return false
+	}
+	cfg.NextTransition = func() (time.Duration, bool) {
+		rem := time.Until(transitionAt)
+		if rem <= 0 {
+			return 0, false
+		}
+		return rem, true
+	}
+	cfg.Wake = make(chan struct{}, 1)
+	cfg.CheckEvery = 0
+
+	s := newMacmonSupervisor(cfg)
+	runMacmonSupervisor(t, s)
+	waitFor(t, func() bool { status, _, _ := s.Latest(); return status == MacmonAvailable })
+
+	pidBytes, err := os.ReadFile(filepath.Join(filepath.Dir(path), "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+
+	// Even with CheckEvery=0 and no explicit wake signal, NextTransition triggers pause cleanly.
+	waitFor(t, func() bool {
+		_, _, _, isPaused := s.LatestState()
+		return isPaused && errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+	})
+}

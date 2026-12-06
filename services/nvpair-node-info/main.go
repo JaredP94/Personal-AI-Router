@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -185,6 +186,12 @@ func buildResponse(gpus []GPUInfo, cpuStatic *CPUInfo, memTotal uint64, snap sta
 }
 
 func buildResponseAt(gpus []GPUInfo, cpuStatic *CPUInfo, memTotal uint64, snap statsSnapshot, hostUUID string, clusterUUID *string, now time.Time) []byte {
+	resp := buildResponseStructAt(gpus, cpuStatic, memTotal, snap, hostUUID, clusterUUID, now)
+	body, _ := json.Marshal(resp)
+	return body
+}
+
+func buildResponseStructAt(gpus []GPUInfo, cpuStatic *CPUInfo, memTotal uint64, snap statsSnapshot, hostUUID string, clusterUUID *string, now time.Time) NodeInfoResponse {
 	outGPUs := mergeGPUInventory(gpus, snap.GPUInventory)
 	for i := range outGPUs {
 		gpu := &outGPUs[i]
@@ -232,8 +239,7 @@ func buildResponseAt(gpus []GPUInfo, cpuStatic *CPUInfo, memTotal uint64, snap s
 			UsedBytes:  snap.MemUsedBytes,
 		}
 	}
-	body, _ := json.Marshal(resp)
-	return body
+	return resp
 }
 
 func telemetryStatus(sampledAt time.Time, seq uint64, now time.Time) (bool, int64, uint64) {
@@ -301,6 +307,32 @@ func isBackgroundNodeInfoPoll(r *http.Request) bool {
 		return false
 	}
 	return parsePollIntent(r.Header.Get("X-NVPAIR-Poll")) == PollIntentBackground
+}
+
+func isLoopbackRequest(r *http.Request) bool {
+	if r == nil || r.RemoteAddr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func effectivePollIntent(r *http.Request, onBattery bool) string {
+	if r == nil {
+		return PollIntentForeground
+	}
+	intent := parsePollIntent(r.Header.Get("X-NVPAIR-Poll"))
+	if intent == PollIntentForeground && onBattery && !isLoopbackRequest(r) {
+		return PollIntentBackground
+	}
+	return intent
 }
 
 // Version is stamped at build time via -ldflags "-X main.Version=...".
@@ -409,6 +441,7 @@ func main() {
 
 	collector := startStatsCollector()
 	defer collector.Stop()
+	powerMonitor := startPowerSourceMonitor()
 
 	// Membership has one source per deployment: the live mesh with a cluster
 	// directory, or the owning parent's explicit value without one.
@@ -432,7 +465,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/node-info", nodeInfoHandler(mesh, func(r *http.Request) []byte {
 		var snap statsSnapshot
-		intent := parsePollIntent(r.Header.Get("X-NVPAIR-Poll"))
+		intent := effectivePollIntent(r, powerMonitor.OnBattery())
 		switch intent {
 		case PollIntentBackground:
 			snap = collector.PeekSnapshot()
@@ -441,7 +474,10 @@ func main() {
 		default: // PollIntentForeground
 			snap = collector.Snapshot()
 		}
-		return metadata.decorate(buildResponse(gpus, cpu, memTotal, snap, hostUUID, clusterPrincipal()), hostUUID, r.TLS != nil && mesh.Clustered())
+		resp := buildResponseStructAt(gpus, cpu, memTotal, snap, hostUUID, clusterPrincipal(), time.Now())
+		metadata.decorateResponse(&resp, hostUUID, r.TLS != nil && mesh.Clustered())
+		body, _ := json.Marshal(resp)
+		return body
 	}))
 
 	// Listener layout (set up below depending on flags). Exactly one of the two

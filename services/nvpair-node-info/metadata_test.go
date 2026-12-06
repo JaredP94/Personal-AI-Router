@@ -62,3 +62,26 @@ func TestPublicHardwarePreviewRemainsAvailableAfterPairing(t *testing.T) {
 		t.Fatalf("preview=%+v", response)
 	}
 }
+
+func TestPeerMetadataDecorateResponseInPlace(t *testing.T) {
+	metadata := &peerMetadata{}
+	data, _ := json.Marshal(noderec.PeerMetadataParams{
+		HostUUID: "self",
+		Name:     "test-host",
+		Services: map[noderec.ServiceKey]int{noderec.ServiceNodeInfo: 14318},
+	})
+	metadata.handle(applog.StdinMessage{Method: noderec.MethodSetPeerMetadata, Params: data}, "self")
+
+	resp := NodeInfoResponse{HostUUID: "self", GPUs: []GPUInfo{}}
+	metadata.decorateResponse(&resp, "self", true)
+	if resp.IdentityVerification != "verified" || resp.PeerMetadata == nil || resp.PeerMetadata.Name != "test-host" {
+		t.Fatalf("unexpected decorated response: %+v", resp)
+	}
+
+	// Mismatched host metadata is excluded, while provenance still records unverified.
+	unowned := NodeInfoResponse{HostUUID: "other", GPUs: []GPUInfo{}}
+	metadata.decorateResponse(&unowned, "other", false)
+	if unowned.IdentityVerification != "unverified" || unowned.PeerMetadata != nil {
+		t.Fatalf("unexpected unowned decorated response: %+v", unowned)
+	}
+}

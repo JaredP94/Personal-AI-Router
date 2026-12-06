@@ -209,6 +209,14 @@ func staticGPUsFromIORegistry(data []byte, systemMemory uint64) ([]GPUInfo, erro
 	if err != nil {
 		return nil, err
 	}
+	return staticGPUsFromRecords(records), nil
+}
+
+func staticGPUsFromEntries(entries []ioRegistryEntry, systemMemory uint64) []GPUInfo {
+	return staticGPUsFromRecords(recordsFromIORegistryEntries(entries, systemMemory))
+}
+
+func staticGPUsFromRecords(records []darwinGPURecord) []GPUInfo {
 	gpus := make([]GPUInfo, 0, len(records))
 	for _, record := range records {
 		gpus = append(gpus, GPUInfo{
@@ -218,7 +226,7 @@ func staticGPUsFromIORegistry(data []byte, systemMemory uint64) ([]GPUInfo, erro
 			statsKey:   record.statsKey,
 		})
 	}
-	return gpus, nil
+	return gpus
 }
 
 func dynamicGPUReadingFromIORegistry(data []byte, systemMemory uint64) (darwinGPUReading, error) {
@@ -226,6 +234,14 @@ func dynamicGPUReadingFromIORegistry(data []byte, systemMemory uint64) (darwinGP
 	if err != nil {
 		return darwinGPUReading{}, err
 	}
+	return dynamicGPUReadingFromRecords(records), nil
+}
+
+func dynamicGPUReadingFromEntries(entries []ioRegistryEntry, systemMemory uint64) darwinGPUReading {
+	return dynamicGPUReadingFromRecords(recordsFromIORegistryEntries(entries, systemMemory))
+}
+
+func dynamicGPUReadingFromRecords(records []darwinGPURecord) darwinGPUReading {
 	reading := darwinGPUReading{
 		inventory: make([]GPUInfo, 0, len(records)),
 		stats:     make(map[string]gpuStat, len(records)),
@@ -247,5 +263,5 @@ func dynamicGPUReadingFromIORegistry(data []byte, systemMemory uint64) (darwinGP
 			UtilizationValid: record.utilizationValid,
 		}
 	}
-	return reading, nil
+	return reading
 }

@@ -115,12 +115,21 @@ func TestSensorCollectorStatePreservesFreshMacmonSample(t *testing.T) {
 	}
 }
 
-// A failed notifyutil call must be unknown rather than a nominal fallback.
+// A failed thermal read must be unknown rather than a nominal fallback.
 func TestSensorCollectorCancelledThermalReadIsUnknown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if got := readThermalPressure(ctx); got != "" {
 		t.Fatalf("cancelled thermal read = %q, want unknown", got)
+	}
+}
+
+func TestReadThermalPressureLive(t *testing.T) {
+	got := readThermalPressure(context.Background())
+	switch got {
+	case "nominal", "moderate", "heavy", "trapping", "sleeping":
+	default:
+		t.Fatalf("live thermal pressure = %q, want valid pressure level", got)
 	}
 }
 

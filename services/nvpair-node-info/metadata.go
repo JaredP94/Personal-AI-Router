@@ -21,10 +21,9 @@ func (m *peerMetadata) get() noderec.PeerMetadataParams {
 	defer m.mu.RUnlock()
 	return m.value
 }
-func (m *peerMetadata) decorate(data []byte, hostUUID string, verified bool) []byte {
-	var response NodeInfoResponse
-	if json.Unmarshal(data, &response) != nil {
-		return nil
+func (m *peerMetadata) decorateResponse(response *NodeInfoResponse, hostUUID string, verified bool) {
+	if response == nil {
+		return
 	}
 	response.IdentityVerification = "unverified"
 	if verified {
@@ -34,6 +33,14 @@ func (m *peerMetadata) decorate(data []byte, hostUUID string, verified bool) []b
 	if meta.HostUUID == hostUUID {
 		response.PeerMetadata = &meta
 	}
+}
+
+func (m *peerMetadata) decorate(data []byte, hostUUID string, verified bool) []byte {
+	var response NodeInfoResponse
+	if json.Unmarshal(data, &response) != nil {
+		return nil
+	}
+	m.decorateResponse(&response, hostUUID, verified)
 	out, _ := json.Marshal(response)
 	return out
 }
