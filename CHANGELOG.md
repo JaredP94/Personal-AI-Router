@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-06
+
+Desktop 1.1.2 for Apple Silicon Macs; service product and installer 3.2.1. Relay protocol remains v2.
+
+- PAIR does less rendering and polling when its window is unfocused or hidden, refreshes the view when shown, and gives the broker a fresh response deadline after the Mac wakes from sleep.
+- On Apple Silicon, PAIR pauses `macmon` outside interactive sampling. Temperature, fan and power readings are omitted while sampling is paused rather than shown as current.
+- Idle services do less work: PAIR avoids rewriting unchanged state, wakes the scheduler on changes and uses filesystem notifications for settings and cluster roster changes where supported. Periodic discovery and safety checks still run.
+
 ## [1.1.1] - 2026-12-04
 
 Desktop 1.1.1 for macOS arm64. Service product/installer stays at 3.2.0; no service binary changed since 1.1.0. No Developer ID signing or notarization.
