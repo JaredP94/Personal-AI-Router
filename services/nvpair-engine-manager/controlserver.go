@@ -39,8 +39,9 @@ const controlEnginesPath = "/v1/engines"
 
 // controlServer holds the dependencies the ec handlers share.
 type controlServer struct {
-	exec *Executor
-	mesh *clustertrust.Mesh
+	trustChanges *trustChangeHub
+	exec         *Executor
+	mesh         *clustertrust.Mesh
 }
 
 // requirePin gates a handler on cluster-peer mTLS, sharing the one gate the
@@ -89,7 +90,7 @@ func (s *controlServer) handleEngines(w http.ResponseWriter, r *http.Request) {
 // serveControl runs the ec mTLS control surface on 0.0.0.0:port until ctx is
 // cancelled. A bind failure is non-fatal: stdio engine management (and local
 // peers' remote calls being unavailable) must not take the process down.
-func serveControl(ctx context.Context, port int, exec *Executor, mesh *clustertrust.Mesh) {
+func serveControl(ctx context.Context, port int, exec *Executor, mesh *clustertrust.Mesh, trustChanges *trustChangeHub) {
 	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
 	ln, err := listen.TCP(addr)
 	if err != nil {
@@ -98,7 +99,7 @@ func serveControl(ctx context.Context, port int, exec *Executor, mesh *clustertr
 	}
 	ln = tls.NewListener(ln, mesh.ServerTLSConfig())
 	srv := &http.Server{
-		Handler:           (&controlServer{exec: exec, mesh: mesh}).mux(),
+		Handler:           (&controlServer{exec: exec, mesh: mesh, trustChanges: trustChanges}).mux(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       clustertrust.PeerListenerIdleTimeout,
 	}

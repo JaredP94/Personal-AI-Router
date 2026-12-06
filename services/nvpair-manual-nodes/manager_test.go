@@ -16,11 +16,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nvpair-shared/applog"
@@ -1105,6 +1107,151 @@ func TestNotificationIsIgnored(t *testing.T) {
 		t.Fatalf("notification mutated state: %#v", got)
 	}
 	assertNoCaptureMethod(t, rw, "")
+}
+
+// Put a complete roster into place with rename, just as the cluster authority
+// does. Advancing the mtime explicitly also works on coarse filesystems.
+func replaceMembers(t *testing.T, dir, body string, stamp time.Time) {
+	t.Helper()
+	staged := filepath.Join(dir, "members.tmp")
+	if err := os.WriteFile(staged, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(staged, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(staged, filepath.Join(dir, "members.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const probeLoopRoster = `[{"nodeUuid":"peer","name":"Peer","ipAddress":"192.0.2.1","state":"member"}]`
+
+func TestProbeLoopSyncsClusterMembersOnDirWatch(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("no native watcher")
+	}
+	m, _, _ := newTestManager(t)
+	m.clusterDir = t.TempDir()
+	m.probeIntervalOverride = time.Hour
+	// Give startup a baseline roster; observing its mtime means the watch has
+	// attached. Neither of the following replacements can rely on startup sync.
+	stamp := time.Unix(1700000000, 0)
+	replaceMembers(t, m.clusterDir, "[]", stamp)
+	done := make(chan struct{})
+	go func() { defer close(done); m.probeLoop(m.ctx) }()
+	defer func() { m.cancel(); <-done }()
+	await := func(message string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(900 * time.Millisecond)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatal(message)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	await("roster not initialized", func() bool { m.mu.RLock(); defer m.mu.RUnlock(); return m.lastMembersMtime.Equal(stamp) })
+	replaceMembers(t, m.clusterDir, probeLoopRoster, stamp.Add(time.Second))
+	await("peer not discovered", func() bool { nodes := m.listNodes(); return len(nodes) == 1 && nodes[0].Address == "192.0.2.1" })
+	replaceMembers(t, m.clusterDir, "[]", stamp.Add(2*time.Second))
+	await("peer not removed", func() bool { return len(m.listNodes()) == 0 })
+}
+
+func TestProbeLoopSyncsClusterMembersOnProbeBackstop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, _ := newTestManager(t)
+		m.clusterDir = t.TempDir()
+		m.probeIntervalOverride = 5 * time.Second
+		ctx, cancel := context.WithCancel(m.ctx)
+		defer cancel()
+		// A nil input is what an unsupported OS returns. No filesystem notification
+		// can trigger a reconcile in this test.
+		go m.probeLoopWithEvents(ctx, nil)
+		synctest.Wait()
+		replaceMembers(t, m.clusterDir, probeLoopRoster, time.Now())
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if len(m.listNodes()) != 0 {
+			t.Fatal("checked roster before probe backstop")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if len(m.listNodes()) != 1 {
+			t.Fatal("probe backstop missed roster change")
+		}
+	})
+}
+
+func TestProbeLoopReloadsUnchangedRosterMetadataOnEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, _ := newTestManager(t)
+		m.clusterDir = t.TempDir()
+		stamp := time.Unix(1700000000, 0)
+		empty := "[]" + strings.Repeat(" ", len(probeLoopRoster)-2)
+		replaceMembers(t, m.clusterDir, empty, stamp)
+		m.syncClusterMembers()
+		events := make(chan struct{})
+		ctx, cancel := context.WithCancel(m.ctx)
+		defer cancel()
+		go m.probeLoopWithEvents(ctx, events)
+		// An in-place edit on a coarse filesystem can leave every stat field
+		// used by the periodic backstop unchanged.
+		path := filepath.Join(m.clusterDir, "members.json")
+		if err := os.WriteFile(path, []byte(probeLoopRoster), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		events <- struct{}{}
+		synctest.Wait()
+		if nodes := m.listNodes(); len(nodes) != 1 || nodes[0].Address != "192.0.2.1" {
+			t.Fatalf("roster event did not discover peer: %+v", nodes)
+		}
+	})
+}
+
+func TestSyncClusterMembersHandlesEqualOrOlderMtimeReplacement(t *testing.T) {
+	m, _, _ := newTestManager(t)
+	m.clusterDir = t.TempDir()
+	stamp := time.Unix(1700000000, 0)
+	// Use equal sizes too: only file identity distinguishes this replacement.
+	empty := "[]" + strings.Repeat(" ", len(probeLoopRoster)-2)
+	replaceMembers(t, m.clusterDir, empty, stamp)
+	m.syncClusterMembers()
+	replaceMembers(t, m.clusterDir, probeLoopRoster, stamp)
+	m.syncClusterMembers()
+	if nodes := m.listNodes(); len(nodes) != 1 || nodes[0].Address != "192.0.2.1" {
+		t.Fatalf("equal-mtime replacement did not discover peer: %+v", nodes)
+	}
+	replaceMembers(t, m.clusterDir, "[]", stamp.Add(-time.Hour))
+	m.syncClusterMembers()
+	if nodes := m.listNodes(); len(nodes) != 0 {
+		t.Fatalf("older replacement did not remove peer: %+v", nodes)
+	}
+}
+
+func TestSyncClusterMembersRecoversAfterMalformedRoster(t *testing.T) {
+	m, _, _ := newTestManager(t)
+	m.clusterDir = t.TempDir()
+	stamp := time.Unix(1700000000, 0)
+	replaceMembers(t, m.clusterDir, "!"+probeLoopRoster[1:], stamp)
+	m.syncClusterMembers()
+	if m.lastMembersInfo != nil || !m.lastMembersMtime.IsZero() {
+		t.Error("committed metadata for a malformed roster")
+	}
+	path := filepath.Join(m.clusterDir, "members.json")
+	if err := os.WriteFile(path, []byte(probeLoopRoster), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	m.syncClusterMembers()
+	if nodes := m.listNodes(); len(nodes) != 1 || nodes[0].Address != "192.0.2.1" {
+		t.Fatalf("corrected roster did not discover peer: %+v", nodes)
+	}
 }
 
 func TestSyncClusterMembers(t *testing.T) {

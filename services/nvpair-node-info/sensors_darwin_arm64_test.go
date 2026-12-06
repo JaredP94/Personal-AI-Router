@@ -7,7 +7,12 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -75,6 +80,63 @@ func TestSensorCollectorStopIsIdempotentAndNilSafe(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("sensor collector did not stop within 3s")
 	}
+}
+
+func TestSensorCollectorMacmonPausedInSchedulingMode(t *testing.T) {
+	path := fakeMacmon(t, `echo "$$" > "$DIR/pid"; echo "$LINE"; exec sleep 30`)
+	policy := NewSamplingPolicy(nil)
+	policy.leaseTTL = 500 * time.Millisecond
+	cfg := macmonPolicyConfig(policy, func() time.Duration { return time.Hour }, []string{path})
+	s := newMacmonSupervisor(cfg)
+	runMacmonSupervisor(t, s)
+
+	availableAndPaused := func() bool {
+		status, _, _, paused := s.LatestState()
+		return status == MacmonAvailable && paused
+	}
+	waitFor(t, availableAndPaused)
+	if args := macmonArgs(path); len(args) != 0 {
+		t.Fatalf("idle mode spawned macmon: %v", args)
+	}
+	policy.RenewScheduling(time.Now())
+	if !cfg.Paused() || !availableAndPaused() || len(macmonArgs(path)) != 0 {
+		t.Fatal("scheduling demand alone must leave macmon available and paused without spawning a child")
+	}
+
+	waitForChild := func() int {
+		t.Helper()
+		waitFor(t, func() bool {
+			status, sample, _, paused := s.LatestState()
+			return status == MacmonAvailable && !paused && sample != nil && sample.CPUTempC != nil && *sample.CPUTempC == 40.5
+		})
+		data, err := os.ReadFile(filepath.Join(filepath.Dir(path), "pid"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || pid <= 0 {
+			t.Fatalf("invalid fake macmon PID %q: %v", data, err)
+		}
+		return pid
+	}
+	policy.RenewInteractive(time.Now())
+	pid := waitForChild()
+
+	// Renewing scheduling while interactive does not signal Wake: only the
+	// interactive lease timer (not the hour-long sample cadence) can stop the child.
+	waitFor(t, func() bool {
+		policy.RenewScheduling(time.Now())
+		return availableAndPaused() && syscall.Kill(pid, 0) == syscall.ESRCH
+	})
+	if policy.Mode(time.Now()) != ModeScheduling {
+		t.Fatal("interactive lease expiry did not return to scheduling mode")
+	}
+
+	policy.SetLocalExecution(true, time.Now())
+	pid = waitForChild()
+	policy.RenewScheduling(time.Now())
+	policy.SetLocalExecution(false, time.Now())
+	waitFor(t, func() bool { return availableAndPaused() && syscall.Kill(pid, 0) == syscall.ESRCH })
 }
 
 // Without a policy, both macmon and direct collection still have a valid cadence.

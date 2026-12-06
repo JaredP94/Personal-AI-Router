@@ -46,6 +46,7 @@ func (m *Manager) trackRemotePull(ctx context.Context, id, node string) (context
 func (m *Manager) updateDownloadPeers(nodes []noderec.DirectoryNode) {
 	m.remotePullMu.Lock()
 	m.peers.set(nodes)
+	m.wakePeerSettings()
 	var cancel []context.CancelFunc
 	for _, p := range m.remotePulls {
 		peer, ok := m.peers.lookup(p.node)

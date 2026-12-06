@@ -66,8 +66,9 @@ type sensorState struct {
 }
 
 // wire retains measured zeros and drops only stale macmon readings, leaving
-// direct readings intact. Available requires a fresh sample unless macmon is
-// intentionally suspended in idle mode. A nil state omits sensors entirely.
+// direct readings intact. Idle and scheduling modes intentionally suspend
+// macmon and preserve "available" even without a fresh sample. A nil state
+// omits sensors entirely.
 func (s *sensorState) wire(now time.Time) *SensorInfo {
 	if s == nil {
 		return nil

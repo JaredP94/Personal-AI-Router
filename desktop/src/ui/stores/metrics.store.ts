@@ -4,6 +4,7 @@
 import { create } from 'zustand'
 import type { RoutingMetrics } from '@/shared/types/routing-metrics'
 import type {
+    InferenceMetricsTotals,
     NodeInferenceMetrics,
     NodeInferenceMetricsSnapshot,
     NodeItemMetrics,
@@ -23,13 +24,9 @@ const MAX_DATA_POINTS = 60
  * rate until the next completion — a stale number presented as a current
  * one.
  *
- * The store therefore re-reads the snapshot on an interval instead of
- * relying on the pushes alone. The read goes to the broker (the invoke
- * handler asks the broker directly), so the re-read returns the broker's
- * current rates rather than the last pushed ones. Five seconds keeps the
- * displayed rate within five seconds of the broker's own computation, which
- * is well inside the window it is computed over, and keeps the read a light
- * RPC.
+ * While the document is visible and any rate is positive, re-read the
+ * broker's current snapshot every five seconds. Once rates reach zero,
+ * the next measurement push is enough to start the interval again.
  */
 const NODE_METRICS_REFRESH_MS = 5_000
 
@@ -74,6 +71,8 @@ interface MetricsStore {
 let unsubs: Array<() => void> = []
 let nodeMetricsTimer: ReturnType<typeof setInterval> | null = null
 let inferenceMetricsEnabled = true
+let initialNodeMetricsLoaded = false
+let metricsSession = 0
 
 function pushMetric(arr: PerformanceMetric[], value: number | null, timestamp: number): void {
     if (arr.length >= MAX_DATA_POINTS) {
@@ -93,15 +92,95 @@ function toNodeInferenceMetrics(
     return map
 }
 
+function hasDecayingRates(map: Map<string, NodeInferenceMetrics>): boolean {
+    for (const { rates } of map.values()) {
+        if (
+            rates.prefillTokensPerSecond > 0 ||
+            rates.decodeTokensPerSecond > 0 ||
+            rates.meanTtftMs > 0
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+function totalsEqual(a: InferenceMetricsTotals, b: InferenceMetricsTotals): boolean {
+    return (
+        a.requests === b.requests &&
+        a.prefillTokens === b.prefillTokens &&
+        a.decodeTokens === b.decodeTokens &&
+        a.cachedTokens === b.cachedTokens &&
+        a.prefillMs === b.prefillMs &&
+        a.decodeMs === b.decodeMs &&
+        a.ttftMs === b.ttftMs &&
+        a.ttftRequests === b.ttftRequests &&
+        a.tokenRequests === b.tokenRequests &&
+        a.prefillRequests === b.prefillRequests &&
+        a.decodeRequests === b.decodeRequests
+    )
+}
+
+function nodeInferenceMetricsEqual(
+    prev: Map<string, NodeInferenceMetrics>,
+    next: Map<string, NodeInferenceMetrics>
+): boolean {
+    if (prev.size !== next.size) return false
+    for (const [id, node] of next) {
+        const previous = prev.get(id)
+        if (
+            !previous ||
+            !totalsEqual(previous.totals, node.totals) ||
+            previous.rates.prefillTokensPerSecond !== node.rates.prefillTokensPerSecond ||
+            previous.rates.decodeTokensPerSecond !== node.rates.decodeTokensPerSecond ||
+            previous.rates.meanTtftMs !== node.rates.meanTtftMs ||
+            previous.models.length !== node.models.length
+        ) {
+            return false
+        }
+        for (const [i, model] of node.models.entries()) {
+            const before = previous.models[i]
+            if (before.model !== model.model || !totalsEqual(before.totals, model.totals)) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+function clearNodeMetricsTimer(): void {
+    if (nodeMetricsTimer !== null) {
+        clearInterval(nodeMetricsTimer)
+        nodeMetricsTimer = null
+    }
+}
+
+function syncNodeMetricsTimer(): void {
+    if (
+        inferenceMetricsEnabled &&
+        !(typeof document !== 'undefined' && document.hidden) &&
+        hasDecayingRates(useMetricsStore.getState().nodeInferenceMetrics)
+    ) {
+        nodeMetricsTimer ??= setInterval(readNodeMetrics, NODE_METRICS_REFRESH_MS)
+    } else {
+        clearNodeMetricsTimer()
+    }
+}
+
 /**
  * Store a per-node inference metrics snapshot. A push replaces the whole map
  * — the broker's snapshot is a state synchronization, not a delta.
  */
 function applyNodeMetrics(snapshot: NodeInferenceMetricsSnapshot): void {
-    useMetricsStore.setState(state => ({
-        nodeInferenceMetrics: toNodeInferenceMetrics(snapshot),
-        generation: state.generation + 1
-    }))
+    const next = toNodeInferenceMetrics(snapshot)
+    initialNodeMetricsLoaded = true
+    if (!nodeInferenceMetricsEqual(useMetricsStore.getState().nodeInferenceMetrics, next)) {
+        useMetricsStore.setState(state => ({
+            nodeInferenceMetrics: next,
+            generation: state.generation + 1
+        }))
+    }
+    syncNodeMetricsTimer()
 }
 
 /**
@@ -111,9 +190,13 @@ function applyNodeMetrics(snapshot: NodeInferenceMetricsSnapshot): void {
  */
 function readNodeMetrics(): void {
     if (typeof window === 'undefined' || !window.pairApi) return
+    const session = metricsSession
     void window.pairApi.metrics
         .getNodeMetrics()
-        .then(applyNodeMetrics)
+        .then(snapshot => {
+            // Ignore reads invalidated by a push, clear, cleanup, or reinitialization.
+            if (session === metricsSession) applyNodeMetrics(snapshot)
+        })
         .catch(() => {})
 }
 
@@ -124,24 +207,24 @@ export const useMetricsStore = create<MetricsStore>((set, get) => ({
     generation: 0,
 
     clearAll: () => {
+        metricsSession++
+        initialNodeMetricsLoaded = false
+        clearNodeMetricsTimer()
         set({
             nodeMetrics: new Map(),
             nodeInferenceMetrics: new Map(),
             generation: get().generation + 1
         })
-        // The snapshot is the broker's current state, not a history: drop it
-        // and read it back rather than leaving the view empty until the next
-        // interval tick.
+        // Restore the broker's current snapshot without waiting for another measurement.
         if (inferenceMetricsEnabled) readNodeMetrics()
     },
 
     initialize: (options?: MetricsInitializeOptions) => {
         unsubs.forEach(u => u())
         unsubs = []
-        if (nodeMetricsTimer) {
-            clearInterval(nodeMetricsTimer)
-            nodeMetricsTimer = null
-        }
+        metricsSession++
+        initialNodeMetricsLoaded = false
+        clearNodeMetricsTimer()
 
         inferenceMetricsEnabled = options?.includeInferenceMetrics ?? true
         if (!window.pairApi) return
@@ -161,24 +244,25 @@ export const useMetricsStore = create<MetricsStore>((set, get) => ({
                 })
                 .catch(() => {})
 
-            // Per-node inference metrics. The push keeps the view current when a
-            // measurement lands; the interval below keeps the rates honest,
-            // because the broker's push is measurement-driven and the rates it
-            // computes decay between measurements.
             unsubs.push(
                 window.pairApi.metrics.onNodeMetrics(snapshot => {
+                    metricsSession++
                     applyNodeMetrics(snapshot)
                 })
             )
             readNodeMetrics()
-            nodeMetricsTimer = setInterval(() => {
-                if (typeof document !== 'undefined' && document.hidden) return
-                readNodeMetrics()
-            }, NODE_METRICS_REFRESH_MS)
 
             if (typeof document !== 'undefined') {
                 const onVisibilityChange = (): void => {
-                    if (!document.hidden) readNodeMetrics()
+                    if (document.hidden) {
+                        clearNodeMetricsTimer()
+                    } else if (
+                        !initialNodeMetricsLoaded ||
+                        hasDecayingRates(get().nodeInferenceMetrics)
+                    ) {
+                        readNodeMetrics()
+                        syncNodeMetricsTimer()
+                    }
                 }
                 document.addEventListener('visibilitychange', onVisibilityChange)
                 unsubs.push(() =>
@@ -248,9 +332,8 @@ export const useMetricsStore = create<MetricsStore>((set, get) => ({
         unsubs.forEach(u => u())
         unsubs = []
         inferenceMetricsEnabled = true
-        if (nodeMetricsTimer) {
-            clearInterval(nodeMetricsTimer)
-            nodeMetricsTimer = null
-        }
+        metricsSession++
+        initialNodeMetricsLoaded = false
+        clearNodeMetricsTimer()
     }
 }))

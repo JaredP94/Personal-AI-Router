@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"nvpair-shared/applog"
 	"nvpair-shared/clustertrust"
@@ -65,16 +66,19 @@ type setPortParam struct {
 // start, stop, restart, action) run in their own goroutine so the read
 // loop never blocks; the codec serializes the concurrent responses.
 type Manager struct {
-	remotePullMu   sync.Mutex
-	remotePulls    map[string]*remotePull
-	codec          *Codec
-	settingsRelay  settingsRelay
-	managedPortsMu sync.Mutex
-	managedPorts   map[string]*managedPortMove
-	exec           *Executor
-	peers          *peerDirectory
-	addrs          *reach.Chooser
-	mesh           *clustertrust.Mesh // cluster identity + pins for dialing peers' ec surfaces
+	trustChanges         *trustChangeHub
+	peerSettingsInterval time.Duration
+	peerSettingsWake     chan struct{}
+	remotePullMu         sync.Mutex
+	remotePulls          map[string]*remotePull
+	codec                *Codec
+	settingsRelay        settingsRelay
+	managedPortsMu       sync.Mutex
+	managedPorts         map[string]*managedPortMove
+	exec                 *Executor
+	peers                *peerDirectory
+	addrs                *reach.Chooser
+	mesh                 *clustertrust.Mesh // cluster identity + pins for dialing peers' ec surfaces
 	// remoteHTTP / readyHTTP are long-lived per-peer mTLS pools. A throwaway
 	// Transport per engine:remote-* call leaked the idle socket. readyHTTP
 	// uses the longer header budget for start/delete (see waitsForEngineReadiness).
@@ -90,12 +94,14 @@ func NewManager(codec *Codec, exec *Executor, mesh *clustertrust.Mesh) *Manager 
 	// handleMessage is reached before Run() installs the real CancelFunc
 	// (e.g. a unit test calling it directly); Run overwrites it.
 	m := &Manager{
-		codec:         codec,
-		settingsRelay: settingsRelay{send: codec.Notify},
-		exec:          exec,
-		peers:         newPeerDirectory(),
-		addrs:         reach.NewChooser(),
-		mesh:          mesh,
+		peerSettingsWake:     make(chan struct{}, 1),
+		peerSettingsInterval: peerSettingsBackstopInterval,
+		codec:                codec,
+		settingsRelay:        settingsRelay{send: codec.Notify},
+		exec:                 exec,
+		peers:                newPeerDirectory(),
+		addrs:                reach.NewChooser(),
+		mesh:                 mesh,
 		remoteHTTP: clustertrust.NewPeerClientPoolOpts(mesh, clustertrust.PeerClientOptions{
 			ResponseHeaderTimeout: remoteResponseHeaderTimeout,
 		}),
@@ -134,7 +140,11 @@ func (m *Manager) Run(ctx context.Context) error {
 	// on change (load/unload, JIT auto-load, TTL eviction). Bound to ctx: stops
 	// when the read loop exits below.
 	go m.exec.watchLoaded(ctx)
-	go m.watchPeerSettings(ctx)
+	settingsDone := make(chan struct{})
+	go func() {
+		defer close(settingsDone)
+		m.watchPeerSettings(ctx)
+	}()
 
 	err := m.readLoop(ctx)
 	// Cancel first so any in-flight start aborts at its readiness wait,
@@ -142,6 +152,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.exec.shuttingDown.Store(true)
 	cancel()
 	m.exec.shutdown()
+	<-settingsDone
 	m.remoteHTTP.CloseIdle()
 	m.readyHTTP.CloseIdle()
 	m.settingsHTTP.CloseIdle()

@@ -1,18 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 interface FakeWindow {
     isDestroyed: () => boolean
     isVisible: () => boolean
     isMinimized: () => boolean
+    isFocused: () => boolean
 }
 
-const mocks = vi.hoisted(() => ({
-    windows: [] as FakeWindow[],
-    warnings: [] as string[]
-}))
+const mocks = vi.hoisted(() => {
+    const windows: FakeWindow[] = []
+    const warnings: string[] = []
+    return { windows, warnings }
+})
 
 vi.mock('electron', () => ({
     BrowserWindow: {
@@ -33,75 +35,52 @@ vi.mock('@/shared/utils/log', () => ({
 
 import { startEventLoopMonitor } from '@/electron/event-loop-monitor'
 
-function visibleWindow(): FakeWindow {
+function focusedWindow(): FakeWindow {
     return {
         isDestroyed: () => false,
         isVisible: () => true,
-        isMinimized: () => false
+        isMinimized: () => false,
+        isFocused: () => true
     }
+}
+
+function unfocusedWindow(): FakeWindow {
+    return { ...focusedWindow(), isFocused: () => false }
 }
 
 function hiddenWindow(): FakeWindow {
-    return {
-        isDestroyed: () => false,
-        isVisible: () => false,
-        isMinimized: () => false
-    }
+    return { ...unfocusedWindow(), isVisible: () => false }
 }
 
 describe('event loop monitor adaptive cadence', () => {
-    beforeAll(() => {
-        vi.useFakeTimers()
-        vi.setSystemTime(100_000)
-    })
-
-    beforeEach(() => {
-        mocks.warnings = []
-    })
-
-    afterAll(() => {
+    afterEach(() => {
+        vi.restoreAllMocks()
         vi.clearAllTimers()
         vi.useRealTimers()
     })
 
-    it('samples at 500ms while a window is visible and 2000ms while hidden', async () => {
+    it('adapts to focus and reports stalls of at least 1000ms at each cadence', async () => {
+        vi.useFakeTimers()
         const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
-
-        mocks.windows = [visibleWindow()]
+        mocks.windows = [focusedWindow()]
         startEventLoopMonitor()
-        expect(setTimeoutSpy).toHaveBeenLastCalledWith(expect.any(Function), 500)
 
-        await vi.advanceTimersByTimeAsync(500)
-        expect(mocks.warnings).toEqual([])
+        for (const { window, interval } of [
+            { window: focusedWindow(), interval: 500 },
+            { window: unfocusedWindow(), interval: 2_000 },
+            { window: hiddenWindow(), interval: 2_000 }
+        ]) {
+            mocks.windows = [window]
+            await vi.advanceTimersToNextTimerAsync()
+            expect(setTimeoutSpy).toHaveBeenLastCalledWith(expect.any(Function), interval)
 
-        mocks.windows = [hiddenWindow()]
-        await vi.advanceTimersByTimeAsync(500)
-        expect(setTimeoutSpy).toHaveBeenLastCalledWith(expect.any(Function), 2_000)
-
-        await vi.advanceTimersByTimeAsync(2_000)
-        expect(mocks.warnings).toEqual([])
-        setTimeoutSpy.mockRestore()
-    })
-
-    it('reports stalls of at least 1000ms in both active and hidden modes', async () => {
-        // Pending timer from previous step is 2000ms; transition back to visible first.
-        mocks.windows = [visibleWindow()]
-        await vi.advanceTimersByTimeAsync(2_000)
-        expect(mocks.warnings).toEqual([])
-
-        // Simulate a 1250ms stall during the active 500ms tick.
-        vi.setSystemTime(Date.now() + 1_250)
-        await vi.advanceTimersByTimeAsync(500)
-        expect(mocks.warnings).toEqual(['Main process event loop blocked for 1250ms'])
-
-        // Next tick switches to hidden (2000ms) and simulates a 1400ms stall.
-        mocks.windows = []
-        await vi.advanceTimersByTimeAsync(500)
-        vi.setSystemTime(Date.now() + 1_400)
-        await vi.advanceTimersByTimeAsync(2_000)
-        expect(mocks.warnings).toEqual([
-            'Main process event loop blocked for 1250ms',
-            'Main process event loop blocked for 1400ms'
-        ])
+            mocks.warnings.length = 0
+            vi.setSystemTime(Date.now() + 999)
+            await vi.advanceTimersByTimeAsync(interval)
+            expect(mocks.warnings).toEqual([])
+            vi.setSystemTime(Date.now() + 1_000)
+            await vi.advanceTimersByTimeAsync(interval)
+            expect(mocks.warnings).toEqual(['Main process event loop blocked for 1000ms'])
+        }
     })
 })

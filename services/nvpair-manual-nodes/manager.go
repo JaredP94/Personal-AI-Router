@@ -27,6 +27,7 @@ import (
 
 	"nvpair-shared/applog"
 	"nvpair-shared/clustertrust"
+	"nvpair-shared/dirwatch"
 	"nvpair-shared/enginenative"
 	"nvpair-shared/errors"
 	"nvpair-shared/jsonrpc"
@@ -318,8 +319,10 @@ type Manager struct {
 	// port so the probe can be exercised without binding the fixed one.
 	emPort int
 
-	clusterDir       string
-	lastMembersMtime time.Time
+	clusterDir            string
+	probeIntervalOverride time.Duration
+	lastMembersMtime      time.Time
+	lastMembersInfo       os.FileInfo
 
 	now func() time.Time
 
@@ -497,19 +500,37 @@ func (m *Manager) Run(ctx context.Context) error {
 	return m.readLoop(m.ctx)
 }
 
-func (m *Manager) probeLoop(ctx context.Context) {
-	ticker := time.NewTicker(probeInterval)
-	defer ticker.Stop()
+func (m *Manager) probeEvery() time.Duration {
+	if m.probeIntervalOverride > 0 {
+		return m.probeIntervalOverride
+	}
+	return probeInterval
+}
 
-	clusterTicker := time.NewTicker(2 * time.Second)
-	defer clusterTicker.Stop()
+func (m *Manager) probeLoop(ctx context.Context) {
+	var clusterEvents <-chan struct{}
+	if m.clusterDir != "" {
+		clusterEvents, _ = dirwatch.Watch(ctx, m.clusterDir)
+		// Catch any replacement between Run's initial snapshot and watch setup.
+		m.syncClusterMembers()
+	}
+	m.probeLoopWithEvents(ctx, clusterEvents)
+}
+
+func (m *Manager) probeLoopWithEvents(ctx context.Context, clusterEvents <-chan struct{}) {
+	ticker := time.NewTicker(m.probeEvery())
+	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-clusterTicker.C:
-			m.syncClusterMembers()
+		case _, ok := <-clusterEvents:
+			if !ok {
+				clusterEvents = nil
+				continue
+			}
+			m.syncClusterMembersWithForce(true)
 		case <-ticker.C:
 			m.syncClusterMembers()
 			m.probeAll(ctx)
@@ -518,24 +539,40 @@ func (m *Manager) probeLoop(ctx context.Context) {
 }
 
 func (m *Manager) syncClusterMembers() {
+	m.syncClusterMembersWithForce(false)
+}
+
+func (m *Manager) syncClusterMembersWithForce(force bool) {
 	if m.clusterDir == "" {
 		return
 	}
 	membersPath := filepath.Join(m.clusterDir, "members.json")
-	fi, err := os.Stat(membersPath)
-	if err != nil {
-		return
-	}
-	m.mu.Lock()
-	if !fi.ModTime().After(m.lastMembersMtime) {
+	if !force {
+		fi, err := os.Stat(membersPath)
+		if err != nil {
+			return
+		}
+		m.mu.Lock()
+		last := m.lastMembersInfo
+		unchanged := last != nil && os.SameFile(last, fi) && fi.ModTime().Equal(last.ModTime()) && fi.Size() == last.Size()
 		m.mu.Unlock()
+		if unchanged {
+			return
+		}
+	}
+
+	// Take the stamp and the bytes from the same file, even across a rename.
+	f, err := os.Open(membersPath)
+	if err != nil {
 		return
 	}
-	m.lastMembersMtime = fi.ModTime()
-	m.mu.Unlock()
-
-	data, err := os.ReadFile(membersPath)
+	fi, err := f.Stat()
 	if err != nil {
+		f.Close()
+		return
+	}
+	data, err := io.ReadAll(f)
+	if closeErr := f.Close(); err != nil || closeErr != nil {
 		return
 	}
 	var members []clusterMemberEntry
@@ -576,6 +613,8 @@ func (m *Manager) syncClusterMembers() {
 	}
 
 	m.mu.Lock()
+	m.lastMembersInfo = fi
+	m.lastMembersMtime = fi.ModTime()
 	var toProbe []*trackedNode
 	var toRemove []string
 
@@ -1503,6 +1542,7 @@ func (m *Manager) removeNode(id string) bool {
 			tn.cancelTelemetry()
 		}
 		delete(m.nodes, id)
+		m.lastMembersInfo = nil
 		m.lastMembersMtime = time.Time{}
 		m.codec.Notify("node/removed", ManualNodeStatus{ID: id})
 		// Defensive clear: if this node had a probe-failed entry it

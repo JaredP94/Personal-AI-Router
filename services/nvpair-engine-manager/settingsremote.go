@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"nvpair-shared/clustertrust"
 	settings "nvpair-shared/enginesettings"
 )
 
@@ -111,37 +112,83 @@ func (s *controlServer) streamSettings(w http.ResponseWriter, r *http.Request) {
 		_ = controller.SetWriteDeadline(time.Time{})
 		return true
 	}
-	// Refresh disk-backed authorization on its original cadence, independently
-	// of idle network writes. Every data frame also rechecks the pin.
+	var trustCh <-chan struct{}
+	var poll, heartbeat <-chan time.Time
 	lastWrite := time.Now()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	var keepalive *time.Timer
+	var fallbackTicker *time.Ticker
+	enableFallback := func() {
+		if keepalive != nil {
+			keepalive.Stop()
+			keepalive = nil
+			heartbeat = nil
+		}
+		if fallbackTicker == nil {
+			fallbackTicker = time.NewTicker(time.Second)
+			poll = fallbackTicker.C
+		}
+	}
+	defer func() {
+		if keepalive != nil {
+			keepalive.Stop()
+		}
+		if fallbackTicker != nil {
+			fallbackTicker.Stop()
+		}
+	}()
+	if s.trustChanges != nil {
+		if events, unsubscribe, ok := s.trustChanges.Subscribe(); ok {
+			defer unsubscribe()
+			trustCh = events
+			keepalive = time.NewTimer(settingsKeepalive)
+			heartbeat = keepalive.C
+		}
+	}
+	if trustCh == nil {
+		enableFallback()
+	}
 	for {
+		var frame any // nil is the keepalive frame
+		write := true
 		select {
 		case <-r.Context().Done():
 			return
 		case snapshot := <-ch:
-			s.mesh.Refresh()
-			if _, ok := s.mesh.VerifyClientPin(r); !ok {
-				return
+			frame = snapshot
+		case _, ok := <-trustCh:
+			if !ok {
+				trustCh = nil
+				enableFallback()
 			}
-			if !send(snapshot) {
+			write = false
+		case <-poll:
+			write = time.Since(lastWrite) >= settingsKeepalive
+		case <-heartbeat:
+		}
+		s.mesh.Refresh()
+		if _, ok := s.mesh.VerifyClientPin(r); !ok {
+			return
+		}
+		if write {
+			if !send(frame) {
 				return
 			}
 			lastWrite = time.Now()
-		case <-ticker.C:
-			s.mesh.Refresh()
-			if _, ok := s.mesh.VerifyClientPin(r); !ok {
-				return
-			}
-			if time.Since(lastWrite) >= settingsKeepalive {
-				if !send(nil) {
-					return
-				}
-				lastWrite = time.Now()
+			if keepalive != nil {
+				resetSettingsKeepalive(keepalive)
 			}
 		}
 	}
+}
+
+func resetSettingsKeepalive(timer *time.Timer) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(settingsKeepalive)
 }
 
 func (m *Manager) remoteSettings(ctx context.Context, msg *Message) {
@@ -173,62 +220,129 @@ func (m *Manager) remoteSettings(ctx context.Context, msg *Message) {
 	m.respondOrErr(msg, result, err)
 }
 
-// Settings are pushed directly by each authority. Discovery polling here only
-// manages connection lifetimes; configuration itself is never polled from peers.
+const peerSettingsBackstopInterval = clustertrust.RefreshInterval
+
+func (m *Manager) wakePeerSettings() {
+	select {
+	case m.peerSettingsWake <- struct{}{}:
+	default:
+	}
+}
+
+// Discovery and trust changes manage connection lifetimes. Each authority pushes
+// its own configuration; the periodic backstop never polls peers for settings.
 func (m *Manager) watchPeerSettings(ctx context.Context) {
-	active := map[string]context.CancelFunc{}
+	type activeSettingsStream struct {
+		cancel      context.CancelFunc
+		done        chan struct{}
+		clusterUUID string
+		client      *http.Client
+	}
+	active := map[string]activeSettingsStream{}
 	defer func() {
-		for _, cancel := range active {
-			cancel()
+		// On shutdown ctx has canceled every stream; drain in-flight notifications.
+		for _, stream := range active {
+			<-stream.done
 		}
 	}()
-	ticker := time.NewTicker(2 * time.Second)
+	reconcile := func() {
+		if ctx.Err() != nil || m.mesh == nil || m.remoteHTTP == nil {
+			return
+		}
+		m.mesh.Refresh()
+		clustered := m.mesh.Clustered()
+		m.peers.mu.RLock()
+		peers := make(map[string]ecPeer, len(m.peers.peers))
+		for k, v := range m.peers.peers {
+			peers[k] = v
+		}
+		m.peers.mu.RUnlock()
+		for node, stream := range active {
+			select {
+			case <-stream.done:
+				delete(active, node)
+				continue
+			default:
+			}
+			p, exists := peers[node]
+			if clustered && exists && p.verified && p.clusterUUID == stream.clusterUUID {
+				// The pool replaces the client when either side's certificate rotates.
+				if client, pinned := m.remoteHTTP.Client(p.clusterUUID); pinned && client == stream.client {
+					continue
+				}
+			}
+			// Keep this node's slot until its last notification has returned.
+			// Its exit wakes reconciliation; other nodes never wait for it.
+			stream.cancel()
+		}
+		if !clustered {
+			return
+		}
+		for node, peer := range peers {
+			if _, exists := active[node]; exists || len(active) >= 64 || !peer.verified {
+				continue
+			}
+			client, pinned := m.remoteHTTP.Client(peer.clusterUUID)
+			if !pinned {
+				continue
+			}
+			streamCtx, cancel := context.WithCancel(ctx)
+			done := make(chan struct{})
+			active[node] = activeSettingsStream{cancel: cancel, done: done, clusterUUID: peer.clusterUUID, client: client}
+			go func(node string) {
+				defer func() {
+					cancel()
+					close(done)
+					if ctx.Err() == nil {
+						m.wakePeerSettings()
+					}
+				}()
+				for streamCtx.Err() == nil {
+					current, exists := m.peers.lookup(node)
+					if !exists || !current.verified || current.clusterUUID != peer.clusterUUID {
+						return
+					}
+					m.consumeSettingsStream(streamCtx, current)
+					if ctx.Err() != nil {
+						return // The manager is shutting down, not losing one peer.
+					}
+					m.exec.notify("engine:settings-disconnected", map[string]string{"nodeId": node})
+					select {
+					case <-streamCtx.Done():
+						return
+					case <-time.After(3 * time.Second):
+					}
+				}
+			}(node)
+		}
+	}
+	var trustCh <-chan struct{}
+	if m.trustChanges != nil {
+		if events, unsubscribe, ok := m.trustChanges.Subscribe(); ok {
+			defer unsubscribe()
+			trustCh = events
+		}
+	}
+	interval := m.peerSettingsInterval
+	if interval <= 0 {
+		interval = peerSettingsBackstopInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	reconcile()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if m.mesh == nil {
+		case <-m.peerSettingsWake:
+		case _, ok := <-trustCh:
+			if !ok {
+				trustCh = nil
 				continue
 			}
-			m.mesh.Refresh()
-			m.peers.mu.RLock()
-			peers := make(map[string]ecPeer, len(m.peers.peers))
-			for k, v := range m.peers.peers {
-				peers[k] = v
-			}
-			m.peers.mu.RUnlock()
-			for node, cancel := range active {
-				p, exists := peers[node]
-				if !exists || !p.verified || !m.mesh.HasPin(p.clusterUUID) {
-					cancel()
-					delete(active, node)
-				}
-			}
-			for node, peer := range peers {
-				if active[node] != nil || len(active) >= 64 || !peer.verified || !m.mesh.HasPin(peer.clusterUUID) {
-					continue
-				}
-				streamCtx, cancel := context.WithCancel(ctx)
-				active[node] = cancel
-				go func(node string) {
-					for streamCtx.Err() == nil {
-						current, exists := m.peers.lookup(node)
-						if !exists || !current.verified {
-							return
-						}
-						m.consumeSettingsStream(streamCtx, current)
-						m.exec.notify("engine:settings-disconnected", map[string]string{"nodeId": node})
-						select {
-						case <-streamCtx.Done():
-							return
-						case <-time.After(3 * time.Second):
-						}
-					}
-				}(node)
-			}
+		case <-ticker.C:
 		}
+		reconcile()
 	}
 }
 
@@ -257,12 +371,18 @@ func (m *Manager) consumeSettingsStream(parent context.Context, peer ecPeer) {
 	scanner := bufio.NewScanner(response.Body)
 	scanner.Buffer(make([]byte, 4096), 256*1024)
 	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return // Scan may still return a buffered frame after cancellation.
+		}
 		watchdog.Reset(2 * settingsKeepalive)
 		var snapshots []settings.Snapshot
 		if json.Unmarshal(scanner.Bytes(), &snapshots) != nil {
 			return
 		}
 		for _, snapshot := range snapshots {
+			if ctx.Err() != nil {
+				return
+			}
 			if snapshot.Engine != "ollama" && snapshot.Engine != "lmstudio" && snapshot.Engine != "omlx" && snapshot.Engine != "llamacpp" {
 				continue
 			}

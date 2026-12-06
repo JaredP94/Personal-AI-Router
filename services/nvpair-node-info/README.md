@@ -167,7 +167,7 @@ never fabricated as zero; measured zeros remain present.
 
 | Field | Presence and meaning |
 | --- | --- |
-| `macmon` | Always present: `available` (running and producing usable samples), `missing` (not found on the probed paths), or `failed` (found, but not producing usable samples). |
+| `macmon` | Always present: `available` (producing usable samples, or intentionally suspended as described below), `missing` (not found on the probed paths), or `failed` (found, but not producing usable samples). |
 | `thermalPressure` | `nominal`, `moderate`, `heavy`, `trapping`, or `sleeping`. Omitted when unknown. |
 | `memoryPressure` | `normal`, `warning`, or `critical`. Omitted when unknown. |
 | `swapTotalBytes`, `swapUsedBytes` | Measured bytes from `vm.swapusage`. A measured `0` is present; omitted when unknown. |
@@ -182,13 +182,12 @@ the existing GPU fields are unchanged.
 
 Macmon readings and their `msSince` are dropped when older than 3 × the
 interval at which that sample was collected. Direct thermal pressure,
-memory pressure, and swap readings remain present independently. While a
-`darwin/arm64` node is in idle mode, `macmon` is suspended to eliminate
-background wakeups; stale macmon readings and `msSince` are omitted while
-preserving `"macmon": "available"`, and `macmon` restarts immediately when
-interactive or scheduling demand resumes. Otherwise, a `macmon` status of
-`available` whose sample is missing or stale is reported as `failed`. A missing
-sample has no `msSince`.
+memory pressure, and swap readings remain present independently. On
+`darwin/arm64`, `macmon` runs only in interactive mode. Idle and scheduling
+modes suspend it, preserving `"macmon": "available"` while omitting stale
+readings and their `msSince`. It resumes immediately when interactive demand
+returns. Outside suspension, an `available` status with a missing or stale
+sample is reported as `failed`. A missing sample has no `msSince`.
 
 ## Discovery
 

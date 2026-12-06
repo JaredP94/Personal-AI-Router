@@ -14,12 +14,16 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -27,6 +31,7 @@ import (
 
 	"nvpair-shared/clustertrust"
 	settings "nvpair-shared/enginesettings"
+	"nvpair-shared/noderec"
 )
 
 func settingsMesh(t *testing.T, id string) (string, []byte) {
@@ -263,6 +268,324 @@ func TestSettingsIdleStreamSurvivesToKeepalive(t *testing.T) {
 		}
 		if got := rec.Body.String(); got != "[]\nnull\n" {
 			t.Fatalf("missing keepalive after idle interval: %q", got)
+		}
+	})
+}
+
+// Each test drives the real stream handler, with a recorder instead of a
+// socket so a synctest bubble can become durably blocked between events.
+func trustStreamFixture(t *testing.T, ctx context.Context) (string, *controlServer, *http.Request) {
+	t.Helper()
+	a, _ := settingsMesh(t, "a")
+	_, leaf := settingsMesh(t, "c")
+	settingsPin(t, a, "c", leaf)
+	block, _ := pem.Decode(leaf)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(ctx, "GET", settingsPath+"events", nil)
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	ex := &Executor{settingsParent: func(context.Context, string, settings.Request, string) (json.RawMessage, error) { return nil, nil }}
+	return a, &controlServer{exec: ex, mesh: clustertrust.Open(a)}, req
+}
+
+func TestSettingsStreamTrustHubKeepaliveAndInstantRevocation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a, s, req := trustStreamFixture(t, ctx)
+		s.trustChanges = &trustChangeHub{}
+		rec := &settingsDeadlineRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+		done := make(chan struct{})
+		go func() { defer close(done); s.streamSettings(rec, req) }()
+		synctest.Wait()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if rec.Body.String() != "[]\nnull\n" || len(rec.writes) != 2 || rec.writes[1].Sub(rec.writes[0]) != 10*time.Second {
+			t.Fatalf("unexpected keepalive: %q at %v", rec.Body.String(), rec.writes)
+		}
+		if err := os.Remove(filepath.Join(a, "trusted", "c.json")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("polled for revocation while idle")
+		default:
+		}
+		s.trustChanges.Notify()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("revocation did not end stream immediately")
+		}
+		if len(rec.writes) != 2 {
+			t.Fatal("wrote a frame after revocation")
+		}
+	})
+}
+
+func TestSettingsStreamFallsBackToOneSecondCheckWhenTrustHubCloses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		hub := &trustChangeHub{}
+		for _, state := range []string{"open", "already closed"} {
+			a, s, req := trustStreamFixture(t, ctx)
+			s.trustChanges = hub
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { defer close(done); s.streamSettings(rec, req) }()
+			synctest.Wait()
+			if state == "open" {
+				hub.close()
+				synctest.Wait() // Process closure while the pin is still valid.
+			}
+			select {
+			case <-done:
+				t.Fatalf("%s hub: closed a still-authorized stream", state)
+			default:
+			}
+			if err := os.Remove(filepath.Join(a, "trusted", "c.json")); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+			select {
+			case <-done:
+			default:
+				t.Fatalf("%s hub: revoked stream still open after one second", state)
+			}
+			if got := rec.Body.String(); got != "[]\n" {
+				t.Fatalf("%s hub: unexpected frames %q", state, got)
+			}
+		}
+	})
+}
+
+func TestSettingsStreamRechecksPinOnHubClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a, s, req := trustStreamFixture(t, ctx)
+		s.trustChanges = &trustChangeHub{}
+		done := make(chan struct{})
+		go func() { defer close(done); s.streamSettings(httptest.NewRecorder(), req) }()
+		synctest.Wait()
+		if err := os.Remove(filepath.Join(a, "trusted", "c.json")); err != nil {
+			t.Fatal(err)
+		}
+		s.trustChanges.close()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("did not recheck revoked pin on watcher closure")
+		}
+	})
+}
+
+type firstFlushRecorder struct {
+	*httptest.ResponseRecorder
+	first chan struct{}
+	once  sync.Once
+}
+
+func (w *firstFlushRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	w.once.Do(func() { close(w.first) })
+}
+
+func TestSettingsStreamOSWatcherRevokesWithoutOneSecondTicker(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("no native watcher")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	a, s, req := trustStreamFixture(t, ctx)
+	defer cancel()
+	s.trustChanges = startTrustChangeHub(ctx, a)
+	if s.trustChanges == nil {
+		t.Fatal("watch unavailable")
+	}
+	rec := &firstFlushRecorder{ResponseRecorder: httptest.NewRecorder(), first: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); s.streamSettings(rec, req) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-rec.first:
+	case <-time.After(time.Second):
+		t.Fatal("stream did not start")
+	}
+	if err := os.Remove(filepath.Join(a, "trusted", "c.json")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(900 * time.Millisecond):
+		t.Fatal("revocation did not close idle stream in under a second")
+	}
+	if rec.Body.String() != "[]\n" {
+		t.Fatalf("unexpected frames: %q", rec.Body.String())
+	}
+}
+
+func TestWatchPeerSettingsWakesOnDiscoveryAndTrustChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a, _ := settingsMesh(t, "a")
+		_, leaf := settingsMesh(t, "c")
+		settingsPin(t, a, "c", leaf)
+		var disconnected []string
+		exec := &Executor{emit: func(method string, params any) {
+			if method == "engine:settings-disconnected" {
+				disconnected = append(disconnected, params.(map[string]string)["nodeId"])
+			}
+		}}
+		m := NewManager(NewCodec(&bytes.Buffer{}), exec, clustertrust.Open(a))
+		m.trustChanges = &trustChangeHub{}
+		m.peerSettingsInterval = 0 // A zero interval uses the normal backstop.
+		client, ok := m.remoteHTTP.Client("c")
+		if !ok {
+			t.Fatal("peer not pinned")
+		}
+		// Keep real selection, authorization and HTTP request context; only the
+		// remote host is simulated so the test needs no OS fd or wall-clock timeout.
+		opened := make(chan struct{}, 2)
+		loseFirst := make(chan struct{}, 1)
+		closed := make(chan struct{})
+		client.Transport = healthProbeTransport(func(r *http.Request) (*http.Response, error) {
+			opened <- struct{}{}
+			select {
+			case <-loseFirst:
+				return nil, io.EOF
+			case <-r.Context().Done():
+			}
+			close(closed)
+			return nil, r.Context().Err()
+		})
+		go m.watchPeerSettings(ctx)
+		synctest.Wait()
+		m.updateDownloadPeers([]noderec.DirectoryNode{{HostUUID: "peer", PeerRecordID: "record", IdentityVerification: "verified", Trusted: true, IP: "192.0.2.1", ClusterUUID: "c", Services: map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceEngineControl: {Port: 14323}}}})
+		synctest.Wait()
+		select {
+		case <-opened:
+		default:
+			t.Fatal("discovery did not open peer stream immediately")
+		}
+		loseFirst <- struct{}{}
+		synctest.Wait()
+		if !slices.Equal(disconnected, []string{"peer"}) {
+			t.Fatalf("disconnects after connection loss = %v, want [peer]", disconnected)
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		select {
+		case <-opened:
+		default:
+			t.Fatal("lost connection was not retried")
+		}
+		if err := os.Remove(filepath.Join(a, "trusted", "c.json")); err != nil {
+			t.Fatal(err)
+		}
+		m.trustChanges.Notify()
+		synctest.Wait()
+		select {
+		case <-closed:
+		default:
+			t.Fatal("trust change did not cancel peer stream immediately")
+		}
+		if !slices.Equal(disconnected, []string{"peer", "peer"}) {
+			t.Fatalf("disconnects after connection loss and revocation = %v, want [peer peer]", disconnected)
+		}
+	})
+}
+
+func TestWatchPeerSettingsNotificationOrderOnPinRotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a, _ := settingsMesh(t, "a")
+		_, leaf1 := settingsMesh(t, "c")
+		settingsPin(t, a, "c", leaf1)
+		events := make(chan string, 16)
+		exec := &Executor{emit: func(method string, params any) {
+			if method == "engine:settings-changed" {
+				events <- params.(settings.Snapshot).Epoch
+			} else {
+				events <- method
+			}
+		}}
+		m := NewManager(NewCodec(&bytes.Buffer{}), exec, clustertrust.Open(a))
+		m.trustChanges = &trustChangeHub{}
+		client1, ok := m.remoteHTTP.Client("c")
+		if !ok {
+			t.Fatal("initial peer not pinned")
+		}
+		// Each body delivers one live frame and holds back a buffered tail,
+		// even if its request has already been canceled.
+		stream := func(client *http.Client, epoch string) (*io.PipeWriter, <-chan context.Context) {
+			gate, release := io.Pipe()
+			opened := make(chan context.Context, 1)
+			frame := func(epoch string) io.Reader {
+				return strings.NewReader(`[{"engine":"ollama","epoch":"` + epoch + `"}]` + "\n")
+			}
+			client.Transport = healthProbeTransport(func(r *http.Request) (*http.Response, error) {
+				opened <- r.Context()
+				body := io.MultiReader(frame(epoch), gate, frame("obsolete"))
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+			})
+			return release, opened
+		}
+		old, opened := stream(client1, "old")
+		defer old.Close()
+		m.updateDownloadPeers([]noderec.DirectoryNode{{HostUUID: "peer", PeerRecordID: "record", IdentityVerification: "verified", Trusted: true, IP: "192.0.2.1", ClusterUUID: "c", Services: map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceEngineControl: {Port: 14323}}}})
+		go m.watchPeerSettings(ctx)
+		synctest.Wait()
+		if len(events) != 1 || <-events != "old" {
+			t.Fatal("missing initial snapshot")
+		}
+		_, leaf2 := settingsMesh(t, "c")
+		settingsPin(t, a, "c", leaf2)
+		m.mesh.Refresh()
+		client2, ok := m.remoteHTTP.Client("c")
+		if !ok || client2 == client1 {
+			t.Fatal("pool did not replace client after pin rotation")
+		}
+		live, newOpened := stream(client2, "new")
+		defer live.Close()
+		m.trustChanges.Notify()
+		synctest.Wait() // Let the replacement deliver first if streams overlap.
+		if (<-opened).Err() == nil {
+			t.Error("old request still live after pin rotation")
+		}
+		old.Close()
+		synctest.Wait()
+		var got []string
+		for len(events) > 0 {
+			got = append(got, <-events)
+		}
+		// The retired generation can disconnect before, never after, the replacement.
+		if !slices.Equal(got, []string{"new"}) && !slices.Equal(got, []string{"engine:settings-disconnected", "new"}) {
+			t.Errorf("events after pin rotation = %v, want new snapshot last and no obsolete frame", got)
+		}
+		if len(newOpened) != 1 {
+			t.Fatal("replacement did not connect")
+		}
+		<-newOpened
+		cancel()
+		live.Close()
+		synctest.Wait()
+		time.Sleep(4 * time.Second) // Beyond the reconnect delay.
+		synctest.Wait()
+		if len(opened) != 0 || len(newOpened) != 0 {
+			t.Error("stream reconnected after cancellation")
+		}
+		for len(events) > 0 {
+			t.Errorf("unexpected event after shutdown: %s", <-events)
 		}
 	})
 }
