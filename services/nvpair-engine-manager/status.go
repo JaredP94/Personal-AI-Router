@@ -265,7 +265,7 @@ func (e *Executor) refreshPassiveStatus(engine string, st *engineState, key stat
 				refusedConfirmed = e.waitUnavailableContext(ctx, ready, key.port, presenceRefusalWindow)
 			}
 		case listenerProbeReachable:
-			identified = e.probe(ctx, ready, key.port)
+			identified = e.identifyListener(ctx, engine, ready, key.port)
 		}
 	}
 	if ctx.Err() != nil {
@@ -341,6 +341,45 @@ func (e *Executor) refreshPassiveStatus(engine string, st *engineState, key stat
 	}
 }
 
+// identifyListener asks the listener on port whether it is the given engine.
+//
+// Bundled manifests may name the same backend port for two engines (LM Studio
+// and oMLX both default to 1235). While one of them is running there, the
+// other is not, and its readiness request would only be answered by the wrong
+// engine: rejected and logged when that engine requires a key, or mistaken for
+// this engine when it does not. So a port another engine of this manager is
+// serving is not asked.
+func (e *Executor) identifyListener(ctx context.Context, engine string, ready *Probe, port int) bool {
+	if e.portServedByAnotherEngine(engine, port) {
+		return false
+	}
+	return e.probe(ctx, ready, port)
+}
+
+// portServedByAnotherEngine reports whether an engine other than the given one
+// is running and healthy on port. An adopted engine whose listener stopped
+// identifying as it is unhealthy and does not count, so the engine that took
+// over the port can still be recognized.
+func (e *Executor) portServedByAnotherEngine(engine string, port int) bool {
+	e.mu.Lock()
+	others := make([]*engineState, 0, len(e.engines))
+	for name, st := range e.engines {
+		if name != engine {
+			others = append(others, st)
+		}
+	}
+	e.mu.Unlock()
+	for _, st := range others {
+		st.mu.Lock()
+		served := st.running && st.healthy && st.port == port
+		st.mu.Unlock()
+		if served {
+			return true
+		}
+	}
+	return false
+}
+
 // reconcilePresence reconciles filesystem detection with a fixed-port engine
 // service. A successful engine-specific readiness probe is authoritative even
 // when the binary lives outside NVPAIR's managed paths. Conversely, readiness
@@ -413,7 +452,7 @@ func (e *Executor) reconcilePresence(ctx context.Context, engine string, st *eng
 		return presenceResult{Occupied: true}
 	}
 
-	identified := e.probe(ctx, ready, port)
+	identified := e.identifyListener(ctx, engine, ready, port)
 	if !identified {
 		if running && adopted {
 			st.mu.Lock()

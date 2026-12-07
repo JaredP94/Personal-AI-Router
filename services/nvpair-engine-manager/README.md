@@ -466,6 +466,15 @@ lifecycle lock. A normal status read during an operation returns its current
 snapshot; explicit port checks and model sweeps wait within their caller's
 budget. Observations are discarded if a lifecycle operation or a newer state
 change intervened, so a delayed readiness reply cannot undo stop or set-port.
+
+Two bundled manifests may name the same backend port: LM Studio and oMLX both
+default to `1235`. While one engine is running and healthy on a port, a presence
+probe for another engine configured for that port still checks that the port is
+open but does not send its readiness request there. That request could only be
+answered by the wrong engine, which would reject and log it when it requires an
+API key, or be adopted in the other engine's name when it does not. An adopted
+engine whose listener stopped identifying as it is unhealthy and no longer
+shields the port, so an engine that took the port over is still recognized.
 Platform readers outside the engine operation lock copy the configuration under
 the state mutex before detection, actions, profile observations or health work;
 settings rollback cannot race those reads. Filesystem capability checks also run
