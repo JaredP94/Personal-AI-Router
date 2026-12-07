@@ -1,7 +1,7 @@
 {
   "$comment": "Single source of truth for all version numbers. See VERSIONING.md for bump rules.",
-  "product": "3.2.1",
-  "installer": "3.2.1",
+  "product": "3.2.2",
+  "installer": "3.2.2",
   "components": {
     "ollama-proxy": "1.6.3",
     "lmstudio-proxy": "1.6.3",
