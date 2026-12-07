@@ -45,9 +45,6 @@ type affinityBodyReader struct {
 	done     bool
 	invalid  bool
 	line     []byte
-	// skipLine drops the rest of a native line that outgrew the line bound
-	// and was classified by its prefix.
-	skipLine bool
 	// events follows an event stream as a client's parser does, to tell before
 	// EOF whether its terminal event was dispatched. Nil for native streams
 	// and for anything that is not an event stream this proxy knows the end
@@ -94,38 +91,23 @@ func (r *affinityBodyReader) Read(b []byte) (int, error) {
 // keep the response open briefly afterwards. It is false for anything else.
 func (r *affinityBodyReader) terminated() bool {
 	if r.format == completionOllamaJSON {
-		// A final object still arriving is not yet the end: its line is
-		// pending, or its tail is being skipped.
-		return r.done && !r.invalid && !r.skipLine && len(bytes.TrimSpace(r.line)) == 0
+		// Only a whole object is trusted. One too long for the line buffer is
+		// dropped unread, so a very large final object (an /api/generate
+		// answer carries its whole context array) is not recognized here.
+		return r.done && !r.invalid && len(bytes.TrimSpace(r.line)) == 0
 	}
 	return r.events.Terminated()
 }
 
 func (r *affinityBodyReader) observe(chunk []byte) {
-	if r.skipLine {
-		end := bytes.IndexByte(chunk, '\n')
-		if end < 0 {
-			return
-		}
-		r.skipLine = false
-		chunk = chunk[end+1:]
-	}
 	r.line = append(r.line, chunk...)
 	for {
 		end := bytes.IndexByte(r.line, '\n')
 		if end < 0 {
 			if len(r.line) > maxCompletionLineBytes {
-				switch {
-				case r.done:
+				if r.done {
 					r.invalid = true
-				case r.format == completionOllamaJSON:
-					// A native final object carries the whole context array
-					// after its done member and can far exceed the bound.
-					// Classify it by the members seen so far, then skip to
-					// the end of its line.
-					r.done = topLevelDone(r.line)
 				}
-				r.skipLine = r.format == completionOllamaJSON
 				r.line = nil
 			}
 			return
@@ -155,30 +137,4 @@ func (r *affinityBodyReader) inspectLine(line []byte) {
 			r.done = true
 		}
 	}
-}
-
-// topLevelDone reports whether the JSON object that begins in prefix has a
-// top-level "done" member set to true, reading no further than that member.
-// The prefix may end anywhere after it. A "done" nested inside another value,
-// or one the prefix ends before, does not count.
-func topLevelDone(prefix []byte) bool {
-	decoder := json.NewDecoder(bytes.NewReader(prefix))
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return false
-	}
-	for decoder.More() {
-		key, err := decoder.Token()
-		if err != nil {
-			return false
-		}
-		if key == "done" {
-			var done bool
-			return decoder.Decode(&done) == nil && done
-		}
-		var skipped json.RawMessage
-		if decoder.Decode(&skipped) != nil {
-			return false
-		}
-	}
-	return false
 }

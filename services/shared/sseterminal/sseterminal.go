@@ -30,7 +30,8 @@ var (
 	}
 	messagesTerminal = [][]byte{[]byte("message_stop")}
 
-	doneValue = []byte("[DONE]")
+	doneValue     = []byte("[DONE]")
+	byteOrderMark = []byte("\uFEFF")
 )
 
 // Detector follows one response stream. The zero value is not usable; obtain
@@ -44,10 +45,14 @@ type Detector struct {
 	line, data       []byte
 	lineCut, dataCut bool
 	afterCR          bool // swallow LF if a CRLF pair straddles reads
+	pastFirstLine    bool // a byte order mark may open the first line only
 	namedTerminal    bool // the last event: field wins
 	hasData          bool // without a data field there is no event to dispatch
 	done             bool
-	// trailing records that the engine sent something after its terminal
+	// trailerSeen records the one "[DONE]" event a stream may carry after its
+	// terminal event.
+	trailerSeen bool
+	// trailing records that the engine sent something else after its terminal
 	// event, so that event did not in fact end the stream.
 	trailing bool
 }
@@ -93,9 +98,11 @@ func (d *Detector) Observe(chunk []byte) {
 }
 
 // Terminated reports whether the stream's terminal event has been dispatched
-// with nothing after it but comments and an optional further "[DONE]" event.
+// with nothing after it but comments and at most one dispatched "[DONE]"
+// event. An event still arriving after it counts as something after it until
+// that event is dispatched.
 func (d *Detector) Terminated() bool {
-	return d != nil && d.done && !d.trailing && (len(d.line) == 0 || d.line[0] == ':')
+	return d != nil && d.done && !d.trailing && !d.hasData && (len(d.line) == 0 || d.line[0] == ':')
 }
 
 func appendPrefix(dst *[]byte, cut *bool, part []byte) {
@@ -107,12 +114,22 @@ func appendPrefix(dst *[]byte, cut *bool, part []byte) {
 }
 
 func (d *Detector) endLine() {
+	if !d.pastFirstLine {
+		d.pastFirstLine = true
+		d.line = bytes.TrimPrefix(d.line, byteOrderMark)
+	}
 	if len(d.line) == 0 {
 		// On oversized data the prefix can identify a type, not validate the
 		// unseen JSON suffix. Preserve that bounded recognition for engines
 		// that echo large responses without an explicit event name.
 		switch {
-		case d.done || !d.hasData:
+		case !d.hasData:
+		case d.done:
+			// The only event that may follow is one "[DONE]".
+			if d.trailerSeen || !bytes.Equal(d.data, doneValue) {
+				d.trailing = true
+			}
+			d.trailerSeen = true
 		case d.sentinel:
 			d.done = bytes.Equal(d.data, doneValue)
 		case d.namedTerminal || (d.mentionsTerminal(d.data) &&
@@ -128,12 +145,8 @@ func (d *Detector) endLine() {
 	}
 	field, value, _ := bytes.Cut(d.line, []byte(":"))
 	value = bytes.TrimPrefix(value, []byte(" "))
-	if d.done {
-		// The only thing an engine may still send is a "[DONE]" event.
-		if d.hasData || string(field) != "data" || d.lineCut || !bytes.Equal(value, doneValue) {
-			d.trailing = true
-		}
-		d.hasData = true
+	if d.done && string(field) != "data" {
+		d.trailing = true // a trailer is bare data; anything else is another event
 		return
 	}
 	switch string(field) {

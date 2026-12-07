@@ -198,3 +198,56 @@ func TestDoneSentinelDoesNotEndATypedStream(t *testing.T) {
 		}
 	}
 }
+
+// After its terminal event a stream may carry one "[DONE]" event, and like any
+// event it counts when dispatched. Nothing else may follow but comments.
+func TestEventsAfterTheTerminalEvent(t *testing.T) {
+	const done = "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, path, stream string
+		want               bool
+	}{
+		{"typed stream, one done trailer", responsesPath, completed + done, true},
+		{"typed stream, trailer not yet dispatched", responsesPath, completed + "data: [DONE]\n", false},
+		{"typed stream, trailer that gains another data line", responsesPath, completed + "data: [DONE]\ndata: more\n\n", false},
+		{"typed stream, two done trailers", responsesPath, completed + done + done, false},
+		{"typed stream, trailer then a comment", responsesPath, completed + done + ": keep-alive\n\n", true},
+		{"typed stream, named trailer", responsesPath, completed + "event: done\ndata: [DONE]\n\n", false},
+		{"chat stream, a second done event", "/v1/chat/completions", done + done, true},
+		{"chat stream, a third done event", "/v1/chat/completions", done + done + done, false},
+		{"chat stream, a delta after the done event", "/v1/chat/completions", done + "data: {}\n\n", false},
+		{"chat stream, a second done line not yet dispatched", "/v1/chat/completions", done + "data: [DONE]\n", false},
+		{"chat stream, comments only", "/v1/chat/completions", done + ": a\n\n: b\n\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			detector := ForPath(tc.path)
+			detector.Observe([]byte(tc.stream))
+			if got := detector.Terminated(); got != tc.want {
+				t.Errorf("Terminated() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// An event stream may begin with one byte order mark, which is not part of
+// its first field name.
+func TestLeadingByteOrderMark(t *testing.T) {
+	const stream = "\ufeffdata: [DONE]\n\n"
+	whole := ForPath("/v1/chat/completions")
+	whole.Observe([]byte(stream))
+	if !whole.Terminated() {
+		t.Error("a stream that begins with a byte order mark never terminated")
+	}
+	split := ForPath("/v1/chat/completions")
+	for i := 0; i < len(stream); i++ {
+		split.Observe([]byte(stream[i : i+1]))
+	}
+	if !split.Terminated() {
+		t.Error("a byte order mark split across reads was not skipped")
+	}
+	later := ForPath("/v1/chat/completions")
+	later.Observe([]byte(": hello\n\ufeffdata: [DONE]\n\n"))
+	if later.Terminated() {
+		t.Error("a byte order mark after the first line was skipped")
+	}
+}
