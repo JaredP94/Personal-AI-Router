@@ -1,0 +1,127 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package sseterminal
+
+import (
+	"strings"
+	"testing"
+)
+
+const (
+	responsesPath = "/v1/responses"
+	messagesPath  = "/v1/messages"
+
+	textDelta = "event: response.output_text.delta\n" +
+		"data: {\"type\": \"response.output_text.delta\", \"delta\": \"pong\"}\n\n"
+	completed = "event: response.completed\n" +
+		"data: {\"type\": \"response.completed\", \"response\": {\"status\": \"completed\"}}\n\n"
+	blockDelta = "event: content_block_delta\n" +
+		"data: {\"type\": \"content_block_delta\", \"delta\": {\"type\": \"text_delta\", \"text\": \"pong\"}}\n\n"
+	messageStop = "event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+)
+
+func TestTerminated(t *testing.T) {
+	// A terminal event larger than the detector's line bound: a completed
+	// response echoes its whole output, instructions and tool definitions.
+	huge := strings.Repeat("x", 200<<10)
+
+	cases := []struct {
+		name   string
+		path   string
+		stream string
+		want   bool
+	}{
+		{"responses completed", responsesPath, textDelta + completed, true},
+		{"responses incomplete", responsesPath, textDelta + "event: response.incomplete\ndata: {\"type\": \"response.incomplete\"}\n\n", true},
+		{"responses failed", responsesPath, "event: response.failed\ndata: {\"type\": \"response.failed\"}\n\n", true},
+		{"responses still streaming", responsesPath, textDelta, false},
+		{"responses empty", responsesPath, "", false},
+		{
+			"terminal event not yet closed by its blank line", responsesPath,
+			textDelta + "event: response.completed\ndata: {\"type\": \"response.completed\"}\n", false,
+		},
+		{"data line alone names the event", responsesPath, "data: {\"type\":\"response.completed\"}\n\n", true},
+		{
+			"type is not the first member", responsesPath,
+			"data: {\"sequence_number\": 9, \"response\": {\"id\": \"r\"}, \"type\": \"response.completed\"}\n\n", true,
+		},
+		{"event line alone names the event", responsesPath, "event: response.completed\ndata: {}\n\n", true},
+		{"no space after the field name", responsesPath, "event:response.completed\ndata:{\"type\":\"response.completed\"}\n\n", true},
+		{"carriage returns", responsesPath, "event: response.completed\r\ndata: {\"type\": \"response.completed\"}\r\n\r\n", true},
+		{
+			"generated text that reads like the event", responsesPath,
+			"event: response.output_text.delta\ndata: {\"type\": \"response.output_text.delta\", \"delta\": \"response.completed\"}\n\n", false,
+		},
+		{
+			"nested type that reads like the event", responsesPath,
+			"data: {\"item\": {\"type\": \"response.completed\"}, \"type\": \"response.output_item.done\"}\n\n", false,
+		},
+		{"longer event name with the same prefix", responsesPath, "event: response.completed.extra\ndata: {}\n\n", false},
+		{"done marker after the terminal event", responsesPath, completed + "data: [DONE]\n\n", true},
+		{"keepalive comment after the terminal event", responsesPath, completed + ": keep-alive\n\n", true},
+		{"another event after the terminal event", responsesPath, completed + textDelta, false},
+		{
+			"oversized terminal event", responsesPath,
+			textDelta + "event: response.completed\ndata: {\"type\": \"response.completed\", \"response\": {\"output\": \"" + huge + "\"}}\n\n", true,
+		},
+		{
+			"oversized terminal event named only by its data", responsesPath,
+			"data: {\"type\": \"response.completed\", \"response\": {\"output\": \"" + huge + "\"}}\n\n", true,
+		},
+		{
+			"oversized delta before the terminal event", responsesPath,
+			"event: response.output_text.delta\ndata: {\"type\": \"response.output_text.delta\", \"delta\": \"" + huge + "\"}\n\n" + completed, true,
+		},
+		{
+			"oversized delta, still streaming", responsesPath,
+			"event: response.output_text.delta\ndata: {\"type\": \"response.output_text.delta\", \"delta\": \"" + huge + "\"}\n\n", false,
+		},
+
+		{"messages stop", messagesPath, blockDelta + messageStop, true},
+		{"messages still streaming", messagesPath, blockDelta, false},
+		{
+			"message delta with a stop reason is not the end", messagesPath,
+			"event: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\"}}\n\n", false,
+		},
+		{
+			"generated text that reads like message stop", messagesPath,
+			"event: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"delta\": {\"type\": \"text_delta\", \"text\": \"message_stop\"}}\n\n", false,
+		},
+
+		{"responses event on a messages stream", messagesPath, completed, false},
+		{"messages event on a responses stream", responsesPath, messageStop, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			whole := ForPath(tc.path)
+			whole.Observe([]byte(tc.stream))
+			if got := whole.Terminated(); got != tc.want {
+				t.Errorf("stream observed in one piece: Terminated() = %v, want %v", got, tc.want)
+			}
+
+			// The network may split the stream anywhere.
+			split := ForPath(tc.path)
+			for i := 0; i < len(tc.stream); i += 7 {
+				split.Observe([]byte(tc.stream[i:min(i+7, len(tc.stream))]))
+			}
+			if got := split.Terminated(); got != tc.want {
+				t.Errorf("stream observed in 7-byte pieces: Terminated() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPathsWithoutATerminalEvent(t *testing.T) {
+	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/api/chat", "/v1/models", ""} {
+		detector := ForPath(path)
+		if detector != nil {
+			t.Errorf("ForPath(%q) returned a detector; that route ends with a marker of its own", path)
+		}
+		detector.Observe([]byte(completed))
+		if detector.Terminated() {
+			t.Errorf("ForPath(%q): Terminated() = true for a route with no terminal event", path)
+		}
+	}
+}

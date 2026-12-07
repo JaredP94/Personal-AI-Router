@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"nvpair-shared/prefixhash"
+	"nvpair-shared/sseterminal"
 )
 
 // affinityNode matches the longest previously served request prefix. Only
@@ -38,19 +39,27 @@ type affinityBodyReader struct {
 	done           bool
 	invalid        bool
 	line           []byte
+	// events follows a Responses or Messages stream, which ends with a typed
+	// event instead of the done marker. Nil on every other route.
+	events *sseterminal.Detector
 }
 
-func newAffinityBodyReader(body io.ReadCloser, contentType string) *affinityBodyReader {
-	return &affinityBodyReader{
+func newAffinityBodyReader(body io.ReadCloser, contentType, path string) *affinityBodyReader {
+	r := &affinityBodyReader{
 		ReadCloser:     body,
 		requireSSEDone: strings.HasPrefix(strings.ToLower(contentType), "text/event-stream"),
 	}
+	if r.requireSSEDone {
+		r.events = sseterminal.ForPath(path)
+	}
+	return r
 }
 
 func (r *affinityBodyReader) Read(b []byte) (int, error) {
 	n, err := r.ReadCloser.Read(b)
 	if n > 0 && r.requireSSEDone {
 		r.observe(b[:n])
+		r.events.Observe(b[:n])
 	}
 	if err == io.EOF {
 		if r.requireSSEDone {
@@ -59,6 +68,17 @@ func (r *affinityBodyReader) Read(b []byte) (int, error) {
 		r.complete = !r.requireSSEDone || (r.done && !r.invalid)
 	}
 	return n, err
+}
+
+// terminated reports whether the engine has sent the marker that ends its
+// stream, with nothing after it: the done marker, or the terminal event of a
+// Responses or Messages stream. It can be true before the body reaches EOF:
+// an engine may keep the response open briefly after the marker.
+func (r *affinityBodyReader) terminated() bool {
+	if r.events != nil {
+		return r.events.Terminated()
+	}
+	return r.done && !r.invalid
 }
 
 func (r *affinityBodyReader) observe(chunk []byte) {

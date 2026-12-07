@@ -214,6 +214,8 @@ A proxied request finished, or was rejected before forwarding. `duration_ms` cov
 
 One lifecycle transition per forwarded inference request, carrying a single `workloadInfo`. `engine` is always `lmstudio`; `originatedFrom` is left empty for the broker to stamp, and `scheduledOn` names the node that actually served (re-pointed if failover moved the request). The broker relays these to `nvpair-workload-manager`. The proxy never emits `workload:submitted` — it forwards immediately rather than queueing.
 
+A streaming client may close the connection as soon as it has the engine's terminal marker instead of reading to the end of the response body; the OpenAI SDKs do. The marker is `data: [DONE]` on `/v1/chat/completions` and `/v1/completions`, a `response.completed`, `response.incomplete` or `response.failed` event on `/v1/responses`, and a `message_stop` event on `/v1/messages`. Once the marker has been flushed to the client the request ends in `workload:completed`, exactly as it would for a client that read to the end, and keeps its measurement and cache-affinity record. A client that leaves before the marker ends in `workload:errored` (`client disconnected before completion`).
+
 ```json
 {"jsonrpc":"2.0","method":"workload:started","params":{"workloadInfo":{"id":"17","model":"lmstudio-community/Qwen3-8B-GGUF","engine":"lmstudio","runId":"3ce8a1740b62df95","state":"running","originatedFrom":"","scheduledOn":"22222222-2222-2222-2222-222222222222","createdAt":1716998400000,"startedAt":1716998400000,"completedAt":null,"error":null,"requesterId":null}}}
 ```
