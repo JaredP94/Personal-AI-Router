@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -254,4 +255,81 @@ func TestStatusKeepsAskingAnUnclaimedListener(t *testing.T) {
 	mustNotBeRunning(t, ex, "other")
 	listener.servesOther.Store(true)
 	mustBeHealthy(t, ex, "other")
+}
+
+// A lifecycle operation that identifies the engine settles the question. A
+// refusal remembered from before it must not be held against the engine it
+// just started.
+func TestStartSupersedesARememberedRefusal(t *testing.T) {
+	listener, port := startSharedListener(t, true, false)
+	ex := sharedPortEngines(t, port, otherReady)
+
+	mustBeHealthy(t, ex, "holder")
+	mustNotBeRunning(t, ex, "other")
+	listener.servesOther.Store(true)
+	if err := ex.Start(context.Background(), "other"); err != nil {
+		t.Fatal(err)
+	}
+	mustBeHealthy(t, ex, "other")
+	mustBeHealthy(t, ex, "other")
+}
+
+// A refusal belongs to the state it was observed in. Once the engine that
+// accounted for the listener was seen to leave and return, what the listener
+// said before proves nothing about what is there now.
+func TestStatusAsksAgainAfterTheHolderWasSeenToChange(t *testing.T) {
+	listener, port := startSharedListener(t, true, false)
+	ex := sharedPortEngines(t, port, otherReady)
+
+	mustBeHealthy(t, ex, "holder")
+	mustNotBeRunning(t, ex, "other")
+	listener.servesHolder.Store(false)
+	if st, err := ex.Status("holder"); err != nil || st.Healthy {
+		t.Fatalf("holder still reported healthy after its listener stopped answering for it: status=%+v err=%v", st, err)
+	}
+	listener.servesHolder.Store(true)
+	listener.servesOther.Store(true)
+	mustBeHealthy(t, ex, "holder")
+	mustBeHealthy(t, ex, "other")
+}
+
+// Refusals are remembered only for an engine that is not running. An engine
+// this manager considers running is asked on every read: that request is its
+// health check, and it must see the engine come back.
+func TestStatusKeepsAskingForAnEngineItConsidersRunning(t *testing.T) {
+	listener, port := startSharedListener(t, true, true)
+	ex := sharedPortEngines(t, port, otherReady)
+
+	mustBeHealthy(t, ex, "holder")
+	mustBeHealthy(t, ex, "other")
+	listener.servesOther.Store(false)
+	for range 2 {
+		if st, err := ex.Status("other"); err != nil || st.Healthy {
+			t.Fatalf("other still reported healthy on a listener that refuses it: status=%+v err=%v", st, err)
+		}
+	}
+	listener.servesOther.Store(true)
+	mustBeHealthy(t, ex, "other")
+}
+
+// Any lifecycle operation on the engine voids what was remembered about it,
+// whether or not the operation left it running: the next read asks afresh.
+func TestStatusAsksAgainAfterAnOperationOnTheEngine(t *testing.T) {
+	listener, port := startSharedListener(t, true, false)
+	ex := sharedPortEngines(t, port, otherReady)
+
+	mustBeHealthy(t, ex, "holder")
+	mustNotBeRunning(t, ex, "other")
+	mustNotBeRunning(t, ex, "other")
+	if got := listener.otherAsked.Load(); got != 1 {
+		t.Fatalf("asked %d times before the operation, want 1", got)
+	}
+	if err := ex.Stop("other"); err != nil {
+		t.Fatal(err)
+	}
+	before := listener.otherAsked.Load()
+	mustNotBeRunning(t, ex, "other")
+	if listener.otherAsked.Load() == before {
+		t.Error("the read after a lifecycle operation relied on a refusal from before it")
+	}
 }

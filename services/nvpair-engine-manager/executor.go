@@ -83,6 +83,10 @@ type engineState struct {
 	// Session-local restoration intent survives HTTP-server stop, unlike the
 	// instance observations. Restoring never unloads a resident instance.
 	restoreModels map[string]bool
+	// refusal is the readiness request a shared listener last refused this
+	// engine, or nil. Written only by a passive status commit; protected by
+	// mu. See identifyListener.
+	refusal *declinedProbe
 }
 
 // platformSnapshot copies the mutable platform under mu; callers must release
@@ -186,11 +190,6 @@ type Executor struct {
 	mu          sync.Mutex
 	engines     map[string]*engineState
 
-	// declined remembers readiness requests a shared listener refused, keyed by
-	// engine and probe address. See identifyListener.
-	declinedMu sync.Mutex
-	declined   map[string]declinedProbe
-
 	// clock is time.Now outside tests.
 	clock func() time.Time
 }
@@ -215,7 +214,6 @@ func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), base
 		loadedPollInterval:  defaultLoadedPollSeconds * time.Second,
 		loadedPoke:          make(chan struct{}, 1),
 		engines:             make(map[string]*engineState),
-		declined:            make(map[string]declinedProbe),
 		clock:               time.Now,
 	}
 }

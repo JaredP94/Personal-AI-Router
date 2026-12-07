@@ -470,19 +470,26 @@ change intervened, so a delayed readiness reply cannot undo stop or set-port.
 Two bundled manifests may name the same backend port: LM Studio and oMLX both
 default to `1235`. While one engine runs there, every passive status read of the
 other would put its readiness request to the wrong engine, which refuses and logs
-it when it requires an API key. A refusal is therefore remembered. The listener
-is not asked again on that engine's behalf while another engine of this manager
-is running and healthy on the same address (the address its own readiness probe
-resolves to, not just the port number), that engine is the one that was there
-when the listener refused, and the refusal is less than five minutes old.
+it when it requires an API key. A refusal is therefore remembered, and the
+listener is not asked again on that engine's behalf while all of this holds:
+
+- this manager does not consider the engine running (a running engine is always
+  asked, because the request is its health check);
+- the engine's own state has not changed since the refusal, which any lifecycle
+  operation on it does;
+- another engine of this manager is running and healthy on the same address (the
+  address its readiness probe resolves to, not just the port number), it is the
+  engine that was there at the refusal, and its state has not changed since;
+- the refusal is less than five minutes old;
+- the caller did not name the port (`engine:status` with a `port` always asks).
 
 Only a refusal is remembered: an HTTP answer that is not the engine's. A request
-that got no answer is asked again on the next read. A listener that answers for
-an engine is adopted as before, whichever other engine it also answers for, so an
+that got no answer is asked again on the next read. The refusal is stored with
+the rest of the passive observation, so a probe that was in flight across a
+lifecycle operation leaves nothing behind. A listener that answers for an engine
+is adopted as before, whichever other engine it also answers for, so an
 OpenAI-compatible engine with authentication off can still be reported under
 both names; neither answer is proof of identity, and neither hides the other.
-Explicit port checks (`engine:status` with a `port`) and lifecycle operations
-(start, install, uninstall) always ask.
 
 A complete inventory is reused for up to 30 seconds. Engine lifecycle and model
 mutations invalidate it, as does a change to the llama.cpp cache directory's
