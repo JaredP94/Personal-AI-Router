@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Streaming requests whose client hangs up after receiving the engine's terminal marker are recorded as completed, retaining available measurements and cache affinity on supported routes, instead of failing with "client disconnected before completion". The OpenAI SDKs close the connection this way, so most of their requests were shown as failed. Recognized markers: `data: [DONE]` (chat and text completions), Ollama's native `done: true` object, the `response.completed` / `response.incomplete` / `response.failed` events (Responses) and `message_stop` (Messages). Affects all four proxies (ollama-proxy 1.6.3, lmstudio-proxy 1.6.3, omlx-proxy 1.6.5, llamacpp-proxy 1.1.3).
+- PAIR no longer repeats one engine's readiness request to a listener that refused it while another engine is running there. LM Studio and oMLX share backend port 1235 by default, so with LM Studio installed but stopped, every LM Studio status refresh asked oMLX for `/v1/models` without a key and filled oMLX's log with `401: API key required`, about twenty times a minute. A refusal is now remembered for up to five minutes, while LM Studio stays stopped and the same engine stays healthy on that address. Which engines are reported as running is unchanged: a listener that answers for two engines is still reported for both (nvpair-engine-manager 1.5.7).
+
 ## [1.1.2] - 2026-12-06
 
 Desktop 1.1.2 for Apple Silicon Macs; service product and installer 3.2.1. Relay protocol remains v2.

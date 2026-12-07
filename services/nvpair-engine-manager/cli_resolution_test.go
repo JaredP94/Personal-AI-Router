@@ -35,6 +35,44 @@ func isolatedCommandRegistry(t *testing.T, engine, root string) *Registry {
 		plat.DetectRequires[i] = filepath.Join(root, path)
 		resolutionFile(t, plat.DetectRequires[i])
 	}
+	// Redirecting HOME confines only the "~" paths. A bundled manifest also
+	// names absolute ones (oMLX's uninstall removes /Applications/oMLX.app), and
+	// callers run real installs and uninstalls against this registry, so every
+	// absolute path is moved under root as well. The copies keep the bundled
+	// manifest itself untouched.
+	confine := func(path string) string {
+		if strings.HasPrefix(path, "/") {
+			return filepath.Join(root, path)
+		}
+		return path
+	}
+	confineAll := func(paths []string) []string {
+		confined := make([]string, len(paths))
+		for i, path := range paths {
+			confined[i] = confine(path)
+		}
+		return confined
+	}
+	plat.ModelsDir = confine(plat.ModelsDir)
+	if plat.Install != nil {
+		install := *plat.Install
+		install.Creates = confine(install.Creates)
+		if install.DiskImage != nil {
+			image := *install.DiskImage
+			image.Into = confine(image.Into)
+			install.DiskImage = &image
+		}
+		plat.Install = &install
+	}
+	if plat.Uninstall != nil {
+		uninstall := *plat.Uninstall
+		uninstall.Remove = confineAll(uninstall.Remove)
+		uninstall.CLIRoots = confineAll(uninstall.CLIRoots)
+		// The vendor's uninstall command kills the real engine's processes. No
+		// test may run it; one that exercises uninstall supplies its own.
+		uninstall.Run = nil
+		plat.Uninstall = &uninstall
+	}
 	// Presence/HTTP adoption is covered separately. Keep these filesystem tests
 	// independent of any real service on the engine's default port.
 	plat.Runtime.Port, plat.Runtime.Ready, plat.Runtime.Health = 0, nil, nil

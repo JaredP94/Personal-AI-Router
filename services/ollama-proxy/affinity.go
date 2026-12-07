@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"nvpair-shared/prefixhash"
+	"nvpair-shared/sseterminal"
 )
 
 // affinityNode matches the longest previously served request prefix. Only
@@ -44,6 +45,15 @@ type affinityBodyReader struct {
 	done     bool
 	invalid  bool
 	line     []byte
+	// discard is set while the rest of a native record that outgrew the line
+	// bound is dropped, up to the newline that ends it.
+	discard bool
+	// events follows an event stream as a client's parser does, to tell before
+	// EOF whether its terminal event was dispatched. Nil for native streams
+	// and for anything that is not an event stream this proxy knows the end
+	// of. For event streams the line scan below decides only whether a body
+	// that reached EOF was complete.
+	events *sseterminal.Detector
 }
 
 func newAffinityBodyReader(body io.ReadCloser, contentType, path string) *affinityBodyReader {
@@ -55,13 +65,18 @@ func newAffinityBodyReader(body io.ReadCloser, contentType, path string) *affini
 		(strings.HasPrefix(contentType, "application/x-ndjson") || strings.HasPrefix(contentType, "application/json")) {
 		format = completionOllamaJSON
 	}
-	return &affinityBodyReader{ReadCloser: body, format: format}
+	r := &affinityBodyReader{ReadCloser: body, format: format}
+	if format == completionSSE {
+		r.events = sseterminal.ForPath(path)
+	}
+	return r
 }
 
 func (r *affinityBodyReader) Read(b []byte) (int, error) {
 	n, err := r.ReadCloser.Read(b)
 	if n > 0 && r.format != completionOnEOF {
 		r.observe(b[:n])
+		r.events.Observe(b[:n])
 	}
 	if err == io.EOF {
 		if r.format != completionOnEOF {
@@ -72,7 +87,26 @@ func (r *affinityBodyReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// terminated reports whether the engine has sent what ends its stream, with
+// nothing after it: the done event of a chat or text completion stream, the
+// terminal event of a Responses or Messages stream, or the done:true object of
+// a native stream. It can be true before the body reaches EOF: an engine may
+// keep the response open briefly afterwards. It is false for anything else.
+func (r *affinityBodyReader) terminated() bool {
+	if r.format == completionOllamaJSON {
+		// Only a whole record is trusted. One longer than the line bound is
+		// discarded unread, so a very large final object (an /api/generate
+		// answer carries its whole context array) is not recognized here.
+		return r.done && !r.invalid && len(bytes.TrimSpace(r.line)) == 0
+	}
+	return r.events.Terminated()
+}
+
 func (r *affinityBodyReader) observe(chunk []byte) {
+	if r.format == completionOllamaJSON {
+		r.observeNative(chunk)
+		return
+	}
 	r.line = append(r.line, chunk...)
 	for {
 		end := bytes.IndexByte(r.line, '\n')
@@ -87,6 +121,39 @@ func (r *affinityBodyReader) observe(chunk []byte) {
 		}
 		r.inspectLine(r.line[:end])
 		r.line = r.line[end+1:]
+	}
+}
+
+// observeNative splits a native stream into records at newlines. A record is
+// inspected only whole. One longer than maxCompletionLineBytes is discarded
+// through the newline that ends it, however its bytes arrive, and no part of
+// it is ever inspected: the tail of a cut-off record can read like a record of
+// its own. What is left in r.line at EOF is therefore always the start of a
+// record, never the remainder of a discarded one.
+func (r *affinityBodyReader) observeNative(chunk []byte) {
+	for len(chunk) > 0 {
+		part, rest, ended := bytes.Cut(chunk, []byte{'\n'})
+		switch {
+		case r.discard:
+		case len(r.line)+len(part) > maxCompletionLineBytes:
+			if r.done {
+				r.invalid = true // something followed the final record
+			}
+			r.line = r.line[:0]
+			r.discard = true
+		default:
+			r.line = append(r.line, part...)
+		}
+		if !ended {
+			return
+		}
+		if r.discard {
+			r.discard = false
+		} else {
+			r.inspectLine(r.line)
+			r.line = r.line[:0]
+		}
+		chunk = rest
 	}
 }
 

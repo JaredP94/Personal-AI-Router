@@ -266,6 +266,15 @@ type statusCapture struct {
 	// discovery cannot obtain for itself while the node is too busy to answer a
 	// probe. Called on the reverse proxy's copy goroutine, so it must be cheap.
 	upstreamAlive func()
+
+	// terminal is called on the upstream reader's goroutine, before writing
+	// the chunk it just read. The watcher must defer to the copy result from
+	// that point: the client can receive the bytes before Write or Flush returns.
+	terminal           func() bool
+	markerWriteStarted *atomic.Bool
+	// ReverseProxy serializes Write and Flush (including the header timer)
+	// and stops that timer before returning. Read only after the copy ends.
+	markerFlushed bool
 }
 
 // Unwrap exposes the underlying ResponseWriter so http.ResponseController can
@@ -290,7 +299,13 @@ func (sc *statusCapture) Write(b []byte) (int, error) {
 		}
 		_ = sc.rc.SetWriteDeadline(time.Now().Add(sc.idle))
 	}
+	if sc.terminal != nil && sc.terminal() {
+		sc.markerWriteStarted.Store(true)
+	}
 	n, err := sc.ResponseWriter.Write(b)
+	if n != len(b) && err == nil {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		if sc.wroteErr == nil {
 			sc.wroteErr = err
@@ -338,6 +353,9 @@ func (sc *statusCapture) FlushError() error {
 	}
 	if sc.idle > 0 {
 		_ = sc.rc.SetWriteDeadline(time.Time{})
+	}
+	if sc.markerWriteStarted != nil && sc.markerWriteStarted.Load() && sc.wroteErr == nil {
+		sc.markerFlushed = true
 	}
 	return nil
 }
@@ -1291,6 +1309,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		wlMu         sync.Mutex
 		terminated   bool
 	)
+	var markerWriteStarted atomic.Bool
 	emitTerminal := func(state, errMsg string) {
 		if wl == nil {
 			return
@@ -1330,6 +1349,11 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		go func() {
 			select {
 			case <-reqCtx.Done():
+				if markerWriteStarted.Load() {
+					// The terminal write may still be in flight. Only the copy
+					// path knows whether writing AND flushing it succeeded.
+					return
+				}
 				emitTerminal("failed", "client disconnected before completion")
 			case <-finished:
 			}
@@ -1423,7 +1447,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				// Allow-Credentials can pass a credentialed browser fetch. Engines
 				// that publish no policy retain the proxy's permissive 204 fallback.
 				cors.CompletePreflightFallback(resp)
-				upstreamBody = newAffinityBodyReader(resp.Body, resp.Header.Get("Content-Type"))
+				upstreamBody = newAffinityBodyReader(resp.Body, resp.Header.Get("Content-Type"), r.URL.Path)
 				// Responses is native passthrough; do not parse its body as Chat Completions.
 				if isInf && dispatchSpan != nil && r.URL.Path != "/v1/responses" {
 					reader := newTelemetryBodyReader(upstreamBody, dispatchSpan, dispatchStart, start, session)
@@ -1448,6 +1472,8 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				// came from the node. Same goroutine as the body copy, so no
 				// synchronization is needed.
 				sc.upstreamAlive = func() { p.reportActivity(cand.id) }
+				sc.terminal = upstreamBody.terminated
+				sc.markerWriteStarted = &markerWriteStarted
 				// The engine may enforce its own origin policy. Honor it:
 				// overwriting a declared Access-Control-Allow-Origin would
 				// silently widen the user's policy, and a wildcard is invalid
@@ -1562,9 +1588,19 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// streamDelivered: the client was sent the engine's complete stream, terminal
+	// marker included, and every write and flush toward it succeeded. Whatever
+	// ended the copy after that point (the client hanging up on the marker, or
+	// the cancellation that follows from it) took nothing away from the answer.
+	streamDelivered := finalStatus >= 200 && finalStatus < 300 && committedSC != nil &&
+		committedSC.markerFlushed && committedSC.wroteErr == nil && upstreamBody != nil && upstreamBody.terminated()
+	if streamDelivered {
+		proxyErr = ""
+	}
+
 	if contextHash.Full != (prefixhash.Digest{}) && finalStatus == http.StatusOK &&
-		proxyErr == "" && r.Context().Err() == nil && committedSC != nil &&
-		committedSC.wroteErr == nil && upstreamBody != nil && upstreamBody.complete {
+		proxyErr == "" && committedSC != nil && committedSC.wroteErr == nil && upstreamBody != nil &&
+		(streamDelivered || (r.Context().Err() == nil && upstreamBody.complete)) {
 		p.prt.Put(model, contextHash.Full, prefixhash.RouteRecord{NodeID: servedNodeID, Engine: workloadEngine})
 	}
 	cacheAffinity = cacheAffinity && servedNodeID == warmNodeID
@@ -1631,6 +1667,11 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// emitTerminal so the disconnect watcher and this path emit exactly once.
 	if wl != nil {
 		switch {
+		case streamDelivered:
+			// Checked first: the cancellation a client causes by hanging up on
+			// the terminal marker must not turn a delivered answer into a
+			// failure.
+			emitTerminal("completed", "")
 		case r.Context().Err() != nil:
 			// The request was cancelled before it finished — either the
 			// client disconnected or, on shutdown, we cancelled it to stop
