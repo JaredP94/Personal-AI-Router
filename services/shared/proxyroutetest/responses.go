@@ -7,6 +7,7 @@ package proxyroutetest
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +25,21 @@ type Owner struct{ ID, URL, Model string }
 // Router returns a handler with the first node selected and the supplied order
 // as its scheduler priority. Notifications are written to the supplied buffer.
 type Router func(*testing.T, *bytes.Buffer, ...Owner) http.HandlerFunc
+
+// flushHook lets a test pause a successful flush after the downstream has
+// the bytes but before the reverse proxy gets the return value.
+type flushHook struct {
+	*httptest.ResponseRecorder
+	after func()
+}
+
+func (w flushHook) FlushError() error {
+	w.ResponseRecorder.Flush()
+	if w.Body.Len() > 0 {
+		w.after()
+	}
+	return nil
+}
 
 func Responses(t *testing.T, router Router) {
 	for _, stream := range []bool{false, true} {
@@ -116,6 +132,33 @@ func Responses(t *testing.T, router Router) {
 		router(t, &wire)(w, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"missing"}`)))
 		if w.Code != 502 || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Header().Get("Access-Control-Allow-Origin") != "*" || strings.TrimSpace(w.Body.String()) != `{"error":"no available node advertises the requested model"}` {
 			t.Fatalf("status=%d headers=%v body=%q", w.Code, w.Header(), w.Body.String())
+		}
+	})
+	t.Run("disconnect during terminal flush", func(t *testing.T) {
+		cancelled := make(chan struct{})
+		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "event: response.completed\ndata: {}\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			close(cancelled)
+		}))
+		defer engine.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w := flushHook{httptest.NewRecorder(), func() {
+			cancel()
+			select {
+			case <-cancelled:
+			case <-time.After(3 * time.Second):
+				t.Error("cancellation did not reach the upstream during the flush")
+			}
+		}}
+		var wire bytes.Buffer
+		handle := router(t, &wire, Owner{"engine", engine.URL, "demo"})
+		handle(w, httptest.NewRequestWithContext(ctx, "POST", "/v1/responses", strings.NewReader(`{"model":"demo","stream":true}`)))
+		if strings.Count(wire.String(), `"method":"workload:completed"`) != 1 || strings.Contains(wire.String(), `"method":"workload:errored"`) {
+			t.Fatal("delivered terminal event did not produce exactly one completed workload")
 		}
 	})
 	t.Run("disconnect after first byte", func(t *testing.T) {
