@@ -6,7 +6,8 @@
 // line: their last event is the terminal marker.
 //
 // Only event names and the top-level "type" member of an event's data are
-// read. Nothing from the stream is retained beyond the line in progress.
+// read. The current line and the joined data of the current event are each
+// bounded to 64 KiB; nothing is stored outside the request.
 package sseterminal
 
 import (
@@ -27,9 +28,7 @@ var (
 	}
 	messagesTerminal = [][]byte{[]byte("message_stop")}
 
-	eventField = []byte("event:")
-	dataField  = []byte("data:")
-	doneValue  = []byte("[DONE]")
+	doneValue = []byte("[DONE]")
 )
 
 // Detector follows one response stream. The zero value is not usable; obtain
@@ -37,14 +36,12 @@ var (
 type Detector struct {
 	terminal [][]byte
 
-	line []byte
-	// skipping is set while the remainder of an over-long line is discarded.
-	skipping bool
-	// pending is set once the event being received is known to be terminal.
-	// The event only takes effect at the blank line that ends it, which is
-	// also when a client's parser hands it to the application.
-	pending bool
-	done    bool
+	line, data       []byte
+	lineCut, dataCut bool
+	afterCR          bool // swallow LF if a CRLF pair straddles reads
+	namedTerminal    bool // the last event: field wins
+	hasData          bool // without a data field there is no event to dispatch
+	done             bool
 	// trailing records that the engine sent something after its terminal
 	// event, so that event did not in fact end the stream.
 	trailing bool
@@ -68,13 +65,22 @@ func (d *Detector) Observe(chunk []byte) {
 		return
 	}
 	for len(chunk) > 0 {
-		end := bytes.IndexByte(chunk, '\n')
+		if d.afterCR {
+			d.afterCR = false
+			if chunk[0] == '\n' {
+				chunk = chunk[1:]
+				continue
+			}
+		}
+		end := bytes.IndexAny(chunk, "\r\n")
 		if end < 0 {
-			d.extendLine(chunk)
+			appendPrefix(&d.line, &d.lineCut, chunk)
 			return
 		}
-		d.extendLine(chunk[:end])
+		appendPrefix(&d.line, &d.lineCut, chunk[:end])
 		d.endLine()
+		d.line, d.lineCut = d.line[:0], false
+		d.afterCR = chunk[end] == '\r'
 		chunk = chunk[end+1:]
 	}
 }
@@ -82,62 +88,54 @@ func (d *Detector) Observe(chunk []byte) {
 // Terminated reports whether the stream's terminal event has been observed in
 // full with nothing but an optional "data: [DONE]" after it.
 func (d *Detector) Terminated() bool {
-	return d != nil && d.done && !d.trailing
+	return d != nil && d.done && !d.trailing && (len(d.line) == 0 || d.line[0] == ':')
 }
 
-func (d *Detector) extendLine(part []byte) {
-	if d.skipping {
-		return
-	}
-	if room := maxLineBytes + 1 - len(d.line); len(part) > room {
+func appendPrefix(dst *[]byte, cut *bool, part []byte) {
+	if room := maxLineBytes - len(*dst); len(part) > room {
 		part = part[:room]
+		*cut = true
 	}
-	d.line = append(d.line, part...)
-	if len(d.line) > maxLineBytes {
-		d.inspect(d.line[:maxLineBytes])
-		d.line = d.line[:0]
-		d.skipping = true
-	}
+	*dst = append(*dst, part...)
 }
 
 func (d *Detector) endLine() {
-	if d.skipping {
-		// The end of an over-long line, already classified by its prefix.
-		d.skipping = false
-		return
-	}
-	line := bytes.TrimSpace(d.line)
-	d.line = d.line[:0]
-	if len(line) == 0 {
-		if d.pending {
-			d.pending = false
+	if len(d.line) == 0 {
+		// On oversized data the prefix can identify a type, not validate the
+		// unseen JSON suffix. Preserve that bounded recognition for engines
+		// that echo large responses without an explicit event name.
+		if !d.done && d.hasData && (d.namedTerminal || (d.mentionsTerminal(d.data) &&
+			d.isTerminal(topLevelType(d.data)) && (d.dataCut || json.Valid(d.data)))) {
 			d.done = true
 		}
+		d.data = d.data[:0]
+		d.hasData, d.namedTerminal, d.dataCut = false, false, false
 		return
 	}
-	d.inspect(line)
-}
-
-func (d *Detector) inspect(line []byte) {
-	if line[0] == ':' {
+	if d.line[0] == ':' {
 		return // an SSE comment, used by engines as a keepalive
 	}
-	data, isData := bytes.CutPrefix(line, dataField)
-	data = bytes.TrimSpace(data)
+	field, value, _ := bytes.Cut(d.line, []byte(":"))
+	value = bytes.TrimPrefix(value, []byte(" "))
 	if d.done {
-		if !isData || !bytes.Equal(data, doneValue) {
+		if d.hasData || string(field) != "data" || d.lineCut || !bytes.Equal(value, doneValue) {
 			d.trailing = true
 		}
+		d.hasData = true
 		return
 	}
-	if name, ok := bytes.CutPrefix(line, eventField); ok {
-		if d.isTerminal(bytes.TrimSpace(name)) {
-			d.pending = true
+	switch string(field) {
+	case "event":
+		d.namedTerminal = !d.lineCut && d.isTerminal(value)
+	case "data":
+		if d.hasData && !d.dataCut {
+			appendPrefix(&d.data, &d.dataCut, []byte{'\n'})
 		}
-		return
-	}
-	if isData && d.mentionsTerminal(data) && d.isTerminal(topLevelType(data)) {
-		d.pending = true
+		if !d.dataCut {
+			appendPrefix(&d.data, &d.dataCut, value)
+		}
+		d.hasData = true
+		d.dataCut = d.dataCut || d.lineCut
 	}
 }
 
@@ -152,6 +150,9 @@ func (d *Detector) isTerminal(name []byte) bool {
 
 // mentionsTerminal is a cheap filter so ordinary deltas are not decoded.
 func (d *Detector) mentionsTerminal(data []byte) bool {
+	if bytes.Contains(data, []byte(`\u`)) {
+		return true // a terminal name may contain a JSON Unicode escape
+	}
 	for _, terminal := range d.terminal {
 		if bytes.Contains(data, terminal) {
 			return true
