@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package sseterminal recognizes the event that ends an OpenAI Responses or
-// Anthropic Messages event stream. Those streams carry no "data: [DONE]"
-// line: their last event is the terminal marker.
+// Package sseterminal recognizes the event that ends an inference event
+// stream: the "[DONE]" event of a chat or text completion stream, and the typed
+// last event of an OpenAI Responses or Anthropic Messages stream, which carry
+// no "[DONE]".
 //
-// Only event names and the top-level "type" member of an event's data are
-// read. The current line and the joined data of the current event are each
+// Events are taken as a client's parser takes them, at the blank line that
+// dispatches them. Only event names, the "[DONE]" value and the top-level
+// "type" member of an event's data are read. The current line and the joined data of the current event are each
 // bounded to 64 KiB; nothing is stored outside the request.
 package sseterminal
 
@@ -34,7 +36,10 @@ var (
 // Detector follows one response stream. The zero value is not usable; obtain
 // one from ForPath. A nil Detector observes nothing and never terminates.
 type Detector struct {
+	// terminal names the typed events that end the stream. When sentinel is
+	// set, the stream ends instead with an event whose data is "[DONE]".
 	terminal [][]byte
+	sentinel bool
 
 	line, data       []byte
 	lineCut, dataCut bool
@@ -48,9 +53,11 @@ type Detector struct {
 }
 
 // ForPath returns a detector for the event stream served at the given request
-// path, or nil when that route's streams do not end with a typed event.
+// path, or nil when that route serves no event stream this package follows.
 func ForPath(path string) *Detector {
 	switch path {
+	case "/v1/chat/completions", "/v1/completions":
+		return &Detector{sentinel: true}
 	case "/v1/responses":
 		return &Detector{terminal: responsesTerminal}
 	case "/v1/messages":
@@ -85,8 +92,8 @@ func (d *Detector) Observe(chunk []byte) {
 	}
 }
 
-// Terminated reports whether the stream's terminal event has been observed in
-// full with nothing but an optional "data: [DONE]" after it.
+// Terminated reports whether the stream's terminal event has been dispatched
+// with nothing after it but comments and an optional further "[DONE]" event.
 func (d *Detector) Terminated() bool {
 	return d != nil && d.done && !d.trailing && (len(d.line) == 0 || d.line[0] == ':')
 }
@@ -104,8 +111,12 @@ func (d *Detector) endLine() {
 		// On oversized data the prefix can identify a type, not validate the
 		// unseen JSON suffix. Preserve that bounded recognition for engines
 		// that echo large responses without an explicit event name.
-		if !d.done && d.hasData && (d.namedTerminal || (d.mentionsTerminal(d.data) &&
-			d.isTerminal(topLevelType(d.data)) && (d.dataCut || json.Valid(d.data)))) {
+		switch {
+		case d.done || !d.hasData:
+		case d.sentinel:
+			d.done = bytes.Equal(d.data, doneValue)
+		case d.namedTerminal || (d.mentionsTerminal(d.data) &&
+			d.isTerminal(topLevelType(d.data)) && (d.dataCut || json.Valid(d.data))):
 			d.done = true
 		}
 		d.data = d.data[:0]
@@ -118,6 +129,7 @@ func (d *Detector) endLine() {
 	field, value, _ := bytes.Cut(d.line, []byte(":"))
 	value = bytes.TrimPrefix(value, []byte(" "))
 	if d.done {
+		// The only thing an engine may still send is a "[DONE]" event.
 		if d.hasData || string(field) != "data" || d.lineCut || !bytes.Equal(value, doneValue) {
 			d.trailing = true
 		}

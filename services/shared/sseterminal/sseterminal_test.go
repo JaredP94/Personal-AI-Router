@@ -126,14 +126,75 @@ func TestTerminated(t *testing.T) {
 }
 
 func TestPathsWithoutATerminalEvent(t *testing.T) {
-	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/api/chat", "/v1/models", ""} {
+	for _, path := range []string{"/v1/embeddings", "/api/chat", "/api/generate", "/v1/models", ""} {
 		detector := ForPath(path)
 		if detector != nil {
-			t.Errorf("ForPath(%q) returned a detector; that route ends with a marker of its own", path)
+			t.Errorf("ForPath(%q) returned a detector; that route has no event stream to follow", path)
 		}
 		detector.Observe([]byte(completed))
 		if detector.Terminated() {
 			t.Errorf("ForPath(%q): Terminated() = true for a route with no terminal event", path)
+		}
+	}
+}
+
+// Chat and text completion streams end with a "[DONE]" event. It counts once
+// the event is dispatched, which is at the blank line that ends it: that is
+// when a client's parser hands it over, so not before.
+func TestDoneSentinel(t *testing.T) {
+	const delta = "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"}}]}\n\n"
+	huge := strings.Repeat("x", 200<<10)
+
+	cases := []struct {
+		name   string
+		stream string
+		want   bool
+	}{
+		{"done event", delta + "data: [DONE]\n\n", true},
+		{"done event alone", "data: [DONE]\n\n", true},
+		{"still streaming", delta, false},
+		{"empty", "", false},
+		{"done line not yet dispatched", delta + "data: [DONE]\n", false},
+		{"done line not yet ended", delta + "data: [DONE]", false},
+		{"no space after the field name", delta + "data:[DONE]\n\n", true},
+		{"carriage returns", delta + "data: [DONE]\r\n\r\n", true},
+		{"keepalive comment after the done event", delta + "data: [DONE]\n\n: keep-alive\n\n", true},
+		{"another event after the done event", delta + "data: [DONE]\n\n" + delta, false},
+		{"generated text that reads like the marker", "data: {\"choices\":[{\"delta\":{\"content\":\"data: [DONE]\"}}]}\n\n", false},
+		{"marker with more data in the same event", "data: [DONE]\ndata: more\n\n", false},
+		{"marker in a comment", ": data: [DONE]\n\n", false},
+		{"marker at the end of an oversized comment", ":" + huge + "data: [DONE]\n\n", false},
+		{"marker at the end of an oversized data line", "data: " + huge + "[DONE]\n\n", false},
+		{"oversized delta before the done event", "data: {\"x\":\"" + huge + "\"}\n\n" + "data: [DONE]\n\n", true},
+		{"a typed terminal event is not this route's marker", completed, false},
+	}
+	for _, path := range []string{"/v1/chat/completions", "/v1/completions"} {
+		for _, tc := range cases {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				whole := ForPath(path)
+				whole.Observe([]byte(tc.stream))
+				if got := whole.Terminated(); got != tc.want {
+					t.Errorf("stream observed in one piece: Terminated() = %v, want %v", got, tc.want)
+				}
+				split := ForPath(path)
+				for i := 0; i < len(tc.stream); i += 7 {
+					split.Observe([]byte(tc.stream[i:min(i+7, len(tc.stream))]))
+				}
+				if got := split.Terminated(); got != tc.want {
+					t.Errorf("stream observed in 7-byte pieces: Terminated() = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// The done sentinel belongs to chat and text completions only.
+func TestDoneSentinelDoesNotEndATypedStream(t *testing.T) {
+	for _, path := range []string{"/v1/responses", "/v1/messages"} {
+		detector := ForPath(path)
+		detector.Observe([]byte("data: [DONE]\n\n"))
+		if detector.Terminated() {
+			t.Errorf("ForPath(%q): a bare done event ended a stream that ends with a typed event", path)
 		}
 	}
 }

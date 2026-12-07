@@ -39,8 +39,10 @@ type affinityBodyReader struct {
 	done           bool
 	invalid        bool
 	line           []byte
-	// events follows a Responses or Messages stream, which ends with a typed
-	// event instead of the done marker. Nil on every other route.
+	// events follows the event stream as a client's parser does, to tell
+	// before EOF whether its terminal event was dispatched. Nil when the
+	// response is not an event stream this proxy knows the end of. The line
+	// scan above decides only whether a body that reached EOF was complete.
 	events *sseterminal.Detector
 }
 
@@ -70,15 +72,13 @@ func (r *affinityBodyReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// terminated reports whether the engine has sent the marker that ends its
-// stream, with nothing after it: the done marker, or the terminal event of a
-// Responses or Messages stream. It can be true before the body reaches EOF:
-// an engine may keep the response open briefly after the marker.
+// terminated reports whether the engine has sent the event that ends its
+// stream, with nothing after it: the done event of a chat or text completion
+// stream, or the terminal event of a Responses or Messages stream. It can be
+// true before the body reaches EOF: an engine may keep the response open
+// briefly after that event. It is false for anything that is not such a stream.
 func (r *affinityBodyReader) terminated() bool {
-	if r.events != nil {
-		return r.events.Terminated()
-	}
-	return r.done && !r.invalid
+	return r.events.Terminated()
 }
 
 func (r *affinityBodyReader) observe(chunk []byte) {
