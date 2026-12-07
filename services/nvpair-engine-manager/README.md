@@ -468,17 +468,21 @@ budget. Observations are discarded if a lifecycle operation or a newer state
 change intervened, so a delayed readiness reply cannot undo stop or set-port.
 
 Two bundled manifests may name the same backend port: LM Studio and oMLX both
-default to `1235`. While one engine is running and healthy on a port, a presence
-probe for another engine configured for that port still checks that the port is
-open but does not send its readiness request there. That request could only be
-answered by the wrong engine, which would reject and log it when it requires an
-API key, or be adopted in the other engine's name when it does not. An adopted
-engine whose listener stopped identifying as it is unhealthy and no longer
-shields the port, so an engine that took the port over is still recognized.
-Platform readers outside the engine operation lock copy the configuration under
-the state mutex before detection, actions, profile observations or health work;
-settings rollback cannot race those reads. Filesystem capability checks also run
-outside the state mutex.
+default to `1235`. While one engine runs there, every passive status read of the
+other would put its readiness request to the wrong engine, which refuses and logs
+it when it requires an API key. A refusal is therefore remembered. The listener
+is not asked again on that engine's behalf while another engine of this manager
+is running and healthy on the same address (the address its own readiness probe
+resolves to, not just the port number), that engine is the one that was there
+when the listener refused, and the refusal is less than five minutes old.
+
+Only a refusal is remembered: an HTTP answer that is not the engine's. A request
+that got no answer is asked again on the next read. A listener that answers for
+an engine is adopted as before, whichever other engine it also answers for, so an
+OpenAI-compatible engine with authentication off can still be reported under
+both names; neither answer is proof of identity, and neither hides the other.
+Explicit port checks (`engine:status` with a `port`) and lifecycle operations
+(start, install, uninstall) always ask.
 
 A complete inventory is reused for up to 30 seconds. Engine lifecycle and model
 mutations invalidate it, as does a change to the llama.cpp cache directory's

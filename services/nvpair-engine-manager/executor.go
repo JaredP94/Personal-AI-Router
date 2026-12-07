@@ -185,6 +185,14 @@ type Executor struct {
 	failedStops []string
 	mu          sync.Mutex
 	engines     map[string]*engineState
+
+	// declined remembers readiness requests a shared listener refused, keyed by
+	// engine and probe address. See identifyListener.
+	declinedMu sync.Mutex
+	declined   map[string]declinedProbe
+
+	// clock is time.Now outside tests.
+	clock func() time.Time
 }
 
 func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), baseDir string) *Executor {
@@ -207,6 +215,8 @@ func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), base
 		loadedPollInterval:  defaultLoadedPollSeconds * time.Second,
 		loadedPoke:          make(chan struct{}, 1),
 		engines:             make(map[string]*engineState),
+		declined:            make(map[string]declinedProbe),
+		clock:               time.Now,
 	}
 }
 

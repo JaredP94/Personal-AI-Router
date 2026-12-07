@@ -1013,25 +1013,33 @@ func (e *Executor) waitReady(ctx context.Context, p *Probe, port int) error {
 }
 
 func (e *Executor) probe(ctx context.Context, p *Probe, port int) bool {
+	identified, _ := e.probeAnswer(ctx, p, port)
+	return identified
+}
+
+// probeAnswer is probe that also reports a refusal: the listener answered the
+// HTTP request, and the answer was not this engine's. No answer at all (a
+// failed connection, a timeout, a cancelled context) is not a refusal.
+func (e *Executor) probeAnswer(ctx context.Context, p *Probe, port int) (identified, refused bool) {
 	if p == nil {
-		return true
+		return true, false
 	}
 	vars := map[string]string{"port": strconv.Itoa(port)}
 	if p.HTTP != "" {
 		u, err := resolvePlaceholders(p.HTTP, vars)
 		if err != nil {
-			return false
+			return false, false
 		}
 		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(pctx, http.MethodGet, u, nil)
 		if err != nil {
-			return false
+			return false, false
 		}
 		req.Header.Set(engineIdentityProbeHeader, "1")
 		resp, err := e.client.Do(req)
 		if err != nil {
-			return false
+			return false, false
 		}
 		defer httpcon.DrainAndClose(resp.Body)
 		want := p.Status
@@ -1039,37 +1047,40 @@ func (e *Executor) probe(ctx context.Context, p *Probe, port int) bool {
 			want = 200
 		}
 		if resp.StatusCode != want {
-			return false
+			return false, true
 		}
 		if p.JSONMatch != nil {
 			body, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
-			if err != nil || len(body) > 65536 {
-				return false
+			if err != nil {
+				return false, false
+			}
+			if len(body) > 65536 {
+				return false, true
 			}
 			var object map[string]json.RawMessage
 			var value string
 			if json.Unmarshal(body, &object) != nil || json.Unmarshal(object[p.JSONMatch.Field], &value) != nil {
-				return false
+				return false, true
 			}
-			return value == p.JSONMatch.Value
+			return value == p.JSONMatch.Value, value != p.JSONMatch.Value
 		}
-		return true
+		return true, false
 	}
 	if p.TCP != "" {
 		addr, err := resolvePlaceholders(p.TCP, vars)
 		if err != nil {
-			return false
+			return false, false
 		}
 		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		conn, err := (&net.Dialer{}).DialContext(pctx, "tcp", addr)
 		if err != nil {
-			return false
+			return false, false
 		}
 		conn.Close()
-		return true
+		return true, false
 	}
-	return true
+	return true, false
 }
 
 func (e *Executor) reportStartFailed(engine string, err error) {

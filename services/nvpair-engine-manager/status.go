@@ -15,9 +15,17 @@ const presenceRefusalWindow = 500 * time.Millisecond
 // not stop other readers. It is canceled early when its last reader leaves.
 const passiveProbeTimeout = 4 * time.Second
 
+// declinedProbeRecheck bounds how long a refused readiness request is
+// remembered. Until it passes, or the engine accounting for the listener stops
+// doing so, passive status reads do not put that request to the listener again.
+const declinedProbeRecheck = 5 * time.Minute
+
 type statusProbeKey struct {
 	revision uint64
 	port     int
+	// explicit marks a caller-named port (StatusAtPort): a question about that
+	// port now, which a remembered refusal must not answer.
+	explicit bool
 }
 
 type statusProbeRun struct {
@@ -118,7 +126,7 @@ func (e *Executor) statusWithContext(ctx context.Context, engine string, probePo
 			st.mu.Unlock()
 			return e.withCapabilities(result, st, adopted), nil
 		}
-		key := statusProbeKey{revision: st.revision, port: port}
+		key := statusProbeKey{revision: st.revision, port: port, explicit: probePort > 0}
 		if st.statusRuns == nil {
 			st.statusRuns = make(map[statusProbeKey]*statusProbeRun)
 		}
@@ -265,7 +273,7 @@ func (e *Executor) refreshPassiveStatus(engine string, st *engineState, key stat
 				refusedConfirmed = e.waitUnavailableContext(ctx, ready, key.port, presenceRefusalWindow)
 			}
 		case listenerProbeReachable:
-			identified = e.identifyListener(ctx, engine, ready, key.port)
+			identified = e.identifyListener(ctx, engine, ready, key.port, key.explicit)
 		}
 	}
 	if ctx.Err() != nil {
@@ -341,43 +349,84 @@ func (e *Executor) refreshPassiveStatus(engine string, st *engineState, key stat
 	}
 }
 
-// identifyListener asks the listener on port whether it is the given engine.
-//
-// Bundled manifests may name the same backend port for two engines (LM Studio
-// and oMLX both default to 1235). While one of them is running there, the
-// other is not, and its readiness request would only be answered by the wrong
-// engine: rejected and logged when that engine requires a key, or mistaken for
-// this engine when it does not. So a port another engine of this manager is
-// serving is not asked.
-func (e *Executor) identifyListener(ctx context.Context, engine string, ready *Probe, port int) bool {
-	if e.portServedByAnotherEngine(engine, port) {
-		return false
-	}
-	return e.probe(ctx, ready, port)
+// declinedProbe records that a listener refused an engine's readiness request
+// while another engine accounted for that listener.
+type declinedProbe struct {
+	holder string
+	at     time.Time
 }
 
-// portServedByAnotherEngine reports whether an engine other than the given one
-// is running and healthy on port. An adopted engine whose listener stopped
-// identifying as it is unhealthy and does not count, so the engine that took
-// over the port can still be recognized.
-func (e *Executor) portServedByAnotherEngine(engine string, port int) bool {
+// identifyListener asks the listener on port whether it is the given engine,
+// for a passive status read.
+//
+// Bundled manifests may name the same backend port for two engines (LM Studio
+// and oMLX both default to 1235). While one of them runs there, every status
+// refresh of the other would put its readiness request to the wrong engine,
+// which refuses and logs it when it requires an API key. So a refusal is
+// remembered, and the listener is not asked again while all of this holds:
+// another engine of this manager is running and healthy on the same address,
+// it is the engine that was there when the listener refused, the refusal is
+// younger than declinedProbeRecheck, and the caller did not name the port.
+//
+// Only a refusal is remembered. A listener that answers for this engine is
+// adopted as before, whoever else it also answers for: neither answer is proof
+// of identity, so neither may hide the other engine.
+func (e *Executor) identifyListener(ctx context.Context, engine string, ready *Probe, port int, explicit bool) bool {
+	holder, key := "", ""
+	if addr, err := probeListenerAddress(ready, port); err == nil {
+		holder = e.engineServing(engine, addr)
+		key = engine + "\x00" + addr
+	}
+	if holder != "" && !explicit {
+		e.declinedMu.Lock()
+		refusal, ok := e.declined[key]
+		e.declinedMu.Unlock()
+		if ok && refusal.holder == holder && e.clock().Sub(refusal.at) < declinedProbeRecheck {
+			return false
+		}
+	}
+	identified, refused := e.probeAnswer(ctx, ready, port)
+	if key != "" {
+		e.declinedMu.Lock()
+		if refused && holder != "" {
+			e.declined[key] = declinedProbe{holder: holder, at: e.clock()}
+		} else {
+			delete(e.declined, key)
+		}
+		e.declinedMu.Unlock()
+	}
+	return identified
+}
+
+// engineServing names an engine other than the given one that is running and
+// healthy on addr, the address its own readiness probe resolves to, or "" when
+// there is none. Addresses are compared, not port numbers: the same port on
+// another loopback address is a different listener. An adopted engine whose
+// listener stopped identifying as it is unhealthy and does not count, so the
+// engine that took the address over is asked at once.
+func (e *Executor) engineServing(engine, addr string) string {
 	e.mu.Lock()
-	others := make([]*engineState, 0, len(e.engines))
+	others := make(map[string]*engineState, len(e.engines))
 	for name, st := range e.engines {
 		if name != engine {
-			others = append(others, st)
+			others[name] = st
 		}
 	}
 	e.mu.Unlock()
-	for _, st := range others {
+	for name, st := range others {
 		st.mu.Lock()
-		served := st.running && st.healthy && st.port == port
+		serving := st.running && st.healthy
+		port := st.port
+		ready := llamaRuntimeProbes(st.plat.Runtime, st.installDir).Ready
 		st.mu.Unlock()
-		if served {
-			return true
+		if !serving {
+			continue
+		}
+		if held, err := probeListenerAddress(ready, port); err == nil && held == addr {
+			return name
 		}
 	}
-	return false
+	return ""
 }
 
 // reconcilePresence reconciles filesystem detection with a fixed-port engine
@@ -452,7 +501,7 @@ func (e *Executor) reconcilePresence(ctx context.Context, engine string, st *eng
 		return presenceResult{Occupied: true}
 	}
 
-	identified := e.identifyListener(ctx, engine, ready, port)
+	identified := e.probe(ctx, ready, port)
 	if !identified {
 		if running && adopted {
 			st.mu.Lock()
