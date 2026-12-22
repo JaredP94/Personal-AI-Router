@@ -319,6 +319,30 @@ after any change to a JSON-RPC method, payload, or notification. CI runs the
 cross-process suite on macOS arm64; component vet/tests run on both macOS and
 Linux.
 
+### Engine inspection interop (isolated guest only)
+
+`TestEngineInspection` skips unless `PAIR_INSPECTION_GUEST=1` on Linux arm64.
+Set it only in an offline, non-root disposable guest with no host shares,
+real PAIR processes, installed engines, or user profiles. Use a clean
+build environment with dependencies already available offline. The opt-in
+is not a sandbox; do not set it on a host or for a broad suite.
+
+From `services/tests` in that guest, run only the inspection selection:
+
+```bash
+PAIR_INSPECTION_GUEST=1 go test -run '^TestEngineInspection$' -count=1 .
+```
+
+`TestMain` builds the binaries; the selected test uses the broker and engine
+manager from that build, an inert scanner stub, an empty working directory,
+and disposable app-data and cluster directories. The engine-manager shim
+forces both server ports and loaded-model polling off. The test does not
+exercise discovery, real engine lifecycle operations, or peer access.
+Optional `PAIR_INSPECTION_OLD_BROKER` and `PAIR_INSPECTION_OLD_MANAGER` select
+mixed-version cases. Omit them unless you have trusted, compatible baseline
+executables built for the guest; each must be an absolute path. An omitted
+fixture means that its mixed-version case was not tested.
+
 ### Tests that skip themselves
 
 Some tests need something the machine may not have, and skip rather than fail:

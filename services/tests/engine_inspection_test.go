@@ -27,26 +27,39 @@ const (
 )
 
 type inspectionFixture struct {
-	home, cluster, scanner, managerShim, install string
+	home, cluster, scanner, manager, managerShim, install string
 }
 
 func requireInspectionGuest(t *testing.T) {
 	t.Helper()
-	if os.Getenv("PAIR_INSPECTION_GUEST") != "1" || runtime.GOOS != "linux" || runtime.GOARCH != "arm64" ||
-		brokerBin != "/tmp/u1/broker" || engineMgrBin != "/tmp/u1/manager" {
+	if os.Getenv("PAIR_INSPECTION_GUEST") != "1" || runtime.GOOS != "linux" || runtime.GOARCH != "arm64" {
 		t.Skip("requires the isolated Linux arm64 inspection runner")
+	}
+}
+
+// Paths come only from TestMain, aliases of those binaries, or explicitly
+// trusted old-version fixtures supplied by the isolated test runner.
+func requireInspectionBinary(t *testing.T, binary string) {
+	t.Helper()
+	if !filepath.IsAbs(binary) {
+		t.Fatal("inspection fixture binary requires an absolute path")
+	}
+	info, err := os.Stat(binary)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		t.Fatal("inspection fixture binary is not an executable file")
 	}
 }
 
 func newInspectionFixture(t *testing.T, manager string) inspectionFixture {
 	t.Helper()
-	if manager != engineMgrBin && manager != "/tmp/u1/oldmanager" {
-		t.Fatal("unexpected guest manager path")
-	}
+	requireInspectionBinary(t, manager)
 	root := t.TempDir()
 	f := inspectionFixture{
-		home: t.TempDir(), cluster: t.TempDir(),
+		home: t.TempDir(), cluster: filepath.Join(root, "test's $cluster"), manager: manager,
 		scanner: filepath.Join(root, "scanner"), managerShim: filepath.Join(root, "manager"),
+	}
+	if err := os.Mkdir(f.cluster, 0700); err != nil {
+		t.Fatal("create isolated cluster directory")
 	}
 	// Resolve the same app data layout as the children, without inheriting any
 	// vendor state or changing the launch helpers' isolated-home overrides.
@@ -56,8 +69,11 @@ func newInspectionFixture(t *testing.T, manager string) inspectionFixture {
 	if err != nil {
 		t.Fatal("resolve isolated install fixture")
 	}
+	const managerShim = `#!/bin/sh
+exec "$PAIR_INSPECTION_FIXTURE_MANAGER" --http-port=0 --control-port=0 --loaded-poll-interval=0 --cluster-dir "$PAIR_INSPECTION_FIXTURE_CLUSTER"
+`
 	if os.WriteFile(f.scanner, []byte("#!/bin/sh\nwhile IFS= read -r line; do :; done\n"), 0700) != nil ||
-		os.WriteFile(f.managerShim, []byte(fmt.Sprintf("#!/bin/sh\nexec %s --http-port=0 --control-port=0 --loaded-poll-interval=0 --cluster-dir='%s'\n", manager, f.cluster)), 0700) != nil {
+		os.WriteFile(f.managerShim, []byte(managerShim), 0700) != nil {
 		t.Fatal("create isolated worker shims")
 	}
 	return f
@@ -65,11 +81,10 @@ func newInspectionFixture(t *testing.T, manager string) inspectionFixture {
 
 func (f inspectionFixture) start(t *testing.T, broker string, check func(jsonrpc.Message)) *protocolV2Broker {
 	t.Helper()
-	if broker != brokerBin && broker != "/tmp/u1/oldbroker" {
-		t.Fatal("unexpected guest broker path")
-	}
+	requireInspectionBinary(t, broker)
 	cmd := testCommandInDir(t, f.home, broker, "--scanner-path", f.scanner, "--engine-manager-path", f.managerShim, "--cluster-dir", f.cluster)
-	addTestEnv(t, cmd, "TMPDIR="+t.TempDir())
+	addTestEnv(t, cmd, "TMPDIR="+t.TempDir(),
+		"PAIR_INSPECTION_FIXTURE_MANAGER="+f.manager, "PAIR_INSPECTION_FIXTURE_CLUSTER="+f.cluster)
 	return startProtocolV2BrokerWithCommand(t, cmd, check)
 }
 
@@ -242,13 +257,26 @@ func restartInspectionSource(t *testing.T, p *protocolV2Broker, generation uint6
 	return activated
 }
 
+// Exercise noncanonical test-built binary paths, including characters that
+// would be misinterpreted if the manager shim interpolated them as shell code.
+func inspectionBinaryAlias(t *testing.T, binary, name string) string {
+	t.Helper()
+	alias := filepath.Join(t.TempDir(), "test's $fixtures "+name)
+	if err := os.Symlink(binary, alias); err != nil {
+		t.Fatal("create isolated binary alias")
+	}
+	return alias
+}
+
 // Removing the broker-owned method, dropping subscribed events, or accepting
 // worker identity across a source/connection replacement breaks this proof.
 func testEngineInspectionLifecycle(t *testing.T) {
-	f := newInspectionFixture(t, engineMgrBin)
+	broker := inspectionBinaryAlias(t, brokerBin, "broker")
+	manager := inspectionBinaryAlias(t, engineMgrBin, "manager")
+	f := newInspectionFixture(t, manager)
 	var subscribed bool
 	check := expectNoWorkerInspectionFrame(t)
-	p := f.start(t, brokerBin, func(msg jsonrpc.Message) {
+	p := f.start(t, broker, func(msg jsonrpc.Message) {
 		check(msg)
 		if !subscribed && (msg.Method == inspectEvent || msg.Method == inspectSource) {
 			t.Fatal("broker sent an inspection event before subscription")
@@ -304,7 +332,7 @@ func testEngineInspectionLifecycle(t *testing.T) {
 
 	p.stdin.Close()
 	p.waitExit(t)
-	q := f.start(t, brokerBin, check)
+	q := f.start(t, broker, check)
 	if q.epoch == p.epoch {
 		t.Fatal("new connection did not have a new relay epoch")
 	}
