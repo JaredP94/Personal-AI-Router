@@ -42,6 +42,8 @@ type EngineStatus struct {
 
 // engineState is the per-engine runtime state.
 type engineState struct {
+	inspection     *inspectionSource
+	inspectionBit  inspectionMask
 	inventory      *modelInventoryCache // invalidate before model readers can skip this operation
 	manifest       *Manifest
 	plat           *Platform
@@ -110,7 +112,11 @@ func (st *engineState) lockOperation() {
 	st.inventory.invalidate()
 	st.opDone = make(chan struct{})
 	st.revision++
+	wake := st.inspection.commit(st.inspectionBit, inspectionOperationStarted)
 	st.mu.Unlock()
+	if wake {
+		st.inspection.kick()
+	}
 }
 
 func (st *engineState) unlockOperation() {
@@ -118,8 +124,12 @@ func (st *engineState) unlockOperation() {
 	st.revision++
 	close(st.opDone)
 	st.opDone = nil
+	wake := st.inspection.commit(st.inspectionBit, inspectionOperationEnded)
 	st.mu.Unlock()
 	st.opMu.Unlock()
+	if wake {
+		st.inspection.kick()
+	}
 }
 
 // Executor owns engine lifecycle for every engine known on this host.
@@ -127,6 +137,7 @@ func (st *engineState) unlockOperation() {
 // layer runs the long ones (install, start) in goroutines so the read
 // loop stays responsive.
 type Executor struct {
+	inspection     *inspectionSource
 	inventory      modelInventoryCache
 	llamaHub       *llamaHub
 	llamaFreeSpace func(*os.File) (uint64, error)
@@ -195,7 +206,8 @@ type Executor struct {
 }
 
 func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), baseDir string) *Executor {
-	return &Executor{
+	e := &Executor{
+		inspection:          newInspectionSource(),
 		llamaHub:            newLlamaHub(),
 		llamaFreeSpace:      llamaCacheFree,
 		llamaCommit:         llamaCacheCommit,
@@ -216,6 +228,8 @@ func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), base
 		engines:             make(map[string]*engineState),
 		clock:               time.Now,
 	}
+	e.inspection.sample = e.sampleInspection
+	return e
 }
 
 func (e *Executor) SetReservedPort(port int) error {
@@ -292,12 +306,14 @@ func (e *Executor) state(engine string) (*engineState, error) {
 		return nil, fmt.Errorf("engine %q has no platform block for %s/%s", engine, runtime.GOOS, runtime.GOARCH)
 	}
 	st := &engineState{
-		inventory:  &e.inventory,
-		manifest:   m,
-		plat:       plat,
-		logs:       newLogBuffer(),
-		port:       plat.Runtime.Port,
-		installDir: filepath.Join(e.baseDir, engine),
+		inspection:    e.inspection,
+		inspectionBit: inspectionBit(engine),
+		inventory:     &e.inventory,
+		manifest:      m,
+		plat:          plat,
+		logs:          newLogBuffer(),
+		port:          plat.Runtime.Port,
+		installDir:    filepath.Join(e.baseDir, engine),
 	}
 	if plat.ModelsDir != "" {
 		if plat.Install != nil && plat.Install.Archive != nil && plat.ModelsDir == "{install_dir}-models" {

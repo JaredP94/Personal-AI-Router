@@ -77,6 +77,59 @@ domain socket or Windows named pipe instead. The service is
 same binary runs under any supervisor with zero code change. The `engine:*`
 namespace is the surface the orchestrator/broker forwards from the UI.
 
+## Local bundled-engine inspection (internal worker IPC)
+
+`engine:inspect-updates` takes exactly an empty params object (`{}`); any
+other params return `-32602`. A check that cannot complete or loses its
+observation generation returns `-32000` (inspection unavailable). The result
+and `engine:updates-changed` notification are full snapshots:
+
+```json
+{
+  "instanceId": "e6f09cec-7aff-405a-8089-cc24b5e31a33",
+  "revision": 1,
+  "entries": [
+    {"engine":"ollama","state":"unknown","reason":"no-proof","bundleVersion":"v0.40.15"},
+    {"engine":"llamacpp","state":"blocked","reason":"unsupported"},
+    {"engine":"lmstudio","state":"blocked","reason":"guidance-only"},
+    {"engine":"omlx","state":"blocked","reason":"unsupported"}
+  ]
+}
+```
+
+The four engine IDs are in that order. `instanceId` is random per worker start;
+`revision` increases within that instance and is a positive JS-safe integer,
+not a relay sequence number. Only notifications use the relay-v2 epoch/seq
+fields. This is a local worker contract for the broker, not an HTTP, peer or
+installation endpoint. It carries fixed state/reason codes and optional
+reviewed `installedVersion` / `bundleVersion` labels only.
+
+Inspection uses the supported shipped descriptors and the effective local
+manifest, ignoring only `runtime.port` changes. A bundled label describes an
+exact shipping recipe, not a fresh vendor lookup or a claim about installed
+bytes. Ordinary Ollama markers cannot prove an artifact, even if a digest is
+present. A matching llama.cpp archive marker and contained layout still require
+signature verification (`blocked/archive-verification-required`); inspection
+never runs `codesign` or the engine. LM Studio and oMLX use vendor guidance. No
+production upgrade pairs are enabled. Inspection does not probe listeners,
+download, install, uninstall, change files, or grant permission to do so.
+
+There is no sampling before the first check and no polling. Concurrent checks
+share one filesystem sample with a five-second budget. A generation change
+invalidates the old sample; operation starts and changes in installed/adopted
+selection (including silent passive observations) invalidate the last result.
+Once observed, affected entries are replaced with `blocked/unstable`; terminal
+and passive commits can coalesce one replacement check. While an operation is
+active, a check returns `blocked/busy` rather than waiting on its lifecycle
+lock. Changed and invalidation frames are serialized, not emitted per read.
+No filesystem I/O happens under the engine state or publication mutexes.
+
+Metadata is sampled before and after bounded, root-contained reads; marker
+reads are limited to 16 KiB and reject malformed or duplicate fields. Results
+are point-in-time observations, not an exclusion lock, tamper detection or
+content verification. External writers may change evidence without triggering
+an event; refresh to observe it again. Manual lifecycle RPCs are unchanged.
+
 ## One-shot executable resolution
 
 For normal CLI use, prefer [`nvpair engine <engine> [args...]`](../../docs/getting-started.mdx#using-an-engines-own-command-line),
@@ -293,6 +346,7 @@ Requests (caller → service):
 |---|---|---|
 | `worker/health` | — | `{"ok":true}` — control-loop responsiveness only |
 | `engine:get-installed` | — | `{ engines: [EngineStatus] }` |
+| `engine:inspect-updates` | `{}` | [local inspection snapshot](#local-bundled-engine-inspection-internal-worker-ipc) (internal) |
 | `engine:describe` | `{ engine }` | the engine's manifest |
 | `engine:status` | `{ engine }` | `EngineStatus` |
 | `engine:install` | `{ engine, start?, port?, bind? }` | `EngineStatus` (after install; also starts it if `start:true`) |
@@ -536,7 +590,7 @@ capabilities unchanged, not capabilities inferred from the caller's manifests.
 Clients must treat an absent `capabilities` object from an older peer as all-false.
 
 Notifications (service → caller): `engine:ready{version}`,
-`engine:state-changed{EngineStatus}`,
+`engine:state-changed{EngineStatus}`, `engine:updates-changed{instanceId,revision,entries}` (internal),
 `engine:models-changed{engine, models}` — pushed when an engine's set of
 loaded (in-memory) models changes (explicit load/unload, JIT auto-load, or
 TTL/idle eviction); `models` is the full `engine:models` shape (incl.

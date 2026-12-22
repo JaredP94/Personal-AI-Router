@@ -136,6 +136,11 @@ func (m *Manager) Run(ctx context.Context) error {
 		slog.Warn("failed to subscribe to discovery relay for ec peers", "err", err)
 	}
 
+	// Inspection waits for explicit local interest; it has no watcher or poll.
+	go m.exec.inspection.publish(ctx, func(snapshot inspectionSnapshot) {
+		_ = m.codec.Notify(inspectionChanged, snapshot)
+	})
+
 	// Watch each running engine's loaded-model set and emit engine:models-changed
 	// on change (load/unload, JIT auto-load, TTL eviction). Bound to ctx: stops
 	// when the read loop exits below.
@@ -240,6 +245,20 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 		}
 		log.Println("shutdown requested via JSON-RPC")
 		m.cancel()
+
+	case inspectionMethod:
+		if !validInspectionParams(msg.Params) {
+			m.codec.RespondError(msg.ID, -32602, "expected empty object")
+			return
+		}
+		go func() {
+			snapshot, err := m.exec.inspectUpdates(ctx)
+			if err != nil {
+				m.codec.RespondError(msg.ID, -32000, "inspection unavailable")
+				return
+			}
+			m.codec.Respond(msg.ID, snapshot)
+		}()
 
 	case "engine:get-installed":
 		go func() {

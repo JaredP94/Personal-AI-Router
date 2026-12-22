@@ -59,10 +59,15 @@ func (e *Executor) Detect(engine string) (bool, error) {
 	if binPath != "" {
 		st.binPath = binPath
 	}
+	wake := false
 	if changed {
 		st.revision++
+		wake = st.inspection.commit(st.inspectionBit, inspectionObserved)
 	}
 	st.mu.Unlock()
+	if wake {
+		st.inspection.kick()
+	}
 	return installed, nil
 }
 
@@ -343,13 +348,21 @@ func (e *Executor) refreshPassiveStatus(engine string, st *engineState, key stat
 		}
 	}
 	after := statusLocked(engine, st)
-	if before != after || oldBinPath != st.binPath || oldAdopted != st.adopted {
+	selectionChanged := before.Installed != after.Installed || oldBinPath != st.binPath || oldAdopted != st.adopted
+	if before != after || selectionChanged {
 		st.revision++
+	}
+	wake := false
+	if selectionChanged {
+		wake = st.inspection.commit(st.inspectionBit, inspectionObserved)
 	}
 	// Committed here, past the staleness check above, so a probe that was in
 	// flight across a lifecycle operation cannot leave its refusal behind.
 	st.refusal = refusal
 	st.mu.Unlock()
+	if wake {
+		st.inspection.kick()
+	}
 	if emit {
 		e.emitState(engine)
 	}
