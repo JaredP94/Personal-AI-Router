@@ -318,7 +318,7 @@ func (b *Broker) sendSettingsPublications() {
 	}
 }
 
-func (b *Broker) validateSettingsPortsLocked(ctx context.Context, engine string, config settings.Config, current settings.Snapshot) error {
+func (b *Broker) validateSettingsPortsLocked(ctx context.Context, engine string, config settings.Config, current settings.Snapshot, restartingEngine bool) error {
 	if config.ServerPort < 1 || config.ServerPort > 65535 || (config.ProxyPort < 1 || config.ProxyPort > 65535) {
 		return fmt.Errorf("ports must be between 1 and 65535")
 	}
@@ -371,15 +371,28 @@ func (b *Broker) validateSettingsPortsLocked(ctx context.Context, engine string,
 			}
 		}
 	}
-	for _, port := range []int{config.ServerPort, config.ProxyPort} {
-		if port == 0 {
+	restartingOffListener := current.Running && restartingEngine && config.ServerPort != current.EffectiveServerPort
+	if current.Running && current.EffectiveServerPort > 0 && config.ProxyPort == current.EffectiveServerPort && !restartingOffListener {
+		return fmt.Errorf("port %d is already in use by the running engine", config.ProxyPort)
+	}
+	for _, candidate := range []struct {
+		port int
+		skip bool
+	}{
+		{
+			port: config.ServerPort,
+			skip: config.ServerPort == current.EffectiveProxyPort || (current.Running && config.ServerPort == current.EffectiveServerPort),
+		},
+		{
+			port: config.ProxyPort,
+			skip: config.ProxyPort == current.EffectiveProxyPort || (restartingOffListener && config.ProxyPort == current.EffectiveServerPort),
+		},
+	} {
+		if candidate.port == 0 || candidate.skip {
 			continue
 		}
-		if port == current.EffectiveProxyPort || (current.Running && port == current.EffectiveServerPort) {
-			continue
-		}
-		if !tcpPortAvailable(port) {
-			return fmt.Errorf("port %d is already in use", port)
+		if !tcpPortAvailable(candidate.port) {
+			return fmt.Errorf("port %d is already in use", candidate.port)
 		}
 	}
 	return nil
@@ -406,7 +419,7 @@ func (b *Broker) previewSettingsLocked(ctx context.Context, p settings.Request) 
 		preview.Errors["settings"] = current.Reason
 	}
 	if len(preview.Errors) == 0 && preview.Conflict == nil {
-		if err := b.validateSettingsPortsLocked(ctx, p.Engine, preview.Settings, current); err != nil {
+		if err := b.validateSettingsPortsLocked(ctx, p.Engine, preview.Settings, current, preview.Restart); err != nil {
 			preview.Errors["ports"] = err.Error()
 		}
 	}

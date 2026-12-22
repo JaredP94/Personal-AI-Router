@@ -20,7 +20,10 @@ func TestPairingCompletionPublishesOriginalHostnameForCleanup(t *testing.T) {
 			const inviteID = "manual-hostname"
 			m.putInvite(&Invite{InviteID: inviteID, ClusterID: "cluster-1", State: inviteStatePending})
 			sess := putInviterSession(t, m, inviteID, "cluster-1")
-			sess.joinerAddr = "Workstation.tail.example:14321"
+			// The walk contacted the frozen numeric address; the hostname the
+			// caller entered is what the cleanup association reports.
+			sess.joinerAddr = "192.0.2.51:14321"
+			sess.joinerName = "Workstation.tail.example:14321"
 			if !commit {
 				m.setClusterIdentity("", "")
 			}

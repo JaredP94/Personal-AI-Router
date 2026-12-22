@@ -5,12 +5,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -116,7 +119,7 @@ func TestReachableEndpointFirstLeadsWithTheAddressThatAnswers(t *testing.T) {
 	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
 	answering := net.JoinHostPort("127.0.0.1", portStr)
 
-	got := reachableEndpointFirst([]string{unreachableAddr, answering})
+	got := newTestManager(t).reachableEndpointFirst(t.Context(), []string{unreachableAddr, answering})
 	if len(got) != 2 || got[0] != answering || got[1] != unreachableAddr {
 		t.Fatalf("reachableEndpointFirst = %v, want the answering address first and the other retained", got)
 	}
@@ -126,8 +129,9 @@ func TestReachableEndpointFirstLeadsWithTheAddressThatAnswers(t *testing.T) {
 // there is nothing to choose between, so pairing must not spend a handshake before
 // its own request.
 func TestReachableEndpointFirstSingleCandidateSkipsConfirmation(t *testing.T) {
+	m := newTestManager(t)
 	start := time.Now()
-	got := reachableEndpointFirst([]string{unreachableAddr})
+	got := m.reachableEndpointFirst(t.Context(), []string{unreachableAddr})
 	if len(got) != 1 || got[0] != unreachableAddr {
 		t.Fatalf("reachableEndpointFirst = %v, want [%s]", got, unreachableAddr)
 	}
@@ -185,7 +189,8 @@ func TestPairingWalksPastAnEndpointThatAnswersButCannotPair(t *testing.T) {
 	wrongMachine, wrongHits := pairingProbeServer(t, http.StatusInternalServerError, `{}`)
 	alsoBroken, alsoHits := pairingProbeServer(t, http.StatusInternalServerError, `{}`)
 
-	_, pin, err := m.pairAtFirstWorkingEndpoint("inv-walk", []string{wrongMachine, alsoBroken}, cid, m.sessGen.Load())
+	walk := m.pairAtFirstWorkingEndpoint(t.Context(), "inv-walk", frozenAt(wrongMachine, alsoBroken), cid, m.sessGen.Load())
+	pin, err := walk.pin, walk.err
 	if err == nil {
 		t.Fatal("pairing reported success with every endpoint failing")
 	}
@@ -213,7 +218,7 @@ func TestPairingStopsAtAnExplicitRefusal(t *testing.T) {
 		`{"rejected":true,"reason":"already-clustered"}`)
 	second, secondHits := pairingProbeServer(t, http.StatusInternalServerError, `{}`)
 
-	_, _, err := m.pairAtFirstWorkingEndpoint("inv-refused", []string{refusing, second}, cid, m.sessGen.Load())
+	err := m.pairAtFirstWorkingEndpoint(t.Context(), "inv-refused", frozenAt(refusing, second), cid, m.sessGen.Load()).err
 	var rejected *pairingRejectedError
 	if !errors.As(err, &rejected) {
 		t.Fatalf("err = %v, want a pairing refusal", err)
@@ -241,7 +246,7 @@ func TestPairingDoesNotWalkAfterOurOwnClusterIsGone(t *testing.T) {
 	second, secondHits := pairingProbeServer(t, http.StatusInternalServerError, `{}`)
 
 	// A stale session generation is what a teardown leaves behind.
-	_, _, err := m.pairAtFirstWorkingEndpoint("inv-gone", []string{first, second}, cid, m.sessGen.Load()+1)
+	err := m.pairAtFirstWorkingEndpoint(t.Context(), "inv-gone", frozenAt(first, second), cid, m.sessGen.Load()+1).err
 	if !errors.Is(err, errPairingClusterGone) {
 		t.Fatalf("err = %v, want %v", err, errPairingClusterGone)
 	}
@@ -274,7 +279,8 @@ func TestPairingStopsWhenTheInviteIsCanceledMidWalk(t *testing.T) {
 	next, nextHits := pairingProbeServer(t, http.StatusInternalServerError, `{}`)
 
 	first := strings.TrimPrefix(canceling.URL, "http://")
-	_, pin, err := m.pairAtFirstWorkingEndpoint("inv-cancel", []string{first, next}, cid, m.sessGen.Load())
+	walk := m.pairAtFirstWorkingEndpoint(t.Context(), "inv-cancel", frozenAt(first, next), cid, m.sessGen.Load())
+	pin, err := walk.pin, walk.err
 	if !errors.Is(err, errPairingAbandoned) {
 		t.Fatalf("err = %v, want %v", err, errPairingAbandoned)
 	}
@@ -364,4 +370,314 @@ func TestCanceledInviteIsNotRepublishedByALaterAddress(t *testing.T) {
 	if _, live := m.getSession("inv-republish"); live {
 		t.Error("the pairing session outlived the canceled invite; a Completion could still be served")
 	}
+}
+
+type walkResult struct {
+	sess *pairingSession
+	pin  string
+	err  error
+}
+
+// supersededWalkFixture is an inviter listening for Completion on its own
+// loopback port, a pending outbound invite, a first address that fails its
+// Initial Exchange after the test observes that attempt's session, and a gated
+// real joiner at the second address.
+type supersededWalkFixture struct {
+	inviter, joiner *Manager
+	capture         *terminalNotificationCapture
+	gate            *pairingGate
+	first, second   string
+	firstHit        chan *pairingSession
+	onFirst         func()
+	id, cid         string
+}
+
+func newSupersededWalkFixture(t *testing.T, id string) *supersededWalkFixture {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	_, port := splitAddr(ln.Addr().String(), 0)
+	f := &supersededWalkFixture{inviter: newTestManagerPort(t, port), id: id, firstHit: make(chan *pairingSession, 1)}
+	inviterSrv := httptest.NewUnstartedServer(http.HandlerFunc(f.inviter.handlePairing))
+	_ = inviterSrv.Listener.Close()
+	inviterSrv.Listener = ln
+	inviterSrv.Start()
+	t.Cleanup(inviterSrv.Close)
+	f.inviter.addSelfMember()
+	f.capture = captureNotifications(t, f.inviter)
+	f.cid, _ = f.inviter.clusterIdentity()
+	publishPendingInvite(t, f.inviter, id)
+
+	var once sync.Once
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var env pairingEnvelope
+		if json.Unmarshal(body, &env) != nil || env.Phase != "initial" {
+			respondPairing(w, nil) // best-effort cancel notification
+			return
+		}
+		once.Do(func() {
+			sess, _ := f.inviter.getSession(env.InviteID)
+			f.firstHit <- sess
+			if f.onFirst != nil {
+				f.onFirst()
+			}
+		})
+		http.Error(w, "{}", http.StatusInternalServerError)
+	}))
+	t.Cleanup(first.Close)
+	f.first = strings.TrimPrefix(first.URL, "http://")
+	f.joiner = testManagerAt(t, t.TempDir(), 14998)
+	f.gate, f.second = newPairingGate(t, f.joiner)
+	return f
+}
+
+// walk starts the real address walk in the background.
+func (f *supersededWalkFixture) walk(t *testing.T) <-chan walkResult {
+	t.Helper()
+	result := make(chan walkResult, 1)
+	done := make(chan struct{})
+	gen := f.inviter.sessGen.Load()
+	ctx := t.Context()
+	go func() {
+		defer close(done)
+		walk := f.inviter.pairAtFirstWorkingEndpoint(ctx, f.id, frozenAt(f.first, f.second), f.cid, gen)
+		result <- walkResult{walk.sess, walk.pin, walk.err}
+	}()
+	t.Cleanup(func() {
+		f.gate.open()
+		select {
+		case <-done:
+		case <-time.After(2 * pairingHTTPTimeout):
+			t.Error("P2-ASSERT: the address walk did not finish during cleanup")
+		}
+	})
+	return result
+}
+
+// cancel runs the real cancel-invite handler. It is called from server and
+// helper goroutines, so it does not use the test's T.
+func (f *supersededWalkFixture) cancel() {
+	params, _ := json.Marshal(cancelInviteParams{InviteID: f.id})
+	id := json.RawMessage("77")
+	f.inviter.handleCancelInvite(&Message{JSONRPC: "2.0", ID: &id, Params: params})
+}
+
+func awaitResult[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	return awaitWithin(t, ch, 10*time.Second, what)
+}
+
+// promptBound limits work that must not wait on a held network round trip. It
+// is well below pairingHTTPTimeout, so an exchange's own timeout cannot release
+// a wrongly held lock first and mask the failure.
+const promptBound = 3 * time.Second
+
+func awaitWithin[T any](t *testing.T, ch <-chan T, bound time.Duration, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(bound):
+		t.Fatalf("P2-ASSERT: timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
+func countMethod(t *testing.T, capture *terminalNotificationCapture, method string) int {
+	t.Helper()
+	count := 0
+	for _, msg := range decodedFrames(t, capture) {
+		if msg.Method == method {
+			count++
+		}
+	}
+	return count
+}
+
+// rpcInviteState returns the invitation state an RPC answered to request id,
+// and whether it answered with a result rather than an error.
+func rpcInviteState(t *testing.T, capture *terminalNotificationCapture, id string) (InviteState, bool) {
+	t.Helper()
+	for _, msg := range decodedFrames(t, capture) {
+		if msg.ID == nil || string(*msg.ID) != id {
+			continue
+		}
+		if msg.Error != nil {
+			return "", false
+		}
+		var result struct {
+			State InviteState `json:"state"`
+		}
+		if json.Unmarshal(msg.Result, &result) != nil {
+			t.Fatal("P2-ASSERT: an RPC result could not be decoded")
+		}
+		return result.State, true
+	}
+	t.Fatal("P2-ASSERT: the RPC did not answer")
+	return "", false
+}
+
+// expectNoReopen tears the cluster down and checks that nothing a finished
+// pairing still holds can make its invitation pending again.
+func (f *supersededWalkFixture) expectNoReopen(t *testing.T, sessions ...*pairingSession) {
+	t.Helper()
+	if err := f.inviter.teardownClusterLocal(); err != nil {
+		t.Fatal(err)
+	}
+	for _, sess := range sessions {
+		if sess == nil {
+			continue
+		}
+		if _, applied := f.inviter.publishInitialSetup(context.Background(), f.id, sess, "000000"); applied {
+			t.Fatal("P2-ASSERT: a session published after teardown")
+		}
+	}
+	if rec := completionAttempt(f.inviter, f.id, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("P2-ASSERT: completion after teardown got status %d, want 409", rec.Code)
+	}
+	if inv, ok := f.inviter.getInvite(f.id); ok && inv.State == inviteStatePending {
+		t.Fatal("P2-ASSERT: teardown reopened the invitation")
+	}
+	if _, live := f.inviter.getSession(f.id); live {
+		t.Fatal("P2-ASSERT: a session survived teardown")
+	}
+}
+
+// TestSupersededInitialSessionCannotComplete: the walk replaces the first
+// address's failed session with the next address's. Only the active session may
+// publish a PIN or complete, exactly one completion commits, a cancel between
+// addresses or during the replacement's setup ends the pairing, and teardown
+// never reopens the invitation.
+func TestSupersededInitialSessionCannotComplete(t *testing.T) {
+	t.Run("replacement after first address failure", func(t *testing.T) {
+		f := newSupersededWalkFixture(t, "inv-superseded")
+		result := f.walk(t)
+		obsolete := awaitResult(t, f.firstHit, "the first address")
+		awaitGate(t, f.gate)
+		active, live := f.inviter.getSession(f.id)
+		if obsolete == nil || !live || active == obsolete {
+			t.Fatal("P2-ASSERT: the second address did not replace the first session")
+		}
+		// Mid-setup: nothing completes and the obsolete session cannot publish.
+		if rec := boundedCompletion(t, f.inviter, f.id, nil); rec.Code != http.StatusConflict {
+			t.Fatalf("P2-ASSERT: completion during replacement setup got status %d, want 409", rec.Code)
+		}
+		if _, applied := f.inviter.publishInitialSetup(context.Background(), f.id, obsolete, "000000"); applied {
+			t.Fatal("P2-ASSERT: the obsolete session published during replacement setup")
+		}
+		f.gate.open()
+		r := awaitResult(t, result, "the walk")
+		if r.err != nil || r.sess != active || r.pin == "" {
+			t.Fatalf("P2-ASSERT: replacement did not pair (err %v, active %v)", r.err != nil, r.sess == active)
+		}
+		if _, applied := f.inviter.publishInitialSetup(context.Background(), f.id, obsolete, "000000"); applied {
+			t.Fatal("P2-ASSERT: the obsolete session published after replacement setup")
+		}
+		if current, _ := f.inviter.getSession(f.id); current != active {
+			t.Fatal("P2-ASSERT: an obsolete publication attempt displaced the active session")
+		}
+		if state, applied := f.inviter.publishInitialSetup(context.Background(), f.id, r.sess, r.pin); !applied || state != inviteStatePending {
+			t.Fatalf("P2-ASSERT: active session could not publish (state %q)", state)
+		}
+		if inv, _ := f.inviter.getInvite(f.id); inv.Pin == nil || *inv.Pin != r.pin {
+			t.Fatal("P2-ASSERT: the published PIN is not the active session's")
+		}
+
+		// The joiner completes against the active session, exactly once.
+		joined, ok := f.joiner.getSession(f.id)
+		if !ok {
+			t.Fatal("P2-ASSERT: joiner has no session to respond with")
+		}
+		joined.mu.Lock()
+		err := f.joiner.runCompletionExchangeLocked(joined, r.pin)
+		joined.mu.Unlock()
+		if err != nil {
+			t.Fatal("P2-ASSERT: completion against the active session failed")
+		}
+		var wg sync.WaitGroup
+		codes := make([]int, 2)
+		for i := range codes {
+			wg.Go(func() { codes[i] = completionAttempt(f.inviter, f.id, nil).Code })
+		}
+		wg.Wait()
+		inv, _ := f.inviter.getInvite(f.id)
+		if inv.State != inviteStatePaired || codes[0] != http.StatusOK || codes[1] != http.StatusOK {
+			t.Fatalf("P2-ASSERT: duplicate completions after success: state %q, codes %v", inv.State, codes)
+		}
+		if got := countMethod(t, f.capture, "cluster:pairing-completed"); got != 1 {
+			t.Fatalf("P2-ASSERT: %d completions committed, want 1", got)
+		}
+		if len(f.inviter.trust.List()) != 1 || len(f.inviter.snapshotNodes()) != 2 {
+			t.Fatal("P2-ASSERT: completion did not admit exactly one peer")
+		}
+		f.expectNoReopen(t, obsolete, active)
+	})
+
+	t.Run("cancel between addresses", func(t *testing.T) {
+		f := newSupersededWalkFixture(t, "inv-cancel-between")
+		f.onFirst = func() { f.cancel() }
+		result := f.walk(t)
+		obsolete := awaitResult(t, f.firstHit, "the first address")
+		r := awaitResult(t, result, "the walk")
+		if !errors.Is(r.err, errPairingAbandoned) || r.pin != "" {
+			t.Fatal("P2-ASSERT: cancel between addresses did not end the walk")
+		}
+		if state, ok := rpcInviteState(t, f.capture, "77"); !ok || state != inviteStateCanceled {
+			t.Fatalf("P2-ASSERT: cancel answered %q (result=%v), want canceled", state, ok)
+		}
+		select {
+		case <-f.gate.entered:
+			t.Fatal("P2-ASSERT: the walk contacted the next address after cancel")
+		default:
+		}
+		if state, applied := f.inviter.publishInitialSetup(context.Background(), f.id, obsolete, "000000"); applied || state != inviteStateCanceled {
+			t.Fatalf("P2-ASSERT: canceled pairing published or reported %q", state)
+		}
+		if rec := completionAttempt(f.inviter, f.id, nil); rec.Code != http.StatusConflict {
+			t.Fatalf("P2-ASSERT: completion after cancel got status %d, want 409", rec.Code)
+		}
+		if got := countMethod(t, f.capture, "cluster:pairing-completed"); got != 0 {
+			t.Fatalf("P2-ASSERT: %d completions committed after cancel", got)
+		}
+		f.expectNoReopen(t, obsolete)
+	})
+
+	t.Run("cancel during replacement setup", func(t *testing.T) {
+		f := newSupersededWalkFixture(t, "inv-cancel-setup")
+		result := f.walk(t)
+		awaitResult(t, f.firstHit, "the first address")
+		awaitGate(t, f.gate)
+		active, _ := f.inviter.getSession(f.id)
+		canceled := make(chan struct{})
+		go func() {
+			defer close(canceled)
+			f.cancel()
+		}()
+		// No lock is held across the held round trip, so cancel completes now.
+		awaitWithin(t, canceled, promptBound, "cancel while setup waits on the network")
+		if inv, ok := f.inviter.getInvite(f.id); !ok || inv.State != inviteStateCanceled {
+			t.Fatal("P2-ASSERT: cancel during setup did not cancel the invitation")
+		}
+		if state, ok := rpcInviteState(t, f.capture, "77"); !ok || state != inviteStateCanceled {
+			t.Fatalf("P2-ASSERT: cancel answered %q (result=%v), want canceled", state, ok)
+		}
+		f.gate.open()
+		r := awaitResult(t, result, "the walk")
+		if r.sess != nil {
+			if state, applied := f.inviter.publishInitialSetup(context.Background(), f.id, r.sess, r.pin); applied || state != inviteStateCanceled {
+				t.Fatalf("P2-ASSERT: setup finishing after cancel published or reported %q", state)
+			}
+		}
+		if inv, _ := f.inviter.getInvite(f.id); inv.State != inviteStateCanceled || inv.Pin != nil {
+			t.Fatal("P2-ASSERT: canceled invitation was republished")
+		}
+		if rec := completionAttempt(f.inviter, f.id, nil); rec.Code != http.StatusConflict {
+			t.Fatalf("P2-ASSERT: completion after cancel got status %d, want 409", rec.Code)
+		}
+		f.expectNoReopen(t, active, r.sess)
+	})
 }

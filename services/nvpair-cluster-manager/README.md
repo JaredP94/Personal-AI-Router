@@ -92,6 +92,9 @@ settings store**. Concretely, the parent must:
   sends a newer invite before the first is answered, the manager emits
   `cluster:invite-canceled` for the old ID before `cluster:invite-received`
   for the replacement; dismiss the old prompt and keep the newest one.
+  Newer means set up later on this node, not delivered later: a setup that
+  began earlier and whose messages arrive late, after a newer invitation
+  from the same node is shown, is refused and replaces nothing.
 - **Resolve invite targets to an address.** `cluster:invite-node` takes a
   reachable `address` (and optional `port`/`nodeId`). You pick the target
   (from `nvpair-node-scanner`, manual nodes, etc.) and pass a resolved
@@ -162,8 +165,10 @@ as a JSON-RPC `error`. See [Errors](#errors).
 //   -> <Invite with state:"paired">   (state:"failed" + reason:"incorrect-pin" on a wrong PIN; state:"declined" if accept:false)
 //   On decline the joiner also best-effort notifies the inviter (pairing phase "decline"),
 //   so the inviter's invite-status flips to "declined" and it pushes cluster:invite-declined.
-//   On a wrong PIN it likewise notifies the inviter (pairing phase "fail"), so the inviter's
-//   invite-status flips to "failed" (reason:"incorrect-pin") and it pushes cluster:invite-failed.
+//   On a wrong PIN it likewise notifies the inviter (pairing phase "fail").
+//   If the inviter has already rejected the PIN locally, it records that failure
+//   without waiting for this notification. The invite-status flips to "failed"
+//   (reason:"incorrect-pin") and the inviter pushes cluster:invite-failed once.
 //   If the user never responds, the invite times out on both sides after the invite TTL
 //   (default 5m): the receiver expires it, clears the PIN prompt, and notifies the inviter
 //   (pairing phase "expire"); both push cluster:invite-expired (see below).
@@ -173,9 +178,12 @@ as a JSON-RPC `error`. See [Errors](#errors).
 ```
 
 `cluster:invite-node` and `cluster:respond-to-invite` block on multi-round
-network I/O for up to the pairing timeout. The manager processes requests
-concurrently and **responses may return out of order** (match by `id`), so
-set your per-request timeout above the pairing timeout for these two.
+network I/O for up to the pairing timeout. The manager handles local
+requests one at a time, in arrival order: while one of these two runs, every
+later request, including `cluster:cancel-invite`, `cluster:leave` and
+`worker/health`, waits behind it. Match responses by `id`, and set your
+per-request timeout above the pairing timeout for these two and for requests
+you send while one of them runs.
 
 ## Notifications (manager → caller)
 
@@ -205,9 +213,11 @@ authority. Failed/abandoned pairings emit no completion association.
 // with empty id) so both sides end standalone. An intentional solo cluster is kept.
 {"jsonrpc":"2.0","method":"cluster:invite-declined","params": <Invite with state:"declined", pin:null> }
 
-// Inviter-side: the Completion Exchange failed (today only a wrong PIN). Show an
-// "Incorrect PIN" error keyed on reason:"incorrect-pin" (empty reason for other causes).
-// Same provenance-safe cleanup as decline (a throwaway auto-created solo cluster is left).
+// Inviter-side: the Completion Exchange failed. Show an "Incorrect PIN" error
+// keyed on reason:"incorrect-pin" (empty reason for other causes). A terminal
+// failure closes this invitation and its session; a late duplicate has no effect.
+// Same cleanup as decline: preserve intentional clusters, admitted peers, and
+// sibling pending invitations.
 {"jsonrpc":"2.0","method":"cluster:invite-failed","params": <Invite with state:"failed", reason:"incorrect-pin", pin:null> }
 
 // A pending invite hit its TTL without accept/decline. Emitted on the INVITER
@@ -355,6 +365,98 @@ cleaning or renaming it, and without touching disk or announcing a change.
   endpoints** (`POST /v1/cluster/members/remove` and `POST /v1/cluster/roster`,
   reachable only by already-paired peers). Open `14321/tcp` in the firewall
   / installer rules.
+- Pairing phases are ordered per invitation. The inviter answers a
+  Completion request with HTTP `409` until that invitation's Initial Exchange
+  and PIN setup have finished, without advancing the exchange; a retried
+  final Completion after success still receives the cached success response.
+  When an invite tries several addresses, only the attempt that finished
+  setup publishes the PIN and can complete. Once the joiner has shown an
+  invitation (`cluster:invite-received`), a later Initial Exchange message
+  for it, invalid or repeated, is answered by the protocol (a protocol error
+  when it is invalid; a repeated message need not be one) without ending the
+  invitation or showing it again. A new Initial Exchange for an invite ID that already has
+  a recorded outcome receives HTTP `409` and changes nothing.
+- Inviter budget and address fallback: one invitation's network work, from
+  resolving its candidate addresses and ordering them by reachability (one
+  probe, ending at most 1 second after it starts, that puts first the
+  best-ranked address to accept a connection by then) to any dismissal, is
+  bounded by one 24-second budget. Setup gets the first 22 seconds, each
+  request at most 10 of them (connecting at most 3), and the last 2 are
+  reserved for dismissal. A host name is resolved once, before any pairing
+  traffic, to its first address; a name that does not resolve in time is not
+  used, and a name for an address already in the list is not tried twice.
+  Every setup and cancel request then goes directly to that numeric address
+  (with its port and IPv6 zone): no proxy from the environment, no redirect
+  followed, no later lookup. A completed pairing still reports the address as
+  it was given. The same invite ID moves on to the next address only when the
+  attempt's first request never connected (refused, or the connect timed out)
+  or was answered directly, and read completely, with `400`, `429`, `500` or
+  a `409` that is one line of plain text; no cancel is sent then. Any other
+  failure ends the invitation `failed` (only a complete JSON refusal before
+  the invitation is shown ends it `rejected`): a redirect, a gateway error, a
+  `409` that is neither plain text nor a complete refusal, an unreadable or
+  oversize reply, a setup reply whose members repeat, appear in another case
+  or are null, a timeout, a reply lost after the joiner may have shown the
+  invitation, or a final setup reply other than `200` with a JSON object whose
+  `msg` is present and empty. Send a fresh invitation then. A setup whose
+  budget runs out before its PIN is published, even while publication waits
+  for local locks, or that a cancel or teardown overtakes, publishes no PIN.
+  The joiner's Completion and the inviter's cancel read their replies as
+  before.
+- Dismissal: when a setup may have reached a joiner, the inviter records its
+  own outcome first and then, before answering the invite request, sends one
+  best-effort cancel to the address it tried. If the joiner may already show
+  the invitation, it also sends one to the first address it had not tried,
+  where the same joiner may still be reachable; candidate addresses are not
+  authenticated, so that may be another node, where a cancel for an unknown
+  invite ID changes nothing. Both are sent at once, never retried, bounded by
+  2 seconds and the rest of the budget, and their replies are not
+  interpreted. Nothing proves a joiner received one: a joiner that no address
+  reaches keeps its prompt until its own expiry, and setup traffic delayed in
+  the network can leave an unshown setup on a joiner until its expiry,
+  holding one of its 64 pending-setup slots meanwhile.
+- The budget bounds network work, not how long a caller waits: queued
+  requests, lock waits and disk writes come on top. It also exceeds the
+  broker's 5-second worker health deadline, so a long invitation can fail a
+  health probe, and several in a row can get this worker restarted.
+- A cancel, a joiner's terminal signal or a teardown applied while the
+  inviter's Initial Exchange runs stops it before its next round trip. Local
+  requests wait their turn (see above), so a `cluster:cancel-invite` or
+  `cluster:leave` sent while `cluster:invite-node` runs is applied only after
+  that request answers; a joiner's signal or a removal by a peer arrives
+  over the network and can be applied in between. On the joiner, a delivered
+  cancel for an invitation whose Initial Exchange is still in flight drops
+  that setup and records its invite ID as canceled, so it is never shown and a
+  later exchange for that ID receives `409`; nothing is notified because
+  nothing was shown. A cancel for an ID the joiner has no session for changes
+  nothing. Older and newer follow the order in which this joiner registered
+  the setups (on their first setup request), not when later messages arrive,
+  the invite IDs, clocks or anything the inviter sends; this says nothing
+  about which invitation the inviter intended last. A joiner supersedes a
+  sender's older pending invitations only when the newer one can be
+  published (no teardown pending, not already clustered, none of the older
+  ones being answered at that moment), and sends `cluster:invite-received`
+  before a cancel delivered for that invitation is applied and notified. A
+  setup registered before an invitation from the same sender that is already
+  shown and still pending is not published, however late its key-exchange
+  request arrives, so it never replaces that invitation. The joiner shows an invitation while answering the
+  key-exchange request, and only then sends its protocol reply. Otherwise it
+  answers HTTP `400` when the inviter's pairing information cannot be read,
+  the rejected `409` (`already-clustered`) when it is already clustered, and a
+  plain `409` when a teardown is pending, the invite ID has a recorded
+  outcome, the setup was replaced, an older invitation from the same sender
+  is being answered, or a newer one from the same sender is already shown;
+  it releases only that unshown setup and records nothing for its invite ID,
+  and every shown invitation keeps its prompt, session and expiry. The final
+  setup message for a shown invitation receives `200` with an empty message.
+  A decline, failure or expiry signal that arrives while an invite moves to
+  its next address ends the invitation.
+- Logs of the outbound pairing requests (the inviter's setup and cancel, the
+  joiner's Completion and terminal signals) use fixed failure categories and
+  numeric HTTP status codes, not response text or target URLs. Inbound
+  handlers are outside this statement.
+  A joiner that cannot read the inviter's pairing information logs a fixed
+  message without the invite ID or the peer-supplied cause.
 - The manager no longer runs its own `_nvpair-cluster-manager` mDNS
   advertise/browse. Its `cl` port is registered with the
   `nvpair-node-scanner` discovery daemon (carried on this node's one

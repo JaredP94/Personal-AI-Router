@@ -280,7 +280,7 @@ recursively retrying recovery while holding the engine lock. Both are authorized
 at the same `doStart` chokepoint, even though the journal is still `applying`.
 Missing broker authority or a missing, revoked or wrong-engine grant fails closed;
 adding a direct `doStart` caller cannot bypass reconciliation.
-An unreadable journal blocks all three settings-managed engines, since none of
+An unreadable journal blocks all four settings-managed engines, since none of
 their accepted settings can be established safely; it does not change saved intent.
 Reusing a request ID with identical input returns its receipt without another
 restart; reusing it for different input or applying a stale revision is refused.
@@ -289,13 +289,22 @@ The broker atomically records accepted intent in private
 `engine-settings-operations.json` (mode `0600`) before runtime mutation, then
 records its outcome. Interrupted accepted operations are replayed before enabled
 engine restoration. Saved explicit choices suppress automatic facade moves.
-Engine overrides and the three existing proxy port stores remain the runtime
+Engine overrides and the four existing proxy port stores remain the runtime
 component stores. Port validation reserves PAIR services, the inherited Ollama
-proxy alias, every configured engine, and all three configured/live proxies.
+proxy alias, every configured engine, and the other three proxies' configured
+and live ports.
+When a running engine's effective listening port differs from its configured
+server port, moving the proxy onto that effective listener is rejected unless
+the preview guarantees the engine restarts away from it. Unchanged server
+ports stay valid. A valid proxy-only move does not restart the engine, so the
+proxy keeps routing to the engine's observed listener, even when that differs
+from the configured server port. If the proxy refuses the new port at
+`set-port`, the apply fails, the proxy keeps its previous listener, the receipt
+stays `failed` and the next startup reconciles only the previous settings.
 A busy requested port fails; it is not silently replaced by a different choice.
 
-Port-only `engine:set-port`, `proxy:set-port`, `lmstudio-proxy:set-port` and
-`omlx-proxy:set-port` preserve their narrow request/result shapes while using
+Port-only `engine:set-port`, `proxy:set-port`, `lmstudio-proxy:set-port`,
+`omlx-proxy:set-port` and `llamacpp-proxy:set-port` preserve their narrow request/result shapes while using
 the same coordinator. Direct client `engine:configure-launch` is refused.
 
 ## Internal worker and authenticated peer surfaces

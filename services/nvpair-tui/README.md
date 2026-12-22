@@ -72,6 +72,37 @@ and explicit bare engines **Engine only — added by address**. A missing
 verification state is unverified; a public claim alone is not a connected peer.
 Local/verified peers retain their existing connected/cluster status.
 
+Invitations started from the Cluster, Nodes and Manual tabs show their PIN only
+while `cluster:invite-node` reports the invitation `pending`; a `failed`,
+`canceled` or `expired` result is reported as that outcome, never as sent. Each
+tab tracks its own invitation by `inviteId`. When the existing
+`cluster:invite-canceled`, `-declined`, `-expired` or `-failed` notification
+names that invitation, the tab replaces its PIN status with the outcome, also
+when the notification arrives before the invite result; events for other
+invitations, including an older one after a newer invite, leave it alone. The
+Cluster tab dismisses an inbound accept prompt (and its PIN entry) the same way.
+Accept and decline succeed only when `cluster:respond-to-invite` reports
+`paired` or `declined`; an incorrect PIN, failure or rejection is shown as such.
+A new invitation can be sent at any time. No RPCs or polling are added.
+
+Each tab's latest local action owns its status. Starting a newer action retires
+a previous PIN and prevents delayed results from taking over the status. While
+an invite request is awaiting its result, the tab keeps a bounded record of
+early terminal events. If that record overflows and the result cannot be
+safely matched, the tab reports failure instead of showing a PIN. A pending
+result without a usable invitation ID and PIN also shows no PIN. The Manual tab
+saves a PAIR address before inviting and starts the invitation only if that
+save is still the current action.
+
+The Cluster tab shows an inbound invitation prompt on a separate row from the
+status. Arrival or replacement leaves the current local action, its result,
+and any displayed outbound PIN alone. A replacement clears the previous PIN
+entry and requires a fresh press of `a` before entering the new PIN. A delayed
+accept or decline result from the current local action updates only the status,
+even while entering a PIN for a different invitation. A matching inbound end
+dismisses its prompt and clears its input. It reports its outcome on the status
+row only when that row is idle or already shows a passive prompt outcome.
+
 ## Keys
 
 - `tab` / `shift+tab` (or `→` / `←`, `l` / `h`) — switch tabs

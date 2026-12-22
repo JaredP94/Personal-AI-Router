@@ -15,11 +15,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -416,14 +419,14 @@ func proxyStatus(t *testing.T, stdin io.Writer, msgs <-chan jsonrpc.Message, id 
 	sendReq(t, stdin, id, "proxy:get-status")
 	resp := waitForResponse(t, msgs, 5*time.Second)
 	if resp.Error != nil {
-		t.Fatalf("proxy:get-status errored: %d %s", resp.Error.Code, resp.Error.Message)
+		t.Fatal("proxy status RPC returned an error")
 	}
 	var s struct {
 		Ready bool `json:"ready"`
 		Port  int  `json:"port"`
 	}
 	if err := json.Unmarshal(resp.Result, &s); err != nil {
-		t.Fatalf("parse proxy:get-status: %v\nraw: %s", err, resp.Result)
+		t.Fatal("could not decode proxy status result")
 	}
 	return s.Ready, s.Port
 }
@@ -547,6 +550,231 @@ func TestBrokerProxySetPortRebinds(t *testing.T) {
 	if inventory.Error != "model inventory unavailable" {
 		t.Fatalf("rebound proxy error = %q, want model inventory unavailable", inventory.Error)
 	}
+}
+
+func TestBrokerProxySurvivesRejectedSettings(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"name":"synthetic-model"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer target.Close()
+	targetPort := portOfURL(t, target.URL)
+
+	// Hold both ephemeral ports during allocation so they cannot collide.
+	origLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origProxyPort := origLn.Addr().(*net.TCPAddr).Port
+	foreignLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = origLn.Close()
+		t.Fatal(err)
+	}
+	defer foreignLn.Close()
+	foreignPort := foreignLn.Addr().(*net.TCPAddr).Port
+	_ = origLn.Close()
+
+	root, clusterParent := t.TempDir(), t.TempDir()
+	cluster := filepath.Join(clusterParent, "cluster")
+	base := root
+	if runtime.GOOS == "darwin" {
+		base = filepath.Join(root, "Library", "Application Support")
+	}
+	store := filepath.Join(base, "Nvidia Corporation", "Personal AI Router")
+	if err := os.MkdirAll(store, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, "proxy-port.json"), []byte(fmt.Sprintf(`{"port":%d}`, origProxyPort)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each broker's cleanup is registered once, immediately after it starts and
+	// before any check can fail, so a fatal path still runs it. That cleanup
+	// closes the broker's stdin, waits, and kills only the broker process if it
+	// does not exit in time; it does not guarantee that the broker's workers or
+	// other descendants are stopped. The returned stop runs the same once-only
+	// cleanup, preserving the deliberate restart below.
+	startIsolated := func() (io.WriteCloser, <-chan jsonrpc.Message, func()) {
+		stdin, msgs, stderr, cleanup := startBrokerWithDirsAndEnv(t, root, cluster, []string{"OLLAMA_HOST="},
+			"--proxy-path", proxyBin,
+			"--engine-manager-path", engineMgrBin,
+		)
+		var once sync.Once
+		stop := func() { once.Do(cleanup) }
+		t.Cleanup(stop)
+		go func() {
+			for range stderr {
+			}
+		}()
+		waitForMethod(t, msgs, "app:ready", 15*time.Second)
+		if got := waitRoutingProxyReady(t, stdin, msgs, "proxy"); got != origProxyPort {
+			t.Fatalf("proxy started on %d, want %d", got, origProxyPort)
+		}
+		return stdin, msgs, stop
+	}
+
+	selectSyntheticTarget := func(stdin io.Writer, msgs <-chan jsonrpc.Message, baseID int) {
+		add := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"proxy:node/add-manual","params":{"id":"fake-ollama","host":"127.0.0.1","port":%d,"addresses":["127.0.0.1"],"models":["synthetic-model"]}}`, baseID, targetPort)
+		writeRawFrame(t, stdin, add)
+		if resp := waitForResponseID(t, msgs, baseID, 5*time.Second); resp.Error != nil {
+			t.Fatalf("proxy:node/add-manual failed: code %d", resp.Error.Code)
+		}
+		sel := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"proxy:node/select","params":{"id":"fake-ollama"}}`, baseID+1)
+		writeRawFrame(t, stdin, sel)
+		if resp := waitForResponseID(t, msgs, baseID+1, 5*time.Second); resp.Error != nil {
+			t.Fatalf("proxy:node/select failed: code %d", resp.Error.Code)
+		}
+	}
+
+	assertProxyServesModel := func(phase string) {
+		t.Helper()
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/tags", origProxyPort))
+		if err != nil {
+			t.Fatalf("%s: GET proxy /api/tags failed", phase)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("%s: read /api/tags body failed", phase)
+		}
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "synthetic-model") {
+			t.Fatalf("%s: GET proxy /api/tags = %d, want 200 listing the synthetic model", phase, resp.StatusCode)
+		}
+	}
+
+	type settingsConfig struct {
+		ServerPort int    `json:"serverPort"`
+		ProxyPort  int    `json:"proxyPort"`
+		LaunchText string `json:"launchText"`
+	}
+	type settingsSnapshot struct {
+		Revision           uint64         `json:"revision"`
+		AppliedRevision    uint64         `json:"appliedRevision"`
+		Phase              string         `json:"phase"`
+		RequestID          string         `json:"requestId"`
+		Settings           settingsConfig `json:"settings"`
+		EffectiveProxyPort int            `json:"effectiveProxyPort"`
+		Editable           bool           `json:"editable"`
+		Reason             string         `json:"reason"`
+	}
+
+	getSettings := func(stdin io.Writer, msgs <-chan jsonrpc.Message, id int) settingsSnapshot {
+		sendLine(t, stdin, map[string]any{"jsonrpc": "2.0", "id": id, "method": "engine:get-settings", "params": map[string]string{"engine": "ollama"}})
+		resp := waitForResponseID(t, msgs, id, 10*time.Second)
+		if resp.Error != nil {
+			t.Fatalf("engine:get-settings failed: code %d", resp.Error.Code)
+		}
+		var snap settingsSnapshot
+		if err := json.Unmarshal(resp.Result, &snap); err != nil {
+			t.Fatal("settings snapshot could not be decoded")
+		}
+		return snap
+	}
+
+	stdin, msgs, stop := startIsolated()
+	selectSyntheticTarget(stdin, msgs, 100)
+	assertProxyServesModel("before rejection")
+
+	snap := getSettings(stdin, msgs, 110)
+	if snap.Settings.ProxyPort != origProxyPort || snap.EffectiveProxyPort != origProxyPort {
+		t.Fatalf("initial proxy ports configured=%d effective=%d, want %d", snap.Settings.ProxyPort, snap.EffectiveProxyPort, origProxyPort)
+	}
+	if !snap.Editable {
+		t.Fatal("ollama settings not editable in isolated environment")
+	}
+
+	const rejectedRequestID = "reject-occupied-listener"
+	candidate := snap.Settings
+	candidate.ProxyPort = foreignPort
+	sendLine(t, stdin, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      111,
+		"method":  "engine:preview-settings",
+		"params": map[string]any{
+			"engine":           "ollama",
+			"expectedRevision": snap.Revision,
+			"settings":         candidate,
+		},
+	})
+	previewResp := waitForResponseID(t, msgs, 111, 10*time.Second)
+	if previewResp.Error != nil {
+		t.Fatalf("engine:preview-settings errored: code %d", previewResp.Error.Code)
+	}
+	var preview struct {
+		Errors map[string]string `json:"errors"`
+	}
+	if err := json.Unmarshal(previewResp.Result, &preview); err != nil {
+		t.Fatal("preview could not be decoded")
+	}
+	if !strings.Contains(preview.Errors["ports"], "already in use") {
+		t.Fatalf("expected a ports error for occupied listener %d", foreignPort)
+	}
+
+	sendLine(t, stdin, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      112,
+		"method":  "engine:apply-settings",
+		"params": map[string]any{
+			"engine":           "ollama",
+			"expectedRevision": snap.Revision,
+			"requestId":        rejectedRequestID,
+			"settings":         candidate,
+		},
+	})
+	applyResp := waitForResponseID(t, msgs, 112, 10*time.Second)
+	if applyResp.Error == nil || !strings.Contains(applyResp.Error.Message, "already in use") {
+		t.Fatalf("expected apply rejection for occupied port %d (rpc error present=%v)", foreignPort, applyResp.Error != nil)
+	}
+
+	if ready, port := proxyStatus(t, stdin, msgs, 113); !ready || port != origProxyPort {
+		t.Fatalf("proxy binding changed after rejection: ready=%v port=%d want=%d", ready, port, origProxyPort)
+	}
+	assertProxyServesModel("after rejection")
+
+	journalBytes, err := os.ReadFile(filepath.Join(clusterParent, "engine-settings-operations.json"))
+	if err != nil {
+		t.Fatal("settings journal could not be read")
+	}
+	var journal map[string]struct {
+		Snapshot settingsSnapshot          `json:"snapshot"`
+		Receipts map[string]map[string]any `json:"receipts"`
+	}
+	if err := json.Unmarshal(journalBytes, &journal); err != nil {
+		t.Fatal("settings journal could not be decoded")
+	}
+	record, ok := journal["ollama"]
+	if !ok {
+		t.Fatal("settings journal has no ollama record")
+	}
+	if record.Snapshot.Settings.ProxyPort != origProxyPort {
+		t.Fatalf("journal persisted proxy port %d, want %d", record.Snapshot.Settings.ProxyPort, origProxyPort)
+	}
+	if record.Snapshot.Revision != snap.Revision || record.Snapshot.AppliedRevision != snap.AppliedRevision || record.Snapshot.Phase != snap.Phase {
+		t.Fatalf("rejected apply advanced the journal: revision %d->%d applied %d->%d phase %q->%q",
+			snap.Revision, record.Snapshot.Revision, snap.AppliedRevision, record.Snapshot.AppliedRevision, snap.Phase, record.Snapshot.Phase)
+	}
+	if _, recorded := record.Receipts[rejectedRequestID]; recorded || record.Snapshot.RequestID == rejectedRequestID {
+		t.Fatal("journal recorded a receipt for the rejected request")
+	}
+
+	stop()
+
+	// This restart proves only that the original proxy keeps serving after a
+	// rejected move onto a foreign listener; the effective-listener rule itself
+	// is covered by the broker's settings harness.
+	stdin2, msgs2, _ := startIsolated()
+	snap2 := getSettings(stdin2, msgs2, 120)
+	if snap2.Settings.ProxyPort != origProxyPort || snap2.EffectiveProxyPort != origProxyPort {
+		t.Fatalf("proxy ports across restart configured=%d effective=%d, want %d", snap2.Settings.ProxyPort, snap2.EffectiveProxyPort, origProxyPort)
+	}
+	selectSyntheticTarget(stdin2, msgs2, 121)
+	assertProxyServesModel("after restart")
 }
 
 // workerHealthStatus is the public broker lifecycle contract, independent of

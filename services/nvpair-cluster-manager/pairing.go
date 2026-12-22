@@ -167,10 +167,13 @@ type pairingSession struct {
 	server    *eapnoob.Server // set for roleInviter
 	peer      *eapnoob.Peer   // set for roleJoiner
 	addr      string          // inviter listening host:port (joiner drives Completion here)
-	// joinerAddr is the target host:port the inviter POSTed the Initial Exchange
-	// to (set for roleInviter). It lets the inviter best-effort notify the joiner
-	// on cancel so the joiner's pending prompt clears.
+	// joinerAddr is the frozen numeric host:port the inviter POSTed the Initial
+	// Exchange to (set for roleInviter). It lets the inviter best-effort notify
+	// the joiner on cancel so the joiner's pending prompt clears. joinerName is
+	// that candidate as it was given (a host name, or the same address), which
+	// a completed pairing reports for the broker's manual-node association.
 	joinerAddr string
+	joinerName string
 
 	// clusterID is the cluster this pairing is scoped to, captured when the
 	// inviter session is created (set for roleInviter; empty for roleJoiner,
@@ -189,12 +192,24 @@ type pairingSession struct {
 	// in its authenticated PairingInfo. It is activated only if the joiner
 	// successfully commits the inviter's cluster.
 	localAdmissionEpoch uint64
+	// registration is a joiner session's place in this process's local
+	// registration order, assigned under sessMu when the session is first
+	// inserted and never changed afterwards; read it only under sessMu. Zero
+	// means never numbered (an inviter session). It orders this node's own
+	// registrations, not the arrival of messages or anything a peer claims.
+	registration uint64
 	// peerSrcIP is the joiner's source IP observed on its Completion POST, used
 	// by the inviter to record a reachable address when the joiner did not
 	// advertise one in its PeerInfo.
 	peerSrcIP string
 	// invitedEmitted guards the one-shot cluster:invite-received notification.
+	// Once it is set, the joiner's invitation is visible and owns this session:
+	// a recoverable Initial Exchange error no longer releases it.
 	invitedEmitted bool
+	// initialDone is set on the inviter only when this live session's Initial
+	// Exchange and PIN setup succeeded and its PIN was published. Completion is
+	// refused until then, so it can never advance a session mid-setup.
+	initialDone bool
 	// The inviter keeps a successful Completion session until the joiner
 	// acknowledges its own durable commit. This makes a lost EAP-Success response
 	// retryable and lets a post-success joiner failure roll the inviter back.
@@ -206,9 +221,27 @@ type pairingSession struct {
 
 func (m *Manager) putSession(s *pairingSession) {
 	m.sessMu.Lock()
+	m.numberJoinerLocked(s)
 	m.sessions[s.inviteID] = s
 	m.sessMu.Unlock()
 	m.wakeInviteExpiry()
+}
+
+// numberJoinerLocked gives a joiner session the next place in local
+// registration order when it is first inserted. A session that already has
+// one keeps it. The caller holds sessMu.
+func (m *Manager) numberJoinerLocked(s *pairingSession) {
+	if s.role == roleJoiner && s.registration == 0 {
+		m.joinerRegistrations++
+		s.registration = m.joinerRegistrations
+	}
+}
+
+// registeredAfter reports whether joiner session a was registered after b.
+func (m *Manager) registeredAfter(a, b *pairingSession) bool {
+	m.sessMu.Lock()
+	defer m.sessMu.Unlock()
+	return a.registration > b.registration
 }
 
 func (m *Manager) getSession(inviteID string) (*pairingSession, bool) {
@@ -222,6 +255,16 @@ func (m *Manager) deleteSession(inviteID string) {
 	m.sessMu.Lock()
 	defer m.sessMu.Unlock()
 	delete(m.sessions, inviteID)
+}
+
+// deleteSessionIfCurrent drops sess only while it is still the live session for
+// its inviteId, so a stale handler cannot remove a session that replaced it.
+func (m *Manager) deleteSessionIfCurrent(sess *pairingSession) {
+	m.sessMu.Lock()
+	defer m.sessMu.Unlock()
+	if m.sessions[sess.inviteID] == sess {
+		delete(m.sessions, sess.inviteID)
+	}
 }
 
 func (m *Manager) joinerSessionCount() int {
@@ -245,6 +288,11 @@ func (m *Manager) registerJoinerSession(session *pairingSession) (registered, at
 	if cid, _ := m.clusterIdentity(); cid != "" {
 		return false, false
 	}
+	// An invite ID with a recorded outcome is spent: a new exchange for it
+	// would reopen a terminal invitation or extend a pending one.
+	if _, recorded := m.getInvite(session.inviteID); recorded {
+		return false, false
+	}
 	m.sessMu.Lock()
 	defer m.sessMu.Unlock()
 	if _, exists := m.sessions[session.inviteID]; exists {
@@ -259,6 +307,7 @@ func (m *Manager) registerJoinerSession(session *pairingSession) (registered, at
 	if count >= maxPreInviteSessions {
 		return false, true
 	}
+	m.numberJoinerLocked(session)
 	m.sessions[session.inviteID] = session
 	m.wakeInviteExpiry()
 	return true, false

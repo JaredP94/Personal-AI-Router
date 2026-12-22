@@ -12,13 +12,22 @@ Report vulnerabilities privately as described in [Security](../SECURITY.md).
 
 ## Current Fork Release Is an Unsigned macOS Build
 
-The latest published fork build, `1.0.0`, targets macOS arm64 only. It is
-unsigned/unnotarized; its privileged helper and helper-based firewall setup are
-unavailable. Downloading via `curl` or verifying its checksum does not change
+The latest published fork build, `1.1.3` (2026-12-07, `fdd6cf3d`, service
+product/installer `3.2.2`), targets macOS arm64 only and is not an
+NVIDIA-certified distribution. The app has an ad hoc integrity seal, no Team ID,
+and no Developer ID signature; the DMG is unsigned; and neither app nor DMG is
+notarized or stapled. Its privileged helper and helper-based firewall setup are
+unavailable. Downloading via `curl` or verifying `SHA256SUMS` does not change
 those trust restrictions. No Windows, Linux desktop or Intel Mac artifact was
-published for 1.0.0. See the [fork release notes](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.0.0)
-and [post-release follow-ups](release-readiness.mdx#post-release-follow-ups)
-for the tested scope.
+published for `1.1.3`. See the
+[fork `1.1.3` release notes](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.1.3)
+for its tested scope and limitations (live exercise against oMLX `0.8.6rc1` on
+the developer's Mac only; LM Studio, Ollama, and llama.cpp covered by unit and
+cross-process tests only; no in-app update, rollback, two-Mac routed inference,
+clean-machine, or quarantined Gatekeeper first-open qualification claimed for
+those assets). Earlier checks in
+[post-release follow-ups](release-readiness.mdx#post-release-follow-ups) are
+historical and do not qualify `1.1.3`.
 
 `nvpair-helper-ctl trust` checks the host app and the tool against helper code-signing
 requirements; when not satisfied, PAIR skips the helper explanation dialog and registration

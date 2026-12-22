@@ -45,7 +45,18 @@ type manualView struct {
 	kind          string
 	status        string
 	confirm       *confirmPrompt
+	confirmOwner  *inviteAction
+	outbound      outboundInvite
 	width, height int
+}
+
+// manualInviteMsg is the outcome of a cluster:invite-node sent from this tab.
+// It is distinct from the Cluster tab's messages: every tab receives every RPC
+// result, and each shows only its own invitation.
+type manualInviteMsg struct {
+	owner *inviteAction
+	res   inviteNodeResult
+	err   error
 }
 
 type manualNodesMsg struct {
@@ -56,11 +67,13 @@ type manualNodesMsg struct {
 type manualTickMsg struct{}
 
 type manualActionMsg struct {
-	what string
-	err  error
+	owner *inviteAction
+	what  string
+	err   error
 }
 
 type manualPairSavedMsg struct {
+	owner   *inviteAction
 	address string
 	err     error
 }
@@ -125,29 +138,54 @@ func (v *manualView) CapturingInput() bool { return v.adding || v.confirm.open()
 
 func (v *manualView) Update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
+	case epochChangedMsg:
+		v.outbound.claim(nil)
+		v.status = ""
+		return nil
 	case manualNodesMsg:
 		if msg.err == nil {
 			v.setNodes(msg.nodes)
 		}
 		return nil
 	case manualPairSavedMsg:
-		if msg.err != nil {
-			v.status = "add " + msg.address + " failed: " + msg.err.Error()
+		if !v.outbound.owns(msg.owner) {
 			return nil
 		}
-		return v.pairCmd(msg.address)
-	case clusterActionMsg:
 		if msg.err != nil {
-			v.status = "pairing failed (address kept): " + msg.err.Error()
-		} else if msg.rejected {
-			v.status = "pairing rejected: " + rejectReason(msg.reason)
-		} else {
-			v.status = "Pairing PIN: " + msg.pin + " (read it to the joining node)"
+			v.outbound.claim(nil)
+			v.status = "add " + msg.address + " failed"
+			return nil
+		}
+		// Persistence completed for the still-current add. Only now dispatch
+		// the invite as its own generation; a repeated save cannot pair again.
+		return v.pairCmd(msg.address)
+	case manualInviteMsg:
+		res, current := v.outbound.finish(msg.owner, msg.res)
+		if !current {
+			return nil
+		}
+		switch {
+		case msg.err != nil:
+			v.status = "pairing failed (address kept)"
+		case res.State == "rejected":
+			v.status = "pairing rejected: " + rejectReason(res.Reason)
+		case res.State == "pending":
+			v.status = "Pairing PIN: " + *res.Pin + " (read it to the joining node)"
+		default:
+			v.status = "pairing " + inviteOutcome(res.State, res.Reason) + " (address kept)"
 		}
 		return v.listCmd()
+	case NotificationMsg:
+		if end, ok := decodeInviteEnd(msg.Msg); ok && v.outbound.end(end) {
+			v.status = "pairing " + inviteOutcome(end.State, end.Reason) + " (address kept)"
+		}
+		return nil
 	case manualTickMsg:
 		return tea.Batch(v.listCmd(), v.tickCmd())
 	case manualActionMsg:
+		if !v.outbound.owns(msg.owner) {
+			return nil
+		}
 		if msg.err != nil {
 			v.status = msg.what + " failed: " + msg.err.Error()
 		} else {
@@ -162,7 +200,15 @@ func (v *manualView) Update(msg tea.Msg) tea.Cmd {
 
 func (v *manualView) handleKey(msg tea.KeyMsg) tea.Cmd {
 	if v.confirm.open() {
-		return v.confirm.Update(msg)
+		cmd := v.confirm.Update(msg)
+		if cmd != nil {
+			v.outbound.claim(v.confirmOwner)
+			v.status = "removing node..."
+		}
+		if !v.confirm.open() {
+			v.confirmOwner = nil
+		}
+		return cmd
 	}
 	if v.adding {
 		switch msg.String() {
@@ -205,6 +251,8 @@ func (v *manualView) submitAdd() tea.Cmd {
 	v.adding = false
 	v.input.Blur()
 	addr := strings.TrimSpace(v.input.Value())
+	owner := new(inviteAction)
+	v.outbound.claim(owner)
 	if addr == "" {
 		v.status = "address required"
 		return nil
@@ -213,21 +261,20 @@ func (v *manualView) submitAdd() tea.Cmd {
 	if kind == "" {
 		kind = "pair"
 	}
+	v.status = "saving " + addr + "..."
 	return call(v.client, "node/add", map[string]string{"address": addr, "kind": kind}, func(_ *rpc.Message, err error) tea.Msg {
 		if kind == "pair" {
-			return manualPairSavedMsg{address: addr, err: err}
+			return manualPairSavedMsg{owner: owner, address: addr, err: err}
 		}
-		return manualActionMsg{what: "add " + addr, err: err}
+		return manualActionMsg{owner: owner, what: "add " + addr, err: err}
 	})
 }
 
 func (v *manualView) pairCmd(address string) tea.Cmd {
+	owner := v.outbound.begin()
+	v.status = "inviting " + address + "..."
 	return inviteNodeCmd(v.client, map[string]any{"address": address}, func(res inviteNodeResult, err error) tea.Msg {
-		pin := ""
-		if res.Pin != nil {
-			pin = *res.Pin
-		}
-		return clusterActionMsg{what: "pair", pin: pin, rejected: res.State == "rejected", reason: res.Reason, err: err}
+		return manualInviteMsg{owner: owner, res: res, err: err}
 	})
 }
 
@@ -237,9 +284,11 @@ func (v *manualView) removeSelected() tea.Cmd {
 		return nil
 	}
 	n := v.nodes[idx]
+	owner := new(inviteAction)
 	cmd := call(v.client, "node/remove", map[string]string{"id": n.ID}, func(_ *rpc.Message, err error) tea.Msg {
-		return manualActionMsg{what: "remove " + n.ID, err: err}
+		return manualActionMsg{owner: owner, what: "remove " + n.ID, err: err}
 	})
+	v.confirmOwner = owner
 	v.confirm = newConfirm("Remove manual node?", fmt.Sprintf("Remove %s (%s, %s) from manual nodes?", n.Name, n.ID, n.Address), cmd)
 	return nil
 }

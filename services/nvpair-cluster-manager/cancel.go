@@ -4,9 +4,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
-	"net/http"
+	"sync"
 )
 
 type cancelInviteParams struct {
@@ -82,21 +83,48 @@ func (m *Manager) handleCancelInvite(msg *Message) {
 
 	// Best-effort: tell the joiner so its pending prompt clears. If the joiner is
 	// unreachable, the teardown above still prevents the join.
-	go m.notifyJoinerCanceled(joinerAddr, p.InviteID)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), pairingHTTPTimeout)
+		defer cancel()
+		m.notifyJoinerCanceled(ctx, joinerAddr, p.InviteID)
+	}()
 
 	log.Printf("invite %s: canceled by inviter", p.InviteID)
 	m.respondInvite(msg, p.InviteID)
 }
 
+// dismissPairing sends the best-effort cancel for inviteID to each target at
+// once and waits for every one. It runs after local state is settled and
+// before the invite request is answered, outside every lock. It is bounded by
+// pairingDismissBudget and by what is left of ctx (nothing is sent once that
+// is spent), and is never retried. Its outcome is not interpreted: a joiner
+// answers 200 even for an ID it does not hold, so no reply proves dismissal.
+// Delivery to an unreachable joiner is not assumed; its invitation then ends
+// at its TTL.
+func (m *Manager) dismissPairing(ctx context.Context, inviteID string, targets []string) {
+	if len(targets) == 0 || !budgetLeft(ctx) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, pairingDismissBudget)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, target := range targets {
+		wg.Go(func() { m.notifyJoinerCanceled(ctx, target, inviteID) })
+	}
+	wg.Wait()
+}
+
 // notifyJoinerCanceled POSTs a best-effort "cancel" pairing envelope to the
-// joiner so it can drop its pending-inbound invite and dismiss the PIN prompt.
-// Failures are logged and ignored — the inviter-side teardown is authoritative.
-func (m *Manager) notifyJoinerCanceled(joinerAddr, inviteID string) {
+// joiner within ctx, over the direct pairing client, so it can drop its
+// pending-inbound invite and dismiss the PIN prompt. Failures are logged and
+// ignored — the inviter-side teardown is authoritative.
+func (m *Manager) notifyJoinerCanceled(ctx context.Context, joinerAddr, inviteID string) {
 	if joinerAddr == "" {
 		return
 	}
-	client := &http.Client{Timeout: pairingHTTPTimeout}
-	if _, err := postPairingBlob(client, joinerAddr, inviteID, "cancel", nil); err != nil {
-		log.Printf("invite %s: notify joiner cancel: %v", inviteID, err)
+	client, release := m.pairingClient(ctx)
+	defer release()
+	if _, err := postPairingBlob(ctx, client, joinerAddr, inviteID, "cancel", nil); err != nil {
+		log.Printf("pairing: notify joiner cancel: %s", pairingFailureDiagnostic(err))
 	}
 }

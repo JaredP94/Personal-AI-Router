@@ -153,7 +153,7 @@
 | `nodes:remove` | request (we call) | ✅ yes |
 
 **Dynamic / unresolved notify sites (verify by hand — `npm run service-contracts` prints the line numbers):**
-- `notifyMethod (var)  (httpserver.go, 2 sites)`
+- `notifyMethod (var)  (httpserver.go)`
 
 ## nvpair-engine-manager
 
@@ -300,6 +300,10 @@ Client surface: requests are sent to the broker; notifications are consumed from
 |---|---|---|
 | `app:ready` | notification (TUI consumes) | ✅ yes |
 | `cluster:identity-changed` | notification (TUI consumes) | ✅ yes |
+| `cluster:invite-canceled` | notification (TUI consumes) | ✅ yes |
+| `cluster:invite-declined` | notification (TUI consumes) | ✅ yes |
+| `cluster:invite-expired` | notification (TUI consumes) | ✅ yes |
+| `cluster:invite-failed` | notification (TUI consumes) | ✅ yes |
 | `cluster:invite-received` | notification (TUI consumes) | ✅ yes |
 | `discovery:nodes-changed` | notification (TUI consumes) | ✅ yes |
 | `engine:install-progress` | notification (TUI consumes) | ✅ yes |

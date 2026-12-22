@@ -54,20 +54,22 @@ type nodesView struct {
 	table         table.Model
 	nodes         []availableNode
 	status        string
+	outbound      outboundInvite
+	inviteName    string // node whose invitation the status describes
 	width, height int
 }
 
 type discoverySubscribedMsg struct{ err error }
 
 // nodeInviteMsg carries the outcome of a cluster:invite-node fired from the
-// Nodes tab: the PIN to read to the joining node, an explicit rejection from an
-// already-clustered peer, or the failure to surface.
+// Nodes tab: the PIN to read to the joining node while the invitation is
+// pending, an explicit rejection from an already-clustered peer, an invitation
+// that already ended, or the failure to surface.
 type nodeInviteMsg struct {
-	name     string
-	pin      string
-	rejected bool
-	reason   string
-	err      error
+	owner *inviteAction
+	name  string
+	res   inviteNodeResult
+	err   error
 }
 
 var niInviteKey = key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "invite to cluster"))
@@ -104,11 +106,17 @@ func (v *nodesView) SetSize(w, h int) {
 
 func (v *nodesView) Update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
+	case epochChangedMsg:
+		if v.outbound.owner != nil {
+			v.outbound.claim(nil)
+			v.status = ""
+		}
+		return nil
 	case discoverySnapshotMsg:
 		v.setNodes(msg.nodes)
 		return nil
 	case discoverySubscribedMsg:
-		if msg.err != nil {
+		if msg.err != nil && v.outbound.owner == nil {
 			v.status = "discovery subscribe failed: " + msg.err.Error()
 		}
 		return nil
@@ -118,18 +126,25 @@ func (v *nodesView) Update(msg tea.Msg) tea.Cmd {
 			var nodes []availableNode
 			_ = decodeParams(msg.Msg.Params, &nodes)
 			v.setNodes(nodes)
+		} else if end, ok := decodeInviteEnd(msg.Msg); ok && v.outbound.end(end) {
+			v.status = "invite to " + v.inviteName + " " + inviteOutcome(end.State, end.Reason)
 		}
 		return nil
 
 	case nodeInviteMsg:
-		if msg.err != nil {
-			v.status = "invite failed: " + msg.err.Error()
-		} else if msg.rejected {
-			v.status = fmt.Sprintf("%s rejected the invite (%s) - remove the existing relationship first", msg.name, rejectReason(msg.reason))
-		} else if msg.pin != "" {
-			v.status = fmt.Sprintf("invite sent to %s - PIN %s (read it to that node)", msg.name, msg.pin)
-		} else {
-			v.status = "invite sent to " + msg.name
+		res, current := v.outbound.finish(msg.owner, msg.res)
+		if !current {
+			return nil
+		}
+		switch {
+		case msg.err != nil:
+			v.status = "invite failed"
+		case res.State == "rejected":
+			v.status = fmt.Sprintf("%s rejected the invite (%s) - remove the existing relationship first", msg.name, rejectReason(res.Reason))
+		case res.State == "pending":
+			v.status = fmt.Sprintf("invite sent to %s - PIN %s (read it to that node)", msg.name, *res.Pin)
+		default:
+			v.status = "invite to " + msg.name + " " + inviteOutcome(res.State, res.Reason)
 		}
 		return nil
 
@@ -152,6 +167,7 @@ func (v *nodesView) Update(msg tea.Msg) tea.Cmd {
 func (v *nodesView) inviteSelected() tea.Cmd {
 	idx := v.table.Cursor()
 	if idx < 0 || idx >= len(v.nodes) {
+		v.outbound.claim(new(inviteAction))
 		v.status = "no node selected"
 		return nil
 	}
@@ -160,10 +176,12 @@ func (v *nodesView) inviteSelected() tea.Cmd {
 	// rejects a fresh pairing until the existing relationship is removed. Guard
 	// here so we don't fire a doomed invite (the cluster-manager rejects it too).
 	if n.Trusted {
+		v.outbound.claim(new(inviteAction))
 		v.status = n.Name + " is already paired (Connected) - remove it first to re-pair"
 		return nil
 	}
 	if n.Clustered {
+		v.outbound.claim(new(inviteAction))
 		v.status = n.Name + " is already in a cluster - it must leave before it can pair"
 		return nil
 	}
@@ -171,19 +189,11 @@ func (v *nodesView) inviteSelected() tea.Cmd {
 	// dial target); the manager stamps this as the invite's target identity.
 	params := map[string]any{"address": n.IPAddress, "nodeId": n.key()}
 	name := n.Name
+	owner := v.outbound.begin()
+	v.inviteName = name
 	v.status = "inviting " + name + "..."
 	return inviteNodeCmd(v.client, params, func(res inviteNodeResult, err error) tea.Msg {
-		if err != nil {
-			return nodeInviteMsg{name: name, err: err}
-		}
-		if res.State == "rejected" {
-			return nodeInviteMsg{name: name, rejected: true, reason: res.Reason}
-		}
-		pin := ""
-		if res.Pin != nil {
-			pin = *res.Pin
-		}
-		return nodeInviteMsg{name: name, pin: pin}
+		return nodeInviteMsg{owner: owner, name: name, res: res, err: err}
 	})
 }
 
@@ -224,10 +234,8 @@ func rejectReason(reason string) string {
 	switch reason {
 	case "already-clustered":
 		return "already in a cluster"
-	case "":
-		return "rejected by peer"
 	default:
-		return reason
+		return "rejected by peer"
 	}
 }
 

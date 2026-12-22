@@ -39,6 +39,10 @@ type Peer struct {
 	// was a Completion request whose MACs verified. EAP-Success is accepted
 	// only then: anything else would register on the server's word alone.
 	completionVerified bool
+	// keyExchangeExpected is set only while the last message the peer handled
+	// was a Negotiation request it accepted. A Key Exchange request completes
+	// that negotiation, so any message in between invalidates it.
+	keyExchangeExpected bool
 
 	methodState
 
@@ -88,6 +92,8 @@ func (p *Peer) Export(label string, context []byte, length int) ([]byte, error) 
 // Receive processes one inbound message from the server and returns the next
 // action.
 func (p *Peer) Receive(in []byte) (Outcome, error) {
+	keyExchangeExpected := p.keyExchangeExpected
+	p.keyExchangeExpected = false
 	wm, err := decode(in)
 	if err != nil {
 		p.completionVerified = false
@@ -109,7 +115,7 @@ func (p *Peer) Receive(in []byte) (Outcome, error) {
 	case typeNegotiation:
 		return p.onNegotiationRequest(wm)
 	case typeKeyExchange:
-		return p.onKeyExchangeRequest(wm)
+		return p.onKeyExchangeRequest(wm, keyExchangeExpected)
 	case typeWaiting:
 		return p.onWaitingRequest(wm)
 	case typeNoobID:
@@ -167,7 +173,8 @@ func (p *Peer) onNegotiationRequest(wm *wireMessage) (Outcome, error) {
 	if err != nil {
 		return p.fail(ErrInvalidData, "bad PeerId")
 	}
-	p.peerId = peerId
+	// Nothing is recorded until the whole request validates: a rejected
+	// negotiation leaves the identity and transcript already accepted intact.
 
 	serverVers, err := rawToIntSlice(wm.Vers)
 	if err != nil {
@@ -198,6 +205,7 @@ func (p *Peer) onNegotiationRequest(wm *wireMessage) (Outcome, error) {
 	if err != nil {
 		return p.fail(ErrUnsupportedCryptosuite, err.Error())
 	}
+	p.peerId = peerId
 	p.suite = suite
 	p.verp, p.csp, p.dirp = verp, csp, dirp
 
@@ -237,11 +245,12 @@ func (p *Peer) onNegotiationRequest(wm *wireMessage) (Outcome, error) {
 	if err != nil {
 		return Outcome{}, err
 	}
+	p.keyExchangeExpected = true
 	return Outcome{Send: b, State: p.state}, nil
 }
 
-func (p *Peer) onKeyExchangeRequest(wm *wireMessage) (Outcome, error) {
-	if p.state != StateUnregistered || p.suite == nil {
+func (p *Peer) onKeyExchangeRequest(wm *wireMessage, expected bool) (Outcome, error) {
+	if p.state != StateUnregistered || p.suite == nil || !expected {
 		return p.fail(ErrStateMismatch, "key exchange requires negotiation during the initial exchange")
 	}
 	jwk, err := rawToJWK(wm.PKs)

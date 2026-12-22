@@ -383,6 +383,12 @@ reported explicitly. Restarts preserve the previous effective bind address;
 unknown adopted binds narrow to loopback, never a wider manifest default. oMLX
 remains app-managed: proxy recovery never stops or restarts the app.
 
+A running engine's effective listening port can differ from its configured
+server port. An apply that does not restart the engine, such as a proxy-only
+edit, keeps reporting the port the engine actually listens on, in its result and
+on later reads. Only a stopped or restarted engine takes the configured server
+port as its next listener.
+
 ### Tool installs
 
 `engine:install-tool` installs only the fixed allowlist below.

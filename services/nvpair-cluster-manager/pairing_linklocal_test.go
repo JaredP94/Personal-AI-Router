@@ -35,7 +35,7 @@ func TestScopedHostWithoutZoneUnchanged(t *testing.T) {
 
 // outboundIP against loopback must keep returning the bare IP (no zone).
 func TestOutboundIPLoopbackHasNoZone(t *testing.T) {
-	if got := outboundIP("127.0.0.1:9"); got != "127.0.0.1" {
+	if got := outboundIP(t.Context(), "127.0.0.1:9"); got != "127.0.0.1" {
 		t.Fatalf("outboundIP = %q, want 127.0.0.1", got)
 	}
 }

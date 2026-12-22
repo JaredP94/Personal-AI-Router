@@ -11,6 +11,8 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -131,6 +133,12 @@ type Manager struct {
 	sessGen  atomic.Uint64
 	sessMu   sync.Mutex
 	sessions map[string]*pairingSession // keyed by inviteId
+	// joinerRegistrations numbers joiner sessions in the order this process
+	// registered them (see registerJoinerSession and putSession). Guarded by
+	// sessMu. It is local registration order only: it is never persisted,
+	// never reset (not by resetSessions either), and unrelated to sessGen and
+	// to admission epochs.
+	joinerRegistrations uint64
 
 	browser *Browser
 
@@ -144,6 +152,18 @@ type Manager struct {
 	localAddrsCached bool
 
 	inviteWake chan struct{}
+
+	// Network boundaries of the plain-HTTP pairing channel. Each is nil in
+	// production, which selects the real network; a test supplies its own
+	// instead of opening sockets. pairingTransport carries the inviter's setup
+	// and cancellation requests and the joiner's terminal signals; localRoute
+	// finds the local address that routes to a peer; reachDial connects once to
+	// a candidate endpoint to order an invitation's candidates; lookupHost
+	// resolves a candidate's host name.
+	pairingTransport http.RoundTripper
+	localRoute       func(ctx context.Context, target string) string
+	reachDial        func(ctx context.Context, address string) error
+	lookupHost       func(ctx context.Context, host string) ([]net.IPAddr, error)
 
 	cancel context.CancelFunc
 

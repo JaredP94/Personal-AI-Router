@@ -110,3 +110,145 @@ func TestPeerSuccessNeedsTheCompletionDirectlyBeforeIt(t *testing.T) {
 	out, err := peer.Receive(resultBytes(eapSuccess))
 	expectStateMismatch(t, out, err)
 }
+
+// negotiatedKeyExchange runs a real server through discovery and negotiation
+// and returns its key-exchange request, which the peer has not yet seen.
+func negotiatedKeyExchange(t *testing.T, srv *Server, peer *Peer) []byte {
+	t.Helper()
+	msg, err := srv.Start()
+	if err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+	for range 2 {
+		out, err := peer.Receive(msg)
+		if err != nil || out.Err != nil || len(out.Send) == 0 {
+			t.Fatalf("peer step: err=%v out.Err=%v", err, out.Err)
+		}
+		if out, err = srv.Receive(out.Send); err != nil || out.Err != nil || len(out.Send) == 0 {
+			t.Fatalf("server step: err=%v out.Err=%v", err, out.Err)
+		}
+		msg = out.Send
+	}
+	return msg
+}
+
+// Key exchange completes the negotiation directly before it. Any message in
+// between, valid or not, invalidates that expectation; a failed negotiation
+// does not restore it.
+func TestPeerRequiresImmediatelyPrecedingNegotiation(t *testing.T) {
+	t.Run("valid exchange", func(t *testing.T) {
+		srv := NewServer(ServerConfig{Dirs: 2}, nil)
+		peer := NewPeer(PeerConfig{PreferDir: 2}, nil)
+		out, err := peer.Receive(negotiatedKeyExchange(t, srv, peer))
+		if err != nil || out.Err != nil || len(out.Send) == 0 || peer.State() != StateWaiting {
+			t.Fatalf("P2-ASSERT: valid key exchange refused (state %s)", peer.State())
+		}
+	})
+	for _, tc := range []struct {
+		name        string
+		intervening []byte
+	}{
+		{"discovery", []byte(`{"Type":1}`)},
+		{"waiting", []byte(`{"Type":4}`)},
+		{"malformed", []byte("not json")},
+		{"result", resultBytes(eapFailure)},
+		{"failed negotiation", []byte(`{"Type":2,"PeerId":1}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer(ServerConfig{Dirs: 2}, nil)
+			peer := NewPeer(PeerConfig{PreferDir: 2}, nil)
+			keyExchange := negotiatedKeyExchange(t, srv, peer)
+			if _, err := peer.Receive(tc.intervening); err != nil {
+				t.Fatalf("intervening message: %v", err)
+			}
+			out, err := peer.Receive(keyExchange)
+			if err == nil && out.Err == nil {
+				t.Fatalf("P2-ASSERT: key exchange accepted after an intervening %s message (state %s)", tc.name, peer.State())
+			}
+			expectStateMismatch(t, out, err)
+			if peer.State() != StateUnregistered {
+				t.Fatalf("peer state %s, want Unregistered", peer.State())
+			}
+		})
+	}
+}
+
+// completeConversation runs a Completion Exchange and returns the first
+// protocol error code either side reports, or 0.
+func completeConversation(srv *Server, peer *Peer) int {
+	msg, err := srv.Start()
+	if err != nil {
+		return -1
+	}
+	for peerTurn := true; ; peerTurn = !peerTurn {
+		var out Outcome
+		if peerTurn {
+			out, err = peer.Receive(msg)
+		} else {
+			out, err = srv.Receive(msg)
+		}
+		if err != nil {
+			return -1
+		}
+		if out.Err != nil {
+			return out.Err.Code
+		}
+		if len(out.Send) == 0 {
+			return 0
+		}
+		msg = out.Send
+	}
+}
+
+// A Negotiation request the peer rejects must leave the identity and
+// transcript it already accepted intact, so the association it belongs to can
+// still complete. The rejected message also does not satisfy the
+// immediate-predecessor rule for a following key exchange.
+func TestPeerRejectedNegotiationKeepsAcceptedState(t *testing.T) {
+	rejected := []struct {
+		name string
+		msg  []byte
+	}{
+		{"missing versions", []byte(`{"Type":2,"PeerId":"replacement-identity"}`)},
+		{"no common version", []byte(`{"Type":2,"PeerId":"replacement-identity","Vers":[99],"Cryptosuites":[1],"Dirs":2}`)},
+		{"no common cryptosuite", []byte(`{"Type":2,"PeerId":"replacement-identity","Vers":[1],"Cryptosuites":[99],"Dirs":2}`)},
+		{"no common direction", []byte(`{"Type":2,"PeerId":"replacement-identity","Vers":[1],"Cryptosuites":[1],"Dirs":9}`)},
+	}
+	for _, tc := range rejected {
+		t.Run("waiting/"+tc.name, func(t *testing.T) {
+			srv := NewServer(ServerConfig{Dirs: 2}, nil)
+			peer := NewPeer(PeerConfig{PreferDir: 2}, nil)
+			driveConversation(t, srv, peer)
+			out, err := peer.Receive(tc.msg)
+			if err != nil || out.Err == nil || !out.Done {
+				t.Fatalf("P2-ASSERT: %s negotiation was not rejected", tc.name)
+			}
+			oob, err := srv.OOBOutput()
+			if err != nil {
+				t.Fatalf("server OOBOutput: %v", err)
+			}
+			if err := peer.OOBInput(oob); err != nil {
+				t.Fatalf("P2-ASSERT: legitimate OOB input was refused after a rejected %s negotiation", tc.name)
+			}
+			if code := completeConversation(srv, peer); code != 0 {
+				t.Fatalf("P2-ASSERT: completion after a rejected %s negotiation failed with protocol error %d", tc.name, code)
+			}
+			if srv.State() != StateRegistered || peer.State() != StateRegistered {
+				t.Fatalf("P2-ASSERT: completion after a rejected %s negotiation ended server %s, peer %s", tc.name, srv.State(), peer.State())
+			}
+			if srv.Association().PeerId != peer.Association().PeerId {
+				t.Fatal("P2-ASSERT: rejected negotiation changed the registered identity")
+			}
+		})
+		t.Run("negotiated/"+tc.name, func(t *testing.T) {
+			srv := NewServer(ServerConfig{Dirs: 2}, nil)
+			peer := NewPeer(PeerConfig{PreferDir: 2}, nil)
+			keyExchange := negotiatedKeyExchange(t, srv, peer)
+			if out, err := peer.Receive(tc.msg); err != nil || out.Err == nil {
+				t.Fatalf("P2-ASSERT: %s negotiation was not rejected", tc.name)
+			}
+			out, err := peer.Receive(keyExchange)
+			expectStateMismatch(t, out, err)
+		})
+	}
+}
