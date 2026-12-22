@@ -140,30 +140,32 @@ with no desktop — but neither is the ordinary way in. Those are covered in
 
 Download PAIR from this fork's
 [GitHub releases page](https://github.com/JaredP94/Personal-AI-Router/releases).
-The 1.1.4 build is an **ad hoc–sealed,
-unnotarized macOS Apple Silicon release** built from `ae18ffeb`, not an
+The 1.2.0 build is an **ad hoc–sealed,
+unnotarized macOS Apple Silicon release** built from `1c368658`, not an
 NVIDIA-certified distribution. Earlier releases and candidates remain available
 on the releases page. It includes an arm64 DMG, application ZIP, service-binary
 ZIP, updater metadata, and `SHA256SUMS`; it does not include Windows, Linux, or
 Intel Mac installers. Its DMG is unsigned, neither app nor DMG is notarized or
 stapled, and its privileged helper and automatic helper-based firewall setup
-are unavailable. The [1.1.4 validation record](docs/release-readiness.mdx#pair-114-qualification)
-covers two-Mac pairing, synthetic routing and manual app rollback. It does not
+are unavailable. The [1.2.0 validation record](docs/release-readiness.mdx#pair-120-qualification)
+covers two-Mac pairing, synthetic routing and service rollback. It does not
 qualify automatic updates or quarantined Gatekeeper first open. See the
-[release notes and limitations](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.1.4).
+[release notes and limitations](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.2.0).
 
 Upstream official releases are separate and available at
 [NVIDIA/Personal-AI-Router](https://github.com/NVIDIA/Personal-AI-Router/releases).
 Windows `.exe`, Linux `.deb`, and macOS `.dmg` are supported build targets, not a
 promise that this fork publishes all of them for each release.
 
-**Upgrade clients and services together:** Desktop `1.1.4` ships service
-product and installer `3.2.3`. Relay protocol stays v2, introduced in `0.7.0-rc.1`. Do not mix
+**Upgrade clients and services together:** Desktop `1.2.0` ships service
+product and installer `3.3.0`. Relay protocol stays v2, introduced in `0.7.0-rc.1`. Do not mix
 pre-v2 desktop/TUI clients or individual workers from other bundles with this
-bundle. See the changelog for the changes in this release.
+bundle. With 1.2.0 on both Macs, you can correct a pairing PIN twice before
+you need a new invitation. With 1.1.3 or 1.1.4 on either Mac, the first
+incorrect PIN still ends the invitation.
 
 The [1.0 release checklist](https://github.com/JaredP94/Personal-AI-Router/issues/83)
-is tracked separately and does not certify `1.1.4`; see also
+is tracked separately and does not certify `1.2.0`; see also
 [0.10.1 validation](docs/release-readiness.mdx#published-0101).
 
 **On macOS,** review the installer script before running it. It replaces
@@ -174,7 +176,7 @@ establish publisher identity or provide privileged-helper signing:
 curl -fsSL https://raw.githubusercontent.com/JaredP94/Personal-AI-Router/main/scripts/install-mac.sh | bash
 ```
 
-To pin the release, pass `--version 1.1.4` using `bash -s --` after the pipe.
+To pin the release, pass `--version 1.2.0` using `bash -s --` after the pipe.
 The installer checks the downloaded DMG against that release's `SHA256SUMS` before
 installation. This detects corruption but is not a signature or independent
 publisher authentication. Local `--dmg` installs require your own verification.
@@ -185,7 +187,7 @@ The [manual first-open
 guide](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg) describes
 the Gatekeeper prompt observed historically with the 1.0.0 candidate
 (`3eee45c5`) on macOS 27.2.1; no quarantined first-open qualification is
-claimed for `1.1.4`.
+claimed for `1.2.0`.
 
 **On Windows,** when an installer is available, double-click it and follow the prompts.
 
