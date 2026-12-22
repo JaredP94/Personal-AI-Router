@@ -22,7 +22,6 @@
 
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import {
     modularFirewallBinaryBaseNames,
     modularShippedBinaryBaseNames
@@ -343,7 +342,7 @@ function extractTuiSurface(dir: string): BinarySurface {
     return surface
 }
 
-export function inventoryGoSurface(dir: string): BinarySurface {
+function inventoryGoSurface(dir: string): BinarySurface {
     return path.basename(dir) === 'nvpair-tui' ? extractTuiSurface(dir) : extractSurface(dir)
 }
 
@@ -758,4 +757,4 @@ function main(): void {
     }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()
+main()

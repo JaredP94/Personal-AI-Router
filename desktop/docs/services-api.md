@@ -29,7 +29,6 @@
 - ⚠️ nvpair-engine-manager → engine:describe
 - ⚠️ nvpair-engine-manager → engine:errors
 - ⚠️ nvpair-engine-manager → engine:get-launch
-- ⚠️ nvpair-engine-manager → engine:inspect-updates
 - ⚠️ nvpair-engine-manager → engine:logs
 - ⚠️ nvpair-engine-manager → engine:preview-launch
 - ⚠️ nvpair-engine-manager → engine:remote-apply-load-profile
@@ -178,7 +177,7 @@
 | `engine:get-installed` | request (we call) | ✅ yes |
 | `engine:get-launch` | request (we call) | ⚠️ not called |
 | `engine:get-load-profile` | request (we call) | ✅ yes |
-| `engine:inspect-updates` | request (we call) | ⚠️ not called |
+| `engine:inspect-updates` | request (we call) | ➖ ignored |
 | `engine:install` | request (we call) | ✅ yes |
 | `engine:install-tool` | request (we call) | ✅ yes |
 | `engine:logs` | request (we call) | ⚠️ not called |
