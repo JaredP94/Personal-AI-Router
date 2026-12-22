@@ -177,8 +177,9 @@ On **This node**, the Engines tab subscribes before requesting
 `broker:inspect-engine-updates {}` on entry. After a successful subscription,
 press `U` to refresh or retry unavailable inspection. If the subscription
 itself failed, leave and reopen **Engines** to retry it. **Last checked** reports
-the broker’s four engine states, reasons and any reviewed version labels. It
-is a point-in-time observation, not installed-byte verification or a vendor
+the broker’s four engine states, reasons and any reviewed version labels.
+The **recorded** build label describes installation evidence, not verified
+executable bytes. Inspection is a point-in-time observation, not a vendor
 release check.
 The tab consumes full snapshot pushes and rechecks when a source becomes
 ready or an active local view recovers in a new broker epoch. It does not poll

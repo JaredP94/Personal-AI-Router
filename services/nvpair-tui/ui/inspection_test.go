@@ -215,6 +215,38 @@ func TestInspectionSourceRetryAndRemount(t *testing.T) {
 	requireInspection(t, v, "v3.0.0")
 }
 
+func TestInspectionRetryResponseBeforeReadyFence(t *testing.T) {
+	m, v, c := newInspectionFixture(t)
+	read := inspectionMounted(t, m, c, inspectionTab(m))
+	inspectionTurn(m, engineRequest(t, read, c, inspectionRPC, "{}", inspectionFixture(1, 1, inspectionInstanceA, "v1.0.0")))
+	if inspectionPush(v, inspectionSourceRPC, `{"generation":2,"ready":false}`) != nil {
+		t.Fatal("retired source triggered a read")
+	}
+	retry := engineRequest(t, inspectionTurn(m, engineKey("U")), c, inspectionRPC, "{}", inspectionFixture(3, 1, inspectionInstanceB, "v2.0.0"))
+	if inspectionTurn(m, retry) != nil {
+		t.Fatal("retry response triggered a read before the ready fence")
+	}
+	rejectInspection(t, v, "v2.0.0")
+	ready := `{"generation":3,"ready":true}`
+	fresh := inspectionPush(v, inspectionSourceRPC, ready)
+	if fresh == nil || inspectionPush(v, inspectionSourceRPC, ready) != nil {
+		t.Fatal("activation did not hydrate exactly once")
+	}
+	if inspectionTurn(m, engineRequest(t, fresh, c, inspectionRPC, "{}", inspectionFixture(3, 2, inspectionInstanceB, "v2.0.1"))) != nil {
+		t.Fatal("hydration triggered another read")
+	}
+	requireInspection(t, v, "v2.0.1")
+}
+
+func TestInspectionLabelsRecordedBuild(t *testing.T) {
+	m, v, c := newInspectionFixture(t)
+	read := inspectionMounted(t, m, c, inspectionTab(m))
+	fixture := strings.Replace(inspectionFixture(1, 1, inspectionInstanceA, "v2.0.0"),
+		`"state":"unknown","reason":"no-proof"`, `"state":"available","reason":"reviewed-newer","installedVersion":"v1.0.0"`, 1)
+	inspectionTurn(m, engineRequest(t, read, c, inspectionRPC, "{}", fixture))
+	requireInspection(t, v, "recorded v1.0.0")
+}
+
 func TestInspectionUnsupportedAndMalformed(t *testing.T) {
 	m, v, c := newInspectionFixture(t)
 	read := inspectionMounted(t, m, c, inspectionTab(m))

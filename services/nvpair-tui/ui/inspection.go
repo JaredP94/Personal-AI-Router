@@ -162,8 +162,10 @@ func (v *enginesView) finishInspection(msg inspectionResultMsg) tea.Cmd {
 		return cmd
 	}
 	snapshot := msg.snapshot
-	if snapshot == nil || read.ambiguous || snapshot.Generation < s.generation ||
-		(snapshot.Generation == s.generation && !s.ready) {
+	// A retry can reactivate a retired source. Its reply may reach the view
+	// before the queued ready fence, but the sample predates activation.
+	// Keep the source unavailable until that fence schedules a fresh read.
+	if snapshot == nil || read.ambiguous || snapshot.Generation < s.generation || (s.generation != 0 && !s.ready) {
 		s.last = nil
 		return nil
 	}
@@ -304,7 +306,7 @@ func (v *enginesView) inspectionView() string {
 		}
 		fmt.Fprintf(&out, "\n%s: %s (%s)", name, entry.State, entry.Reason)
 		if entry.InstalledVersion != "" {
-			fmt.Fprintf(&out, " · installed %s", entry.InstalledVersion)
+			fmt.Fprintf(&out, " · recorded %s", entry.InstalledVersion)
 		}
 		if entry.BundleVersion != "" {
 			fmt.Fprintf(&out, " · bundled %s", entry.BundleVersion)
