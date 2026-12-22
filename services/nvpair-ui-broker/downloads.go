@@ -102,6 +102,15 @@ func (b *Broker) settleDownload(w *rpcWorker, msg *Message, callErr error, rpcEr
 }
 
 func (b *Broker) forwardDownloadInstance(owner *downloadInstance, method string, params json.RawMessage) {
+	switch method {
+	case inspectionWorkerChanged:
+		b.forwardInspectionSnapshot(owner, params)
+		return
+	case inspectionWorkerRequest:
+		return
+	case "engine:ready":
+		b.markInspectionReady(owner)
+	}
 	b.downloadMu.Lock()
 	current := b.downloadInstance == owner
 	if current && (method == "engine:pull-progress" || method == "engine:remote-progress") {

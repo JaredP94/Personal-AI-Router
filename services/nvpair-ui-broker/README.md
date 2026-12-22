@@ -786,7 +786,34 @@ Forwards a client-originated service error into `nvpair-errors`, letting a clien
 
 #### `engine:subscribe` / `engine:unsubscribe`
 
-Opt into / out of the `engine:<event>` stream (off by default). Acks `{ subscribed: bool }`. No baseline is replayed — call `engine:get-installed` for the initial snapshot.
+Opt into / out of existing engine events and the broker inspection events below (off by default). Acks `{ subscribed: bool }`. No baseline is replayed — call `engine:get-installed` for installed engines or `broker:inspect-engine-updates` for local inspection.
+
+#### `broker:inspect-engine-updates`
+
+Read-only local IPC. Params must be exactly an empty object (`{}`); omitted,
+nonempty, or malformed params return `-32602`. This is not a peer or HTTP
+method and accepts no target. The result is `{ generation, instanceId,
+revision, entries }`. Entries are in the order `ollama`, `llamacpp`, `lmstudio`,
+`omlx`; each contains `engine`, `state`, `reason`, and optionally
+`installedVersion` and `bundleVersion`. See the engine-manager's [inspection
+contract](../nvpair-engine-manager/README.md#local-bundled-engine-inspection-internal-worker-ipc)
+for what those facts mean. Inspection never installs or reinstalls an engine.
+
+Subscribe with `engine:subscribe` before the initial read. Subscribed clients
+receive `broker:engine-updates-changed` with the same full snapshot shape and
+`broker:engine-updates-source` with `{ generation, ready }` on source
+retirement and activation. The latter's generation strictly increases within
+a broker epoch and is independent of the worker's `revision` and the relay's
+`seq`. A worker must be registered and ready before activation. After a newer
+source event, discard earlier generations and inspect again only when ready;
+resubscribe and read on reconnect. Only notifications carry `epoch` and `seq`.
+
+The broker returns `-32000` (inspection unavailable) if the source is absent,
+not ready, or retired before the result can be queued, or if the worker fails,
+times out, returns an invalid result, or does not implement inspection.
+Invalid or retired-worker notifications are not forwarded. There is no polling
+or legacy fallback. The internal names `engine:inspect-updates` and
+`engine:updates-changed` are not part of the generic relay.
 
 #### `engine:<method>` (generic relay)
 

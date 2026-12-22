@@ -428,12 +428,11 @@ type Broker struct {
 	// second; NewBroker defaults it to nodeMetricsPushIntervalDefault.
 	nodeMetricsPushInterval time.Duration
 
-	// engineMu guards engineSubscribed. The engine:<event> stream is
-	// opt-in like proxy's: forwardEngineNotification (engine-manager reader
-	// goroutine) reads the flag while the engine:subscribe /
-	// engine:unsubscribe handlers (read-loop goroutine) flip it.
+	// engineMu guards the opt-in engine subscription and serializes the
+	// inspection source lifecycle with client queue admission.
 	engineMu         sync.Mutex
 	engineSubscribed bool
+	inspection       inspectionSlot
 
 	// engineRelayMu guards engineRelaySubID, the relay-directory subscription
 	// id for engine-manager's ec peer set (its upward discovery:subscribe). A
@@ -669,6 +668,7 @@ func (b *Broker) getErrors() *errorsProcess {
 
 func (b *Broker) setEngineMgr(w *rpcWorker) {
 	if w == nil {
+		b.retireInspection(nil)
 		b.interruptDownloads()
 	}
 	b.downloadMu.Lock()
@@ -1027,12 +1027,12 @@ func (b *Broker) spawnEngineMgr() (supervisedHandle, error) {
 		args = append(args, "--reserved-port", fmt.Sprintf("%d", aliasPort))
 	}
 	args = append(args, b.clusterDirArgs()...)
-	instance := b.beginDownloadInstance()
-	w, err := startRPCWorker("engine-manager", b.engineMgrPath, args, func(method string, params json.RawMessage) { b.forwardDownloadInstance(instance, method, params) })
+	w, err := b.launchEngineManager(func(notify func(string, json.RawMessage)) (*rpcWorker, error) {
+		return startRPCWorker("engine-manager", b.engineMgrPath, args, notify)
+	})
 	if err != nil {
 		return nil, err
 	}
-	b.setEngineMgr(w)
 	// Re-push the alias reservation before anything can drive this worker: a
 	// respawned engine-manager starts with an empty reservation and must not
 	// adopt or start a backend on the port the proxy alias owns.
@@ -1494,6 +1494,9 @@ func (b *Broker) pushSchedulingDemand(active bool) {
 // pipeline; the rest of each worker's notification stream is logged and
 // dropped until its control-plane relay is wired in.
 func (b *Broker) forwardEngineNotification(method string, params json.RawMessage) {
+	if method == inspectionWorkerRequest || method == inspectionWorkerChanged {
+		return // never expose private inspection frames through the engine stream
+	}
 	if method == "engine:settings-request" {
 		b.handleEngineSettingsRead(params)
 		return
@@ -3552,26 +3555,16 @@ func (b *Broker) handleMessage(msg *Message) {
 	case "engine:configure-launch":
 		_ = b.codec.RespondError(msg.ID, -32601, "use engine:apply-settings for launch configuration")
 
-	case "engine:set-reserved-port", "internal:set-reserved-port":
+	case inspectionRequest:
+		b.inspectEngineUpdates(msg)
+
+	case "engine:set-reserved-port", "internal:set-reserved-port", inspectionWorkerRequest, inspectionWorkerChanged:
 		if err := b.codec.RespondError(msg.ID, -32601, "method not found: "+msg.Method); err != nil {
 			log.Printf("failed to reject private engine method %s: %v", msg.Method, err)
 		}
 
-	case "engine:subscribe":
-		b.engineMu.Lock()
-		b.engineSubscribed = true
-		b.engineMu.Unlock()
-		if err := b.codec.Respond(msg.ID, SubscriptionResult{Subscribed: true}); err != nil {
-			log.Printf("failed to respond to engine:subscribe: %v", err)
-		}
-
-	case "engine:unsubscribe":
-		b.engineMu.Lock()
-		b.engineSubscribed = false
-		b.engineMu.Unlock()
-		if err := b.codec.Respond(msg.ID, SubscriptionResult{Subscribed: false}); err != nil {
-			log.Printf("failed to respond to engine:unsubscribe: %v", err)
-		}
+	case "engine:subscribe", "engine:unsubscribe":
+		b.setEngineSubscription(msg)
 
 	case methodErrorsGetInitial:
 		b.handleErrorsGetInitial(msg)
