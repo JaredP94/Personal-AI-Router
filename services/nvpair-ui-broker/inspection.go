@@ -19,6 +19,16 @@ const (
 	inspectionWorkerChanged = "engine:updates-changed"
 )
 
+// The inspection lane, not verbatim worker forwarding, owns these names.
+func reservedInspectionNotification(method string) bool {
+	switch method {
+	case inspectionWorkerRequest, inspectionWorkerChanged, inspectionChanged, inspectionSourceChanged:
+		return true
+	default:
+		return false
+	}
+}
+
 type inspectionSnapshot struct {
 	Generation uint64 `json:"generation"`
 	engineinspection.Snapshot

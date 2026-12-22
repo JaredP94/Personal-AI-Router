@@ -1494,9 +1494,8 @@ func (b *Broker) pushSchedulingDemand(active bool) {
 // pipeline; the rest of each worker's notification stream is logged and
 // dropped until its control-plane relay is wired in.
 func (b *Broker) forwardEngineNotification(method string, params json.RawMessage) {
-	switch method {
-	case inspectionWorkerRequest, inspectionWorkerChanged, inspectionChanged, inspectionSourceChanged:
-		return // neither private worker frames nor broker-owned events are generic engine events
+	if reservedInspectionNotification(method) {
+		return
 	}
 	if method == "engine:settings-request" {
 		b.handleEngineSettingsRead(params)
@@ -2734,6 +2733,9 @@ func (b *Broker) forwardLogLevel(level string) {
 // errors:clear are routed into the nvpair-errors pipeline (the broker now
 // supervises it) rather than dropped.
 func (b *Broker) forwardClusterManagerNotification(method string, params json.RawMessage) {
+	if reservedInspectionNotification(method) {
+		return
+	}
 	if method == "cluster:pairing-completed" {
 		if err := b.associatePairedManualNodes(params); err != nil {
 			slog.Warn("failed to persist pairing cleanup association", "err", err)

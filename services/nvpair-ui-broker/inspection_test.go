@@ -313,6 +313,32 @@ func TestInspectionBrokerEventNamesReserved(t *testing.T) {
 	}
 }
 
+func TestInspectionClusterCallbackReservesInspectionNames(t *testing.T) {
+	for _, subscribed := range []bool{false, true} {
+		name := "unsubscribed"
+		if subscribed {
+			name = "subscribed"
+		}
+		t.Run(name, func(t *testing.T) {
+			b, client, _, _ := inspectionTestSetup(t)
+			if subscribed {
+				inspectionTestCall(b, "engine:subscribe", `{}`)
+				_ = client.next(t)
+			}
+			cluster := clusterManagerProcess{onNotify: b.forwardClusterManagerNotification}
+			for _, method := range []string{inspectionWorkerRequest, inspectionWorkerChanged, inspectionChanged, inspectionSourceChanged} {
+				cluster.handleNotify(method, json.RawMessage(`{}`))
+			}
+			cluster.handleNotify("cluster:invite-received", json.RawMessage(`{}`))
+			msg := client.next(t)
+			if !msg.IsNotification() || msg.Method != "cluster:invite-received" {
+				t.Fatal("cluster callback did not forward only the ordinary cluster event")
+			}
+			inspectionIdle(t, b, client)
+		})
+	}
+}
+
 func TestInspectionMalformedEventRequiresValidatedRetry(t *testing.T) {
 	b, client, worker, w := inspectionTestSetup(t)
 	inspectionTestCall(b, "engine:subscribe", `{}`)

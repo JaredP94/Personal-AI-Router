@@ -815,7 +815,8 @@ event, discard older reads and events, and not automatically inspect while
 with `{}`. If the same worker returns a valid snapshot, the broker advances the
 generation again, queues `ready: true` before the retry response, and stamps
 the response with that same new generation. Treat `ready: true` as a normal
-activation: if it fences the pending retry, coalesce one fresh hydration read.
+activation and coalesce one fresh hydration read. Clients that receive the
+retry response first must not use it to mark a known retired source ready.
 A failed retry leaves the source unavailable; no notification or broker timer
 triggers a retry. On reconnect, resubscribe and request the initial snapshot.
 
@@ -824,8 +825,8 @@ read or is superseded before the result can be queued, or if the worker fails,
 times out, returns an invalid result, or does not implement inspection. A
 malformed event from a retired worker cannot invalidate its successor. The
 internal names `engine:inspect-updates` and `engine:updates-changed` are not
-part of the generic relay, and workers cannot emit the broker-owned event
-names through it. There is no polling or legacy fallback.
+part of the generic relay. Neither the internal names nor the broker-owned
+events are forwarded verbatim from workers. There is no polling or legacy fallback.
 
 #### `engine:<method>` (generic relay)
 
