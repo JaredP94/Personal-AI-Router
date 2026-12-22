@@ -234,7 +234,7 @@ func restartInspectionSource(t *testing.T, p *protocolV2Broker, generation uint6
 			}
 			acknowledged = true
 		}
-		if msg.Method == inspectSource {
+		if msg.IsNotification() && msg.Method == inspectSource {
 			var source inspectionSourceFrame
 			if json.Unmarshal(msg.Params, &source) != nil || source.Generation <= generation || source.Generation > engineinspection.MaxInteger {
 				t.Fatal("invalid inspection source transition")
@@ -295,7 +295,7 @@ func testEngineInspectionLifecycle(t *testing.T) {
 	p.send(t, `{"jsonrpc":"2.0","id":"request","method":"broker:inspect-engine-updates","params":{}}`)
 	var result, event *engineinspection.Snapshot
 	p.until(t, func(msg jsonrpc.Message) bool {
-		if inspectionReply(msg) || msg.Method == inspectEvent {
+		if inspectionReply(msg) || (msg.IsNotification() && msg.Method == inspectEvent) {
 			var raw json.RawMessage
 			if inspectionReply(msg) {
 				if msg.Error != nil {
@@ -376,7 +376,7 @@ func TestEngineInspection(t *testing.T) {
 			var changed bool
 			var checked bool
 			p.until(t, func(msg jsonrpc.Message) bool {
-				if msg.Method == inspectRawEvent {
+				if msg.IsNotification() && msg.Method == inspectRawEvent {
 					_, s := decodeInspection(t, msg.Params, false)
 					assertOllamaInspection(t, s, "blocked", "unsafe")
 					changed = s.InstanceID == first.InstanceID && s.Revision > first.Revision

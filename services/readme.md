@@ -323,9 +323,11 @@ Linux.
 
 `TestEngineInspection` skips unless `PAIR_INSPECTION_GUEST=1` on Linux arm64.
 Set it only in an offline, non-root disposable guest with no host shares,
-real PAIR processes, installed engines, or user profiles. Use a clean
-build environment with dependencies already available offline. The opt-in
-is not a sandbox; do not set it on a host or for a broad suite.
+real PAIR processes, installed engines, or user profiles. Require a private,
+empty loopback with no other TCP or UDP listeners: broker startup may probe
+an existing listener. Use a clean build environment with dependencies already
+available offline. The opt-in is not a sandbox; do not set it on a host or for
+a broad suite.
 
 From `services/tests` in that guest, run only the inspection selection:
 
