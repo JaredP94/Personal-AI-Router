@@ -23,7 +23,8 @@ func TestInspectionEvidenceVendorFallback(t *testing.T) {
 	}
 	root := filepath.Join(base, "managed")
 	first, second := filepath.Join(base, "first", "ollama"), filepath.Join(base, "second", "ollama")
-	plat := &Platform{Detect: []string{"{install_dir}/ollama", first, second}, Runtime: Runtime{Bin: "{install_dir}/ollama"}}
+	managed := filepath.Join("{install_dir}", "ollama")
+	plat := &Platform{Detect: []string{managed, first, second}, Runtime: Runtime{Bin: managed}}
 	inspect := func() inspectionEntry {
 		return inspectInstallation(context.Background(), inspectionEntry{Engine: "ollama"}, plat, root, false, false, "", runtime.GOOS)
 	}
@@ -52,7 +53,7 @@ func TestInspectionEvidenceArchive(t *testing.T) {
 	marker := filepath.Join(root, installMarkerName)
 	const digest = "870ef967970fa18bbd31460bc5f7929bbb5f091359d8dc0f58e20133aa4b5fcd"
 	plat := &Platform{
-		Runtime: Runtime{Bin: "{install_dir}/llama-server"},
+		Runtime: Runtime{Bin: filepath.Join("{install_dir}", "llama-server")},
 		Install: &Install{Fetch: &Fetch{SHA256: digest}, Archive: &ArchiveInstall{
 			Required: []string{"llama-server", "lib.dylib", "versioned.dylib"}, Codesign: "llama-server",
 		}},
@@ -133,7 +134,8 @@ func TestInspectionEvidenceObservedFiles(t *testing.T) {
 	root := filepath.Join(base, "managed")
 	external := filepath.Join(base, "vendor", "ollama")
 	inspectionWrite(t, external, "synthetic vendor executable", 0600)
-	plat := &Platform{Detect: []string{external, "{install_dir}/ollama"}, Runtime: Runtime{Bin: "{install_dir}/ollama"}}
+	managed := filepath.Join("{install_dir}", "ollama")
+	plat := &Platform{Detect: []string{external, managed}, Runtime: Runtime{Bin: managed}}
 	row := inspectInstallation(context.Background(), inspectionEntry{Engine: "ollama"}, plat, root, false, false, "", runtime.GOOS)
 	if row.State != "external" || row.Reason != "not-owned" {
 		t.Fatal("an observed external candidate was not reported")
