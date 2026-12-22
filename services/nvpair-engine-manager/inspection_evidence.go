@@ -38,23 +38,26 @@ func inspectInstallation(ctx context.Context, row inspectionEntry, plat *Platfor
 	// presence in order, never opened as an installation or used to read a marker.
 	// A committed adopted selection may have no corresponding executable.
 	vars := map[string]string{"install_dir": installDir}
-	external := adopted || (installed && selected != "" && !pathWithinRoot(installDir, selected))
+	external := adopted
+	var detected string
 	for _, candidate := range plat.Detect {
-		if strings.HasPrefix(candidate, "{install_dir}") {
-			break
-		}
-		expanded := expandPathForOS(candidate, goos)
-		if !filepath.IsAbs(expanded) {
+		expanded, err := resolvePlaceholders(candidate, vars)
+		if err != nil {
 			return row.decision("blocked", "unsafe")
 		}
-		_, err := walk.absoluteFile(expanded)
+		expanded = expandPathForOS(expanded, goos)
+		_, err = walk.absoluteFile(expanded)
 		if err == nil {
-			external = true
+			detected = expanded
+			external = external || !pathWithinRoot(installDir, detected)
 			break
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return inspectionFileFailure(row, err)
 		}
+	}
+	if detected == "" && installed && selected != "" && !pathWithinRoot(installDir, selected) {
+		external = true
 	}
 
 	parent, name, err := walk.parent(installDir)
@@ -98,7 +101,8 @@ func inspectInstallation(ctx context.Context, row inspectionEntry, plat *Platfor
 	if err != nil || !pathWithinRoot(installDir, bin) {
 		return row.decision("blocked", "unsafe")
 	}
-	if installed && selected != "" && filepath.Clean(selected) != filepath.Clean(bin) {
+	if (detected != "" && filepath.Clean(detected) != filepath.Clean(bin)) ||
+		(installed && selected != "" && filepath.Clean(selected) != filepath.Clean(bin)) {
 		return row.decision("blocked", "ownership-changed")
 	}
 	rel, err := filepath.Rel(installDir, bin)
@@ -159,10 +163,17 @@ func inspectInstallation(ctx context.Context, row inspectionEntry, plat *Platfor
 		// to this ownership-only schema is not proof. No U1 migration or writer.
 		return row.decision("unknown", "no-proof")
 	}
-	return inspectArchiveEvidence(row, dirInfo, installDir, plat.Install, marker)
+	return inspectArchiveEvidence(row, dirInfo, installDir, marker)
 }
 
-func inspectArchiveEvidence(row inspectionEntry, info os.FileInfo, installDir string, install *Install, marker installMarker) inspectionEntry {
+// Reviewed installed-build history is separate from the current fetch and
+// its bundle label. No entry is eligible to serve as an update target.
+var inspectionArchiveFamily = inspectionFamily{"llamacpp", "darwin/arm64", "macos-arm64-archive"}
+var inspectionArchiveHistory = [...]inspectionBuild{
+	{inspectionArchiveFamily, "870ef967970fa18bbd31460bc5f7929bbb5f091359d8dc0f58e20133aa4b5fcd", "b12171", inspectionHistory},
+}
+
+func inspectArchiveEvidence(row inspectionEntry, info os.FileInfo, installDir string, marker installMarker) inspectionEntry {
 	id := inspectionFileIdentity(info)
 	if marker.Creates == "" || marker.Identity == "" || id == "" {
 		return row.decision("unknown", "no-proof")
@@ -170,17 +181,7 @@ func inspectArchiveEvidence(row inspectionEntry, info os.FileInfo, installDir st
 	if marker.Creates != installDir || marker.Identity != id {
 		return row.decision("blocked", "ownership-changed")
 	}
-	if install.Fetch == nil || !validInspectionDigest(marker.ArtifactSHA256) || !strings.EqualFold(marker.ArtifactSHA256, install.Fetch.SHA256) {
-		return row.decision("unknown", "unmapped")
-	}
-	if row.BundleVersion == "" {
-		return row.decision("blocked", "unreviewed")
-	}
-	// This one record is useful as history, not as an eligible target. The
-	// caller obtained the label only for the exact embedded archive recipe.
-	family := inspectionFamily{"llamacpp", "darwin/arm64", "macos-arm64-archive"}
-	data := []inspectionBuild{{family, install.Fetch.SHA256, row.BundleVersion, inspectionHistory}}
-	return classifyInspectionBuild(row, family, marker.ArtifactSHA256, install.Fetch.SHA256, true, data)
+	return classifyInspectionBuild(row, inspectionArchiveFamily, marker.ArtifactSHA256, "", false, inspectionArchiveHistory[:])
 }
 
 func inspectionFileFailure(row inspectionEntry, err error) inspectionEntry {

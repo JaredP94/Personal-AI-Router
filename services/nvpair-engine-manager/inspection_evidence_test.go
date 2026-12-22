@@ -16,6 +16,30 @@ import (
 	"testing"
 )
 
+func TestInspectionEvidenceVendorFallback(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal("fixture base")
+	}
+	root := filepath.Join(base, "managed")
+	first, second := filepath.Join(base, "first", "ollama"), filepath.Join(base, "second", "ollama")
+	plat := &Platform{Detect: []string{"{install_dir}/ollama", first, second}, Runtime: Runtime{Bin: "{install_dir}/ollama"}}
+	inspect := func() inspectionEntry {
+		return inspectInstallation(context.Background(), inspectionEntry{Engine: "ollama"}, plat, root, false, false, "", runtime.GOOS)
+	}
+	if row := inspect(); row.Reason != "absent" {
+		t.Errorf("all missing: got %s", row.Reason)
+	}
+	inspectionWrite(t, second, "synthetic vendor binary", 0700)
+	if row := inspect(); row.State != "external" || row.Reason != "not-owned" {
+		t.Errorf("ordered fallback: got %s/%s", row.State, row.Reason)
+	}
+	inspectionWrite(t, filepath.Join(root, "ollama"), "synthetic managed binary", 0700)
+	if row := inspect(); row.State != "unknown" || row.Reason != "no-proof" {
+		t.Errorf("managed precedence: got %s/%s", row.State, row.Reason)
+	}
+}
+
 func TestInspectionEvidenceArchive(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("fixture needs directory identity")
@@ -26,7 +50,7 @@ func TestInspectionEvidenceArchive(t *testing.T) {
 	}
 	root := filepath.Join(base, "llamacpp")
 	marker := filepath.Join(root, installMarkerName)
-	digest := strings.Repeat("a", 64)
+	const digest = "870ef967970fa18bbd31460bc5f7929bbb5f091359d8dc0f58e20133aa4b5fcd"
 	plat := &Platform{
 		Runtime: Runtime{Bin: "{install_dir}/llama-server"},
 		Install: &Install{Fetch: &Fetch{SHA256: digest}, Archive: &ArchiveInstall{
@@ -44,15 +68,22 @@ func TestInspectionEvidenceArchive(t *testing.T) {
 		inspectionWrite(t, marker, fmt.Sprintf(`{"engine":"llamacpp","installed_at":"2026-01-01T00:00:00Z","creates":%q,"identity":%q,"artifact_sha256":%q}`, root, id, hash), 0600)
 	}
 	inspect := func() inspectionEntry {
-		return inspectInstallation(context.Background(), inspectionEntry{Engine: "llamacpp", BundleVersion: "b10"}, plat, root, false, false, "", runtime.GOOS)
+		return inspectInstallation(context.Background(), inspectionEntry{Engine: "llamacpp", BundleVersion: "b99"}, plat, root, false, false, "", runtime.GOOS)
 	}
 	writeMarker(digest, fileIdentity(root))
-	if row := inspect(); row.State != "blocked" || row.Reason != "archive-verification-required" || row.InstalledVersion != "b10" {
+	if row := inspect(); row.State != "blocked" || row.Reason != "archive-verification-required" || row.InstalledVersion != "b12171" || row.BundleVersion != "b99" {
 		t.Errorf("archive got %s/%s", row.State, row.Reason)
 	}
-	writeMarker(strings.Repeat("b", 64), fileIdentity(root))
+	// Neither a matching current fetch nor a bundled label may create history.
+	newDigest := strings.Repeat("b", 64)
+	plat.Install.Fetch.SHA256 = newDigest
+	writeMarker(newDigest, fileIdentity(root))
 	if row := inspect(); row.Reason != "unmapped" || row.InstalledVersion != "" {
-		t.Error("unmapped archive")
+		t.Error("current fetch manufactured unreviewed history")
+	}
+	writeMarker(digest, fileIdentity(root))
+	if row := inspect(); row.Reason != "archive-verification-required" || row.InstalledVersion != "b12171" {
+		t.Error("reviewed history depended on current fetch")
 	}
 	writeMarker(digest, "different")
 	if row := inspect(); row.Reason != "ownership-changed" {

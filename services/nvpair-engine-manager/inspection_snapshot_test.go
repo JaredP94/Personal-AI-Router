@@ -18,11 +18,12 @@ func TestInspectionSnapshot(t *testing.T) {
 	t.Run("dispatch", testInspectionSnapshotDispatch)
 	t.Run("coalescing and cancellation", testInspectionSnapshotFlight)
 	t.Run("stale result discarded", testInspectionSnapshotStale)
+	t.Run("pending instability reaches subscriber", testInspectionSnapshotPendingInstability)
 	t.Run("lifecycle and silent observation", testInspectionSnapshotEvents)
 }
 
 func testInspectionSnapshotDispatch(t *testing.T) {
-	e := NewExecutor(buildRegistry(""), nil, nil, t.TempDir())
+	e := inspectionSnapshotFixture(t)
 	for _, params := range []string{"", `null`, `[]`, `{"engine":"ollama"}`, `{"engine":null}`, `{`, `{} {}`, "{\v}"} {
 		msg := inspectionRPC(t, e, params)
 		if msg.Error == nil || msg.Error.Code != -32602 {
@@ -44,7 +45,7 @@ func testInspectionSnapshotDispatch(t *testing.T) {
 		}
 		previous = next
 	}
-	restarted := NewExecutor(buildRegistry(""), nil, nil, t.TempDir())
+	restarted := inspectionSnapshotFixture(t)
 	var first inspectionResultFixture
 	msg := inspectionRPC(t, restarted, `{}`)
 	if json.Unmarshal(msg.Result, &first) != nil || first.InstanceID == "" || first.InstanceID == previous.InstanceID {
@@ -71,7 +72,7 @@ func inspectionReceive[T any](t *testing.T, ch <-chan T) T {
 }
 
 func testInspectionSnapshotFlight(t *testing.T) {
-	e := NewExecutor(buildRegistry(""), nil, nil, t.TempDir())
+	e := inspectionSnapshotFixture(t)
 	s := e.inspection
 	entered := make(chan context.Context, 1)
 	release := make(chan struct{})
@@ -124,13 +125,13 @@ func testInspectionSnapshotFlight(t *testing.T) {
 }
 
 func testInspectionSnapshotStale(t *testing.T) {
-	e := NewExecutor(buildRegistry(""), nil, nil, t.TempDir())
+	e := inspectionSnapshotFixture(t)
 	s := e.inspection
 	orig := s.sample
 	entered, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	s.sample = func(ctx context.Context, busy inspectionMask) inspectionEntries {
-		entries := orig(ctx, busy) // a complete filesystem sample to be superseded
+		entries := orig(ctx, busy) // a complete synthetic sample to be superseded
 		if calls.Add(1) == 1 {
 			close(entered)
 			<-release
@@ -161,6 +162,80 @@ func testInspectionSnapshotStale(t *testing.T) {
 	newSample, err := e.inspectUpdates(context.Background())
 	if err != nil || newSample.Revision != 1 || calls.Load() != 2 {
 		t.Fatal("discarded sample consumed revision or blocked replacement")
+	}
+}
+
+// Dispatch, ordering and fencing tests use a pure sampler. In particular,
+// Darwin's bundled candidates include Applications paths outside t.TempDir.
+func inspectionSnapshotFixture(t *testing.T) *Executor {
+	t.Helper()
+	e := NewExecutor(buildRegistry(""), nil, nil, t.TempDir())
+	e.inspection.sample = func(context.Context, inspectionMask) inspectionEntries {
+		var entries inspectionEntries
+		for i, engine := range inspectionEngines {
+			entries[i] = inspectionEntry{Engine: engine, State: "unknown", Reason: "no-proof"}
+		}
+		return entries
+	}
+	return e
+}
+
+func testInspectionSnapshotPendingInstability(t *testing.T) {
+	e := inspectionSnapshotFixture(t)
+	s := e.inspection
+	sample := s.sample
+	var phase atomic.Int32
+	s.sample = func(ctx context.Context, busy inspectionMask) inspectionEntries {
+		entries := sample(ctx, busy)
+		switch phase.Load() {
+		case 1:
+			entries[0] = entries[0].decision("not-installed", "absent")
+		case 2:
+			entries[0] = entries[0].decision("blocked", "unstable")
+		}
+		return entries
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	published := make(chan inspectionSnapshot, 2)
+	release := make(chan struct{})
+	go s.publish(ctx, func(snapshot inspectionSnapshot) {
+		published <- snapshot
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	})
+	if _, err := e.inspectUpdates(ctx); err != nil {
+		t.Fatal("initial sample")
+	}
+	phase.Store(1)
+	if _, err := e.inspectUpdates(ctx); err != nil {
+		t.Fatal("changed sample")
+	}
+	before := inspectionReceive(t, published) // keep the publisher parked at this stable event
+	if before.Entries[0].Reason != "absent" {
+		t.Fatal("expected stable publication")
+	}
+	phase.Store(2)
+	manual, err := e.inspectUpdates(ctx)
+	if err != nil || manual.Entries[0].Reason != "unstable" {
+		t.Fatal("manual unstable sample")
+	}
+	st, err := e.state("ollama")
+	if err != nil {
+		t.Fatal("fixture state")
+	}
+	st.lockOperation()
+	defer st.unlockOperation()
+	close(release)
+	select {
+	case event := <-published:
+		if event.Entries[0].Reason != "unstable" || event.Revision < manual.Revision || event.Revision <= before.Revision {
+			t.Fatal("subscriber did not receive latest invalidation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("commit dropped pending unstable change before subscriber saw it")
 	}
 }
 

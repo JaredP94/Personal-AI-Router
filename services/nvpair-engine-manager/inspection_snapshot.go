@@ -62,6 +62,7 @@ type inspectionSource struct {
 	refresh      inspectionMask
 	flight       *inspectionFlight
 	last         inspectionSnapshot
+	published    inspectionSnapshot // most recent snapshot selected by the notification lane
 	invalidation inspectionSnapshot
 	changed      inspectionSnapshot
 }
@@ -223,7 +224,11 @@ func (s *inspectionSource) invalidateLocked() {
 			entries[i] = row.decision("blocked", "unstable")
 		}
 	}
-	if entries != s.last.Entries {
+	// The latest sample may be an unstable reply that only one caller saw.
+	// Even if this commit leaves the entries unchanged, notify subscribers
+	// when the lane has not published that state. Also fence callers that
+	// could have seen a newer, unbroadcast reply since that publication.
+	if entries != s.last.Entries || entries != s.published.Entries || s.last.Revision > s.published.Revision {
 		s.invalidation = s.advanceLocked(entries)
 	}
 }
@@ -248,7 +253,9 @@ func (s *inspectionSource) publish(ctx context.Context, notify func(inspectionSn
 				next = s.changed
 				s.changed = inspectionSnapshot{}
 			}
-			if next.Revision == 0 && s.refresh != 0 && s.flight == nil {
+			if next.Revision != 0 {
+				s.published = next
+			} else if s.refresh != 0 && s.flight == nil {
 				s.startLocked(ctx, true)
 			}
 			s.mu.Unlock()
