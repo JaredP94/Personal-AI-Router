@@ -145,7 +145,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.listen()
 		}
 		m.connectionSetup, m.setupErr = true, nil
-		return m, tea.Batch(m.listen(), m.beginRecovery())
+		return m, tea.Batch(m.listen(), m.syncInspection(), m.beginRecovery())
 
 	case NotificationMsg:
 		// Same-epoch traffic retries dirty hydration; no polling timer.
@@ -168,7 +168,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		cmds = append(cmds, m.broadcast(msg)...)
-		cmds = append(cmds, waitForNotification(m.client), m.retrySetup(), m.beginRecovery())
+		cmds = append(cmds, waitForNotification(m.client), m.retrySetup(), m.syncInspection(), m.beginRecovery())
 		return m, tea.Batch(cmds...)
 
 	case DisconnectedMsg:
@@ -274,10 +274,28 @@ func (m Model) View() string {
 func (m Model) switchTab(delta int) (tea.Model, tea.Cmd) {
 	previous := m.active
 	m.active = (m.active + delta + len(m.views)) % len(m.views)
-	if v, ok := m.activeView().(*clusterView); ok && m.active != previous && !m.disconnected {
-		return m, v.refreshInvite()
+	if m.active == previous {
+		return m, nil
 	}
-	return m, nil
+	inspection := m.syncInspection()
+	if v, ok := m.activeView().(*clusterView); ok && !m.disconnected {
+		return m, tea.Batch(inspection, v.refreshInvite())
+	}
+	return m, inspection
+}
+
+// Only the visible Engines tab may mount inspection. Other engine state keeps
+// using the connection-wide subscription and the ordinary recovery burst.
+func (m *Model) syncInspection() tea.Cmd {
+	var cmd tea.Cmd
+	for i, view := range m.views {
+		if v, ok := view.(*enginesView); ok {
+			if next := v.setInspectionActive(i == m.active && m.connectionSetup && m.epoch != "" && !m.disconnected); next != nil {
+				cmd = next
+			}
+		}
+	}
+	return cmd
 }
 
 func (m Model) activeView() View {

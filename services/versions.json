@@ -15,7 +15,7 @@
     "nvpair-engine-manager": "1.6.0",
     "nvpair-cluster-manager": "2.4.0",
     "nvpair-job-scheduler": "1.2.1",
-    "nvpair-tui": "1.5.0",
+    "nvpair-tui": "1.6.0",
     "omlx-proxy": "1.6.5",
     "llamacpp-proxy": "1.1.3"
   }

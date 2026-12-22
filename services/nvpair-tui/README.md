@@ -52,7 +52,7 @@ Tabs:
 | **Nodes** | mDNS-discovered Ollama nodes (`discovery:subscribe` / `discovery:nodes-changed`). |
 | **Proxies** | Ollama, LM Studio and oMLX reverse proxies: status, cache-affinity selection rate, discovered upstreams, select a node (`enter`/`a`), set the listen port (`p`). |
 | **Workloads** | Live cluster workloads (`workloads:subscribe` / `workloads:upsert` / `workloads:remove`), with separate origin and destination columns. |
-| **Engines** | Local and paired-peer engines (`n` selects target): local install (`i`, then `s` to start), peer install and start (`i`), start (`s`), stop (`x`), models (`m`), pull (`p`), confirmed model delete (`d`), cancel newest active pull on the selected engine (`c`). Local-only: restart (`r`), confirmed uninstall (`u`), update/reinstall (`U`), engine server port (`e`). Capability-gated keys appear only when supported. |
+| **Engines** | Local and paired-peer engines (`n` selects target): local install (`i`, then `s` to start), peer install and start (`i`), start (`s`), stop (`x`), models (`m`), pull (`p`), confirmed model delete (`d`), cancel newest active pull on the selected engine (`c`). Local-only: restart (`r`), confirmed uninstall (`u`), refresh bundle inspection (`U`), engine server port (`e`). Capability-gated keys appear only when supported. |
 | **Cluster** | Pairing + membership: invite by address (`i`, shows the six-digit PIN — the first invite auto-founds a cluster of one), accept (`a`) / decline (`d`) an inbound invite, confirm member removal (`r`) or leave (`L`). |
 | **Manual** | User-added nodes: add by address (`a`), confirm removal (`r`). |
 | **Settings** | The node-settings store (force-ports, cluster auto-sync, cluster id/name). |
@@ -130,9 +130,10 @@ available, and the failure reason rather than a negative percentage.
 Engine-manager owns support policy. The TUI decodes all seven
 [`EngineStatus.capabilities`](../nvpair-engine-manager/README.md#effective-capabilities)
 flags from the target host; missing flags are false. Install, uninstall, pull,
-delete and port editing require their reported capability; update requires both
-install and uninstall. Start/stop are available locally and remotely; restart,
-uninstall, update and persistent port editing are local-only. oMLX supports
+delete and port editing require their reported capability. Start/stop are
+available locally and remotely; restart, uninstall and persistent port editing
+are local-only. Bundle inspection is local-only and independent of install
+capabilities. oMLX supports
 listing but never pull/delete, and its server port is not editable.
 
 `n` cycles This node, trusted discovered peers, and cluster members with a host
@@ -172,14 +173,20 @@ TUI; the desktop's paired-device settings panels receive both ports.
 
 `e` accepts an integer server port from 1–65535, then confirms a possible running
 engine restart before `engine:set-port`. It does not change the proxy port.
-`U` confirms destructive reinstall: `engine:uninstall` must succeed before
-`engine:install {engine,start:true}` is sent. Failures identify the phase. Files
-removed by the uninstaller are deleted; update has no rollback guarantee for
-these command-installed engines. llama.cpp is the exception: stop it first;
-`U` sends only `engine:install` so Go can validate and atomically exchange the
-PAIR-owned archive installation, keeping the previous tree on failure and
-preserving the sibling model cache. The engine list reports llama.cpp lifecycle
-state with a note: its macOS arm64 build is not notarized, like PAIR itself.
+On **This node**, the Engines tab subscribes before requesting
+`broker:inspect-engine-updates {}` on entry. Press `U` to refresh or retry
+unavailable inspection. **Last checked** reports the broker’s four engine
+states, reasons and any reviewed version labels; it is a point-in-time
+observation, not installed-byte verification or a vendor release check.
+The tab consumes full snapshot pushes and rechecks when a source becomes
+ready or an active local view recovers in a new broker epoch. It does not poll
+or inspect peers. Changes outside PAIR may require an explicit refresh.
+
+The inspection key never runs lifecycle operations, including for llama.cpp.
+It has no apply action; for guidance-only or vendor-managed engines, follow
+vendor instructions. Manual install and confirmed uninstall are separate.
+The engine list reports llama.cpp lifecycle state with a note: its macOS arm64
+build is not notarized, like PAIR itself.
 The Proxies view includes the dedicated llama.cpp worker on default port 1237,
 and Overview includes it in the 13-worker registry.
 
@@ -220,10 +227,9 @@ Enter cancel. Navigation/quit stay captured and target details are frozen. A
 cluster identity change cancels a pending leave rather than leaving the new
 cluster.
 
-RPC call budgets are 31 minutes for install, pull and the complete update
-sequence; 11 minutes for start, stop, restart, set-port, uninstall (including
-update's uninstall phase), and model delete; 35 seconds otherwise. Update's
-install phase gets the remainder of its overall 31-minute budget. Remote
+RPC call budgets are 31 minutes for install and pull; 11 minutes for start,
+stop, restart, set-port, uninstall and model delete; 7 seconds for bundle
+inspection and its view-entry subscription; 35 seconds otherwise. Remote
 operations wait for the RPC reply, not progress events, to complete. A client
 deadline is not proof the engine operation was cancelled on the serving node.
 
@@ -233,7 +239,7 @@ fall back to an eight-character UUID prefix for unknown or departed nodes, and
 show `—` for absent identifiers. Later upserts replace the destination (including
 failover); assignment alone does not prove completed inference.
 
-The TUI cannot submit inference, uninstall/update/change engine ports remotely,
+The TUI cannot submit inference, inspect/uninstall/change engine ports remotely,
 or pull/delete oMLX models. Use an inference client against a proxy and perform
 local-only engine operations on the owning host.
 
