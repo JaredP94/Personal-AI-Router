@@ -706,8 +706,11 @@ engine managers cannot supply it. In either case, inspection is unavailable with
 no lifecycle fallback. Raw worker events from an older broker are not
 broker-owned results. Validate the clients, broker and engine manager as one
 bundle. Retiring Update is a user-facing behavior break even though the service
-contract is additive; decide the release-version impact before landing rather
-than treating the service version bumps as approval.
+contract is additive. Under [the versioning rules](../services/VERSIONING.md),
+the source proposes product and installer `4.0.0` for the UX break, with minor
+bumps for the additive service changes and no desktop version change. This is
+not a release decision or a version reservation; release coordination is still
+pending.
 
 Cross-process tests cover the synthetic Linux arm64 stdio snapshot and event,
 worker replacement, reconnect and the two mixed-version cases. They do not
