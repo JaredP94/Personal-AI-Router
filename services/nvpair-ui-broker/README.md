@@ -802,18 +802,30 @@ for what those facts mean. Inspection never installs or reinstalls an engine.
 Subscribe with `engine:subscribe` before the initial read. Subscribed clients
 receive `broker:engine-updates-changed` with the same full snapshot shape and
 `broker:engine-updates-source` with `{ generation, ready }` on source
-retirement and activation. The latter's generation strictly increases within
-a broker epoch and is independent of the worker's `revision` and the relay's
-`seq`. A worker must be registered and ready before activation. After a newer
-source event, discard earlier generations and inspect again only when ready;
-resubscribe and read on reconnect. Only notifications carry `epoch` and `seq`.
+retirement, activation, and invalidation. The source generation strictly
+increases within a broker epoch and is independent of the worker's `revision`
+and the relay's `seq`. A worker must be registered and ready before activation.
+Only notifications carry `epoch` and `seq`.
 
-The broker returns `-32000` (inspection unavailable) if the source is absent,
-not ready, or retired before the result can be queued, or if the worker fails,
-times out, returns an invalid result, or does not implement inspection.
-Invalid or retired-worker notifications are not forwarded. There is no polling
-or legacy fallback. The internal names `engine:inspect-updates` and
-`engine:updates-changed` are not part of the generic relay.
+A malformed change from the active worker advances the source generation and
+publishes `ready: false`, fencing in-flight reads and suppressing further
+changes from that source. Desktop and TUI must clear entries on a newer source
+event, discard older reads and events, and not automatically inspect while
+`ready` is false. An explicit retry may still call `broker:inspect-engine-updates`
+with `{}`. If the same worker returns a valid snapshot, the broker advances the
+generation again, queues `ready: true` before the retry response, and stamps
+the response with that same new generation. Treat `ready: true` as a normal
+activation: if it fences the pending retry, coalesce one fresh hydration read.
+A failed retry leaves the source unavailable; no notification or broker timer
+triggers a retry. On reconnect, resubscribe and request the initial snapshot.
+
+The broker returns `-32000` (inspection unavailable) if the source cannot be
+read or is superseded before the result can be queued, or if the worker fails,
+times out, returns an invalid result, or does not implement inspection. A
+malformed event from a retired worker cannot invalidate its successor. The
+internal names `engine:inspect-updates` and `engine:updates-changed` are not
+part of the generic relay, and workers cannot emit the broker-owned event
+names through it. There is no polling or legacy fallback.
 
 #### `engine:<method>` (generic relay)
 

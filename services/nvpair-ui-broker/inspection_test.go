@@ -226,8 +226,6 @@ func TestInspectionGeneration(t *testing.T) {
 	inspectionSourceEvent(t, client.next(t), 1, true)
 	oldNotify("engine:updates-changed", json.RawMessage(inspectionFixture))
 	inspectionSnapshotFrame(t, client.next(t), true, 1)
-	oldNotify("engine:updates-changed", json.RawMessage(`{"revision":1}`))
-	inspectionIdle(t, b, client)
 
 	inspectionTestCall(b, "broker:inspect-engine-updates", `{}`)
 	pending := worker.next(t)
@@ -274,11 +272,96 @@ func TestInspectionGeneration(t *testing.T) {
 	inspectionWorkerReply(t, worker, `"result":`+inspectionFixture)
 	inspectionSnapshotFrame(t, client.next(t), false, 4)
 	oldNotify("engine:updates-changed", json.RawMessage(inspectionFixture))
+	oldNotify("engine:updates-changed", json.RawMessage(`{"revision":1}`))
 	inspectionIdle(t, b, client)
 	w.peer.Close() // loss with no supervisor callback or successor
 	inspectionSourceEvent(t, client.next(t), 5, false)
 	inspectionTestCall(b, "broker:inspect-engine-updates", `{}`)
 	inspectionError(t, client.next(t), -32000)
+}
+
+func TestInspectionBrokerEventNamesReserved(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		params json.RawMessage
+	}{
+		{"source", "broker:engine-updates-source", json.RawMessage(`{"generation":9,"ready":true}`)},
+		{"snapshot", "broker:engine-updates-changed", json.RawMessage(`{"generation":9,` + inspectionFixture[1:])},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, client, _, w := inspectionTestSetup(t)
+			inspectionTestCall(b, "engine:subscribe", `{}`)
+			_ = client.next(t)
+			var workerNotify func(string, json.RawMessage)
+			_, err := b.launchEngineManager(func(notify func(string, json.RawMessage)) (*rpcWorker, error) {
+				workerNotify = notify
+				notify(tc.method, tc.params)
+				inspectionIdle(t, b, client)
+				return w, nil
+			})
+			if err != nil {
+				t.Fatal("expected engine launch")
+			}
+			workerNotify("engine:ready", json.RawMessage(`{}`))
+			inspectionSourceEvent(t, client.next(t), 1, true)
+			_ = client.next(t) // legacy ready
+			workerNotify(tc.method, tc.params)
+			b.forwardEngineNotification(tc.method, tc.params)
+			inspectionIdle(t, b, client)
+		})
+	}
+}
+
+func TestInspectionMalformedEventRequiresValidatedRetry(t *testing.T) {
+	b, client, worker, w := inspectionTestSetup(t)
+	inspectionTestCall(b, "engine:subscribe", `{}`)
+	_ = client.next(t)
+	var workerNotify func(string, json.RawMessage)
+	_, err := b.launchEngineManager(func(notify func(string, json.RawMessage)) (*rpcWorker, error) {
+		workerNotify = notify
+		return w, nil
+	})
+	if err != nil {
+		t.Fatal("expected engine launch")
+	}
+	workerNotify("engine:ready", json.RawMessage(`{}`))
+	inspectionSourceEvent(t, client.next(t), 1, true)
+	_ = client.next(t) // legacy ready
+	workerNotify("engine:updates-changed", json.RawMessage(inspectionFixture))
+	inspectionSnapshotFrame(t, client.next(t), true, 1)
+
+	inspectionTestCall(b, "broker:inspect-engine-updates", `{}`)
+	pending := worker.next(t)
+	workerNotify("engine:updates-changed", json.RawMessage(`{"revision":1}`))
+	inspectionSourceEvent(t, client.next(t), 2, false)
+	worker.in <- []byte(`{"jsonrpc":"2.0","id":` + string(*pending.ID) + `,"result":` + inspectionFixture + "}\n")
+	inspectionError(t, client.next(t), -32000)
+
+	workerNotify("engine:updates-changed", json.RawMessage(`{"revision":1}`))
+	workerNotify("engine:updates-changed", json.RawMessage(inspectionFixture))
+	workerNotify("engine:ready", json.RawMessage(`{}`))
+	if msg := client.next(t); msg.Method != "engine:ready" {
+		t.Fatal("legacy ready must not reactivate inspection")
+	}
+	inspectionIdle(t, b, client)
+	select {
+	case <-worker.out:
+		t.Fatal("malformed notification triggered an unsolicited inspection request")
+	default:
+	}
+
+	inspectionTestCall(b, "broker:inspect-engine-updates", `{}`)
+	inspectionWorkerReply(t, worker, `"result":{"revision":1}`)
+	inspectionError(t, client.next(t), -32000)
+	inspectionIdle(t, b, client)
+
+	inspectionTestCall(b, "broker:inspect-engine-updates", `{}`)
+	inspectionWorkerReply(t, worker, `"result":`+inspectionFixture)
+	inspectionSourceEvent(t, client.next(t), 3, true)
+	inspectionSnapshotFrame(t, client.next(t), false, 3)
+	workerNotify("engine:updates-changed", json.RawMessage(inspectionFixture))
+	inspectionSnapshotFrame(t, client.next(t), true, 3)
 }
 
 func TestInspectionGenerationBackpressure(t *testing.T) {

@@ -1494,8 +1494,9 @@ func (b *Broker) pushSchedulingDemand(active bool) {
 // pipeline; the rest of each worker's notification stream is logged and
 // dropped until its control-plane relay is wired in.
 func (b *Broker) forwardEngineNotification(method string, params json.RawMessage) {
-	if method == inspectionWorkerRequest || method == inspectionWorkerChanged {
-		return // never expose private inspection frames through the engine stream
+	switch method {
+	case inspectionWorkerRequest, inspectionWorkerChanged, inspectionChanged, inspectionSourceChanged:
+		return // neither private worker frames nor broker-owned events are generic engine events
 	}
 	if method == "engine:settings-request" {
 		b.handleEngineSettingsRead(params)

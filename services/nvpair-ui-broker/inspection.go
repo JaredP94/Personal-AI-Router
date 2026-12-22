@@ -46,8 +46,9 @@ type inspectionSnapshot struct {
 // writer goroutine owns all transport I/O. Never call the worker on this lane.
 type inspectionSlot struct {
 	inspectionFence
-	ready  bool // latched even before worker registration
-	active bool
+	ready       bool // latched even before worker registration
+	active      bool
+	invalidated bool // live worker; only a validated explicit read can reactivate it
 }
 
 type inspectionFence struct {
@@ -121,7 +122,7 @@ func inspectionWorkerLost(w *rpcWorker) bool {
 
 func (b *Broker) activateInspectionLocked() {
 	s := &b.inspection
-	if s.worker == nil || !s.ready || s.active {
+	if s.worker == nil || !s.ready || s.active || s.invalidated {
 		return
 	}
 	if inspectionWorkerLost(s.worker) {
@@ -192,8 +193,9 @@ func (b *Broker) inspectEngineUpdates(msg *Message) {
 	}
 	b.engineMu.Lock()
 	fence, active := b.currentInspectionLocked()
+	canRetry := b.inspection.invalidated && fence.generation < inspectionMaxInteger-1
 	b.engineMu.Unlock()
-	if !active {
+	if !active && !canRetry {
 		b.inspectionUnavailable(msg.ID)
 		return
 	}
@@ -211,11 +213,22 @@ func (b *Broker) publishInspectionResponse(id *json.RawMessage, fence inspection
 	b.engineMu.Lock()
 	defer b.engineMu.Unlock()
 	current, active := b.currentInspectionLocked()
-	if !active || current != fence || snapshot == nil {
+	if current != fence || snapshot == nil {
 		b.inspectionUnavailable(id)
 		return
 	}
-	snapshot.Generation = current.generation
+	if b.inspection.invalidated {
+		// Enqueue the ready transition before the successful retry response,
+		// both at the new generation. Other in-flight reads retain their old fence.
+		b.inspection.invalidated = false
+		b.activateInspectionLocked()
+		active = b.inspection.active
+	}
+	if !active {
+		b.inspectionUnavailable(id)
+		return
+	}
+	snapshot.Generation = b.inspection.generation
 	_ = b.codec.Respond(id, snapshot)
 }
 
@@ -231,13 +244,22 @@ func (b *Broker) forwardInspectionSnapshot(owner *downloadInstance, raw json.Raw
 		return
 	}
 	snapshot := decodeInspectionSnapshot(raw)
-	if snapshot == nil {
-		return
-	}
 	b.engineMu.Lock()
 	defer b.engineMu.Unlock()
 	current, active := b.currentInspectionLocked()
-	if active && current == fence && b.engineSubscribed {
+	if !active || current != fence {
+		return
+	}
+	if snapshot == nil {
+		// Invalidate what clients last saw and fence reads admitted before this
+		// event. Keep the registered worker so a later explicit read can retry.
+		b.inspection.active = false
+		b.inspection.invalidated = true
+		b.inspection.generation++ // active generations leave room for invalidation
+		b.notifyInspectionSourceLocked()
+		return
+	}
+	if b.engineSubscribed {
 		snapshot.Generation = current.generation
 		_ = b.codec.Notify(inspectionChanged, snapshot)
 	}
