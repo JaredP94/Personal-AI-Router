@@ -4,16 +4,14 @@
 package ui
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"nvpair-shared/engineinspection"
 	"nvpair-tui/rpc"
 )
 
@@ -22,7 +20,6 @@ const (
 	engineUpdatesChanged = "broker:engine-updates-changed"
 	engineUpdatesSource  = "broker:engine-updates-source"
 	inspectionTimeout    = 7 * time.Second // worker sample budget plus IPC headroom
-	inspectionMaxInteger = 1<<53 - 1
 )
 
 // Inspection lives in the UI loop. The source watermark spans mounts in an
@@ -60,17 +57,7 @@ type inspectionResultMsg struct {
 
 type inspectionSnapshot struct {
 	Generation uint64
-	InstanceID string
-	Revision   uint64
-	Entries    [4]inspectionEntry
-}
-
-type inspectionEntry struct {
-	Engine           string
-	State            string
-	Reason           string
-	InstalledVersion string
-	BundleVersion    string
+	engineinspection.Snapshot
 }
 
 func (v *enginesView) localInspectionActive() bool {
@@ -216,11 +203,11 @@ func (v *enginesView) inspectionNotification(msg *rpc.Message) tea.Cmd {
 	s := &v.inspection
 	switch msg.Method {
 	case engineUpdatesSource:
-		fields := inspectionFields(msg.Params)
+		fields := engineinspection.DecodeObject(msg.Params)
 		var generation uint64
 		var ready *bool
 		if len(fields) != 2 || json.Unmarshal(fields["generation"], &generation) != nil ||
-			generation == 0 || generation > inspectionMaxInteger || json.Unmarshal(fields["ready"], &ready) != nil || ready == nil {
+			generation == 0 || generation > engineinspection.MaxInteger || json.Unmarshal(fields["ready"], &ready) != nil || ready == nil {
 			s.dropRead()
 			s.last = nil
 			return nil
@@ -276,127 +263,19 @@ func (v *enginesView) inspectionNotification(msg *rpc.Message) tea.Cmd {
 	return nil
 }
 
-// Read object keys individually; normal struct decoding accepts duplicate
-// keys and case-folded field names. Neither is part of this fixed contract.
-func inspectionFields(raw json.RawMessage) map[string]json.RawMessage {
-	if len(raw) > 8*1024 || !json.Valid(raw) {
-		return nil
-	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	if token, err := d.Token(); err != nil || token != json.Delim('{') {
-		return nil
-	}
-	fields := make(map[string]json.RawMessage)
-	for d.More() {
-		token, err := d.Token()
-		key, ok := token.(string)
-		if err != nil || !ok || fields[key] != nil {
-			return nil
-		}
-		var value json.RawMessage
-		if d.Decode(&value) != nil {
-			return nil
-		}
-		fields[key] = value
-	}
-	return fields
-}
-
-var inspectionInstance = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-
+// Require the broker envelope, not the worker's unstamped snapshot.
 func decodeInspectionSnapshot(raw json.RawMessage) *inspectionSnapshot {
-	var s inspectionSnapshot
-	engines := [...]string{"ollama", "llamacpp", "lmstudio", "omlx"}
-	fields := inspectionFields(raw)
-	var entries []json.RawMessage
-	if len(fields) != 4 || json.Unmarshal(fields["generation"], &s.Generation) != nil ||
-		s.Generation == 0 || s.Generation > inspectionMaxInteger || json.Unmarshal(fields["revision"], &s.Revision) != nil ||
-		s.Revision == 0 || s.Revision > inspectionMaxInteger || json.Unmarshal(fields["instanceId"], &s.InstanceID) != nil ||
-		!inspectionInstance.MatchString(s.InstanceID) || json.Unmarshal(fields["entries"], &entries) != nil || len(entries) != len(engines) {
+	fields := engineinspection.DecodeObject(raw)
+	var generation uint64
+	if len(fields) != 4 || json.Unmarshal(fields["generation"], &generation) != nil ||
+		generation == 0 || generation > engineinspection.MaxInteger {
 		return nil
 	}
-	for i, rawEntry := range entries {
-		entry := &s.Entries[i]
-		for key, value := range inspectionFields(rawEntry) {
-			var dest *string
-			switch key {
-			case "engine":
-				dest = &entry.Engine
-			case "state":
-				dest = &entry.State
-			case "reason":
-				dest = &entry.Reason
-			case "installedVersion":
-				dest = &entry.InstalledVersion
-			case "bundleVersion":
-				dest = &entry.BundleVersion
-			default:
-				return nil
-			}
-			if json.Unmarshal(value, dest) != nil || *dest == "" {
-				return nil
-			}
-		}
-		if entry.Engine != engines[i] || !inspectionDecision(entry.State, entry.Reason) ||
-			!inspectionVersion(entry.Engine, entry.InstalledVersion) || !inspectionVersion(entry.Engine, entry.BundleVersion) {
-			return nil
-		}
+	snapshot := engineinspection.DecodeSnapshotFields(fields)
+	if snapshot == nil {
+		return nil
 	}
-	return &s
-}
-
-// Validate wire codes, not update policy. Neither the state nor the version
-// text enables any other command in this client.
-func inspectionDecision(state, reason string) bool {
-	switch state {
-	case "blocked":
-		switch reason {
-		case "unsupported", "guidance-only", "vendor-managed", "override", "busy", "unstable", "unreadable", "unsafe",
-			"recovery-pending", "ownership-changed", "withdrawn", "archive-verification-required", "unreviewed", "repack":
-			return true
-		}
-	case "external":
-		return reason == "not-owned"
-	case "not-installed":
-		return reason == "absent"
-	case "unknown":
-		return reason == "no-proof" || reason == "unmapped"
-	case "current":
-		return reason == "same-artifact"
-	case "newer-than-bundle":
-		return reason == "no-downgrade"
-	case "available":
-		return reason == "reviewed-newer"
-	}
-	return false
-}
-
-func inspectionVersion(engine, version string) bool {
-	if version == "" {
-		return true
-	}
-	parts := strings.Split(version[1:], ".")
-	switch engine {
-	case "ollama", "omlx":
-		if version[0] != 'v' || len(parts) != 3 {
-			return false
-		}
-	case "llamacpp":
-		if version[0] != 'b' || len(parts) != 1 || parts[0] == "0" {
-			return false
-		}
-	default:
-		return false
-	}
-	for _, part := range parts {
-		if len(part) > 1 && part[0] == '0' {
-			return false
-		}
-		if _, err := strconv.ParseUint(part, 10, 64); err != nil {
-			return false
-		}
-	}
-	return true
+	return &inspectionSnapshot{Generation: generation, Snapshot: *snapshot}
 }
 
 func (v *enginesView) inspectionView() string {

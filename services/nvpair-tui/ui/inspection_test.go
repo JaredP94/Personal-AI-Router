@@ -194,6 +194,8 @@ func TestInspectionUnsupportedAndMalformed(t *testing.T) {
 	valid := inspectionFixture(1, 2, inspectionInstanceA, "v0.40.15")
 	for _, invalid := range []string{
 		`{}`,
+		strings.Replace(valid, `"generation":1,`, "", 1), // valid worker fields are not a broker envelope
+		strings.Replace(valid, `"generation":1`, `"generation":9007199254740992`, 1),
 		strings.Replace(valid, "no-proof", "not-a-contract-reason", 1),
 		strings.Replace(valid, `"v0.40.15"`, `"unapproved-label"`, 1),
 		strings.Replace(valid, `"revision":2`, `"revision":3,"revision":2`, 1),

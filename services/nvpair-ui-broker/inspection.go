@@ -7,10 +7,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"strconv"
-	"strings"
 
-	"github.com/google/uuid"
+	"nvpair-shared/engineinspection"
 )
 
 const (
@@ -19,24 +17,11 @@ const (
 	inspectionSourceChanged = "broker:engine-updates-source"
 	inspectionWorkerRequest = "engine:inspect-updates"
 	inspectionWorkerChanged = "engine:updates-changed"
-	inspectionMaxInteger    = 1<<53 - 1
 )
 
-var inspectionEngines = [...]string{"ollama", "llamacpp", "lmstudio", "omlx"}
-
-type inspectionEntry struct {
-	Engine           string `json:"engine"`
-	State            string `json:"state"`
-	Reason           string `json:"reason"`
-	InstalledVersion string `json:"installedVersion,omitempty"`
-	BundleVersion    string `json:"bundleVersion,omitempty"`
-}
-
 type inspectionSnapshot struct {
-	Generation uint64                                  `json:"generation"`
-	InstanceID string                                  `json:"instanceId"`
-	Revision   uint64                                  `json:"revision"`
-	Entries    [len(inspectionEngines)]inspectionEntry `json:"entries"`
+	Generation uint64 `json:"generation"`
+	engineinspection.Snapshot
 }
 
 // The launch token is allocated before the read pump starts. A source is
@@ -131,7 +116,7 @@ func (b *Broker) activateInspectionLocked() {
 	}
 	// Reserve a final generation for retirement; never wrap or reuse a
 	// generation even if this epoch somehow exhausts the wire integer space.
-	if s.generation >= inspectionMaxInteger-1 {
+	if s.generation >= engineinspection.MaxInteger-1 {
 		return
 	}
 	s.generation++
@@ -154,7 +139,7 @@ func (b *Broker) retireInspectionLocked() {
 	}
 	generation := s.generation
 	*s = inspectionSlot{inspectionFence: inspectionFence{generation: generation}}
-	if generation < inspectionMaxInteger {
+	if generation < engineinspection.MaxInteger {
 		s.generation++
 		b.notifyInspectionSourceLocked()
 	}
@@ -193,7 +178,7 @@ func (b *Broker) inspectEngineUpdates(msg *Message) {
 	}
 	b.engineMu.Lock()
 	fence, active := b.currentInspectionLocked()
-	canRetry := b.inspection.invalidated && fence.generation < inspectionMaxInteger-1
+	canRetry := b.inspection.invalidated && fence.generation < engineinspection.MaxInteger-1
 	b.engineMu.Unlock()
 	if !active && !canRetry {
 		b.inspectionUnavailable(msg.ID)
@@ -265,131 +250,15 @@ func (b *Broker) forwardInspectionSnapshot(owner *downloadInstance, raw json.Raw
 	}
 }
 
-// Decode the worker's fixed wire shape and re-encode only typed fields. Do
-// not relay arbitrary keys, errors, labels, or other worker-provided strings.
+// Validate the worker envelope separately: only the broker stamps generation.
 func decodeInspectionSnapshot(raw json.RawMessage) *inspectionSnapshot {
-	if len(raw) > 8*1024 || !json.Valid(raw) {
-		return nil
-	}
-	fields := inspectionObject(raw)
+	fields := engineinspection.DecodeObject(raw)
 	if len(fields) != 3 {
 		return nil
 	}
-	var s inspectionSnapshot
-	if json.Unmarshal(fields["instanceId"], &s.InstanceID) != nil ||
-		json.Unmarshal(fields["revision"], &s.Revision) != nil || s.Revision == 0 || s.Revision > inspectionMaxInteger {
+	snapshot := engineinspection.DecodeSnapshotFields(fields)
+	if snapshot == nil {
 		return nil
 	}
-	id, err := uuid.Parse(s.InstanceID)
-	if err != nil || id.String() != s.InstanceID || id.Version() != 4 || id.Variant() != uuid.RFC4122 {
-		return nil
-	}
-	var entries []json.RawMessage
-	if json.Unmarshal(fields["entries"], &entries) != nil || len(entries) != len(s.Entries) {
-		return nil
-	}
-	for i, rawEntry := range entries {
-		entry := &s.Entries[i]
-		for key, value := range inspectionObject(rawEntry) {
-			var dest *string
-			switch key {
-			case "engine":
-				dest = &entry.Engine
-			case "state":
-				dest = &entry.State
-			case "reason":
-				dest = &entry.Reason
-			case "installedVersion":
-				dest = &entry.InstalledVersion
-			case "bundleVersion":
-				dest = &entry.BundleVersion
-			default:
-				return nil
-			}
-			if json.Unmarshal(value, dest) != nil || *dest == "" {
-				return nil
-			}
-		}
-		if entry.Engine != inspectionEngines[i] || !validInspectionDecision(entry.State, entry.Reason) ||
-			!validInspectionVersion(entry.Engine, entry.InstalledVersion) || !validInspectionVersion(entry.Engine, entry.BundleVersion) {
-			return nil
-		}
-	}
-	return &s
-}
-
-// The input is already valid JSON. Decode keys individually so a duplicate
-// cannot overwrite a value before validation (including escaped duplicates).
-func inspectionObject(raw json.RawMessage) map[string]json.RawMessage {
-	d := json.NewDecoder(bytes.NewReader(raw))
-	if token, err := d.Token(); err != nil || token != json.Delim('{') {
-		return nil
-	}
-	fields := make(map[string]json.RawMessage)
-	for d.More() {
-		token, err := d.Token()
-		key, ok := token.(string)
-		if err != nil || !ok || fields[key] != nil {
-			return nil
-		}
-		var value json.RawMessage
-		if d.Decode(&value) != nil {
-			return nil
-		}
-		fields[key] = value
-	}
-	return fields
-}
-
-func validInspectionDecision(state, reason string) bool {
-	switch state {
-	case "blocked":
-		switch reason {
-		case "unsupported", "guidance-only", "vendor-managed", "override", "busy", "unstable",
-			"unreadable", "unsafe", "recovery-pending", "ownership-changed", "withdrawn",
-			"archive-verification-required", "unreviewed", "repack":
-			return true
-		}
-	case "external":
-		return reason == "not-owned"
-	case "not-installed":
-		return reason == "absent"
-	case "unknown":
-		return reason == "no-proof" || reason == "unmapped"
-	case "current":
-		return reason == "same-artifact"
-	case "newer-than-bundle":
-		return reason == "no-downgrade"
-	case "available":
-		return reason == "reviewed-newer"
-	}
-	return false
-}
-
-func validInspectionVersion(engine, version string) bool {
-	if version == "" {
-		return true
-	}
-	parts := strings.Split(version[1:], ".")
-	switch engine {
-	case "ollama", "omlx":
-		if version[0] != 'v' || len(parts) != 3 {
-			return false
-		}
-	case "llamacpp":
-		if version[0] != 'b' || len(parts) != 1 || parts[0] == "0" {
-			return false
-		}
-	default:
-		return false
-	}
-	for _, part := range parts {
-		if len(part) > 1 && part[0] == '0' {
-			return false
-		}
-		if _, err := strconv.ParseUint(part, 10, 64); err != nil {
-			return false
-		}
-	}
-	return true
+	return &inspectionSnapshot{Snapshot: *snapshot}
 }

@@ -364,6 +364,24 @@ func TestInspectionMalformedEventRequiresValidatedRetry(t *testing.T) {
 	inspectionSnapshotFrame(t, client.next(t), true, 3)
 }
 
+func TestInspectionWorkerWireRejectsBrokerGeneration(t *testing.T) {
+	if decodeInspectionSnapshot(json.RawMessage(inspectionFixture)) == nil {
+		t.Fatal("valid worker snapshot was rejected")
+	}
+	for _, tc := range []struct{ name, raw string }{
+		{"broker-envelope", `{"generation":1,` + inspectionFixture[1:]},
+		{"null-generation", `{"generation":null,` + inspectionFixture[1:]},
+		{"duplicate-version", strings.Replace(inspectionFixture, `"bundleVersion":"v0.40.15"`, `"bundleVersion":"v0.40.15","bundleVersion":"v0.40.15"`, 1)},
+		{"noncanonical-version", strings.Replace(inspectionFixture, "v0.40.15", "v0.040.15", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if decodeInspectionSnapshot(json.RawMessage(tc.raw)) != nil {
+				t.Fatal("invalid worker snapshot was accepted")
+			}
+		})
+	}
+}
+
 func TestInspectionGenerationBackpressure(t *testing.T) {
 	b, client, _, w := inspectionTestSetup(t)
 	entered, release := make(chan struct{}), make(chan struct{})
