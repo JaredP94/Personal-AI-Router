@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Release macOS qualification
+run-name: Release ${{ inputs.candidate }} on ${{ inputs.image }}
+on:
+    workflow_dispatch:
+        inputs:
+            candidate:
+                description: Reviewed release candidate (full commit SHA)
+                required: true
+                type: string
+            image:
+                description: Native Apple Silicon runner
+                required: true
+                type: choice
+                default: macos-15
+                options: [macos-15, macos-26]
+permissions:
+    contents: read
+jobs:
+    qualify:
+        if: github.ref == 'refs/heads/main' && (inputs.image == 'macos-15' || inputs.image == 'macos-26')
+        runs-on: ${{ inputs.image }}
+        timeout-minutes: 45
+        env:
+            CANDIDATE: ${{ inputs.candidate }}
+            IMAGE: ${{ inputs.image }}
+            GOTOOLCHAIN: local
+        steps:
+            - name: Validate input
+              shell: bash
+              run: '[[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]'
+            - uses: actions/checkout@v5.0.0
+              with:
+                  ref: ${{ github.sha }}
+                  path: control
+                  persist-credentials: false
+            - uses: actions/checkout@v5.0.0
+              with:
+                  ref: ${{ inputs.candidate }}
+                  path: candidate
+                  persist-credentials: false
+            - uses: actions/setup-go@v6.0.0
+              with:
+                  go-version: '1.26.7'
+                  cache: false
+            - name: Verify and record candidate and runner
+              working-directory: candidate
+              shell: bash
+              run: |
+                  set -eo pipefail
+                  bash ../control/scripts/ci/check-release-runner.sh | tee "$RUNNER_TEMP/platform.txt"
+                  printf 'Workflow/control commit: %s\n' "$GITHUB_SHA" >> "$RUNNER_TEMP/platform.txt"
+                  cat "$RUNNER_TEMP/platform.txt" >> "$GITHUB_STEP_SUMMARY"
+            - name: Go modules, vet and race tests
+              working-directory: candidate
+              shell: bash
+              run: |
+                  set -o pipefail
+                  bash ../control/scripts/ci/go-checks.sh modules 2>&1 | tee "$RUNNER_TEMP/modules.log"
+            - name: Cross-process suite and required routing coverage
+              working-directory: candidate
+              run: bash ../control/scripts/ci/go-checks.sh cross-process
+            - name: Preserve qualification evidence
+              if: always()
+              uses: actions/upload-artifact@v4.6.2
+              with:
+                  name: release-${{ inputs.image }}-${{ github.run_id }}-${{ github.run_attempt }}
+                  path: |
+                      ${{ runner.temp }}/platform.txt
+                      ${{ runner.temp }}/modules.log
+                      ${{ runner.temp }}/cross-process.jsonl
+                  if-no-files-found: warn
