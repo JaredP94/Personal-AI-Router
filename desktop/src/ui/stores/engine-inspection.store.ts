@@ -14,16 +14,28 @@ export function useEngineInspection() {
         if (!api) return
         const viewId = crypto.randomUUID()
         let active = true
+        let opened = false
+        let opening = false
         const unsubscribe = api.onInspection(next => {
             if (active && next.viewId === viewId) setView(next)
         })
-        const request = (action: 'open' | 'refresh') => {
-            void api.setInspectionView({ viewId, action }).catch(() => {
+        const request = async () => {
+            if (!active || opening) return
+            const action = opened ? 'refresh' : 'open'
+            if (action === 'open') {
+                opening = true
+                setView({ viewId, status: 'checking' })
+            }
+            try {
+                await api.setInspectionView({ viewId, action })
+                opened = true
+            } catch {
                 if (active) setView({ viewId, status: 'unavailable' })
-            })
+            } finally {
+                if (action === 'open') opening = false
+            }
         }
-        setView({ viewId, status: 'checking' })
-        retry.current = () => request('refresh')
+        retry.current = () => void request()
         const close = () => {
             if (!active) return
             active = false
@@ -33,7 +45,7 @@ export function useEngineInspection() {
         }
         // Closing or reloading the overview can unload the page without a React unmount.
         window.addEventListener('pagehide', close, { once: true })
-        request('open')
+        void request()
         return () => {
             window.removeEventListener('pagehide', close)
             close()

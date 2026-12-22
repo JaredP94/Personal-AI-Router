@@ -76,6 +76,18 @@ runtime fallback ports never replace the form's saved values or enable Apply.
 The renderer consumes the node-owned settings protocol described in
 [`ENGINE_SETTINGS.md`](../services/nvpair-ui-broker/ENGINE_SETTINGS.md).
 
+## Bundled engine inspection
+
+Expand **Settings** for this node to see what build labels PAIR includes and
+what it can establish about recorded local installations. **Last checked** is a
+point-in-time report, not verification of installed executable bytes or a check
+for vendor releases. Peer cards do not show local inspection results.
+
+Use **Refresh** to check again or retry unavailable inspection. This replaces the
+former Update shortcut and never reinstalls an engine. Manual Install and
+Uninstall are separate. A missing or incompatible service leaves inspection
+unavailable; it does not trigger a lifecycle action.
+
 ## llama.cpp models
 
 On macOS arm64, expand **llama.cpp → Models → Add model** to browse the

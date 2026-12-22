@@ -431,6 +431,37 @@ describe('desktop local engine inspection', () => {
         }
     })
 
+    it('reopens a never-established renderer view after an IPC rejection', async () => {
+        vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+        vi.stubGlobal('pairApi', { engines: api })
+        useConnectionStore.setState({ selfId: 'local' })
+        vi.mocked(ipcRenderer.invoke).mockRejectedValueOnce(new Error('fixture bridge unavailable'))
+        const element = document.createElement('div')
+        const root = createRoot(element)
+        try {
+            await act(async () => {
+                root.render(
+                    createElement(NodeEngineSettings, { nodeId: 'local', inspectionActive: true })
+                )
+            })
+            expect(element.textContent).toContain('Engine inspection unavailable')
+            expect(calls).toEqual([])
+            await act(async () => {
+                const refresh = element.querySelector('button')
+                refresh?.click()
+                refresh?.click()
+            })
+            expect(calls.map(call => call.method)).toEqual(['engine:subscribe', method])
+            expect(element.textContent).toContain('PAIR includes v0.40.15')
+            await act(async () => element.querySelector('button')?.click())
+            expect(calls.map(call => call.method)).toEqual(['engine:subscribe', method, method])
+        } finally {
+            await act(async () => root.unmount())
+            useConnectionStore.setState({ selfId: null })
+            vi.unstubAllGlobals()
+        }
+    })
+
     it('retires the active renderer view on page teardown without React cleanup', async () => {
         vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
         vi.stubGlobal('pairApi', { engines: api })
@@ -456,9 +487,13 @@ describe('desktop local engine inspection', () => {
 
     it('clears pending facts on disconnect and resubscribes in the new epoch', async () => {
         const pending = deferred()
+        const current = snapshot(1, 1, otherInstance)
+        current.entries[0].bundleVersion = 'v2.0.0'
+        const old = snapshot(9, 99)
+        old.entries[0].bundleVersion = 'v9.0.0'
         reads.push(
             () => pending.promise,
-            async () => snapshot(1, 1, otherInstance)
+            async () => current
         )
         await open()
         await flush()
@@ -467,9 +502,10 @@ describe('desktop local engine inspection', () => {
         supervisor['hydratedObservation'] = supervisor['epochObservation'] + 1
         notify('heartbeat', {}, 'two')
         await flush()
-        pending.resolve(snapshot(9, 99))
+        expect(lastInspection()).toMatchObject({ status: 'ready', entries: current.entries })
+        pending.resolve(old)
         await flush()
-        expect(lastInspection()).toMatchObject({ status: 'ready' })
+        expect(lastInspection()).toMatchObject({ status: 'ready', entries: current.entries })
         expect(calls.map(call => call.method)).toEqual([
             'engine:subscribe',
             method,
