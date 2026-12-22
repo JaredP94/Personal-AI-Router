@@ -174,10 +174,12 @@ TUI; the desktop's paired-device settings panels receive both ports.
 `e` accepts an integer server port from 1–65535, then confirms a possible running
 engine restart before `engine:set-port`. It does not change the proxy port.
 On **This node**, the Engines tab subscribes before requesting
-`broker:inspect-engine-updates {}` on entry. Press `U` to refresh or retry
-unavailable inspection. **Last checked** reports the broker’s four engine
-states, reasons and any reviewed version labels; it is a point-in-time
-observation, not installed-byte verification or a vendor release check.
+`broker:inspect-engine-updates {}` on entry. After a successful subscription,
+press `U` to refresh or retry unavailable inspection. If the subscription
+itself failed, leave and reopen **Engines** to retry it. **Last checked** reports
+the broker’s four engine states, reasons and any reviewed version labels. It
+is a point-in-time observation, not installed-byte verification or a vendor
+release check.
 The tab consumes full snapshot pushes and rechecks when a source becomes
 ready or an active local view recovers in a new broker epoch. It does not poll
 or inspect peers. Changes outside PAIR may require an explicit refresh.

@@ -322,10 +322,12 @@ engine's persistent server port, not its proxy port.
 engine metadata with the bundled descriptors. A bundled version is not proof
 of what is installed, and the check does not verify installed executable bytes
 or look for newer vendor releases. Follow vendor instructions for guidance-only
-or vendor-managed engines. Press `U` to refresh or retry unavailable
-inspection; this never installs, uninstalls, starts, or stops an engine,
-including llama.cpp. Local inspection is not shown for peer targets. There is
-no polling; changes made outside PAIR may not appear until the next check.
+or vendor-managed engines. After a successful subscription, press `U` to
+refresh or retry unavailable inspection. If the subscription itself failed,
+leave and reopen **Engines** to subscribe again. Inspection never installs,
+uninstalls, starts or stops an engine, including llama.cpp. It is not shown
+for peer targets. There is no polling; changes made outside PAIR may not
+appear until the next check.
 
 Uninstall, port changes and model deletion require `y` to proceed;
 `n`, `esc`, or `enter` cancel. Other navigation and quit keys are captured while

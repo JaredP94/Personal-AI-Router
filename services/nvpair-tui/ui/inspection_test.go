@@ -121,6 +121,34 @@ func TestInspectionLocalU(t *testing.T) {
 	}
 }
 
+func TestInspectionSubscriptionFailureRequiresReopeningEngines(t *testing.T) {
+	m, v, c := newInspectionFixture(t)
+	mount := inspectionTab(m)
+	if mount == nil {
+		t.Fatal("local Engines entry did not attempt a subscription")
+	}
+	if inspectionTurn(m, engineRequest(t, mount, c, "engine:subscribe", "{}", `{"subscribed":false}`)) != nil {
+		t.Fatal("failed subscription triggered an inspection read")
+	}
+	requireInspection(t, v, "reopen Engines to retry the subscription")
+	rejectInspection(t, v, "press U to retry")
+	if inspectionTurn(m, engineKey("U")) != nil {
+		t.Fatal("U bypassed the failed subscription")
+	}
+	if inspectionTab(m) != nil {
+		t.Fatal("leaving Engines triggered inspection work")
+	}
+	read := inspectionMounted(t, m, c, inspectionTab(m))
+	inspectionTurn(m, engineRequest(t, read, c, inspectionRPC, "{}", `null`))
+	requireInspection(t, v, "press U to retry")
+	if retry := inspectionTurn(m, engineKey("U")); retry == nil {
+		t.Fatal("U did not retry inspection after a successful subscription")
+	} else {
+		inspectionTurn(m, engineRequest(t, retry, c, inspectionRPC, "{}", inspectionFixture(1, 1, inspectionInstanceA, "v0.40.15")))
+	}
+	requireInspection(t, v, "v0.40.15")
+}
+
 func TestInspectionBufferedSnapshots(t *testing.T) {
 	m, v, c := newInspectionFixture(t)
 	read := inspectionMounted(t, m, c, inspectionTab(m))
