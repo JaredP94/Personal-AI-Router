@@ -34,12 +34,14 @@ vi.mock('@/electron/model-hub', () => ({ getEngineHubModels: vi.fn() }))
 vi.mock('@/electron/service-bridge/broadcaster', () => ({ emitBridgePush: vi.fn() }))
 
 const supervisor = getModularSupervisor()
-const open = (viewId = 'local-a') => {
+const localView = '80798645-5e45-4caa-bb71-20aa4b0cf665'
+const replacementView = '3b48ee38-ee04-4fe3-9273-fa73787c524b'
+const open = (viewId = localView) => {
     expect(typeof api.setInspectionView).toBe('function')
     return api.setInspectionView({ viewId, action: 'open' })
 }
-const refresh = (viewId = 'local-a') => api.setInspectionView({ viewId, action: 'refresh' })
-const close = (viewId = 'local-a') => api.setInspectionView({ viewId, action: 'close' })
+const refresh = (viewId = localView) => api.setInspectionView({ viewId, action: 'refresh' })
+const close = (viewId = localView) => api.setInspectionView({ viewId, action: 'close' })
 const api = createEngineApi(pairTransport)
 const method = 'broker:inspect-engine-updates'
 const instance = '12345678-1234-4abc-8abc-123456789abc'
@@ -134,7 +136,7 @@ describe('desktop local engine inspection', () => {
 
     afterEach(async () => {
         await close()
-        await close('local-b')
+        await close(replacementView)
         supervisor['invalidateEpochRecovery']()
         vi.restoreAllMocks()
     })
@@ -185,7 +187,7 @@ describe('desktop local engine inspection', () => {
         await flush()
         expect(calls[1]).toEqual({ method, params: {} })
         expect(lastInspection()).toMatchObject({
-            viewId: 'local-a',
+            viewId: localView,
             status: 'ready',
             entries: snapshot().entries
         })
@@ -289,10 +291,40 @@ describe('desktop local engine inspection', () => {
         expect(calls.map(call => call.method)).toEqual(['engine:subscribe', method, method])
     })
 
+    it.each([
+        ['path-like text', '/fixture/local/bin'],
+        ['URL-like text', 'https://example.invalid/fixture'],
+        ['digest-like text', 'a'.repeat(64)],
+        ['free text', 'synthetic renderer text'],
+        ['uppercase UUID', localView.toUpperCase()],
+        ['wrong UUID version', '80798645-5e45-5caa-bb71-20aa4b0cf665'],
+        ['wrong UUID variant', '80798645-5e45-4caa-7b71-20aa4b0cf665'],
+        ['trailing whitespace', `${localView}\n`]
+    ])('ignores %s as a renderer view ID', async (_label, invalidView) => {
+        await open()
+        await flush()
+        const before = vi.mocked(emitBridgePush).mock.calls.length
+        await open(invalidView)
+        await refresh(invalidView)
+        await close(invalidView)
+        await flush()
+        expect(vi.mocked(emitBridgePush).mock.calls.length).toBe(before)
+        expect(calls.map(call => call.method)).toEqual(['engine:subscribe', method])
+
+        const next = snapshot(1, 2)
+        next.entries[0].bundleVersion = 'v1.2.3'
+        changed(next)
+        expect(lastInspection()).toMatchObject({
+            viewId: localView,
+            status: 'ready',
+            entries: next.entries
+        })
+    })
+
     it('does not open inspection when a stale renderer supplies an explicit target', async () => {
         await handleServiceBridgeInvoke(
             'engines:inspection-view',
-            JSON.parse('{"action":"open","viewId":"local-a","nodeId":"peer"}')
+            JSON.parse(JSON.stringify({ action: 'open', viewId: localView, nodeId: 'peer' }))
         )
         await flush()
         expect(calls.length).toBe(0)
@@ -326,17 +358,17 @@ describe('desktop local engine inspection', () => {
         await open()
         await flush()
         await close()
-        await open('local-b')
+        await open(replacementView)
         await flush()
         old.resolve(snapshot(3))
         await flush()
-        expect(lastInspection()).toMatchObject({ viewId: 'local-b', status: 'ready' })
+        expect(lastInspection()).toMatchObject({ viewId: replacementView, status: 'ready' })
         const oldReady = vi.mocked(emitBridgePush).mock.calls.some(([channel, value]) => {
             if (channel !== 'engines:inspection' || !value || typeof value !== 'object')
                 return false
             return (
                 'viewId' in value &&
-                value.viewId === 'local-a' &&
+                value.viewId === localView &&
                 'status' in value &&
                 value.status === 'ready'
             )

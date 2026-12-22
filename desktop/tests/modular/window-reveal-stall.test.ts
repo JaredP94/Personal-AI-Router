@@ -221,6 +221,8 @@ describe('overview window reveal', () => {
 describe('Overview inspection lifetime', () => {
     const supervisor = getModularSupervisor()
     const inspect = 'broker:inspect-engine-updates'
+    const oldView = '924304ad-0095-4186-8514-d06f3bf9b05f'
+    const replacementView = '67060cf0-aad5-43a9-b5e7-d5d4f15c3437'
     const requests: string[] = []
 
     function ready(generation: number) {
@@ -250,8 +252,8 @@ describe('Overview inspection lifetime', () => {
     })
 
     afterEach(() => {
-        supervisor.setInspectionView({ action: 'close', viewId: 'old' })
-        supervisor.setInspectionView({ action: 'close', viewId: 'replacement' })
+        supervisor.setInspectionView({ action: 'close', viewId: oldView })
+        supervisor.setInspectionView({ action: 'close', viewId: replacementView })
         supervisor['invalidateEpochRecovery']()
         for (const window of mocks.BrowserWindow.instances) window.emit('closed')
         vi.restoreAllMocks()
@@ -262,7 +264,7 @@ describe('Overview inspection lifetime', () => {
         'does not hydrate from ready or epoch after %s without renderer cleanup',
         async event => {
             const window = openOverview()
-            supervisor.setInspectionView({ action: 'open', viewId: 'old' })
+            supervisor.setInspectionView({ action: 'open', viewId: oldView })
             await vi.advanceTimersByTimeAsync(0)
             expect(requests).toEqual(['engine:subscribe', inspect])
 
@@ -279,7 +281,7 @@ describe('Overview inspection lifetime', () => {
 
     it('drops the retired lease without clearing a replacement window when old events arrive', async () => {
         const old = openOverview()
-        supervisor.setInspectionView({ action: 'open', viewId: 'old' })
+        supervisor.setInspectionView({ action: 'open', viewId: oldView })
         await vi.advanceTimersByTimeAsync(0)
 
         old.isDestroyed.mockReturnValue(true)
@@ -289,7 +291,7 @@ describe('Overview inspection lifetime', () => {
         await vi.advanceTimersByTimeAsync(0)
         expect(requests).toEqual(['engine:subscribe', inspect])
 
-        supervisor.setInspectionView({ action: 'open', viewId: 'replacement' })
+        supervisor.setInspectionView({ action: 'open', viewId: replacementView })
         await vi.advanceTimersByTimeAsync(0)
         old.webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 1 })
         old.webContents.emit('destroyed')

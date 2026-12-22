@@ -104,6 +104,14 @@ function isDecision(
     )
 }
 
+function isCanonicalUuidV4(value: JsonValue | undefined): value is string {
+    return (
+        typeof value === 'string' &&
+        value.length === 36 &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+    )
+}
+
 function decodeSnapshot(value: JsonValue | undefined): Snapshot | null {
     const object = objectValue(value)
     if (!object || Object.keys(object).length !== 4) return null
@@ -111,9 +119,7 @@ function decodeSnapshot(value: JsonValue | undefined): Snapshot | null {
     if (
         !counter(generation) ||
         !counter(revision) ||
-        typeof instanceId !== 'string' ||
-        instanceId.length !== 36 ||
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(instanceId) ||
+        !isCanonicalUuidV4(instanceId) ||
         !Array.isArray(entries) ||
         entries.length !== ENGINES.length
     )
@@ -163,7 +169,8 @@ export class EngineInspection {
     ) {}
 
     view({ action, viewId }: EngineInspectionViewAction): void {
-        if (typeof viewId !== 'string' || !viewId || viewId.length > 64) return
+        // Only canonical correlation IDs may enter the broadcast projection.
+        if (!isCanonicalUuidV4(viewId)) return
         switch (action) {
             case 'open':
                 if (this.viewId === viewId) return
