@@ -465,6 +465,10 @@ class ModularSupervisor {
         this.inspection.view(action)
     }
 
+    closeInspectionView(): void {
+        this.inspection.closeView()
+    }
+
     get ready(): boolean {
         return this.isReady && this.brokerReady
     }
@@ -2835,6 +2839,11 @@ export function getModularSupervisor(): ModularSupervisor {
         supervisor = new ModularSupervisor()
     }
     return supervisor
+}
+
+/** Overview teardown must not create a supervisor just to retire a view. */
+export function closeOverviewInspectionView(): void {
+    supervisor?.closeInspectionView()
 }
 
 export function bridgeEpoch(): string {

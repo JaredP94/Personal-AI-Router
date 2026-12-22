@@ -231,6 +231,31 @@ describe('desktop local engine inspection', () => {
         expect(calls.length).toBe(2)
     })
 
+    it.each(['before', 'after'])(
+        'hydrates once when reactivation lands %s the pending subscription ack',
+        async activation => {
+            const ack = deferred()
+            subscribe = () => ack.promise
+            await open()
+            source(1, false)
+            expect(lastInspection()).toMatchObject({ status: 'unavailable' })
+            expect(calls.map(call => call.method)).toEqual(['engine:subscribe'])
+            if (activation === 'before') source(2, true)
+            expect(calls.map(call => call.method)).toEqual(['engine:subscribe'])
+
+            reads.push(async () => snapshot(2))
+            ack.resolve({ subscribed: true })
+            await flush()
+            if (activation === 'after') {
+                expect(calls.map(call => call.method)).toEqual(['engine:subscribe'])
+                source(2, true)
+                await flush()
+            }
+            expect(calls.map(call => call.method)).toEqual(['engine:subscribe', method])
+            expect(lastInspection()).toMatchObject({ status: 'ready' })
+        }
+    )
+
     it('ignores a mismatched instance during refresh once the source is established', async () => {
         await open()
         await flush()

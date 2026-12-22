@@ -12,6 +12,7 @@ import {
     rescheduleNodeInfoPoller,
     wakeNodeInfoPoller
 } from '@/electron/service-bridge/node-info-poller'
+import { closeOverviewInspectionView } from '@/electron/service-bridge/modular-supervisor'
 
 const MIN_DIMENSION = 420
 
@@ -274,6 +275,8 @@ export function createOverviewWindow(): void {
         return
     }
 
+    // An already destroyed Overview can be replaced before its close callback.
+    if (overviewWindow) closeOverviewInspectionView()
     const window = new BrowserWindow({
         width: 1200,
         height: 900,
@@ -315,7 +318,14 @@ export function createOverviewWindow(): void {
         wakeNodeInfoPoller()
     })
 
+    const retireInspection = (): void => {
+        if (overviewWindow === window) closeOverviewInspectionView()
+    }
+    window.webContents.on('render-process-gone', retireInspection)
+    window.webContents.once('destroyed', retireInspection)
     window.on('closed', () => {
+        if (overviewWindow !== window) return
+        retireInspection()
         overviewWindow = null
         overviewReady = false
     })

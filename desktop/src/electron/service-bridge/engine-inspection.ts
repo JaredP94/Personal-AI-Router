@@ -172,8 +172,7 @@ export class EngineInspection {
                 break
             case 'close':
                 if (this.viewId !== viewId) return
-                this.viewId = null
-                this.mount = null
+                this.closeView()
                 break
             case 'refresh':
                 if (this.viewId !== viewId) return
@@ -182,6 +181,11 @@ export class EngineInspection {
                 } else this.inspect(this.mount, { explicit: true })
                 break
         }
+    }
+
+    closeView(): void {
+        this.viewId = null
+        this.mount = null
     }
 
     reset(connected: boolean): void {
@@ -198,7 +202,10 @@ export class EngineInspection {
             !counter(source.generation) ||
             typeof source.ready !== 'boolean'
         ) {
-            if (this.mount) this.invalidate(this.mount)
+            if (this.mount) {
+                this.mount.subscribing = false
+                this.invalidate(this.mount)
+            }
             return
         }
         if (source.generation <= this.generation) return
@@ -208,6 +215,7 @@ export class EngineInspection {
         if (!mount) return
         mount.baseline = null
         if (!this.ready) {
+            // A source fence retires reads, not an in-flight broker subscription.
             this.invalidate(mount)
         } else if (mount.read) {
             // Do not accept even a reply stamped with this generation for the
@@ -378,7 +386,6 @@ export class EngineInspection {
     }
 
     private invalidate(mount: Mount): void {
-        mount.subscribing = false
         mount.read = null
         mount.readable = false
         this.show(mount, 'unavailable')
