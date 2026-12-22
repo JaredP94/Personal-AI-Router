@@ -11,9 +11,9 @@ firewall setup, updates and rollback are in scope; Developer ID signing,
 notarization and new platforms are not. Evidence below applies only to the
 stated build and scenario.
 
-## PAIR 1.1.4 candidate — 2026-12-22
+## PAIR 1.1.4 qualification
 
-The macOS arm64 candidate was built from [`ae18ffeb`](https://github.com/JaredP94/Personal-AI-Router/commit/ae18ffeb7ba678b3c6151a5ebc603b9a65b05f8a) with Node 25.5.0 and Go 1.26.7. Service product and installer are 3.2.3. The app has an ad hoc signature, not Developer ID signing or notarization. The staged app, ZIP and DMG passed the resource seal and executable parity checks. Candidate SHA-256:
+The macOS arm64 package was built from [`ae18ffeb`](https://github.com/JaredP94/Personal-AI-Router/commit/ae18ffeb7ba678b3c6151a5ebc603b9a65b05f8a) with Node 25.5.0 and Go 1.26.7. Service product and installer are 3.2.3. The app has an ad hoc signature, not Developer ID signing or notarization. The staged app, ZIP and DMG passed the resource seal and executable parity checks. Artifact SHA-256:
 
 - DMG: `d41bbd17c7a188ed63f58a8feaab64d2a1ca48d19e7546ab31fb6be86c6e3fd9`
 - App ZIP: `4a371cbaa5542c54834fc9177ef09875ace02491e944da6c7c00b178f7a1319d`
@@ -21,9 +21,9 @@ The macOS arm64 candidate was built from [`ae18ffeb`](https://github.com/JaredP9
 
 On M5 Max and M4 Max Macs running macOS 27.3.1, the packaged cluster managers used disposable profiles and separate LAN ports. Each Mac invited the other with 1.1.4 on both, then with 1.1.3 on each Mac in turn. All six cases covered cancellation, an incorrect PIN, a fresh successful invitation, restart, membership and departure. A separate 1.1.4 run confirmed that both peers cleared an expired invitation and accepted a fresh invitation. Upgrading the older service to 1.1.4 and switching back preserved both memberships. In each direction the packaged Ollama proxies also fetched inventory and routed a synthetic request over the paired connection using a supplied discovery snapshot and loopback fixture. That is not an end-to-end discovery test or a real engine benchmark.
 
-The 1.1.4 terminal on the M5 acted as inviter and receiver against the M4's packaged 1.1.4 and 1.1.3 cluster managers. Each case surfaced the incorrect PIN and allowed a fresh pairing. Launching the desktop on the M5 from extracted ZIPs in the order 1.1.3 → 1.1.4 → 1.1.3 retained the disposable node identity and started the broker and 13 workers each time. This does not test automatic update, quarantined first open or restoration of user data from backup.
+The 1.1.4 terminal on the M5 acted as inviter and receiver against the M4's packaged 1.1.4 and 1.1.3 cluster managers. Each case surfaced the incorrect PIN and allowed a fresh pairing. The 1.1.4 desktop on the M5 received invitations from both versions. After a wrong PIN, the entry closed without a persistent error message; a new invitation succeeded. Launching the desktop on the M5 from extracted ZIPs in the order 1.1.3 → 1.1.4 → 1.1.3 retained the disposable node identity and started the broker and 13 workers each time. This does not test automatic update, quarantined first open or restoration of user data from backup.
 
-Local desktop checks passed (1,057 tests). Race checks passed in a disposable Linux arm64 guest for eap-noob, cluster manager, terminal, broker and engine manager; the case-insensitive filesystem test skipped on the case-sensitive guest. These are not GitHub-hosted results.
+Local desktop checks passed (1,057 tests). The full `make test` target passed in a disposable Linux arm64 guest with a multicast-capable virtual interface. Race checks passed in a disposable Linux arm64 guest for eap-noob, cluster manager, terminal, broker and engine manager; the case-insensitive filesystem test skipped on the case-sensitive guest. These are not GitHub-hosted results.
 
 ## Hosted macOS runner unavailable
 

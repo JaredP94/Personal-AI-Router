@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.4] - 2026-12-22
+
 Desktop 1.1.4 for Apple Silicon Macs; service product and installer 3.2.3. Relay protocol remains v2.
 
 - An incorrect PIN ends the invitation on both Macs. Send a new invitation to try again. The terminal now clears ended PIN prompts without dismissing a newer invitation.
