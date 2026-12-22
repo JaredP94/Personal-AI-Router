@@ -34,12 +34,18 @@ type protocolV2Broker struct {
 	seq          uint64
 	announcement *jsonrpc.Message
 	heartbeat    bool
+	checkFrame   func(jsonrpc.Message)
 }
 
 func startProtocolV2Broker(t *testing.T) *protocolV2Broker {
 	t.Helper()
+	return startProtocolV2BrokerWithCommand(t, testCommand(t, brokerBin, "--scanner-path", scannerBin, "--cluster-dir", t.TempDir()), nil)
+}
+
+func startProtocolV2BrokerWithCommand(t *testing.T, cmd *exec.Cmd, checkFrame func(jsonrpc.Message)) *protocolV2Broker {
+	t.Helper()
 	p := &protocolV2Broker{
-		cmd:      testCommand(t, brokerBin, "--scanner-path", scannerBin, "--cluster-dir", t.TempDir()),
+		cmd: cmd, checkFrame: checkFrame,
 		messages: make(chan jsonrpc.Message, 64), readError: make(chan error, 1), done: make(chan struct{}),
 	}
 	// Optional binaries resolve ONLY against cwd, not next to brokerBin.
@@ -151,6 +157,9 @@ func (p *protocolV2Broker) until(t *testing.T, accept func(jsonrpc.Message) bool
 				}
 			} else if msg.Epoch != nil || msg.Seq != nil {
 				t.Fatal("broker stamped a non-notification")
+			}
+			if p.checkFrame != nil {
+				p.checkFrame(msg)
 			}
 			if accept(msg) {
 				return msg
