@@ -101,7 +101,7 @@ func diagnosticExchange(client *http.Client, phase string) ([]byte, error) {
 	case "initial":
 		return postSetupRound(context.Background(), client, diagnosticTarget, diagnosticInvite, nil)
 	case "completion":
-		return postCompletionBlob(client, diagnosticTarget, diagnosticInvite, nil)
+		return (&completionSubmission{}).postCompletionBlob(client, diagnosticTarget, diagnosticInvite, nil)
 	default:
 		return postPairingBlob(context.Background(), client, diagnosticTarget, diagnosticInvite, phase, nil)
 	}

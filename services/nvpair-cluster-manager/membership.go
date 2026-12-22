@@ -47,6 +47,7 @@ const reasonAlreadyClustered = "already-clustered"
 // specific "Incorrect PIN" message rather than a generic "Pairing failed". Other
 // failed causes (peer unreachable, malformed) leave the reason empty.
 const reasonIncorrectPIN = "incorrect-pin"
+const reasonPINExhausted = "pin-attempts-exhausted"
 
 // ClusterNode is a cluster member or pending invitee (§6). The logical id is the
 // membership key for display; nodeUuid is the cryptographic principal.
@@ -80,9 +81,11 @@ type Invite struct {
 	// Reason is an optional machine-readable qualifier for a terminal state
 	// (e.g. "incorrect-pin" on a wrong-PIN failure). Empty when no specific
 	// reason applies, so consumers fall back to generic copy.
-	Reason      string `json:"reason,omitempty"`
-	CreatedAt   int64  `json:"createdAt"`
-	RespondedAt *int64 `json:"respondedAt"`
+	Reason string `json:"reason,omitempty"`
+	// Set only on pending invitations after a confirmed incorrect submission.
+	AttemptsRemaining int    `json:"attemptsRemaining,omitempty"`
+	CreatedAt         int64  `json:"createdAt"`
+	RespondedAt       *int64 `json:"respondedAt"`
 }
 
 func cloneClusterNode(node *ClusterNode) *ClusterNode {
@@ -107,6 +110,9 @@ func cloneInvite(inv *Invite) *Invite {
 		return nil
 	}
 	cp := *inv
+	if cp.State != inviteStatePending {
+		cp.AttemptsRemaining = 0
+	}
 	if inv.ToNodeID != nil {
 		v := *inv.ToNodeID
 		cp.ToNodeID = &v

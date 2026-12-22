@@ -281,7 +281,7 @@ func TestPairingInitialKeepsPublishedSessionOnProtocolError(t *testing.T) {
 
 	// The invitation is still respondable with the published PIN.
 	published.mu.Lock()
-	err = joiner.runCompletionExchangeLocked(published, pin)
+	err = joiner.runCompletionExchangeLocked(published, pin, false)
 	joinerState := published.peer.State()
 	published.mu.Unlock()
 	serverMu.Lock()

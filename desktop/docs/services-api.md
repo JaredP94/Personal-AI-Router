@@ -320,6 +320,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `broker:resync` | request (TUI sends) | ✅ yes |
 | `cluster:get-node-id` | request (TUI sends) | ✅ yes |
 | `cluster:invite-node` | request (TUI sends) | ✅ yes |
+| `cluster:invite-status` | request (TUI sends) | ✅ yes |
 | `cluster:leave` | request (TUI sends) | ✅ yes |
 | `cluster:respond-to-invite` | request (TUI sends) | ✅ yes |
 | `discovery:get-nodes` | request (TUI sends) | ✅ yes |

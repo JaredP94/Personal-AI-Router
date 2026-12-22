@@ -574,7 +574,7 @@ func postSetupFinal(ctx context.Context, client *http.Client, target, inviteID s
 func exchangeSetup(ctx context.Context, client *http.Client, target, inviteID string, blob []byte, final bool) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, pairingHTTPTimeout)
 	defer cancel()
-	resp, err := sendPairingEnvelope(ctx, client, target, inviteID, "initial", blob)
+	resp, err := sendPairingEnvelope(ctx, client, target, pairingEnvelope{InviteID: inviteID, Phase: "initial"}, blob)
 	if err != nil {
 		return nil, err
 	}
@@ -868,7 +868,14 @@ func replyMediaType(header http.Header) string {
 // cancel and the joiner's Completion. Its reading of replies is unchanged by
 // the stricter setup reader, so neither path, nor Completion's retries, changed.
 func postPairingBlob(ctx context.Context, client *http.Client, target, inviteID, phase string, blob []byte) ([]byte, error) {
-	resp, err := sendPairingEnvelope(ctx, client, target, inviteID, phase, blob)
+	env := pairingEnvelope{InviteID: inviteID, Phase: phase}
+	return exchangePairingBlob(ctx, client, target, env, blob, nil)
+}
+
+// exchangePairingBlob also returns the response metadata for Completion.
+// A retry count is meaningful only for the matching explicit submission.
+func exchangePairingBlob(ctx context.Context, client *http.Client, target string, env pairingEnvelope, blob []byte, reply *pairingEnvelope) ([]byte, error) {
+	resp, err := sendPairingEnvelope(ctx, client, target, env, blob)
 	if err != nil {
 		return nil, err
 	}
@@ -885,11 +892,14 @@ func postPairingBlob(ctx context.Context, client *http.Client, target, inviteID,
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &pairingHTTPStatusError{phase: phase, statusCode: resp.StatusCode}
+		return nil, &pairingHTTPStatusError{phase: env.Phase, statusCode: resp.StatusCode}
 	}
 	var out pairingEnvelope
 	if err := json.Unmarshal(rb, &out); err != nil {
 		return nil, errInvalidPairingResponse
+	}
+	if reply != nil {
+		*reply = out
 	}
 	if out.Msg == "" {
 		return nil, nil
@@ -902,8 +912,7 @@ func postPairingBlob(ctx context.Context, client *http.Client, target, inviteID,
 }
 
 // sendPairingEnvelope POSTs one pairing envelope within ctx.
-func sendPairingEnvelope(ctx context.Context, client *http.Client, target, inviteID, phase string, blob []byte) (*http.Response, error) {
-	env := pairingEnvelope{InviteID: inviteID, Phase: phase}
+func sendPairingEnvelope(ctx context.Context, client *http.Client, target string, env pairingEnvelope, blob []byte) (*http.Response, error) {
 	if len(blob) > 0 {
 		env.Msg = base64.StdEncoding.EncodeToString(blob)
 	}

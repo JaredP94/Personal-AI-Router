@@ -175,6 +175,7 @@ consent policies, loopback-only Arize Phoenix deployment, and trace storage purg
 | `engine:install-progress` / `engine:remote-progress` | Update operation progress                                                                                                       | engine progress pushes                                    |
 | `errors:update`                                      | Replace the error snapshot                                                                                                      | `errors:update`                                           |
 | `cluster:invite-received`                            | Parse inbound invite                                                                                                            | `cluster:invite-received`                                 |
+| `cluster:invite-failed`                              | For a cached inbound invite only, forward the terminal reason before pruning the pending set                                     | `cluster:invite-failed`, `cluster:pending-invites-changed` |
 | `cluster:invite-canceled` / `cluster:invite-expired` | Prune the canceled or timed-out inbound invite from the authoritative set                                                       | `cluster:pending-invites-changed`                         |
 | `cluster:identity-changed`                           | Persist local identity                                                                                                          | `connection:cluster-identity`                             |
 | `nodes:changed`                                      | Replace membership snapshot                                                                                                     | `nodes:changed`                                           |
@@ -303,6 +304,9 @@ Personal AI Router:
 
 - starts and responds to pairing sessions;
 - displays the inviter's six-digit PIN;
+- keeps the joiner's prompt open on a confirmed retry and shows the remaining
+  count from the manager; exhaustion and older-peer first-error closure both
+  require a new invitation;
 - cancels an in-flight outbound invite through `cluster:cancel-invite` (the
   backend invalidates the PIN and best-effort notifies the joiner, which reflects
   it via the consumed `cluster:invite-canceled` push);

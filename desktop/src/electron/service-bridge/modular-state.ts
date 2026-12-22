@@ -1724,11 +1724,10 @@ class ModularBridgeState {
      * main accumulates them here and prunes them as they resolve — via membership
      * (`nodes:changed`), the local accept/decline result, the receiver-side
      * `cluster:invite-canceled` / `cluster:invite-expired` pushes, or the per-invite
-     * `cluster:invite-status` epoch reconciliation (backstop for a missed push). The backend
-     * owns inbound-invite expiry, so there is no client-side TTL.
-     * Every mutation re-emits the full `cluster:pending-invites-changed` snapshot.
+     * `cluster:invite-status` reconciliation. The service owns expiry and the
+     * correction count. Each entry's identity scopes outstanding status reads.
      */
-    private pendingInvites = new Map<string, Invite>()
+    private pendingInvites = new Map<string, { invite: Invite }>()
 
     getNodesInitial(): WsInvokeResponse<'nodes:get-initial'> {
         const nodes: Record<string, NodeItem> = {}
@@ -1747,7 +1746,9 @@ class ModularBridgeState {
 
     /** The authoritative live inbound invites awaiting a PIN, oldest first. */
     getPendingInvites(): Invite[] {
-        return Array.from(this.pendingInvites.values()).sort((a, b) => a.createdAt - b.createdAt)
+        return Array.from(this.pendingInvites.values(), entry => entry.invite).sort(
+            (a, b) => a.createdAt - b.createdAt
+        )
     }
 
     /**
@@ -1760,8 +1761,35 @@ class ModularBridgeState {
             this.prunePendingInvite(invite.inviteId)
             return
         }
-        this.pendingInvites.set(invite.inviteId, invite)
+        if (this.pendingInvites.get(invite.inviteId)?.invite.createdAt === invite.createdAt) return
+        this.pendingInvites.set(invite.inviteId, { invite })
         this.emitPendingInvites()
+    }
+
+    /**
+     * Capture the live inbound entry before an RPC. A reply must not update a
+     * replaced/dropped entry or populate the inbound cache from an outbound read.
+     * Only advance a confirmed count; overlapping reads may return out of order.
+     * Null represents an explicit unknown/evicted invite error from the service.
+     */
+    capturePendingInviteStatus(inviteId: string): ((status: Invite | null) => void) | undefined {
+        const entry = this.pendingInvites.get(inviteId)
+        if (!entry) return
+        return status => {
+            if (this.pendingInvites.get(inviteId) !== entry) return
+            if (status && status.inviteId !== inviteId) return
+            if (status?.state !== 'pending') {
+                if (status?.state === 'failed') emitBridgePush('cluster:invite-failed', status)
+                this.prunePendingInvite(inviteId)
+                return
+            }
+            const current = entry.invite.attemptsRemaining
+            const next = status.attemptsRemaining
+            if (next !== undefined && (current === undefined || next < current)) {
+                entry.invite = { ...entry.invite, attemptsRemaining: next }
+                this.emitPendingInvites()
+            }
+        }
     }
 
     /** Drop a single invite by id (resolved, evicted, or expired). */
@@ -1777,7 +1805,7 @@ class ModularBridgeState {
         if (this.pendingInvites.size === 0) return
         const memberUuids = new Set(members.filter(m => m.state === 'member').map(m => m.nodeUuid))
         let changed = false
-        for (const invite of Array.from(this.pendingInvites.values())) {
+        for (const { invite } of this.pendingInvites.values()) {
             if (memberUuids.has(invite.fromNodeUuid)) {
                 this.pendingInvites.delete(invite.inviteId)
                 changed = true

@@ -76,7 +76,7 @@ export interface IClusterApi {
     getInitial(): Promise<ClusterInitialSnapshot>
     /** Start PIN pairing with a remote node; the returned invite carries the PIN to display. */
     inviteNode(ipAddress: string): Promise<Invite>
-    /** Poll the state of an outbound pairing session. */
+    /** Read the state of an inbound or outbound pairing session. */
     inviteStatus(inviteId: string): Promise<Invite>
     /** Respond to an inbound invite: accept with the PIN from the inviter, or decline. */
     respondToInvite(inviteId: string, accept: boolean, pin?: string): Promise<Invite>
@@ -92,7 +92,9 @@ export interface IClusterApi {
     abandonIfSolo(): Promise<void>
     /** An inbound pairing arrived; prompt the user for the PIN. */
     onInviteReceived(callback: (invite: Invite) => void): () => void
-    /** The authoritative set of live inbound invites changed (add or prune). */
+    /** A cached inbound invite failed; the pending snapshot will remove it. */
+    onInviteFailed(callback: (invite: Invite) => void): () => void
+    /** The authoritative set of live inbound invites changed. */
     onPendingInvitesChanged(callback: (invites: Invite[]) => void): () => void
 }
 
@@ -229,6 +231,7 @@ export function createPairApi(transport: ServiceTransport): IPairApi {
                 await transport.invoke('cluster:abandon-if-solo')
             },
             onInviteReceived: cb => transport.subscribePush('cluster:invite-received', cb),
+            onInviteFailed: cb => transport.subscribePush('cluster:invite-failed', cb),
             onPendingInvitesChanged: cb =>
                 transport.subscribePush('cluster:pending-invites-changed', cb)
         },

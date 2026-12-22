@@ -88,9 +88,7 @@ export interface ClusterNodeIdentity {
  * - `canceled` — the inviter aborted the invite before it completed
  *   (`cluster:cancel-invite`); on the joiner, set when the cancel signal arrives.
  * - `expired` — TTL elapsed with no PIN entry.
- * - `failed` — pairing could not complete (peer unreachable, wrong PIN,
- *   malformed); a wrong PIN carries `reason: 'incorrect-pin'` (see
- *   {@link Invite.reason}) and is mirrored on both the inviter and the joiner.
+ * - `failed` — pairing could not complete; a new invitation is required.
  * - `rejected` — the target refused the invite outright (e.g. it is already in a
  *   cluster); see {@link Invite.reason}. No PIN is issued.
  */
@@ -120,13 +118,14 @@ export interface Invite {
     state: InviteState
     /**
      * Machine-readable reason for a non-successful terminal state, when the
-     * backend supplies one. Known values:
-     * - `'already-clustered'` — paired with `state: 'rejected'`.
-     * - `'incorrect-pin'` — paired with `state: 'failed'`; the joiner entered a
-     *   wrong PIN. Set on both the joiner and inviter so the wrong-PIN error is
-     *   mirrored on both sides. Empty/absent for other `failed` causes.
+     * service supplies one. Known values:
+     * - `'already-clustered'` — rejected because the target is already clustered.
+     * - `'incorrect-pin'` — terminal wrong PIN without a confirmed retry.
+     * - `'pin-attempts-exhausted'` — terminal wrong PIN, no attempts remain.
      */
     reason: string
+    /** Present only when a pending invite has a confirmed wrong-PIN retry count. */
+    attemptsRemaining?: 1 | 2
     createdAt: number
     respondedAt: number | null
 }

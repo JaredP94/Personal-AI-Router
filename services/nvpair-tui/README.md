@@ -82,8 +82,13 @@ when the notification arrives before the invite result; events for other
 invitations, including an older one after a newer invite, leave it alone. The
 Cluster tab dismisses an inbound accept prompt (and its PIN entry) the same way.
 Accept and decline succeed only when `cluster:respond-to-invite` reports
-`paired` or `declined`; an incorrect PIN, failure or rejection is shown as such.
-A new invitation can be sent at any time. No RPCs or polling are added.
+`paired` or `declined`, respectively. A `pending` response keeps the same
+invite open and clears the submitted PIN. When `attemptsRemaining` is present,
+the prompt reports that the PIN was incorrect and shows the reported count.
+Press `a` again to enter a PIN; the TUI never resubmits it automatically. Input
+that is not six ASCII digits is rejected locally without changing the invite
+or consuming an attempt. Both
+`failed/pin-attempts-exhausted` and `failed/incorrect-pin` close the prompt.
 
 Each tab's latest local action owns its status. Starting a newer action retires
 a previous PIN and prevents delayed results from taking over the status. While
@@ -97,11 +102,13 @@ save is still the current action.
 The Cluster tab shows an inbound invitation prompt on a separate row from the
 status. Arrival or replacement leaves the current local action, its result,
 and any displayed outbound PIN alone. A replacement clears the previous PIN
-entry and requires a fresh press of `a` before entering the new PIN. A delayed
-accept or decline result from the current local action updates only the status,
-even while entering a PIN for a different invitation. A matching inbound end
-dismisses its prompt and clears its input. It reports its outcome on the status
-row only when that row is idle or already shows a passive prompt outcome.
+entry and requires a fresh press of `a` before entering the new PIN. Only one
+invite response can be in flight; a delayed response cannot restore a replaced
+or ended prompt or change another invite's input. A matching inbound end
+dismisses its prompt and clears its input without replacing an unrelated
+action's status. Returning to the Cluster tab refreshes a known pending
+invite with `cluster:invite-status` when no response for it is in flight.
+The TUI does not poll or query when it has no pending invitation to refresh.
 
 ## Keys
 

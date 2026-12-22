@@ -39,6 +39,10 @@ type Peer struct {
 	// was a Completion request whose MACs verified. EAP-Success is accepted
 	// only then: anything else would register on the server's word alone.
 	completionVerified bool
+	// Unlike completionVerified, this boundary survives intervening messages:
+	// even a late rejection cannot reopen input after verification.
+	inputLocked   bool
+	inputRejected bool
 	// keyExchangeExpected is set only while the last message the peer handled
 	// was a Negotiation request it accepted. A Key Exchange request completes
 	// that negotiation, so any message in between invalidates it.
@@ -92,6 +96,7 @@ func (p *Peer) Export(label string, context []byte, length int) ([]byte, error) 
 // Receive processes one inbound message from the server and returns the next
 // action.
 func (p *Peer) Receive(in []byte) (Outcome, error) {
+	p.inputRejected = false
 	keyExchangeExpected := p.keyExchangeExpected
 	p.keyExchangeExpected = false
 	wm, err := decode(in)
@@ -104,6 +109,7 @@ func (p *Peer) Receive(in []byte) (Outcome, error) {
 	}
 	p.completionVerified = false
 	if wm.ErrorCode != nil {
+		p.inputRejected = *wm.ErrorCode == ErrUnrecognizedOOBMsgID || *wm.ErrorCode == ErrHMACVerificationFailed
 		return Outcome{State: p.state, Done: true, Err: &ProtocolError{Code: *wm.ErrorCode, Info: wm.ErrorInfo}}, nil
 	}
 	if wm.Type == nil {
@@ -365,6 +371,7 @@ func (p *Peer) onCompletionRequest(wm *wireMessage) (Outcome, error) {
 	if err != nil {
 		return Outcome{}, err
 	}
+	p.inputLocked = true
 	p.completionVerified = true
 	return Outcome{Send: b, State: p.state}, nil
 }
@@ -414,6 +421,26 @@ func (p *Peer) OOBInputNoob(noob []byte) error {
 		return err
 	}
 	p.state = StateOOBReceived
+	return nil
+}
+
+// CanRetryOOBInput reports protocol readiness only. The owner must also
+// authorize the retry against the live invitation and its remaining budget.
+func (p *Peer) CanRetryOOBInput() bool {
+	return p.state == StateOOBReceived && p.inputRejected && !p.inputLocked && p.dirp == 2
+}
+
+// RetryOOBInputNoob supplies a replacement only when the caller has
+// confirmed that this exchange was rejected with another attempt available.
+func (p *Peer) RetryOOBInputNoob(noob []byte) error {
+	if !p.CanRetryOOBInput() {
+		return fmt.Errorf("eapnoob: no retryable rejection")
+	}
+	if err := oobInputNoob(&p.methodState, noob); err != nil {
+		return err
+	}
+	p.keyM = keyMaterial{}
+	p.inputRejected = false
 	return nil
 }
 

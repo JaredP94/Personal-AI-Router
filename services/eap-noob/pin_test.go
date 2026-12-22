@@ -166,6 +166,64 @@ func TestPeerWrongPinYieldsProtocolError(t *testing.T) {
 	}
 }
 
+func TestRetryInputRequiresRejectionBeforeVerification(t *testing.T) {
+	srv := NewServer(ServerConfig{Dirs: 2}, nil)
+	peer := NewPeer(PeerConfig{PreferDir: 2}, nil)
+	driveConversation(t, srv, peer)
+	good := bytes.Repeat([]byte{1}, 16)
+	wrong := bytes.Repeat([]byte{2}, 16)
+	if _, err := srv.OOBOutputWith(good); err != nil || peer.OOBInputNoob(wrong) != nil {
+		t.Fatal("could not prepare inputs")
+	}
+	if peer.RetryOOBInputNoob(good) == nil {
+		t.Fatal("replaced input before rejection")
+	}
+	msg, err := srv.Start()
+	if err != nil {
+		t.Fatal("could not start completion")
+	}
+	for range 2 {
+		out, err := peer.Receive(msg)
+		if err != nil || out.Done {
+			t.Fatal("unexpected completion outcome")
+		}
+		response, err := srv.Receive(out.Send)
+		if err != nil {
+			t.Fatal("unexpected server error")
+		}
+		msg = response.Send
+	}
+	rejection, err := peer.Receive(msg)
+	if err != nil || rejection.Err == nil || rejection.Err.Code != ErrUnrecognizedOOBMsgID {
+		t.Fatal("expected rejection")
+	}
+	if peer.OOBInputNoob(good) == nil || peer.RetryOOBInputNoob(good) != nil || peer.RetryOOBInputNoob(wrong) == nil {
+		t.Fatal("a rejection must allow exactly one explicit replacement")
+	}
+	next, err := srv.Start()
+	if err != nil {
+		t.Fatal("could not restart completion")
+	}
+	for range 3 {
+		out, err := peer.Receive(next)
+		if err != nil || out.Err != nil || out.Done {
+			t.Fatal("corrected exchange failed")
+		}
+		response, err := srv.Receive(out.Send)
+		if err != nil || response.Err != nil {
+			t.Fatal("server refused corrected exchange")
+		}
+		next = response.Send
+	}
+	if !peer.completionVerified || peer.RetryOOBInputNoob(wrong) == nil {
+		t.Fatal("verified completion must lock input")
+	}
+	// A delayed error must not undo that verification boundary.
+	if _, err := peer.Receive(msg); err != nil || peer.RetryOOBInputNoob(wrong) == nil {
+		t.Fatal("late rejection reopened verified input")
+	}
+}
+
 // TestOOBOutputWithRejectsBadLength guards the 16-byte contract.
 func TestOOBOutputWithRejectsBadLength(t *testing.T) {
 	srv := NewServer(ServerConfig{Dirs: 2}, nil)

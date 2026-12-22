@@ -193,7 +193,7 @@ Important push domains include:
 - `errors:update`;
 - `discovery:nodes-changed`;
 - `connection:cluster-identity`;
-- `cluster:invite-received`;
+- `cluster:invite-received` / `cluster:invite-failed` (inbound only);
 - `cluster:pending-invites-changed`;
 - `state:request-refresh`.
 

@@ -121,7 +121,7 @@ func TestPairingReplyPhaseControls(t *testing.T) {
 	t.Run("completion_final_retry", func(t *testing.T) {
 		// The final Completion message is retried only on failure.
 		requests := 0
-		blob, err := postCompletionBlob(countingReplyClient(&requests, broken), diagnosticTarget, diagnosticInvite, []byte(`{"Type":6}`))
+		blob, err := (&completionSubmission{}).postCompletionBlob(countingReplyClient(&requests, broken), diagnosticTarget, diagnosticInvite, []byte(`{"Type":6}`))
 		if err != nil || string(blob) != "ok" || requests != 1 {
 			t.Error("completion retry changed")
 		}

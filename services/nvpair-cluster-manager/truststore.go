@@ -199,6 +199,14 @@ func validatePin(pin *TrustedPin, expectUUID string) ([]byte, error) {
 // existing UUID is a no-op; a different cert for an already-pinned UUID is
 // rejected (explicit re-invite required — no silent key rotation).
 func (ts *TrustStore) Pin(pin *TrustedPin) error {
+	var changed bool
+	defer ts.announce(&changed)
+	return ts.pin(pin, &changed)
+}
+
+// The unexported mutation helpers accumulate changes so admission can announce
+// once after releasing the cluster composition lock, including after rollback.
+func (ts *TrustStore) pin(pin *TrustedPin, changed *bool) error {
 	der, err := validatePin(pin, pin.NodeUUID)
 	if err != nil {
 		return fmt.Errorf("invalid pin: %w", err)
@@ -207,8 +215,6 @@ func (ts *TrustStore) Pin(pin *TrustedPin) error {
 	if err != nil {
 		return fmt.Errorf("invalid pin: %w", err)
 	}
-	changed := false
-	defer ts.announce(&changed)
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	if existing, ok := ts.ders[pin.NodeUUID]; ok {
@@ -223,7 +229,7 @@ func (ts *TrustStore) Pin(pin *TrustedPin) error {
 				if err := ts.writePinLocked(&updated); err != nil {
 					return err
 				}
-				changed = true
+				*changed = true
 				return nil
 			}
 			if pin.AdmissionEpoch < current.AdmissionEpoch {
@@ -232,7 +238,7 @@ func (ts *TrustStore) Pin(pin *TrustedPin) error {
 			// Identical re-pin: fold in any newly-seen endorsements so the
 			// gossiped trust web thickens (idempotent on the cert itself).
 			added, err := ts.mergeEndorsementsLocked(pin.NodeUUID, pin.Endorsements)
-			changed = added && err == nil
+			*changed = *changed || (added && err == nil)
 			return err
 		}
 		return fmt.Errorf("uuid %s already pinned to a different certificate; remove it first to re-pin", pin.NodeUUID)
@@ -242,7 +248,7 @@ func (ts *TrustStore) Pin(pin *TrustedPin) error {
 	}
 	ts.ders[pin.NodeUUID] = der
 	ts.pubs[pin.NodeUUID] = pub
-	changed = true
+	*changed = true
 	return nil
 }
 
@@ -398,12 +404,16 @@ func (ts *TrustStore) PubKey(uuid string) (ed25519.PublicKey, bool) {
 // Remove deletes a peer's pin. A missing file is treated as already-removed
 // (idempotent success).
 func (ts *TrustStore) Remove(uuid string) error {
+	var changed bool
+	defer ts.announce(&changed)
+	return ts.remove(uuid, &changed)
+}
+
+func (ts *TrustStore) remove(uuid string, changed *bool) error {
 	path, err := ts.pinPath(uuid)
 	if err != nil {
 		return err
 	}
-	changed := false
-	defer ts.announce(&changed)
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -413,7 +423,7 @@ func (ts *TrustStore) Remove(uuid string) error {
 	delete(ts.pins, uuid)
 	delete(ts.ders, uuid)
 	delete(ts.pubs, uuid)
-	changed = held
+	*changed = *changed || held
 	return nil
 }
 
@@ -421,14 +431,18 @@ func (ts *TrustStore) Remove(uuid string) error {
 // uses it after a durable delete failure so a broken filesystem cannot leave an
 // old certificate trusted while the journal forces recovery on restart.
 func (ts *TrustStore) Forget(uuid string) {
-	changed := false
+	var changed bool
 	defer ts.announce(&changed)
+	ts.forget(uuid, &changed)
+}
+
+func (ts *TrustStore) forget(uuid string, changed *bool) {
 	ts.mu.Lock()
 	_, held := ts.pins[uuid]
 	delete(ts.pins, uuid)
 	delete(ts.ders, uuid)
 	delete(ts.pubs, uuid)
-	changed = held
+	*changed = *changed || held
 	ts.mu.Unlock()
 }
 

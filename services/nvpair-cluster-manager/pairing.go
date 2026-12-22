@@ -210,6 +210,9 @@ type pairingSession struct {
 	// Exchange and PIN setup succeeded and its PIN was published. Completion is
 	// refused until then, so it can never advance a session mid-setup.
 	initialDone bool
+	// completion binds a retry-capable joiner's explicit submission to all
+	// of its HTTP round trips. Only the pending invitation owns the count.
+	completion completionExchange
 	// The inviter keeps a successful Completion session until the joiner
 	// acknowledges its own durable commit. This makes a lost EAP-Success response
 	// retryable and lets a post-success joiner failure roll the inviter back.
@@ -336,7 +339,7 @@ func (m *Manager) resetSessions() {
 func (m *Manager) registerInviterSession(sess *pairingSession, cid0 string, sessGen0 uint64) bool {
 	m.inviteMu.Lock()
 	defer m.inviteMu.Unlock()
-	if inv, ok := m.getInvite(sess.inviteID); !ok || inv.State != inviteStatePending {
+	if inv, ok := m.getInvite(sess.inviteID); !ok || inv.State != inviteStatePending || inv.AttemptsRemaining != 0 {
 		return false
 	}
 	m.rosterMu.Lock()

@@ -161,6 +161,10 @@ Commands return no state. Renderer stores update from
 | `errors:clear`              | error ID                     | `null`                    |
 | `workloads:get-initial`     | `void`                       | workload map              |
 
+A pending `Invite` may carry `attemptsRemaining: 2 | 1` after a confirmed
+incorrect PIN. Never infer a count when it is absent. Reopening an inbound
+prompt reads `cluster:invite-status` once; it does not repeat a submission.
+
 ## Logical push channels
 
 | Channel                           | Payload                          |
@@ -176,10 +180,16 @@ Commands return no state. Renderer stores update from
 | `workloads:remove`                | `{ workloadId, originatedFrom }` |
 | `errors:update`                   | `ServiceError[]`                 |
 | `cluster:invite-received`         | `Invite`                         |
+| `cluster:invite-failed`           | `Invite` (cached inbound only)   |
 | `cluster:pending-invites-changed` | `Invite[]`                       |
 | `discovery:nodes-changed`         | `AvailableNode[]`                |
 | `connection:cluster-identity`     | `ClusterIdentityPayload`         |
 | `state:request-refresh`           | `void`                           |
+
+Main sends `cluster:invite-failed` before removing the failed invitation from
+`cluster:pending-invites-changed`, so the active dialog can show the terminal
+reason. Confirmed count changes also refresh the full pending snapshot.
+Outbound status reads never create inbound invitations.
 
 ## Electron-native API
 

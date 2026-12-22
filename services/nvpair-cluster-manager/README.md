@@ -116,7 +116,7 @@ see [Worker control health](#worker-control-health) for its limited meaning.
 
 All requests carry a JSON-RPC `id` and get exactly one `result` or `error`
 back. Negative *outcomes* (failed pairing, wrong PIN, non-member removal)
-come back as a **successful `result`** with a terminal `state`/flag — not
+come back as a **successful `result`** with a `state`/flag — not
 as a JSON-RPC `error`. See [Errors](#errors).
 
 ```jsonc
@@ -162,13 +162,13 @@ as a JSON-RPC `error`. See [Errors](#errors).
 
 // --- pairing (joiner side) ---
 {"jsonrpc":"2.0","id":8,"method":"cluster:respond-to-invite","params":{"inviteId":"inv-9f3a1c","accept":true,"pin":"402199"}}
-//   -> <Invite with state:"paired">   (state:"failed" + reason:"incorrect-pin" on a wrong PIN; state:"declined" if accept:false)
+//   -> <Invite with state:"paired">   (state:"declined" if accept:false)
+//   -> <Invite with state:"pending", attemptsRemaining:2 or 1> on a retryable mistake
 //   On decline the joiner also best-effort notifies the inviter (pairing phase "decline"),
 //   so the inviter's invite-status flips to "declined" and it pushes cluster:invite-declined.
-//   On a wrong PIN it likewise notifies the inviter (pairing phase "fail").
-//   If the inviter has already rejected the PIN locally, it records that failure
-//   without waiting for this notification. The invite-status flips to "failed"
-//   (reason:"incorrect-pin") and the inviter pushes cluster:invite-failed once.
+//   On exhaustion the inviter records state:"failed", reason:"pin-attempts-exhausted"
+//   locally and pushes cluster:invite-failed once. Without retry confirmation,
+//   the first wrong PIN closes the invitation with reason:"incorrect-pin".
 //   If the user never responds, the invite times out on both sides after the invite TTL
 //   (default 5m): the receiver expires it, clears the PIN prompt, and notifies the inviter
 //   (pairing phase "expire"); both push cluster:invite-expired (see below).
@@ -213,8 +213,8 @@ authority. Failed/abandoned pairings emit no completion association.
 // with empty id) so both sides end standalone. An intentional solo cluster is kept.
 {"jsonrpc":"2.0","method":"cluster:invite-declined","params": <Invite with state:"declined", pin:null> }
 
-// Inviter-side: the Completion Exchange failed. Show an "Incorrect PIN" error
-// keyed on reason:"incorrect-pin" (empty reason for other causes). A terminal
+// Inviter-side: the Completion Exchange failed. Distinguish exhausted attempts
+// from a single incorrect PIN without retries and other failures. A terminal
 // failure closes this invitation and its session; a late duplicate has no effect.
 // Same cleanup as decline: preserve intentional clusters, admitted peers, and
 // sibling pending invitations.
@@ -300,7 +300,11 @@ prompt "enter the PIN shown on `fromNodeName`" → `cluster:respond-to-invite
 {inviteId, accept:true, pin}`. A `result` with `state:"paired"` means
 joined (the manager also pinned the peer and emitted
 `cluster:identity-changed` with the adopted cluster — persist it). Decline
-with `accept:false`. A replacement invite from the same `fromNodeUuid`
+with `accept:false`. On a pending result, clear the input and show the returned
+`attemptsRemaining` (2, then 1). Wait for a new submission; never resubmit
+automatically or overlap submissions. Refresh a known invitation on remount
+using `cluster:invite-status`. Initial and terminal invitations omit the count;
+absence does not imply any particular number. A replacement invite from the same `fromNodeUuid`
 automatically cancels the older ID; handle its `cluster:invite-canceled`
 notification before presenting the replacement.
 
@@ -323,9 +327,9 @@ signal. Use the standard JSON-RPC `error` object `{code, message, data?}`.
 
 Note the deliberate splits: a **malformed** PIN (not six digits) is
 `-32602` (no attempt spent), but a **well-formed-but-wrong** PIN is a
-`result` with `state:"failed"` and `reason:"incorrect-pin"` (the joiner also
-mirrors this to the inviter, which pushes `cluster:invite-failed`). An
-unreachable peer is likewise a `failed` *result* but with an empty `reason`.
+`result`: pending with a confirmed count, or failed with `pin-attempts-exhausted`
+on the third mistake (`incorrect-pin` on the first with an older peer).
+A transport failure ends the flow without an incorrect-PIN reason.
 A target that refuses because it is **already clustered** is a `result` with
 `state:"rejected"` (`reason:"already-clustered"`), also not an error. Full table
 and per-method surface in spec §7.6.
@@ -376,6 +380,15 @@ cleaning or renaming it, and without touching disk or announcing a change.
   when it is invalid; a repeated message need not be one) without ending the
   invitation or showing it again. A new Initial Exchange for an invite ID that already has
   a recorded outcome receives HTTP `409` and changes nothing.
+- Completion retries: a supporting joiner sends a fresh UUID in `completionId`
+  for each explicit submission, starting with the empty kickoff. The inviter
+  echoes it and includes `attemptsRemaining` on a verification rejection
+  (2, 1, then 0). The budget belongs to the invitation; the original five-minute
+  deadline does not move. A repeated final message in the same pending exchange
+  gets the cached rejection without another check. Only the final Type 6 message
+  has automatic transport retries (up to three sends of the same message).
+  A stale exchange cannot advance the next one. A lost session needs a new
+  invitation. No protocol change to durable admission or authenticated ack.
 - Inviter budget and address fallback: one invitation's network work, from
   resolving its candidate addresses and ordering them by reachability (one
   probe, ending at most 1 second after it starts, that puts first the

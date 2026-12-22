@@ -18,8 +18,11 @@ import (
 // completionAuthError signals the Completion Exchange failed EAP-NOOB MAC
 // verification — i.e. the joiner entered the wrong PIN — as distinct from a
 // transport/protocol failure (peer unreachable, malformed). The joiner maps it
-// to reason:"incorrect-pin" and forwards that reason to the inviter.
-type completionAuthError struct{ err error }
+// to a retry only with explicit confirmation from the inviter.
+type completionAuthError struct {
+	err       error
+	remaining *int
+}
 
 func (e *completionAuthError) Error() string { return "completion failed: incorrect pin" }
 
@@ -50,13 +53,15 @@ func (m *Manager) handleRespondToInvite(msg *Message) {
 		return
 	}
 
+	// Read the session first so any replacement during the two reads is
+	// rejected by the pointer check under the composition lock.
+	sess, hasSession := m.getSession(p.InviteID)
 	inv, ok := m.getInvite(p.InviteID)
 	if !ok {
 		m.codec.RespondErrorData(msg.ID, codeUnknownInvite, "unknown inviteId", map[string]string{"inviteId": p.InviteID})
 		return
 	}
-	sess, ok := m.getSession(p.InviteID)
-	if !ok {
+	if !hasSession {
 		m.codec.RespondErrorData(msg.ID, codeUnknownInvite, "invite session evicted", map[string]string{"inviteId": p.InviteID})
 		return
 	}
@@ -71,190 +76,276 @@ func (m *Manager) handleRespondToInvite(msg *Message) {
 		return
 	}
 
-	// Serialize the user's response with same-sender supersession. Re-read the
-	// state after taking sess.mu because a newer invite may have canceled this
-	// one after the optimistic checks above.
-	sess.mu.Lock()
-	inv, ok = m.getInvite(p.InviteID)
-	if !ok || inv.State != inviteStatePending {
-		sess.mu.Unlock()
-		state := inviteStateCanceled
-		if ok {
-			state = inv.State
-		}
-		m.codec.RespondErrorData(msg.ID, codeInvalidState, "invite is not pending",
-			map[string]any{"inviteId": p.InviteID, "state": state})
+	// A concurrent local submission must not wait and then consume another
+	// attempt. Same-sender supersession and inbound expiry also use sess.mu.
+	if !sess.mu.TryLock() {
+		m.codec.RespondErrorData(msg.ID, codeInvalidState, "invite response in progress", nil)
 		return
 	}
-
-	if !*p.Accept {
-		// Capture the inviter address before tearing the session down so we can
-		// tell the inviter its outbound invite is declined (with retries). Local
-		// teardown is authoritative even if the notify ultimately fails — the
-		// inviter's invite TTL then expires the pending invite as a fallback.
-		inviterAddr := sess.addr
-		m.finishInvite(p.InviteID, inviteStateDeclined)
-		if sess.peerPairing != nil {
-			m.removeMemberByUUID(sess.peerPairing.NodeUUID)
+	previous := inv.AttemptsRemaining
+	var result *Invite
+	var expired, invalidPIN bool
+	live := m.withPendingJoinerResponse(sess, previous, func(cur *Invite) {
+		switch {
+		case !*p.Accept:
+			m.dropPendingJoinerMember(sess)
+			result = m.finishJoinerResponse(sess, cur, inviteStateDeclined, "")
+		case p.Pin == nil || !pinPattern.MatchString(*p.Pin):
+			invalidPIN = true
+		case m.joinerInviteExpired(cur):
+			expired = true
+		default:
+			// Another invite may have been accepted since this one was shown.
+			if cid, _ := m.clusterIdentity(); cid != "" {
+				m.dropPendingJoinerMember(sess)
+				result = m.finishJoinerResponse(sess, cur, inviteStateRejected, "")
+			}
 		}
-		m.deleteSession(p.InviteID)
+	})
+	switch {
+	case !live:
+		sess.mu.Unlock()
+		m.respondStaleJoiner(msg)
+		return
+	case result != nil:
+		inviterAddr := sess.addr
 		sess.mu.Unlock()
 		m.emitNodesChanged()
-		go m.notifyInviterTerminal(inviterAddr, p.InviteID, "decline", "")
-		log.Printf("invite %s: declined by local user", p.InviteID)
-		m.respondInvite(msg, p.InviteID)
+		if result.State == inviteStateDeclined {
+			go m.notifyInviterTerminal(inviterAddr, p.InviteID, "decline", "")
+		}
+		m.codec.Respond(msg.ID, result)
 		return
-	}
-
-	if p.Pin == nil || !pinPattern.MatchString(*p.Pin) {
+	case invalidPIN:
 		sess.mu.Unlock()
 		m.codec.RespondErrorData(msg.ID, codeInvalidParams, "pin must be six digits", map[string]string{"field": "pin"})
 		return
-	}
-
-	// Re-check cluster identity at accept time. The handlePairingInitial guard
-	// only rejects invites whose joiner session is created after we joined a
-	// cluster; a session opened while we were still standalone survives into this
-	// Completion path. Without this second check, a node holding two pending
-	// invites from different clusters could accept one (becoming clustered) and
-	// then accept the other, adopting a second cluster and leaving both trust
-	// relationships inconsistent. If we are now clustered, refuse and clean up the
-	// pending invite instead of running the Completion Exchange.
-	if cid, _ := m.clusterIdentity(); cid != "" {
-		log.Printf("invite %s: accept rejected, node is already clustered (%s)", p.InviteID, cid)
-		m.finishInvite(p.InviteID, inviteStateRejected)
-		if sess.peerPairing != nil {
-			m.removeMemberByUUID(sess.peerPairing.NodeUUID)
-		}
-		m.deleteSession(p.InviteID)
+	case expired:
 		sess.mu.Unlock()
-		m.emitNodesChanged()
-		m.respondInvite(msg, p.InviteID)
+		m.wakeInviteExpiry()
+		m.codec.RespondErrorData(msg.ID, codeInvalidState, "invite expired", nil)
 		return
 	}
 
-	if err := m.runCompletionExchangeLocked(sess, *p.Pin); err != nil {
-		log.Printf("pairing: completion failed: %s", pairingFailureDiagnostic(err))
-		// Every completion failure is mirrored to the inviter (phase:"fail"),
-		// the same way a decline is — so a failed pairing tears down on both
-		// sides immediately instead of stranding the inviter until its invite
-		// TTL. Only a definitive wrong-PIN failure (a *completionAuthError from
-		// an EAP-NOOB MAC/NoobId mismatch) carries reason:"incorrect-pin";
-		// transport/other causes send an empty reason so the UI falls back to
-		// generic copy.
-		reason := ""
-		var authErr *completionAuthError
-		if errors.As(err, &authErr) {
-			reason = reasonIncorrectPIN
-		}
-		// Capture the inviter address before teardown so we can still reach it
-		// after the session is dropped. Local teardown is authoritative even if
-		// the notify fails — the inviter's invite TTL is the remaining backstop.
-		inviterAddr := sess.addr
-		m.finishInviteReason(p.InviteID, inviteStateFailed, reason)
-		if sess.peerPairing != nil {
-			m.removeMemberByUUID(sess.peerPairing.NodeUUID)
-		}
-		m.deleteSession(p.InviteID)
-		sess.mu.Unlock()
-		m.emitNodesChanged()
-		go m.notifyInviterTerminal(inviterAddr, p.InviteID, "fail", reason)
-		m.respondInvite(msg, p.InviteID)
+	if err := m.runCompletionExchangeLocked(sess, *p.Pin, previous > 0); err != nil {
+		m.finishRejectedJoinerResponse(msg, sess, previous, err)
 		return
 	}
 
-	// Paired: persist the complete provisional roster and pin first, then make
-	// admission.json authoritative as the final durable commit. A crash before
-	// activation leaves a nonzero provisional self member that startup rolls
-	// back; a crash after activation has every required member/pin already.
-	pi := sess.peerPairing
-	now := time.Now().UnixMilli()
 	var pinErr error
-	m.withClusterComposition(func() {
-		if m.teardownPending.Load() {
-			pinErr = fmt.Errorf("cluster teardown is pending")
-			return
+	var trustChanged bool
+	if !m.withPendingJoinerResponse(sess, previous, func(cur *Invite) {
+		// A different invite could have completed while this one was in flight.
+		if cid, _ := m.clusterIdentity(); cid != "" {
+			pinErr = errors.New("node is already clustered")
+		} else {
+			pinErr = m.commitJoinerAdmission(sess, cur, &trustChanged)
 		}
-		if m.removalProofBlocksAdmission(pi.NodeUUID, inv.ClusterID, pi.AdmissionEpoch) {
-			pinErr = fmt.Errorf("peer admission %d was already removed", pi.AdmissionEpoch)
-			return
+		if pinErr != nil {
+			m.dropPendingJoinerMember(sess)
+			result = m.finishJoinerResponse(sess, cur, inviteStateFailed, "")
+		} else {
+			result = m.finishJoinerResponse(sess, cur, inviteStatePaired, "")
 		}
-		admitted := *pi
-		admitted.ClusterID = inv.ClusterID
-		end := m.endorsePeerForAdmission(admitted.NodeUUID,
-			certFingerprintFromDER(sess.peerCert.Raw), inv.ClusterID,
-			admitted.AdmissionEpoch, sess.localAdmissionEpoch)
-		rollback := func(cause error) error {
-			var rollbackErr error
-			if err := m.trust.Remove(admitted.NodeUUID); err != nil {
-				m.trust.Forget(admitted.NodeUUID)
-				rollbackErr = errors.Join(rollbackErr, err)
-			}
-			m.removeMemberByUUID(admitted.NodeUUID)
-			m.removeMemberByUUID(m.identity.NodeUUID)
-			rollbackErr = errors.Join(rollbackErr, m.persistMembersErr())
-			m.setClusterIdentity("", "")
-			return errors.Join(cause, rollbackErr)
-		}
-		m.recordMember(&admitted, stateMember, &now)
-		m.addSelfMemberForAdmission(inv.ClusterID, sess.localAdmissionEpoch)
-		if pinErr = m.persistMembersErr(); pinErr != nil {
-			pinErr = rollback(pinErr)
-			return
-		}
-		if pinErr = m.pinPeer(&admitted, sess.peerCert, []Endorsement{end}); pinErr != nil {
-			pinErr = rollback(pinErr)
-			return
-		}
-		if pinErr = m.activateAdmission(inv.ClusterID, sess.localAdmissionEpoch); pinErr != nil {
-			pinErr = rollback(pinErr)
-			return
-		}
-		m.setClusterIdentity(inv.ClusterID, inv.ClusterFriendlyName)
-		if clearErr := m.clearRemovalProofAfterAdmission(admitted.NodeUUID, admitted.AdmissionEpoch); clearErr != nil {
-			log.Printf("pairing %s: clear superseded removal proof for %s: %v", p.InviteID, admitted.NodeUUID, clearErr)
-		}
-	})
-	if pinErr != nil {
-		inviterAddr := sess.addr
-		inviterDER := append([]byte(nil), sess.peerCert.Raw...)
-		m.finishInvite(p.InviteID, inviteStateFailed)
-		m.deleteSession(p.InviteID)
+	}) {
 		sess.mu.Unlock()
+		m.respondStaleJoiner(msg)
+		return
+	}
+	inviterAddr := sess.addr
+	inviterDER := append([]byte(nil), sess.peerCert.Raw...)
+	sess.mu.Unlock()
+
+	m.trust.announce(&trustChanged)
+	if pinErr != nil {
 		m.emitNodesChanged()
 		go m.notifyInviterAuthenticated(inviterAddr, inviterDER, p.InviteID, "fail")
 		m.codec.RespondErrorData(msg.ID, codeInternalError, "pin inviter: "+pinErr.Error(), nil)
 		return
 	}
-	inviterAddr := sess.addr
-	inviterDER := append([]byte(nil), sess.peerCert.Raw...)
-	m.finishInvite(p.InviteID, inviteStatePaired)
-	m.deleteSession(p.InviteID)
-	sess.mu.Unlock()
 	m.emitIdentityChanged()
 	m.emitNodesChanged()
-	m.respondInvite(msg, p.InviteID)
+	m.codec.Respond(msg.ID, result)
 	go m.notifyInviterAuthenticated(inviterAddr, inviterDER, p.InviteID, "ack")
-	// Reconcile with the inviter to immediately learn the rest of the cluster
-	// (its roster reply carries every other member, endorsed for us to pin).
+	// Reconcile with the inviter to immediately learn the rest of the cluster.
 	go m.reconcileAllMembers()
-	log.Printf("invite %s: joined cluster %s via %s", p.InviteID, inv.ClusterID, pi.NodeID)
+	log.Printf("invite %s: joined cluster %s via %s", p.InviteID, result.ClusterID, result.FromNodeID)
+}
+
+// withPendingJoinerResponse verifies ownership inside the same composition
+// boundary as teardown and replacement publication. The caller holds sess.mu;
+// never acquire inviteMu here, and publish replies/notifications after unlock.
+func (m *Manager) withPendingJoinerResponse(sess *pairingSession, previous int, fn func(*Invite)) bool {
+	applied := false
+	m.withClusterComposition(func() {
+		current, live := m.getSession(sess.inviteID)
+		if !live || current != sess || m.teardownPending.Load() {
+			return
+		}
+		inv, ok := m.getInvite(sess.inviteID)
+		if !ok || inv.State != inviteStatePending || inv.AttemptsRemaining != previous {
+			return
+		}
+		fn(inv)
+		applied = true
+	})
+	return applied
+}
+
+func (m *Manager) respondStaleJoiner(msg *Message) {
+	m.codec.RespondErrorData(msg.ID, codeInvalidState, "invite response is no longer current", nil)
+}
+
+func (m *Manager) joinerInviteExpired(inv *Invite) bool {
+	return inv.CreatedAt > 0 && inv.CreatedAt <= time.Now().Add(-m.effectiveInviteTTL()).UnixMilli()
+}
+
+// finishJoinerResponse and dropPendingJoinerMember require sess.mu and rosterMu
+// and a verified live pending invitation. Return the transitioned snapshot
+// instead of looking it up by ID again after releasing the locks.
+func (m *Manager) finishJoinerResponse(sess *pairingSession, inv *Invite, state InviteState, reason string) *Invite {
+	now := time.Now().UnixMilli()
+	inv.State = state
+	inv.Reason = reason
+	inv.RespondedAt = &now
+	inv.Pin = nil
+	inv.AttemptsRemaining = 0
+	m.putInvite(inv)
+	m.deleteSessionIfCurrent(sess)
+	return inv
+}
+
+func (m *Manager) dropPendingJoinerMember(sess *pairingSession) {
+	if pi := sess.peerPairing; pi != nil {
+		if member, ok := m.memberByNodeID(pi.NodeUUID); ok && member.State == statePendingInbound {
+			m.removeMemberByUUID(pi.NodeUUID)
+		}
+	}
+}
+
+// finishRejectedJoinerResponse consumes sess.mu and publishes a pending retry
+// only on correlated rejection received before the original invite deadline.
+func (m *Manager) finishRejectedJoinerResponse(msg *Message, sess *pairingSession, previous int, err error) {
+	reason := ""
+	var remaining *int
+	var authErr *completionAuthError
+	if errors.As(err, &authErr) {
+		reason = reasonIncorrectPIN
+		remaining = authErr.remaining
+		if remaining != nil && *remaining == 0 {
+			reason = reasonPINExhausted
+		}
+	}
+
+	var result *Invite
+	if !m.withPendingJoinerResponse(sess, previous, func(cur *Invite) {
+		if remaining != nil && *remaining > 0 && *remaining == nextPINCount(previous) && sess.peer.CanRetryOOBInput() {
+			if !m.joinerInviteExpired(cur) {
+				cur.AttemptsRemaining = *remaining
+				cur.Pin = nil
+				m.putInvite(cur)
+				result = cur
+				return
+			}
+			m.dropPendingJoinerMember(sess)
+			result = m.finishJoinerResponse(sess, cur, inviteStateExpired, "")
+			return
+		}
+		m.dropPendingJoinerMember(sess)
+		result = m.finishJoinerResponse(sess, cur, inviteStateFailed, reason)
+	}) {
+		sess.mu.Unlock()
+		m.respondStaleJoiner(msg)
+		return
+	}
+	inviterAddr := sess.addr
+	sess.mu.Unlock()
+
+	log.Printf("pairing: completion failed: %s", pairingFailureDiagnostic(err))
+	switch result.State {
+	case inviteStateExpired:
+		m.emitNodesChanged()
+		if err := m.codec.Notify("cluster:invite-expired", result); err != nil {
+			log.Printf("emit cluster:invite-expired: %v", err)
+		}
+		go m.notifyInviterTerminal(inviterAddr, sess.inviteID, "expire", "")
+		m.codec.RespondErrorData(msg.ID, codeInvalidState, "invite expired", nil)
+		return
+	case inviteStateFailed:
+		m.emitNodesChanged()
+		go m.notifyInviterTerminal(inviterAddr, sess.inviteID, "fail", reason)
+	}
+	m.codec.Respond(msg.ID, result)
+}
+
+// commitJoinerAdmission persists the complete provisional roster and pin
+// before making admission.json authoritative. Startup rolls back a provisional
+// roster if activation never landed. The caller holds the composition lock;
+// trustChanged defers the pin-set announcement until after unlock.
+func (m *Manager) commitJoinerAdmission(sess *pairingSession, inv *Invite, trustChanged *bool) error {
+	pi := sess.peerPairing
+	if m.removalProofBlocksAdmission(pi.NodeUUID, inv.ClusterID, pi.AdmissionEpoch) {
+		return fmt.Errorf("peer admission %d was already removed", pi.AdmissionEpoch)
+	}
+	admitted := *pi
+	admitted.ClusterID = inv.ClusterID
+	end := m.endorsePeerForAdmission(admitted.NodeUUID,
+		certFingerprintFromDER(sess.peerCert.Raw), inv.ClusterID,
+		admitted.AdmissionEpoch, sess.localAdmissionEpoch)
+	rollback := func(cause error) error {
+		var rollbackErr error
+		if err := m.trust.remove(admitted.NodeUUID, trustChanged); err != nil {
+			m.trust.forget(admitted.NodeUUID, trustChanged)
+			rollbackErr = errors.Join(rollbackErr, err)
+		}
+		m.removeMemberByUUID(admitted.NodeUUID)
+		m.removeMemberByUUID(m.identity.NodeUUID)
+		rollbackErr = errors.Join(rollbackErr, m.persistMembersErr())
+		m.setClusterIdentity("", "")
+		return errors.Join(cause, rollbackErr)
+	}
+	now := time.Now().UnixMilli()
+	m.recordMember(&admitted, stateMember, &now)
+	m.addSelfMemberForAdmission(inv.ClusterID, sess.localAdmissionEpoch)
+	if err := m.persistMembersErr(); err != nil {
+		return rollback(err)
+	}
+	if err := m.trust.pin(peerTrustPin(&admitted, sess.peerCert, []Endorsement{end}), trustChanged); err != nil {
+		return rollback(err)
+	}
+	if err := m.activateAdmission(inv.ClusterID, sess.localAdmissionEpoch); err != nil {
+		return rollback(err)
+	}
+	m.setClusterIdentity(inv.ClusterID, inv.ClusterFriendlyName)
+	if err := m.clearRemovalProofAfterAdmission(admitted.NodeUUID, admitted.AdmissionEpoch); err != nil {
+		log.Printf("pairing %s: clear superseded removal proof for %s: %v", sess.inviteID, admitted.NodeUUID, err)
+	}
+	return nil
 }
 
 // runCompletionExchangeLocked feeds the PIN to the Peer and drives the
 // Completion Exchange as HTTP client until Registered. The caller holds
 // sess.mu through the terminal invite transition.
-func (m *Manager) runCompletionExchangeLocked(sess *pairingSession, pin string) error {
+func (m *Manager) runCompletionExchangeLocked(sess *pairingSession, pin string, retry bool) error {
 	if sess.addr == "" {
 		return fmt.Errorf("inviter address unknown")
 	}
-	if err := sess.peer.OOBInputNoob(noobFromPIN(pin)); err != nil {
+	feed := sess.peer.OOBInputNoob
+	if retry {
+		feed = sess.peer.RetryOOBInputNoob
+	}
+	if err := feed(noobFromPIN(pin)); err != nil {
 		return fmt.Errorf("feed pin: %w", err)
 	}
 
+	id, err := newUUIDv4()
+	if err != nil {
+		return err
+	}
+	submission := completionSubmission{id: id}
 	client := &http.Client{Timeout: pairingHTTPTimeout}
 	// Kickoff: empty msg so the inviter's Server.Start() emits the first blob.
-	respBlob, err := postPairingBlob(context.Background(), client, sess.addr, sess.inviteID, "completion", nil)
+	respBlob, err := submission.postCompletionBlob(client, sess.addr, sess.inviteID, nil)
 	if err != nil {
 		return err
 	}
@@ -267,33 +358,21 @@ func (m *Manager) runCompletionExchangeLocked(sess *pairingSession, pin string) 
 			return fmt.Errorf("peer receive: %w", rerr)
 		}
 		if out.Done {
-			// A bad PIN surfaces here as out.Err (an EAP-NOOB protocol failure
-			// carried in the Outcome, not the returned error). A wrong PIN
-			// yields a different OOB secret (Noob), so the NoobId the joiner
-			// sends does not match the inviter's. The inviter's Server detects
-			// that first (ErrUnrecognizedOOBMsgID) — or, were the NoobId to
-			// match, rejects the Completion MAC (ErrHMACVerificationFailed) —
-			// finalizes its own invitation, and replies with that error, which
-			// the Peer surfaces in out.Err. A MAC mismatch the Peer detects
-			// itself carries ErrHMACVerificationFailed too. Either code is a
-			// definitive "wrong PIN"; classify it so the joiner can stamp
-			// reason:"incorrect-pin". Any other terminal error is a generic
-			// completion failure. out.Err is already a concrete
-			// *eapnoob.ProtocolError, so read its Code directly. NOTE: this
-			// classification depends on the Peer surfacing a Server-reported
-			// error in out.Err; if a future EAP-NOOB change surfaced a wrong PIN
-			// as an EAP-Failure (out.Err == nil) instead, the reason would
-			// silently degrade to empty — TestPeerWrongPinYieldsProtocolError
-			// in the eap-noob package guards that contract.
+			// Only a server-reported verification failure can carry a retry
+			// count. A local rejection has a reply of its own (out.Send).
 			if out.Err != nil {
 				if out.Err.Code == eapnoob.ErrUnrecognizedOOBMsgID || out.Err.Code == eapnoob.ErrHMACVerificationFailed {
-					return &completionAuthError{err: out.Err}
+					failure := &completionAuthError{err: out.Err}
+					if len(out.Send) == 0 {
+						failure.remaining = submission.remaining
+					}
+					return failure
 				}
 				return fmt.Errorf("completion failed: %w", out.Err)
 			}
 			break
 		}
-		respBlob, err = postCompletionBlob(client, sess.addr, sess.inviteID, out.Send)
+		respBlob, err = submission.postCompletionBlob(client, sess.addr, sess.inviteID, out.Send)
 		if err != nil {
 			return err
 		}
@@ -304,7 +383,14 @@ func (m *Manager) runCompletionExchangeLocked(sess *pairingSession, pin string) 
 	return nil
 }
 
-func postCompletionBlob(client *http.Client, addr, inviteID string, msg []byte) ([]byte, error) {
+// A submission is one explicit user action. Only the final protocol message
+// gets transport retries, always with the same ID and bytes.
+type completionSubmission struct {
+	id        string
+	remaining *int
+}
+
+func (s *completionSubmission) postCompletionBlob(client *http.Client, addr, inviteID string, msg []byte) ([]byte, error) {
 	attempts := 1
 	var wire struct {
 		Type *int `json:"Type"`
@@ -315,8 +401,17 @@ func postCompletionBlob(client *http.Client, addr, inviteID string, msg []byte) 
 	var blob []byte
 	var err error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		blob, err = postPairingBlob(context.Background(), client, addr, inviteID, "completion", msg)
+		env := pairingEnvelope{InviteID: inviteID, Phase: "completion", CompletionID: s.id}
+		var reply pairingEnvelope
+		blob, err = exchangePairingBlob(context.Background(), client, addr, env, msg, &reply)
 		if err == nil {
+			if reply.CompletionID != "" && reply.CompletionID != s.id {
+				return nil, errInvalidPairingResponse
+			}
+			s.remaining = nil
+			if reply.CompletionID != "" {
+				s.remaining = reply.AttemptsRemaining
+			}
 			return blob, nil
 		}
 		if attempt < attempts {

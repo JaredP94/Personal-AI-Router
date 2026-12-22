@@ -984,12 +984,34 @@ func TestClusterDeclineKeepsSiblingPendingInvite(t *testing.T) {
 	waitUnclustered(t, a)
 }
 
-// TestClusterWrongPinFailsBothSides verifies a wrong PIN ends the invitation on
-// both sides: the joiner returns state:"failed" reason:"incorrect-pin"
-// and clears its pending-inbound member; the inviter learns via
-// cluster:invite-failed, its invite-status flips to failed (reason
-// incorrect-pin), and — because its cluster was invite-created — it leaves so
-// both sides end standalone. Neither side pins the other.
+// exhaustInvite exercises three separate submissions of the same wrong input.
+// Re-reading the pending result must not reset or spend an attempt.
+func exhaustInvite(t *testing.T, b *cmProc, id, pin string) {
+	t.Helper()
+	type outcome struct {
+		State             string
+		Reason            string
+		Pin               *string
+		AttemptsRemaining *int
+	}
+	params := map[string]any{"inviteId": id, "accept": true, "pin": mutatePin(pin)}
+	for _, want := range []int{2, 1} {
+		reply := decodeResult[outcome](t, b.call("cluster:respond-to-invite", params))
+		status := decodeResult[outcome](t, b.call("cluster:invite-status", map[string]any{"inviteId": id}))
+		for _, got := range []outcome{reply, status} {
+			if got.State != "pending" || got.Reason != "" || got.Pin != nil || got.AttemptsRemaining == nil || *got.AttemptsRemaining != want {
+				t.Fatalf("expected pending invitation with %d attempts remaining", want)
+			}
+		}
+	}
+	failed := decodeResult[outcome](t, b.call("cluster:respond-to-invite", params))
+	if failed.State != "failed" || failed.Reason != "pin-attempts-exhausted" || failed.Pin != nil || failed.AttemptsRemaining != nil {
+		t.Fatal("expected exhaustion without a PIN or pending count")
+	}
+}
+
+// TestClusterWrongPinFailsBothSides verifies exhaustion closes both invitations
+// and dissolves only an invite-created solo cluster. Neither side pins the other.
 func TestClusterWrongPinFailsBothSides(t *testing.T) {
 	portB := freePort(t)
 	a := startCM(t, t.TempDir(), freePort(t))
@@ -1013,23 +1035,14 @@ func TestClusterWrongPinFailsBothSides(t *testing.T) {
 		"address": "127.0.0.1", "port": portB, "nodeId": "node-b",
 	}))
 	if inv.State != "pending" || len(inv.Pin) != 6 {
-		t.Fatalf("invite-node = %+v, want pending + six-digit pin", inv)
+		t.Fatal("expected pending invitation with a six-digit PIN")
 	}
 
 	// B is prompted and briefly holds a pending-inbound member for A.
 	b.waitNotify("cluster:invite-received")
 	waitMembers(t, b, 1)
 
-	// B responds with a wrong PIN (flip the first digit to guarantee a mismatch).
-	failed := decodeResult[inviteResult](t, b.call("cluster:respond-to-invite", map[string]any{
-		"inviteId": inv.InviteID, "accept": true, "pin": mutatePin(inv.Pin),
-	}))
-	if failed.State != "failed" {
-		t.Fatalf("respond-to-invite wrong-pin state = %q, want failed", failed.State)
-	}
-	if failed.Reason != "incorrect-pin" {
-		t.Fatalf("respond-to-invite wrong-pin reason = %q, want incorrect-pin", failed.Reason)
-	}
+	exhaustInvite(t, b, inv.InviteID, inv.Pin)
 
 	// Joiner clears the pending-inbound member and stays unclustered.
 	waitMembers(t, b, 0)
@@ -1043,8 +1056,8 @@ func TestClusterWrongPinFailsBothSides(t *testing.T) {
 	a.waitNotify("cluster:invite-failed")
 	waitInviteState(t, a, inv.InviteID, "failed")
 	aStatus := decodeResult[inviteResult](t, a.call("cluster:invite-status", map[string]any{"inviteId": inv.InviteID}))
-	if aStatus.Reason != "incorrect-pin" {
-		t.Fatalf("inviter invite-status reason = %q, want incorrect-pin", aStatus.Reason)
+	if aStatus.Reason != "pin-attempts-exhausted" {
+		t.Fatalf("inviter invite-status reason = %q, want pin-attempts-exhausted", aStatus.Reason)
 	}
 	waitUnclustered(t, a)
 	waitMembers(t, a, 0)
@@ -1090,12 +1103,7 @@ func TestClusterWrongPinPreservesIntentionalSolo(t *testing.T) {
 	}
 	b.waitNotify("cluster:invite-received")
 
-	failed := decodeResult[inviteResult](t, b.call("cluster:respond-to-invite", map[string]any{
-		"inviteId": inv.InviteID, "accept": true, "pin": mutatePin(inv.Pin),
-	}))
-	if failed.State != "failed" {
-		t.Fatalf("wrong-pin state = %q, want failed", failed.State)
-	}
+	exhaustInvite(t, b, inv.InviteID, inv.Pin)
 
 	a.waitNotify("cluster:invite-failed")
 	waitInviteState(t, a, inv.InviteID, "failed")

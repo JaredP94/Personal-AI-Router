@@ -75,6 +75,8 @@ function membershipState(value: JsonValue | undefined): MembershipState {
 
 export function parseInvite(value: JsonValue | undefined): Invite {
     const obj = objectValue(value)
+    const state = inviteState(obj?.state)
+    const attemptsRemaining = obj?.attemptsRemaining
     return {
         inviteId: stringValue(obj?.inviteId),
         fromNodeId: stringValue(obj?.fromNodeId),
@@ -84,8 +86,11 @@ export function parseInvite(value: JsonValue | undefined): Invite {
         clusterId: stringValue(obj?.clusterId),
         clusterFriendlyName: stringValue(obj?.clusterFriendlyName),
         pin: nullableString(obj?.pin),
-        state: inviteState(obj?.state),
-        reason: stringValue(obj?.reason),
+        state,
+        reason: state === 'pending' ? '' : stringValue(obj?.reason),
+        ...(state === 'pending' && (attemptsRemaining === 1 || attemptsRemaining === 2)
+            ? { attemptsRemaining }
+            : {}),
         createdAt: numberValue(obj?.createdAt),
         respondedAt: nullableNumber(obj?.respondedAt)
     }

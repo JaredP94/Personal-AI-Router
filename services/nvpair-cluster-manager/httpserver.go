@@ -39,6 +39,10 @@ type pairingEnvelope struct {
 	InviteID string `json:"inviteId"`
 	Phase    string `json:"phase"`
 	Msg      string `json:"msg"`
+	// An upgraded joiner supplies a fresh ID per explicit submission. Only
+	// a correlated verification rejection confirms a remaining count.
+	CompletionID      string `json:"completionId,omitempty"`
+	AttemptsRemaining *int   `json:"attemptsRemaining,omitempty"`
 	// Rejected + Reason carry an explicit pairing refusal from the joiner back to
 	// the inviter (e.g. the joiner is already clustered). Sent with HTTP 409 and
 	// distinct from a transport/protocol error so the inviter can report
@@ -209,6 +213,7 @@ func (m *Manager) handlePairingInitial(w http.ResponseWriter, env *pairingEnvelo
 
 	var completed *Invite
 	prepFailed := false
+	staleSetup := false
 	// Scope the lock so a panic releases it and notifications run after
 	// unlocking. A protocol error on an unpublished session releases it, or a
 	// sender repeating malformed exchanges would hold pending-session slots
@@ -218,6 +223,12 @@ func (m *Manager) handlePairingInitial(w http.ResponseWriter, env *pairingEnvelo
 	out, err := func() (eapnoob.Outcome, error) {
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
+		// Once a rejection authorizes replacement input, an old setup
+		// message must not advance the peer or invalidate that authorization.
+		if inv, ok := m.getInvite(env.InviteID); ok && inv.AttemptsRemaining != 0 {
+			staleSetup = true
+			return eapnoob.Outcome{}, nil
+		}
 		out, err := sess.peer.Receive(msg)
 		if err != nil || out.Err != nil {
 			if !sess.invitedEmitted {
@@ -238,6 +249,10 @@ func (m *Manager) handlePairingInitial(w http.ResponseWriter, env *pairingEnvelo
 	}()
 	if err != nil {
 		http.Error(w, "eap-noob: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if staleSetup {
+		http.Error(w, "completion already started", http.StatusConflict)
 		return
 	}
 	// The protocol reply lets the inviter continue toward a PIN, so it is sent
@@ -316,7 +331,13 @@ func (m *Manager) handlePairingCompletion(w http.ResponseWriter, env *pairingEnv
 	// between them.
 	inv, ok := m.getInvite(env.InviteID)
 	if ok && inv.State == inviteStatePaired && sess.awaitingAck && len(sess.completionResponse) > 0 {
-		respondPairing(w, sess.completionResponse)
+		// Preserve the existing untagged success lookup while awaiting ack.
+		// A tagged retransmission must belong to the committed exchange.
+		if env.CompletionID != "" && !sess.completion.matchesFinal(env.CompletionID, msg) {
+			http.Error(w, "stale completion", http.StatusConflict)
+			return
+		}
+		respondCompletion(w, sess.completionResponse, env.CompletionID, nil)
 		return
 	}
 	// The Initial Exchange drives the same protocol state between its network
@@ -330,6 +351,19 @@ func (m *Manager) handlePairingCompletion(w http.ResponseWriter, env *pairingEnv
 		http.Error(w, "invite no longer pending", http.StatusConflict)
 		return
 	}
+	if live, ok := m.getSession(env.InviteID); !ok || live != sess ||
+		(inv.CreatedAt > 0 && inv.CreatedAt <= time.Now().Add(-m.effectiveInviteTTL()).UnixMilli()) {
+		http.Error(w, "stale completion", http.StatusConflict)
+		return
+	}
+	if !sess.completion.accept(env.CompletionID, msg) {
+		http.Error(w, "stale completion exchange", http.StatusConflict)
+		return
+	}
+	if sess.completion.rejection != nil {
+		respondCompletion(w, sess.completion.rejection, env.CompletionID, &inv.AttemptsRemaining)
+		return
+	}
 	if sess.peerSrcIP == "" {
 		sess.peerSrcIP = srcIP
 	}
@@ -339,7 +373,7 @@ func (m *Manager) handlePairingCompletion(w http.ResponseWriter, env *pairingEnv
 			http.Error(w, "eap-noob start: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		respondPairing(w, blob)
+		respondCompletion(w, blob, env.CompletionID, nil)
 		return
 	}
 	out, err := sess.server.Receive(msg)
@@ -355,13 +389,25 @@ func (m *Manager) handlePairingCompletion(w http.ResponseWriter, env *pairingEnv
 		sess.awaitingAck = true
 		sess.createdAt = time.Now().UnixMilli()
 		sess.completionResponse = append([]byte(nil), out.Send...)
+		sess.completion.rememberFinal(msg)
 	} else if out.Done && out.Err != nil && len(out.Send) > 0 &&
 		(out.Err.Code == eapnoob.ErrUnrecognizedOOBMsgID || out.Err.Code == eapnoob.ErrHMACVerificationFailed) {
 		// A locally generated verification error has a response to send.
 		// An error reported by the peer can carry the same code but has no reply.
-		locallyFailed = m.finishPendingInviterOutcomeLocked(sess, inviteStateFailed, reasonIncorrectPIN)
+		if env.CompletionID == "" {
+			locallyFailed = m.finishPendingInviterOutcomeLocked(sess, inviteStateFailed, reasonIncorrectPIN)
+		} else {
+			remaining, applied := m.recordPINRejectionLocked(sess, msg, out.Send)
+			if !applied {
+				http.Error(w, "stale completion", http.StatusConflict)
+				return
+			}
+			locallyFailed = remaining == 0
+			respondCompletion(w, out.Send, env.CompletionID, &remaining)
+			return
+		}
 	}
-	respondPairing(w, out.Send)
+	respondCompletion(w, out.Send, env.CompletionID, nil)
 }
 
 // respondPairingCommit centralizes the fail-closed terminal response. In
@@ -985,7 +1031,11 @@ func testCommitDelay() {
 // the endorsements that vouch for it (this node's own endorsement at pair time,
 // plus any gathered via gossip).
 func (m *Manager) pinPeer(pi *PairingInfo, cert *x509.Certificate, endorsements []Endorsement) error {
-	return m.trust.Pin(&TrustedPin{
+	return m.trust.Pin(peerTrustPin(pi, cert, endorsements))
+}
+
+func peerTrustPin(pi *PairingInfo, cert *x509.Certificate, endorsements []Endorsement) *TrustedPin {
+	return &TrustedPin{
 		NodeUUID:        pi.NodeUUID,
 		NodeID:          pi.NodeID,
 		Name:            pi.Name,
@@ -995,7 +1045,7 @@ func (m *Manager) pinPeer(pi *PairingInfo, cert *x509.Certificate, endorsements 
 		CertFingerprint: certFingerprintFromDER(cert.Raw),
 		PinnedAt:        time.Now().UnixMilli(),
 		Endorsements:    endorsements,
-	})
+	}
 }
 
 // recordMember upserts a ClusterNode for a peer described by its PairingInfo.
@@ -1017,7 +1067,11 @@ func (m *Manager) recordMember(pi *PairingInfo, state MembershipState, joinedAt 
 // respondPairing writes the pairing envelope response carrying the receiver's
 // next EAP-NOOB blob (possibly empty for a terminal message).
 func respondPairing(w http.ResponseWriter, send []byte) {
-	out := pairingEnvelope{}
+	respondCompletion(w, send, "", nil)
+}
+
+func respondCompletion(w http.ResponseWriter, send []byte, id string, remaining *int) {
+	out := pairingEnvelope{CompletionID: id, AttemptsRemaining: remaining}
 	if len(send) > 0 {
 		out.Msg = base64.StdEncoding.EncodeToString(send)
 	}

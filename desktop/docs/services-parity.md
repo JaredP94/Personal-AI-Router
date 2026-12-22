@@ -382,13 +382,13 @@ inviter's PIN and requires the invitee to enter it.
 
 The cluster-manager emits `cluster:invite-received` exactly once per inbound
 invite (always `pending`) and exposes no list-pending-invites RPC. To give the
-receiver a durable, recoverable set of pending invites, Electron main accumulates
+receiver a recoverable in-memory set of pending invites, Electron main accumulates
 them (`ModularState`), prunes them as they resolve — via membership
 (`nodes:changed`), the local accept/decline result, the receiver-side
 `cluster:invite-canceled` and `cluster:invite-expired` pushes (both consumed
 directly so the PIN prompt dismisses at once when the inviter cancels or the
-invite times out), and a per-invite `cluster:invite-status` sweep (pruning
-terminal or evicted sessions). The authoritative set is served by
+invite times out), and `cluster:invite-status` reconciliation on broker epoch
+changes (pruning terminal or evicted sessions). The authoritative set is served by
 `cluster:get-initial` (`pendingInvites`) and broadcast on every change via
 `cluster:pending-invites-changed`.
 
@@ -403,8 +403,9 @@ solo cluster it auto-created only to back the invite via
 `cluster:abandon-if-solo`, so `cluster:invite-declined` stays an inviter-side
 latency optimization it does not consume (recorded in
 `docs/service-contract-exceptions.json`). Because the backend owns receiver-side
-expiry, Personal AI Router keeps no client-side inbound TTL; the
-`cluster:invite-status` sweep is the sole backstop for a missed push.
+expiry, Personal AI Router keeps no client-side inbound TTL. Reopening the
+prompt refreshes a known invitation via `cluster:invite-status`, without polling
+or sending a previous submission.
 
 Personal AI Router treats the `canceled` and `rejected` invite states as terminal non-paired
 outcomes (coerced by `parseInvite`, which also carries the backend `reason`). The
@@ -416,21 +417,22 @@ distinctly — `already-clustered` renders as "That node is already in a cluster
 and Personal AI Router pre-empts the invite entirely by disabling an already-`clustered`
 discovered node.
 
-A wrong PIN is a terminal, non-retryable failure: the invitation ends on both
-sides and the user must request a fresh one. The cluster-manager mirrors the
-failure — the joiner fails the completion with `reason: 'incorrect-pin'`, clears
-its `pending-inbound` member (`nodes:changed`), and best-effort notifies the
-inviter over the pairing channel (`phase: "fail"`), which flips its outbound
-invite to `failed` (same reason), tears down the EAP session (invalidating the
-PIN), and pushes `cluster:invite-failed`. Personal AI Router consumes this end to end: the
-inviter surfaces the "Incorrect PIN" error from the `cluster:invite-status` poll
-returning `failed` with `reason: 'incorrect-pin'` (rendered by
-`InvitePairingPanel`), and `cluster:invite-failed` is consumed
-(`modular-supervisor.ts`) to prune any matching inbound invite. The joiner's
-`pending-inbound` row clears via `nodes:changed`, and both surfaces normalize
-`-32001` / "invite session evicted" to friendly copy (`cluster-invite-error.ts`)
-as a backstop. Other `failed` causes (peer unreachable, malformed) carry an empty
-`reason`, so Personal AI Router falls back to generic "Pairing failed" copy.
+The inviting manager allows up to three PIN submissions per invitation when
+both peers support correction. The first two mistakes return `pending` with
+`attemptsRemaining` equal to 2 and 1 respectively. The joiner clears the input,
+keeps the invitation selected, and shows the reported count. Electron main
+updates that inbound invitation in the pending snapshot. Initial and terminal
+results omit the count; the client never computes one from local history.
+Only an explicit user action submits a new PIN. Corrections do not extend the
+original deadline.
+
+The third mistake returns `failed` with `reason: 'pin-attempts-exhausted'`.
+Without positive retry confirmation, the first mistake ends the flow with
+`reason: 'incorrect-pin'`. Both require a new invitation. A transport failure
+is not a wrong PIN. The inviter receives `cluster:invite-failed` and can read
+the terminal reason via `cluster:invite-status`. The joiner removes the
+terminal invitation from its pending set. Malformed input is rejected before
+verification (`-32602`) without spending an attempt.
 
 The PIN is a convenience pairing code and should not be described as a strong
 authenticator.
