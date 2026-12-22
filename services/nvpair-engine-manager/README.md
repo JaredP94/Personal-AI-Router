@@ -105,8 +105,10 @@ installation endpoint. It carries fixed state/reason codes and optional
 reviewed `installedVersion` / `bundleVersion` labels only.
 
 Inspection uses the supported shipped descriptors and the effective local
-manifest, ignoring only `runtime.port` changes. A bundled label describes an
-exact shipping recipe, not a fresh vendor lookup or a claim about installed
+manifest. Port changes are allowed, including saved empty launch arrays when
+proven equivalent to the shipped process command. Changes to the command
+or environment are not allowed. A bundled label describes an exact shipping
+recipe, not a fresh vendor lookup or a claim about installed
 bytes. Ordinary Ollama markers cannot prove an artifact, even if a digest is
 present. A matching llama.cpp archive marker and contained layout still require
 signature verification (`blocked/archive-verification-required`); inspection

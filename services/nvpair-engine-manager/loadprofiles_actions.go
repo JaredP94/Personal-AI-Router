@@ -220,10 +220,7 @@ func lockLMSOperation(ctx context.Context, st *engineState) error {
 		st.opMu.Unlock()
 		return errors.New(profiledLoadFailed)
 	}
-	st.mu.Lock()
-	st.opDone = make(chan struct{})
-	st.revision++
-	st.mu.Unlock()
+	st.beginOperation(false)
 	return nil
 }
 

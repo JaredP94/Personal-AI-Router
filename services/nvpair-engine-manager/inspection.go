@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -100,8 +101,7 @@ func (e *Executor) inspectEngine(ctx context.Context, engine string, forceBusy b
 	live, root, adopted := *st.plat, st.installDir, st.adopted
 	installed, selected, busy := st.installed, st.binPath, st.opDone != nil
 	st.mu.Unlock()
-	live.Runtime.Port = platform.Runtime.Port
-	if !reflect.DeepEqual(*platform, live) {
+	if !inspectionPlatformMatches(*platform, live) {
 		return row.decision("blocked", "override")
 	}
 	if forceBusy || busy {
@@ -110,8 +110,8 @@ func (e *Executor) inspectEngine(ctx context.Context, engine string, forceBusy b
 	return inspectInstallation(ctx, row, platform, root, adopted, installed, selected, runtime.GOOS)
 }
 
-// Compare effective descriptors, ignoring only runtime.port. Work from an
-// independent embedded copy: the registry used by lifecycle includes overlays.
+// Compare effective descriptors against an independent embedded copy. Allow
+// port changes and equivalent default launch representations, not overrides.
 func inspectionManifestMatches(shipped, effective *Manifest) bool {
 	if effective == nil || len(shipped.Platforms) != len(effective.Platforms) {
 		return false
@@ -124,12 +124,57 @@ func inspectionManifestMatches(shipped, effective *Manifest) bool {
 	}
 	for name, expected := range shipped.Platforms {
 		actual, ok := effective.Platforms[name]
-		actual.Runtime.Port = expected.Runtime.Port
-		if !ok || !reflect.DeepEqual(expected, actual) {
+		if !ok || !inspectionPlatformMatches(expected, actual) {
 			return false
 		}
 	}
 	return true
+}
+
+func inspectionPlatformMatches(expected, actual Platform) bool {
+	shipped, live := &expected.Runtime, &actual.Runtime
+	live.Port = shipped.Port
+	if shipped.modeOrDefault() == "process" && shipped.EditableLaunch != nil && !live.hasCustomLaunch() {
+		// A saved empty env list inherits every process default. Ensure the
+		// settings path's environment-key folding cannot drop a default.
+		if shipped.LaunchEnv == nil && live.LaunchEnv != nil {
+			keys := make(map[string]bool, len(shipped.Env))
+			for key := range shipped.Env {
+				keys[environmentKey(key)] = true
+			}
+			if len(keys) == len(shipped.Env) {
+				live.LaunchEnv = nil
+			}
+		}
+		if shipped.LaunchArgs == nil && live.LaunchArgs != nil && inspectionDefaultProcessArgs(*shipped) {
+			live.LaunchArgs = nil
+		}
+	}
+	return reflect.DeepEqual(expected, actual)
+}
+
+// An empty literal override replaces, rather than appends to, the process
+// template. Compare the fixed literals and managed bindings symbolically;
+// equality must hold for every effective host and port, not just a sample.
+func inspectionDefaultProcessArgs(rt Runtime) bool {
+	policy := rt.EditableLaunch
+	for _, arg := range policy.FixedArgs {
+		if placeholderRe.MatchString(arg) {
+			return false // fixed arguments are literal, templates are not
+		}
+	}
+	args := slices.Clone(policy.FixedArgs)
+	for _, control := range policy.Controls {
+		if flag := control.flag(); flag != "" {
+			if value, managed := control.managedValue("{host}", "{port}"); managed {
+				if placeholderRe.MatchString(flag) || (value != "{host}" && value != "{port}") {
+					return false
+				}
+				args = append(args, flag, value)
+			}
+		}
+	}
+	return slices.Equal(rt.Args, args)
 }
 
 // The registry's deep merge re-encodes the manifest. Its only raw JSON

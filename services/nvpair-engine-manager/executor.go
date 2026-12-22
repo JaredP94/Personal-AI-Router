@@ -108,8 +108,16 @@ func (st *engineState) platformSnapshot() (Platform, string) {
 // lockOperation marks the entire serialized operation, including external I/O.
 func (st *engineState) lockOperation() {
 	st.opMu.Lock()
+	st.beginOperation(true)
+}
+
+// beginOperation marks a successfully acquired opMu, including when acquired
+// through the cancellable LM Studio path. Preserve each caller's inventory policy.
+func (st *engineState) beginOperation(invalidateInventory bool) {
 	st.mu.Lock()
-	st.inventory.invalidate()
+	if invalidateInventory {
+		st.inventory.invalidate()
+	}
 	st.opDone = make(chan struct{})
 	st.revision++
 	wake := st.inspection.commit(st.inspectionBit, inspectionOperationStarted)

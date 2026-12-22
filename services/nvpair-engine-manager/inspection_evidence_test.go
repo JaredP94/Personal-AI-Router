@@ -11,9 +11,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+
+	settings "nvpair-shared/enginesettings"
 )
 
 func TestInspectionEvidenceVendorFallback(t *testing.T) {
@@ -188,6 +191,109 @@ func TestInspectionEvidenceRegistryOverride(t *testing.T) {
 	}
 }
 
+func TestInspectionEvidencePersistedLaunchSettings(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux managed path fixture")
+	}
+	for _, tc := range []struct{ name, launch, reason string }{
+		{"port only", "", "no-proof"},
+		{"custom environment", `FIXTURE_MODE="custom"`, "override"},
+		{"custom arguments", "--custom-argument", "override"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, overrides := t.TempDir(), t.TempDir()
+			inspectionWrite(t, filepath.Join(base, "ollama", "bin", "ollama"), "synthetic", 0700)
+			deny := &inspectionDenyTransport{}
+			newExecutor := func() *Executor {
+				e := NewExecutor(buildRegistry(overrides), NewReporter(nil), nil, base)
+				e.overrideDir = overrides
+				e.client = &http.Client{Transport: deny}
+				return e
+			}
+			e := newExecutor()
+			old, err := e.LaunchSettings("ollama")
+			if err != nil || old.Running || !old.Editable {
+				t.Fatal("expected stopped engine with default launch settings")
+			}
+			const port = 23456
+			st, err := e.state("ollama")
+			if err != nil {
+				t.Fatal("missing fixture engine")
+			}
+			shipped, err := launchForState(st, port)
+			if err != nil {
+				t.Fatal("could not resolve shipped launch")
+			}
+			ctx := context.Background()
+			applied, err := e.ConfigureLaunch(ctx, settings.Configure{
+				Engine: "ollama", Resume: false,
+				Settings: settings.Config{ServerPort: port, ProxyPort: 23457, LaunchText: strings.TrimSpace(old.LaunchText + " " + tc.launch)},
+			}, func(context.Context, bool) error { return nil }) // no proxy rebind
+			if err != nil || applied.Running || applied.ServerPort != port {
+				t.Fatal("could not save stopped fixture settings")
+			}
+			for _, phase := range []struct {
+				name string
+				exec *Executor
+			}{{"live", e}, {"reloaded", newExecutor()}} {
+				st, err := phase.exec.state("ollama")
+				if err != nil || st.running || st.port != port || st.plat.Runtime.LaunchArgs == nil || st.plat.Runtime.LaunchEnv == nil {
+					t.Fatalf("%s: expected stopped fixture with persisted port and launch arrays", phase.name)
+				}
+				launch, err := launchForState(st, port)
+				if err != nil || reflect.DeepEqual(shipped, launch) != (tc.launch == "") {
+					t.Errorf("%s: resolved command equivalence disagrees with fixture", phase.name)
+				}
+				if row := phase.exec.inspectEngine(ctx, "ollama", false); row.Reason != tc.reason {
+					t.Errorf("%s: got reason %s, want %s", phase.name, row.Reason, tc.reason)
+				}
+			}
+			if deny.attempts.Load() != 0 {
+				t.Fatal("fixture attempted HTTP")
+			}
+		})
+	}
+}
+
+func TestInspectionEvidenceEmptyArgumentsCanChangeLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rt   Runtime
+		want bool
+	}{
+		{"retains shipped arguments", Runtime{Args: []string{"serve"}, EditableLaunch: &EditableLaunch{FixedArgs: []string{"serve"}}}, true},
+		{"removes shipped arguments", Runtime{Args: []string{"serve", "--additional"}, EditableLaunch: &EditableLaunch{FixedArgs: []string{"serve"}}}, false},
+		{"turns a template into a literal", Runtime{Args: []string{"{port}"}, EditableLaunch: &EditableLaunch{FixedArgs: []string{"{port}"}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expected := Platform{Runtime: tc.rt}
+			actual := expected
+			actual.Runtime.LaunchArgs = &[]string{}
+			shipped := Manifest{Platforms: map[string]Platform{"fixture": expected}}
+			effective := Manifest{Platforms: map[string]Platform{"fixture": actual}}
+			if inspectionManifestMatches(&shipped, &effective) != tc.want {
+				t.Fatal("incorrect decision for an empty literal argument override")
+			}
+		})
+	}
+}
+
+func TestInspectionEvidenceLlamaDefaultLaunch(t *testing.T) {
+	shipped, _ := buildRegistry("").Get("llamacpp")
+	platform, ok := shipped.PlatformFor("darwin", "arm64")
+	if !ok {
+		t.Fatal("missing shipped llama.cpp descriptor")
+	}
+	actual := *platform
+	actual.Runtime.LaunchArgs, actual.Runtime.LaunchEnv = &[]string{}, &[]string{}
+	vars := map[string]string{"install_dir": t.TempDir(), "host": "127.0.0.1", "port": "23456"}
+	baseline, baseErr := resolveProcessLaunch(platform.Runtime, "synthetic", vars)
+	persisted, err := resolveProcessLaunch(actual.Runtime, "synthetic", vars)
+	if baseErr != nil || err != nil || !reflect.DeepEqual(baseline, persisted) || !inspectionPlatformMatches(*platform, actual) {
+		t.Fatal("empty launch settings should preserve shipped llama.cpp arguments and environment")
+	}
+}
+
 func TestInspectionEvidence(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux managed path fixture")
@@ -270,6 +376,14 @@ func TestInspectionEvidence(t *testing.T) {
 			case "unreadable":
 				if err := os.Chmod(marker, 0); err != nil {
 					t.Fatal("fixture permissions")
+				}
+				f, err := os.Open(marker)
+				if err == nil {
+					_ = f.Close()
+					t.Skip("test identity can open a mode-zero marker")
+				}
+				if !os.IsPermission(err) {
+					t.Fatal("fixture did not deny marker access by permissions")
 				}
 			case "linked marker":
 				other := filepath.Join(base, "other")

@@ -22,6 +22,28 @@ func TestInspectionSnapshot(t *testing.T) {
 	t.Run("lifecycle and silent observation", testInspectionSnapshotEvents)
 }
 
+func TestInspectionLMSOperationFencesBothBoundaries(t *testing.T) {
+	e := inspectionSnapshotFixture(t)
+	st, err := e.state("lmstudio")
+	if err != nil {
+		t.Skip("LM Studio unsupported on this host")
+	}
+	s := e.inspection
+	if err := lockLMSOperation(context.Background(), st); err != nil {
+		t.Fatal("could not take isolated LM Studio operation lock")
+	}
+	s.mu.Lock()
+	during, busy := s.generation, s.busy
+	s.mu.Unlock()
+	st.unlockOperation()
+	s.mu.Lock()
+	after, idle := s.generation, s.busy == 0
+	s.mu.Unlock()
+	if during != 1 || busy != inspectionBit("lmstudio") || after != 2 || !idle {
+		t.Fatal("inspection did not fence the start and end of the LM Studio operation")
+	}
+}
+
 func testInspectionSnapshotDispatch(t *testing.T) {
 	e := inspectionSnapshotFixture(t)
 	for _, params := range []string{"", `null`, `[]`, `{"engine":"ollama"}`, `{"engine":null}`, `{`, `{} {}`, "{\v}"} {
