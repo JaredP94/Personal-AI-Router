@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"time"
 
@@ -145,6 +146,12 @@ func (m *Manager) handlePairingInitial(w http.ResponseWriter, env *pairingEnvelo
 			http.Error(w, "invalid EAP-NOOB message", http.StatusBadRequest)
 			return
 		}
+		// A recorded outcome makes this invite ID final. Refuse before reserving
+		// anything; registration rechecks this authoritatively.
+		if _, recorded := m.getInvite(env.InviteID); recorded {
+			http.Error(w, "invite no longer pending", http.StatusConflict)
+			return
+		}
 		if m.joinerSessionCount() >= maxPreInviteSessions {
 			http.Error(w, "too many pending pairing sessions", http.StatusTooManyRequests)
 			return
@@ -163,7 +170,7 @@ func (m *Manager) handlePairingInitial(w http.ResponseWriter, env *pairingEnvelo
 		// Advertise our reachable address (the local IP that routes toward the
 		// inviter, plus our listening port) in PeerInfo so the inviter can later
 		// reconcile rosters back to us. This is folded into the EAP-NOOB MAC.
-		myAddr := net.JoinHostPort(outboundIP(inviterIP), strconv.Itoa(m.port))
+		myAddr := net.JoinHostPort(m.routeTo(context.Background(), inviterIP), strconv.Itoa(m.port))
 		admissionEpoch, err := m.reserveAdmissionEpoch()
 		if err != nil {
 			http.Error(w, "reserve admission", http.StatusInternalServerError)
@@ -187,6 +194,10 @@ func (m *Manager) handlePairingInitial(w http.ResponseWriter, env *pairingEnvelo
 				http.Error(w, "too many pending pairing sessions", http.StatusTooManyRequests)
 				return
 			}
+			if _, recorded := m.getInvite(env.InviteID); recorded {
+				http.Error(w, "invite no longer pending", http.StatusConflict)
+				return
+			}
 			http.Error(w, "cluster state changed during pairing", http.StatusConflict)
 			return
 		}
@@ -197,20 +208,31 @@ func (m *Manager) handlePairingInitial(w http.ResponseWriter, env *pairingEnvelo
 	}
 
 	var completed *Invite
+	prepFailed := false
 	// Scope the lock so a panic releases it and notifications run after
-	// unlocking. A terminal protocol error releases the session too, or a
+	// unlocking. A protocol error on an unpublished session releases it, or a
 	// sender repeating malformed exchanges would hold pending-session slots
-	// until they expire.
+	// until they expire. Once the invitation is visible the error is
+	// recoverable: the session stays so the invitation remains respondable,
+	// and cancel, decline, expiry and teardown stay the only ways to end it.
 	out, err := func() (eapnoob.Outcome, error) {
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
 		out, err := sess.peer.Receive(msg)
 		if err != nil || out.Err != nil {
-			m.deleteSession(env.InviteID)
+			if !sess.invitedEmitted {
+				m.deleteSessionIfCurrent(sess)
+			}
 			return out, err
 		}
 		if out.State == eapnoob.StateWaiting && !sess.invitedEmitted {
 			completed = m.prepareJoinerInitialComplete(env.InviteID, sess, inviterIP)
+			if completed == nil {
+				// Nothing was published, so nothing can ever answer this
+				// session: release it now rather than at its TTL.
+				m.deleteSessionIfCurrent(sess)
+				prepFailed = true
+			}
 		}
 		return out, nil
 	}()
@@ -218,10 +240,48 @@ func (m *Manager) handlePairingInitial(w http.ResponseWriter, env *pairingEnvelo
 		http.Error(w, "eap-noob: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	// The protocol reply lets the inviter continue toward a PIN, so it is sent
+	// only when the invitation was actually shown.
+	if prepFailed {
+		http.Error(w, "invalid EAP-NOOB message", http.StatusBadRequest)
+		return
+	}
 	if completed != nil {
-		m.onJoinerInitialComplete(completed, sess)
+		if result := m.onJoinerInitialComplete(completed, sess); result != joinerPublished {
+			respondJoinerPublicationVeto(w, result)
+			return
+		}
 	}
 	respondPairing(w, out.Send)
+}
+
+// joinerPublication is the outcome of publishing a prepared inbound invitation.
+type joinerPublication int
+
+const (
+	joinerPublished            joinerPublication = iota
+	joinerPublicationStale                       // the setup session was replaced or released
+	joinerPublicationRecorded                    // the invite ID already has a recorded outcome
+	joinerPublicationClustered                   // this node is already clustered
+	joinerPublicationTeardown                    // a cluster teardown is pending
+	joinerPublicationBusy                        // an older invitation from the sender is being answered
+	joinerPublicationObsolete                    // the sender's invitation registered later is already shown
+)
+
+// respondJoinerPublicationVeto answers a refused publication with the existing
+// statuses: a structured refusal when this node is already clustered, and a
+// plain conflict otherwise.
+func respondJoinerPublicationVeto(w http.ResponseWriter, result joinerPublication) {
+	switch result {
+	case joinerPublicationClustered:
+		respondPairingRejected(w, reasonAlreadyClustered)
+	case joinerPublicationTeardown:
+		http.Error(w, "cluster teardown is pending", http.StatusConflict)
+	case joinerPublicationRecorded:
+		http.Error(w, "invite no longer pending", http.StatusConflict)
+	default:
+		http.Error(w, "cluster state changed during pairing", http.StatusConflict)
+	}
 }
 
 // handlePairingCompletion runs the inviter side (EAP-NOOB Server) of the
@@ -241,8 +301,14 @@ func (m *Manager) handlePairingCompletion(w http.ResponseWriter, env *pairingEnv
 
 	m.inviteMu.Lock()
 	defer m.inviteMu.Unlock()
+	locallyFailed := false
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	defer func() {
+		sess.mu.Unlock()
+		if locallyFailed {
+			m.publishInviterTerminalLocked(env.InviteID, "cluster:invite-failed")
+		}
+	}()
 	// Authoritative serialization point against cancel and decline, which take
 	// the same sess.mu and re-read state inside it. If either terminal path wins,
 	// refuse to advance Completion so it cannot produce a one-sided join.
@@ -251,6 +317,13 @@ func (m *Manager) handlePairingCompletion(w http.ResponseWriter, env *pairingEnv
 	inv, ok := m.getInvite(env.InviteID)
 	if ok && inv.State == inviteStatePaired && sess.awaitingAck && len(sess.completionResponse) > 0 {
 		respondPairing(w, sess.completionResponse)
+		return
+	}
+	// The Initial Exchange drives the same protocol state between its network
+	// round trips. Until it succeeds and publishes the PIN, Completion is
+	// premature and must not touch that state.
+	if !sess.initialDone {
+		http.Error(w, "pairing setup is not complete", http.StatusConflict)
 		return
 	}
 	if !ok || inv.State != inviteStatePending {
@@ -282,6 +355,11 @@ func (m *Manager) handlePairingCompletion(w http.ResponseWriter, env *pairingEnv
 		sess.awaitingAck = true
 		sess.createdAt = time.Now().UnixMilli()
 		sess.completionResponse = append([]byte(nil), out.Send...)
+	} else if out.Done && out.Err != nil && len(out.Send) > 0 &&
+		(out.Err.Code == eapnoob.ErrUnrecognizedOOBMsgID || out.Err.Code == eapnoob.ErrHMACVerificationFailed) {
+		// A locally generated verification error has a response to send.
+		// An error reported by the peer can carry the same code but has no reply.
+		locallyFailed = m.finishPendingInviterOutcomeLocked(sess, inviteStateFailed, reasonIncorrectPIN)
 	}
 	respondPairing(w, out.Send)
 }
@@ -306,6 +384,12 @@ func respondPairingCommit(w http.ResponseWriter, successBlob []byte, commitErr e
 // cluster:invite-canceled so the joiner's UI can dismiss its PIN prompt. It is
 // idempotent and always answers 200 — this is a best-effort teardown signal,
 // not part of the cryptographic handshake.
+//
+// A cancel for an invitation whose Initial Exchange is still in flight (a live
+// joiner session that has not been published) is equally authoritative: the
+// session is dropped and a canceled outcome is recorded for its ID, so neither
+// that exchange nor a fresh one can publish it later. Nothing was shown, so
+// nothing is notified. A cancel for an ID with no session changes nothing.
 func (m *Manager) handlePairingCancel(w http.ResponseWriter, env *pairingEnvelope) {
 	defer respondPairing(w, nil)
 
@@ -316,7 +400,16 @@ func (m *Manager) handlePairingCancel(w http.ResponseWriter, env *pairingEnvelop
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	inv, ok := m.getInvite(env.InviteID)
-	if !ok || inv.State != inviteStatePending {
+	if !ok {
+		if current, live := m.getSession(env.InviteID); !live || current != sess {
+			return
+		}
+		now := time.Now().UnixMilli()
+		m.putInvite(&Invite{InviteID: env.InviteID, State: inviteStateCanceled, CreatedAt: sess.createdAt, RespondedAt: &now})
+		m.deleteSession(env.InviteID)
+		return
+	}
+	if inv.State != inviteStatePending {
 		return
 	}
 	m.finishInvite(env.InviteID, inviteStateCanceled)
@@ -331,9 +424,9 @@ func (m *Manager) handlePairingCancel(w http.ResponseWriter, env *pairingEnvelop
 	}
 	canceled.Pin = nil
 	if err := m.codec.Notify("cluster:invite-canceled", canceled); err != nil {
-		log.Printf("emit cluster:invite-canceled: %v", err)
+		log.Print("pairing: could not emit cluster:invite-canceled")
 	}
-	log.Printf("invite %s: canceled by inviter (inbound cleared)", env.InviteID)
+	log.Print("pairing: canceled by inviter (inbound cleared)")
 }
 
 // handlePairingDecline runs the inviter side of a joiner-initiated decline. It
@@ -345,10 +438,13 @@ func (m *Manager) handlePairingDecline(w http.ResponseWriter, env *pairingEnvelo
 }
 
 // handlePairingFailed runs the inviter side of a joiner-signaled completion
-// failure (today only a wrong PIN). It is the failure mirror of decline: without
-// it a wrong PIN would strand the inviter on a stale pending invite, because the
-// joiner (EAP Peer) detects the bad MAC first and never drives the Completion
-// round that would otherwise surface the failure here. Only a reason we
+// failure. It is the failure mirror of decline. With a wrong PIN the inviter's
+// EAP-NOOB Server detects the mismatch first (an unrecognized NoobId, or the
+// Completion MAC) and handlePairingCompletion already finalizes the invitation
+// locally; the joiner learns of it from the Server's error and mirrors it
+// here, which is then a harmless duplicate. The signal still ends a pending
+// invitation when the joiner failed for a cause the inviter did not observe,
+// such as a transport failure or a failed local commit. Only a reason we
 // recognize is honored, so a peer can't stamp arbitrary text onto the invite;
 // any other cause collapses to a generic failure. It flips the outbound invite
 // to failed and runs the shared teardown (emitting cluster:invite-failed). See
@@ -416,12 +512,16 @@ func (m *Manager) handlePairingExpired(w http.ResponseWriter, env *pairingEnvelo
 // Idempotent: a duplicate or late signal for an unknown, already-finalized, or
 // non-inviter invite is a silent no-op. Callers answer 200 unconditionally.
 func (m *Manager) handlePairingTerminalSignal(env *pairingEnvelope, state InviteState, reason, notifyMethod, callerUUID string) {
+	// Resolve the session under inviteMu. An address walk registers each
+	// attempt's replacement session under the same mutex, so the session read
+	// here is the live one; a signal that arrives during a replacement ends the
+	// invitation through it instead of being dropped with the replaced session.
+	m.inviteMu.Lock()
 	sess, ok := m.getSession(env.InviteID)
 	if !ok || sess.role != roleInviter {
+		m.inviteMu.Unlock()
 		return
 	}
-
-	m.inviteMu.Lock()
 	sess.mu.Lock()
 	cur, ok := m.getInvite(env.InviteID)
 	rolledBackPair := false
@@ -460,42 +560,49 @@ func (m *Manager) handlePairingTerminalSignal(env *pairingEnvelope, state Invite
 		m.finishInviteReason(env.InviteID, state, reason)
 		m.deleteSession(env.InviteID)
 		sess.mu.Unlock()
-		inv, _ := m.getInvite(env.InviteID)
-		if inv != nil {
-			inv.Pin = nil
-			if err := m.codec.Notify(notifyMethod, inv); err != nil {
-				log.Printf("emit %s: %v", notifyMethod, err)
-			}
-		}
-		m.maybeLeaveInviteCreatedClusterLocked()
+		m.publishInviterTerminalLocked(env.InviteID, notifyMethod)
 		m.inviteMu.Unlock()
 		if rolledBackPair {
 			m.emitNodesChanged()
 		}
 		return
 	}
-	if !ok || cur.State != inviteStatePending {
-		sess.mu.Unlock()
-		m.inviteMu.Unlock()
-		return
-	}
-	m.finishInviteReason(env.InviteID, state, reason)
-	m.deleteSession(env.InviteID)
+	finished := m.finishPendingInviterOutcomeLocked(sess, state, reason)
 	sess.mu.Unlock()
-
-	inv, ok := m.getInvite(env.InviteID)
-	if !ok {
-		m.inviteMu.Unlock()
-		return
+	if finished {
+		m.publishInviterTerminalLocked(env.InviteID, notifyMethod)
+		log.Printf("invite %s: %s by joiner (outbound cleared, reason %q)", env.InviteID, state, reason)
 	}
-	inv.Pin = nil
-	if err := m.codec.Notify(notifyMethod, inv); err != nil {
-		log.Printf("emit %s: %v", notifyMethod, err)
-	}
-	log.Printf("invite %s: %s by joiner (outbound cleared, reason %q)", env.InviteID, state, reason)
-
-	m.maybeLeaveInviteCreatedClusterLocked()
 	m.inviteMu.Unlock()
+}
+
+// finishPendingInviterOutcomeLocked records a terminal outcome for the same
+// live session under the teardown boundary. The caller holds inviteMu and sess.mu.
+func (m *Manager) finishPendingInviterOutcomeLocked(sess *pairingSession, state InviteState, reason string) bool {
+	finished := false
+	m.withLivePairing(sess, func() {
+		inv, ok := m.getInvite(sess.inviteID)
+		if !ok || inv.State != inviteStatePending {
+			return
+		}
+		m.finishInviteReason(sess.inviteID, state, reason)
+		m.deleteSession(sess.inviteID)
+		finished = true
+	})
+	return finished
+}
+
+// publishInviterTerminalLocked sends the existing PIN-free notification and
+// checks for an unused invite-created cluster. The caller holds inviteMu, but
+// releases the session and roster locks before publication and cleanup.
+func (m *Manager) publishInviterTerminalLocked(inviteID, notifyMethod string) {
+	if inv, ok := m.getInvite(inviteID); ok {
+		inv.Pin = nil
+		if err := m.codec.Notify(notifyMethod, inv); err != nil {
+			log.Printf("emit %s: %v", notifyMethod, err)
+		}
+	}
+	m.maybeLeaveInviteCreatedClusterLocked()
 }
 
 // prepareJoinerInitialComplete captures the inviter's authenticated PairingInfo
@@ -504,7 +611,8 @@ func (m *Manager) handlePairingTerminalSignal(env *pairingEnvelope, state Invite
 func (m *Manager) prepareJoinerInitialComplete(inviteID string, sess *pairingSession, inviterIP string) *Invite {
 	pi, cert, err := parsePairingInfo(sess.peer.ServerInfo())
 	if err != nil {
-		log.Printf("pairing %s: cannot read inviter PairingInfo: %v", inviteID, err)
+		// The cause quotes peer-supplied values; the invite ID is not needed.
+		log.Print("pairing: cannot read inviter pairing info")
 		return nil
 	}
 	// Remote zones name the peer's interfaces; scope to the incoming link.
@@ -529,6 +637,10 @@ func (m *Manager) prepareJoinerInitialComplete(inviteID string, sess *pairingSes
 	}
 }
 
+// testJoinerPublished, when set by a test, runs after a joiner publishes an
+// invitation and before that publication's notifications are sent.
+var testJoinerPublished func(inviteID string)
+
 type supersededInboundInvite struct {
 	invite      *Invite
 	inviterAddr string
@@ -537,31 +649,98 @@ type supersededInboundInvite struct {
 // onJoinerInitialComplete publishes the newest pending invite from a sender and
 // atomically supersedes that sender's older pending inbound sessions. Invites
 // from other senders remain independent.
-func (m *Manager) onJoinerInitialComplete(inv *Invite, sess *pairingSession) {
+//
+// "Older" and "newer" are this node's local registration order of the setup
+// sessions (pairingSession.registration), never wall time, invite IDs or
+// anything the peer sends. A setup registered before an invitation from the
+// same sender that is already shown and still pending is obsolete: its
+// publishing request arrived late, for instance delayed in the network after
+// its inviter gave up and its dismissal was lost. It is refused instead of
+// superseding the newer invitation.
+//
+// Publication is one step under inviteMu and this session's lock: the veto
+// (the session no longer live, a recorded outcome, this node already
+// clustered, teardown pending, an older invitation from the sender busy, or a
+// newer one from the sender already shown) is checked in the same
+// teardown-boundary section that publishes the newer invitation and
+// supersedes the older ones, so a vetoed invitation never destroys an older
+// one, and an obsolete one never touches the newer invitation. A veto releases only this unpublished session, never
+// a replacement, and is reported so the caller does not answer as if the
+// invitation was shown. The notifications are sent before either lock is
+// released, so a cancel delivered for the newer invitation, which takes the
+// same session lock, is applied and notified only after it was shown. Lock
+// order: inviteMu, this sess.mu, the older sessions' mu (only ever tried, see
+// lockSupersedablePendingInbound), then the teardown boundary; no lock is held
+// across network I/O.
+func (m *Manager) onJoinerInitialComplete(inv *Invite, sess *pairingSession) joinerPublication {
+	// A recorded outcome for this ID, terminal or not, is never replaced: a
+	// stale attempt must neither reopen it nor supersede the sender's other
+	// invitations.
+	eligibility := func() joinerPublication {
+		current, live := m.getSession(inv.InviteID)
+		if _, recorded := m.getInvite(inv.InviteID); recorded {
+			return joinerPublicationRecorded
+		}
+		if !live || current != sess || sess.peerPairing == nil {
+			return joinerPublicationStale
+		}
+		return joinerPublished
+	}
 	if current, ok := m.getSession(inv.InviteID); !ok || current != sess {
-		return
+		if _, recorded := m.getInvite(inv.InviteID); recorded {
+			return joinerPublicationRecorded
+		}
+		return joinerPublicationStale
 	}
 	m.inviteMu.Lock()
-	superseded := m.supersedePendingInboundLocked(inv.FromNodeUUID, inv.InviteID)
-	published := false
+	defer m.inviteMu.Unlock()
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if result := eligibility(); result != joinerPublished {
+		m.deleteSessionIfCurrent(sess)
+		return result
+	}
+	older, busy, obsolete := m.lockSupersedablePendingInbound(inv.FromNodeUUID, sess)
+	var superseded []supersededInboundInvite
+	result := joinerPublished
 	m.withClusterComposition(func() {
+		if result = eligibility(); result != joinerPublished {
+			return
+		}
 		cid, _ := m.clusterIdentity()
-		current, live := m.getSession(inv.InviteID)
-		if m.teardownPending.Load() || cid != "" || !live || current != sess || sess.peerPairing == nil {
+		switch {
+		case cid != "":
+			result = joinerPublicationClustered
+		case m.teardownPending.Load():
+			result = joinerPublicationTeardown
+		case busy:
+			result = joinerPublicationBusy
+		case obsolete:
+			result = joinerPublicationObsolete
+		}
+		if result != joinerPublished {
 			return
 		}
 		m.putInvite(inv)
-		if sess.peerPairing != nil {
-			m.recordMember(sess.peerPairing, statePendingInbound, nil)
+		m.recordMember(sess.peerPairing, statePendingInbound, nil)
+		for _, old := range older {
+			m.finishInvite(old.inviteID, inviteStateCanceled)
+			m.deleteSession(old.inviteID)
+			if canceled, ok := m.getInvite(old.inviteID); ok {
+				canceled.Pin = nil
+				superseded = append(superseded, supersededInboundInvite{invite: canceled, inviterAddr: old.addr})
+			}
 		}
-		published = true
 	})
-	if !published {
-		m.deleteSession(inv.InviteID)
+	for _, old := range older {
+		old.mu.Unlock()
 	}
-	m.inviteMu.Unlock()
-	if !published {
-		return
+	if result != joinerPublished {
+		m.deleteSessionIfCurrent(sess)
+		return result
+	}
+	if testJoinerPublished != nil {
+		testJoinerPublished(inv.InviteID)
 	}
 
 	for _, old := range superseded {
@@ -575,49 +754,66 @@ func (m *Manager) onJoinerInitialComplete(inv *Invite, sess *pairingSession) {
 	if err := m.codec.Notify("cluster:invite-received", inv); err != nil {
 		log.Printf("emit cluster:invite-received: %v", err)
 	}
+	return joinerPublished
 }
 
-// supersedePendingInboundLocked cancels older live joiner sessions from the
-// same authenticated sender. The caller holds inviteMu, which serializes two
-// Initial Exchanges completing concurrently.
-func (m *Manager) supersedePendingInboundLocked(fromNodeUUID, keepInviteID string) []supersededInboundInvite {
+// lockSupersedablePendingInbound locks and returns the older live joiner
+// sessions from the same authenticated sender whose invitations are still
+// pending. The caller holds inviteMu, which serializes two Initial Exchanges
+// completing concurrently, decides whether to supersede them under the teardown
+// boundary, and unlocks every returned session.
+//
+// Older means registered before keep, the setup that is publishing. If any of
+// those pending invitations has a live session registered after keep, that
+// newer invitation is already shown and keep is obsolete: obsolete is
+// reported and nothing is locked, so the newer invitation is neither waited
+// for nor changed. The newer session's state is read without its lock; under
+// inviteMu no other invitation can be published meanwhile, and one that is
+// ending at that moment can at most cause the same refusal.
+//
+// An older invitation being accepted holds its session lock across network
+// I/O, so these locks are only tried, in invite ID order. If one is held, every
+// lock already taken is released and busy is reported: the newer publication
+// is refused rather than wait, and the older acceptance is undisturbed. A
+// momentary holder, such as a delivered cancel, can cause the same refusal.
+func (m *Manager) lockSupersedablePendingInbound(fromNodeUUID string, keep *pairingSession) (locked []*pairingSession, busy, obsolete bool) {
 	m.memMu.Lock()
 	var candidateIDs []string
 	for id, inv := range m.invites {
-		if id != keepInviteID && inv.State == inviteStatePending && inv.FromNodeUUID == fromNodeUUID {
+		if id != keep.inviteID && inv.State == inviteStatePending && inv.FromNodeUUID == fromNodeUUID {
 			candidateIDs = append(candidateIDs, id)
 		}
 	}
 	m.memMu.Unlock()
+	slices.Sort(candidateIDs)
 
-	var superseded []supersededInboundInvite
+	var candidates []*pairingSession
 	for _, id := range candidateIDs {
 		sess, ok := m.getSession(id)
 		if !ok || sess.role != roleJoiner {
 			continue
 		}
-		sess.mu.Lock()
-		current, ok := m.getInvite(id)
-		if !ok || current.State != inviteStatePending {
+		if m.registeredAfter(sess, keep) {
+			return nil, false, true
+		}
+		candidates = append(candidates, sess)
+	}
+
+	for _, sess := range candidates {
+		if !sess.mu.TryLock() {
+			for _, taken := range locked {
+				taken.mu.Unlock()
+			}
+			return nil, true, false
+		}
+		current, ok := m.getInvite(sess.inviteID)
+		if live, stillLive := m.getSession(sess.inviteID); !ok || current.State != inviteStatePending || !stillLive || live != sess {
 			sess.mu.Unlock()
 			continue
 		}
-		m.finishInvite(id, inviteStateCanceled)
-		m.deleteSession(id)
-		inviterAddr := sess.addr
-		sess.mu.Unlock()
-
-		canceled, ok := m.getInvite(id)
-		if !ok {
-			continue
-		}
-		canceled.Pin = nil
-		superseded = append(superseded, supersededInboundInvite{
-			invite:      canceled,
-			inviterAddr: inviterAddr,
-		})
+		locked = append(locked, sess)
 	}
-	return superseded
+	return locked, false, false
 }
 
 // onInviterPaired pins the joiner, promotes it to a member, flips the invite to
@@ -755,7 +951,7 @@ func (m *Manager) commitPairing(sess *pairingSession, pi *PairingInfo, cert *x50
 		// independent worker read pump consumes it while its caller may be
 		// waiting for nodes:remove, and the consumer takes no mutation lock or
 		// worker round trip.
-		if address := hostOnly(sess.joinerAddr); address != "" {
+		if address := hostOnly(sess.joinerName); address != "" {
 			if notifyErr := m.codec.Notify("cluster:pairing-completed", struct {
 				Address        string `json:"address"`
 				PeerUUID       string `json:"peerUuid"`

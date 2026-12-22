@@ -436,7 +436,13 @@ func (e *Executor) ConfigureLaunch(ctx context.Context, p settings.Configure, re
 		st.plat.Runtime.Port = preview.Settings.ServerPort
 		st.plat.Runtime.LaunchArgs = &preview.Args
 		st.plat.Runtime.LaunchEnv = &preview.Env
-		st.port = preview.Settings.ServerPort
+		// A running engine that this apply does not restart keeps serving on
+		// its observed listener, which may differ from the configured port
+		// (StartWith accepts a per-call port). Only a stopped or restarted
+		// engine takes the configured port as its next listener.
+		if !old.Running || changed {
+			st.port = preview.Settings.ServerPort
+		}
 	}
 	st.mu.Unlock()
 	if err := rebind(ctx, false); err != nil {

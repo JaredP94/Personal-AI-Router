@@ -39,33 +39,41 @@ func engineKey(k string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Rune
 func engineRequest(t *testing.T, cmd tea.Cmd, codec *rpc.Codec, method string, params string, result string) tea.Msg {
 	t.Helper()
 	if cmd == nil {
-		t.Fatalf("%s returned no command", method)
+		t.Fatal("fixture command missing")
 	}
 	done := make(chan tea.Msg, 1)
 	go func() { done <- cmd() }()
 	q, err := codec.Read()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture request read")
 	}
-	if q.Method != method {
-		t.Fatalf("method=%s, want %s", q.Method, method)
-	}
-	var got, want map[string]any
-	if err := json.Unmarshal(q.Params, &got); err != nil && params != "null" {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal([]byte(params), &want); err != nil {
-		t.Fatal(err)
-	}
-	a, _ := json.Marshal(got)
-	b, _ := json.Marshal(want)
-	if string(a) != string(b) {
-		t.Fatalf("params=%s, want %s", a, b)
-	}
+	assertFixtureRequest(t, q, method, params)
 	if err := codec.Respond(q.ID, json.RawMessage(result)); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture response write")
 	}
 	return <-done
+}
+
+// Compare the whole request without formatting either the frame or its fields.
+func assertFixtureRequest(t *testing.T, q *rpc.Message, method, params string) {
+	t.Helper()
+	if q == nil || !q.IsRequest() || q.Method != method {
+		t.Fatal("fixture request method")
+	}
+	var got, want map[string]any
+	if len(q.Params) != 0 || params != "null" {
+		if json.Unmarshal(q.Params, &got) != nil {
+			t.Fatal("fixture request params decode")
+		}
+	}
+	if json.Unmarshal([]byte(params), &want) != nil {
+		t.Fatal("fixture expected params decode")
+	}
+	a, aErr := json.Marshal(got)
+	b, bErr := json.Marshal(want)
+	if aErr != nil || bErr != nil || string(a) != string(b) {
+		t.Fatal("fixture request params")
+	}
 }
 
 func switchEnginePeer(t *testing.T, v *enginesView, c *rpc.Codec) {

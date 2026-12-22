@@ -358,6 +358,91 @@ func TestSettingsConfigureLifecycle(t *testing.T) {
 	})
 }
 
+// A running engine can listen on an effective port that differs from its
+// configured server port (StartWith accepts a per-call port). An apply that
+// does not restart the engine — such as a proxy-only move — must keep reporting
+// the listener the engine actually serves on, now and on every later read,
+// while a genuine restart still moves it onto the configured port.
+//
+// Process mode only: the command-mode settings fixture's control CLI is not a
+// startable daemon. The port bookkeeping under test is mode-independent.
+func TestSettingsProxyOnlyApplyPreservesEffectiveListener(t *testing.T) {
+	e := settingsExecutor(t, false)
+	st := settingsState(t, e)
+	startLog := filepath.Join(t.TempDir(), "starts.jsonl")
+	st.plat.Runtime.Env["FAKE_START_LOG"] = startLog
+	launches := func() int {
+		data, err := os.ReadFile(startLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Count(data, []byte("\n"))
+	}
+	effective, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.StartWith(context.Background(), "fake", startOpts{Port: effective}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := e.LaunchSettings("fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !before.Running || before.EffectivePort != effective || before.ServerPort == effective {
+		t.Fatalf("FF-ASSERT: fixture not running on a distinct effective port: running=%v effective=%d configured=%d", before.Running, before.EffectivePort, before.ServerPort)
+	}
+
+	request := settingsRequest(t, e)
+	proxy, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Settings.ProxyPort = proxy
+	preview := previewSettings(t, e, request)
+	if len(preview.Errors) != 0 || preview.Conflict != nil || preview.Restart {
+		t.Fatalf("FF-ASSERT: proxy-only preview errors=%d conflict=%v restart=%v", len(preview.Errors), preview.Conflict != nil, preview.Restart)
+	}
+	rebinds := 0
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: preview.Settings}, func(context.Context, bool) error { rebinds++; return nil })
+	if err != nil {
+		t.Fatalf("FF-ASSERT: proxy-only apply failed")
+	}
+	if rebinds != 1 || launches() != 1 {
+		t.Fatalf("FF-ASSERT: proxy-only apply rebinds=%d launches=%d, want 1 and 1", rebinds, launches())
+	}
+	if !result.Running || result.EffectivePort != effective || result.ServerPort != before.ServerPort {
+		t.Fatalf("FF-ASSERT: apply result running=%v effective=%d configured=%d, want running effective=%d configured=%d", result.Running, result.EffectivePort, result.ServerPort, effective, before.ServerPort)
+	}
+	after, err := e.LaunchSettings("fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.Running || after.EffectivePort != effective {
+		t.Fatalf("FF-ASSERT: later read running=%v effective=%d, want effective=%d", after.Running, after.EffectivePort, effective)
+	}
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", effective), 2*time.Second)
+	if err != nil {
+		t.Fatalf("FF-ASSERT: engine no longer serves its effective listener")
+	}
+	_ = conn.Close()
+
+	// A genuine restart still lands on the configured server port.
+	restart := settingsRequest(t, e)
+	restart.Settings.LaunchText += " --another-option"
+	preview = previewSettings(t, e, restart)
+	if len(preview.Errors) != 0 || !preview.Restart {
+		t.Fatalf("FF-ASSERT: restart preview errors=%d restart=%v", len(preview.Errors), preview.Restart)
+	}
+	result, err = e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: preview.Settings}, func(context.Context, bool) error { return nil })
+	if err != nil {
+		t.Fatalf("FF-ASSERT: restart apply failed")
+	}
+	if !result.Running || result.EffectivePort != result.ServerPort || launches() != 2 {
+		t.Fatalf("FF-ASSERT: restart running=%v effective=%d configured=%d launches=%d", result.Running, result.EffectivePort, result.ServerPort, launches())
+	}
+}
+
 func TestSettingsNoOpApplyKeepsEngineLogCapture(t *testing.T) {
 	e := settingsExecutor(t, false)
 	st := settingsState(t, e)

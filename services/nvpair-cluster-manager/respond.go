@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,9 +21,7 @@ import (
 // to reason:"incorrect-pin" and forwards that reason to the inviter.
 type completionAuthError struct{ err error }
 
-func (e *completionAuthError) Error() string {
-	return "completion failed: incorrect pin: " + e.err.Error()
-}
+func (e *completionAuthError) Error() string { return "completion failed: incorrect pin" }
 
 func (e *completionAuthError) Unwrap() error { return e.err }
 
@@ -135,7 +134,7 @@ func (m *Manager) handleRespondToInvite(msg *Message) {
 	}
 
 	if err := m.runCompletionExchangeLocked(sess, *p.Pin); err != nil {
-		log.Printf("invite %s: completion failed: %v", p.InviteID, err)
+		log.Printf("pairing: completion failed: %s", pairingFailureDiagnostic(err))
 		// Every completion failure is mirrored to the inviter (phase:"fail"),
 		// the same way a decline is — so a failed pairing tears down on both
 		// sides immediately instead of stranding the inviter until its invite
@@ -255,7 +254,7 @@ func (m *Manager) runCompletionExchangeLocked(sess *pairingSession, pin string) 
 
 	client := &http.Client{Timeout: pairingHTTPTimeout}
 	// Kickoff: empty msg so the inviter's Server.Start() emits the first blob.
-	respBlob, err := postPairingBlob(client, sess.addr, sess.inviteID, "completion", nil)
+	respBlob, err := postPairingBlob(context.Background(), client, sess.addr, sess.inviteID, "completion", nil)
 	if err != nil {
 		return err
 	}
@@ -270,19 +269,22 @@ func (m *Manager) runCompletionExchangeLocked(sess *pairingSession, pin string) 
 		if out.Done {
 			// A bad PIN surfaces here as out.Err (an EAP-NOOB protocol failure
 			// carried in the Outcome, not the returned error). A wrong PIN
-			// yields a different OOB secret (Noob), so the joiner's derived
-			// NoobId won't match the inviter's (ErrUnrecognizedOOBMsgID, which
-			// is checked first) — and, were the NoobId to match, the Completion
-			// MAC would fail to verify (ErrHMACVerificationFailed). Either is a
+			// yields a different OOB secret (Noob), so the NoobId the joiner
+			// sends does not match the inviter's. The inviter's Server detects
+			// that first (ErrUnrecognizedOOBMsgID) — or, were the NoobId to
+			// match, rejects the Completion MAC (ErrHMACVerificationFailed) —
+			// finalizes its own invitation, and replies with that error, which
+			// the Peer surfaces in out.Err. A MAC mismatch the Peer detects
+			// itself carries ErrHMACVerificationFailed too. Either code is a
 			// definitive "wrong PIN"; classify it so the joiner can stamp
 			// reason:"incorrect-pin". Any other terminal error is a generic
 			// completion failure. out.Err is already a concrete
 			// *eapnoob.ProtocolError, so read its Code directly. NOTE: this
-			// classification assumes the joiner (Peer) detects the mismatch
-			// first; if a future EAP-NOOB change surfaced a wrong PIN as an
-			// EAP-Failure (out.Err == nil) instead, the reason would silently
-			// degrade to empty — TestPeerWrongPinYieldsProtocolError in the
-			// eap-noob package guards that ordering.
+			// classification depends on the Peer surfacing a Server-reported
+			// error in out.Err; if a future EAP-NOOB change surfaced a wrong PIN
+			// as an EAP-Failure (out.Err == nil) instead, the reason would
+			// silently degrade to empty — TestPeerWrongPinYieldsProtocolError
+			// in the eap-noob package guards that contract.
 			if out.Err != nil {
 				if out.Err.Code == eapnoob.ErrUnrecognizedOOBMsgID || out.Err.Code == eapnoob.ErrHMACVerificationFailed {
 					return &completionAuthError{err: out.Err}
@@ -313,7 +315,7 @@ func postCompletionBlob(client *http.Client, addr, inviteID string, msg []byte) 
 	var blob []byte
 	var err error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		blob, err = postPairingBlob(client, addr, inviteID, "completion", msg)
+		blob, err = postPairingBlob(context.Background(), client, addr, inviteID, "completion", msg)
 		if err == nil {
 			return blob, nil
 		}
@@ -335,7 +337,7 @@ func (m *Manager) notifyInviterAuthenticated(inviterAddr string, inviterDER []by
 	}
 	tlsConfig, err := m.buildPairingClientTLSConfig(inviterDER)
 	if err != nil {
-		log.Printf("invite %s: build authenticated %s client: %v", inviteID, phase, err)
+		log.Printf("pairing: could not prepare authenticated %s signal", phase)
 		return
 	}
 	transport := &http.Transport{TLSClientConfig: tlsConfig}
@@ -346,8 +348,8 @@ func (m *Manager) notifyInviterAuthenticated(inviterAddr string, inviterDER []by
 		if err == nil {
 			return
 		}
-		log.Printf("invite %s: notify inviter authenticated %s attempt %d/%d: %v",
-			inviteID, phase, attempt, inviterNotifyAttempts, err)
+		log.Printf("pairing: notify inviter authenticated %s attempt %d/%d: %s",
+			phase, attempt, inviterNotifyAttempts, pairingFailureDiagnostic(err))
 		if attempt < inviterNotifyAttempts {
 			time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
 		}
@@ -361,14 +363,15 @@ func (m *Manager) notifyInviterTerminal(inviterAddr, inviteID, phase, reason str
 	if inviterAddr == "" {
 		return
 	}
-	client := &http.Client{Timeout: pairingHTTPTimeout}
+	client := &http.Client{Transport: m.pairingTransport, Timeout: pairingHTTPTimeout}
 	var err error
 	for attempt := 1; attempt <= inviterNotifyAttempts; attempt++ {
 		err = postPairingSignal(client, inviterAddr, inviteID, phase, reason)
 		if err == nil {
 			return
 		}
-		log.Printf("invite %s: notify inviter %s attempt %d/%d: %v", inviteID, phase, attempt, inviterNotifyAttempts, err)
+		log.Printf("pairing: notify inviter %s attempt %d/%d: %s",
+			phase, attempt, inviterNotifyAttempts, pairingFailureDiagnostic(err))
 		if attempt < inviterNotifyAttempts {
 			time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
 		}

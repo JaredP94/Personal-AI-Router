@@ -98,6 +98,33 @@ jobs:
             - name: Check Go modules and race-test downloader lifecycle
               run: bash scripts/ci/go-checks.sh modules
 
+    release-tests:
+        name: Release suite and race checks
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
+        runs-on: ubuntu-latest
+        timeout-minutes: 40
+        steps:
+            - uses: actions/checkout@v5.0.0
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-node@v5.0.0
+              with:
+                  node-version: '25.5.0'
+            - uses: actions/setup-go@v6.0.0
+              with:
+                  go-version: '1.26.7'
+                  cache-dependency-path: services/**/go.sum
+            - run: sudo apt-get update -qq && sudo apt-get install -y -qq lsof iproute2
+            - name: Run desktop and service suites
+              run: make test
+            - name: Race-test pairing, terminal and settings changes
+              run: |
+                  set -euo pipefail
+                  for module in eap-noob nvpair-cluster-manager nvpair-tui nvpair-ui-broker nvpair-engine-manager; do
+                      echo "==> $module"
+                      (cd "services/$module" && go test -race -count=1 -timeout=10m -v ./...)
+                  done
+
     cross-process:
         name: Cross-process tests (${{ matrix.os }})
         runs-on: ${{ matrix.os }}

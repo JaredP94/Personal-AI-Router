@@ -38,7 +38,7 @@ func TestRefreshEngineSettingsOnProxyChange(t *testing.T) {
 		case msg := <-h.notifications:
 			var all []settings.Snapshot
 			if msg.Method != "engine:settings-projection" || json.Unmarshal(msg.Params, &all) != nil {
-				t.Fatalf("unexpected projection: %v", msg.Method)
+				t.Fatal("unexpected or malformed settings projection")
 			}
 			for _, st := range all {
 				if st.Engine == "omlx" {
@@ -61,20 +61,93 @@ func TestRefreshEngineSettingsOnProxyChange(t *testing.T) {
 }
 
 type settingsHarness struct {
-	b                *Broker
-	notifications    chan *Message
-	applies          atomic.Int32
-	starts           atomic.Int32
-	fail             atomic.Bool
-	failOllamaOnly   atomic.Bool
-	failBeforeStop   atomic.Bool
-	loseProxyOnStop  atomic.Bool
-	failResultSave   atomic.Bool
-	otherEnginePort  atomic.Int32
+	b               *Broker
+	notifications   chan *Message
+	applies         atomic.Int32
+	starts          atomic.Int32
+	fail            atomic.Bool
+	failOllamaOnly  atomic.Bool
+	failBeforeStop  atomic.Bool
+	loseProxyOnStop atomic.Bool
+	failResultSave  atomic.Bool
+	otherEnginePort atomic.Int32
+	// rejectSetPort makes the proxy fixtures refuse a set-port to this port
+	// (as a proxy that cannot bind it would), leaving their listener unchanged.
+	rejectSetPort    atomic.Int32
+	portAttemptsMu   sync.Mutex
+	portAttempts     []settingsProxyPortAttempt
 	entered, release chan struct{}
 	// launchMu guards the fixture's launch state, which a suspended
 	// engine:configure-launch mutates while the reader loop keeps serving.
-	launchMu sync.Mutex
+	launchMu        sync.Mutex
+	launch          settings.LaunchState
+	appliedSettings []settings.Configure
+}
+
+type settingsProxyPortAttempt struct {
+	engine  string
+	port    int
+	refused bool
+}
+
+func (h *settingsHarness) recordedPortAttempts() []settingsProxyPortAttempt {
+	h.portAttemptsMu.Lock()
+	defer h.portAttemptsMu.Unlock()
+	return append([]settingsProxyPortAttempt(nil), h.portAttempts...)
+}
+
+func (h *settingsHarness) trySetProxyPort(engine string, proxy *proxyProcess, port int) bool {
+	h.portAttemptsMu.Lock()
+	defer h.portAttemptsMu.Unlock()
+	rejected := h.rejectSetPort.Load()
+	refused := rejected != 0 && int32(port) == rejected
+	if !refused {
+		proxy.readyMu.Lock()
+		proxy.port = port
+		proxy.readyMu.Unlock()
+	}
+	h.portAttempts = append(h.portAttempts, settingsProxyPortAttempt{engine: engine, port: port, refused: refused})
+	return !refused
+}
+
+func (h *settingsHarness) setEffectivePort(port int) {
+	h.launchMu.Lock()
+	h.launch.EffectivePort = port
+	h.launchMu.Unlock()
+}
+
+// snapshot reads an engine's journal snapshot under engineConfigMu, the lock
+// every broker path that mutates it holds.
+func (h *settingsHarness) snapshot(engine string) (settings.Snapshot, map[string]settingsReceipt, bool) {
+	h.b.engineConfigMu.Lock()
+	defer h.b.engineConfigMu.Unlock()
+	record := h.b.engineSettings[engine]
+	if record == nil {
+		return settings.Snapshot{}, nil, false
+	}
+	receipts := make(map[string]settingsReceipt, len(record.Receipts))
+	for id, receipt := range record.Receipts {
+		receipts[id] = receipt
+	}
+	return record.Snapshot, receipts, true
+}
+
+// localBackendPort returns the acknowledged healthy local engine port, or zero if unavailable.
+func localBackendPort(p *proxyProcess) int {
+	p.backendMu.Lock()
+	defer p.backendMu.Unlock()
+	if p.appliedBackend == nil || !p.appliedBackend.Healthy {
+		return 0
+	}
+	return p.appliedBackend.Port
+}
+
+func (h *settingsHarness) recordedApplies() []settings.Configure {
+	h.launchMu.Lock()
+	defer h.launchMu.Unlock()
+	out := make([]settings.Configure, len(h.appliedSettings))
+	copy(out, h.appliedSettings)
+	return out
 }
 
 func newSettingsHarness(t *testing.T) *settingsHarness {
@@ -85,7 +158,7 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 	for i := range ports {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("could not reserve fixture port")
 		}
 		listeners = append(listeners, ln)
 		ports[i] = ln.Addr().(*net.TCPAddr).Port
@@ -124,9 +197,10 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 						Port int `json:"port"`
 					}
 					_ = json.Unmarshal(msg.Params, &p)
-					proxy.readyMu.Lock()
-					proxy.port = p.Port
-					proxy.readyMu.Unlock()
+					if !h.trySetProxyPort(engine, proxy, p.Port) {
+						_ = proxyCodec.RespondError(msg.ID, -32000, "fixture proxy could not bind the requested port")
+						continue
+					}
 					_ = proxyCodec.Respond(msg.ID, map[string]int{"port": p.Port})
 				} else {
 					_ = proxyCodec.Respond(msg.ID, map[string]bool{"ok": true})
@@ -134,7 +208,7 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 			}
 		}()
 	}
-	launch := settings.LaunchState{Engine: "ollama", ServerPort: ports[0], EffectivePort: ports[0], LaunchText: "--fixture-option", Running: true, Editable: true, Format: "pair-arguments-v1"}
+	h.launch = settings.LaunchState{Engine: "ollama", ServerPort: ports[0], EffectivePort: ports[0], LaunchText: "--fixture-option", Running: true, Editable: true, Format: "pair-arguments-v1"}
 	go func() {
 		for {
 			msg, err := codec.Read()
@@ -163,20 +237,38 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 				}(msg)
 			case "engine:get-launch":
 				h.launchMu.Lock()
-				current := launch
+				current := h.launch
 				h.launchMu.Unlock()
 				var request settings.Request
 				_ = json.Unmarshal(msg.Params, &request)
 				current.Engine = request.Engine
 				_ = codec.Respond(msg.ID, current)
+			case "engine:status":
+				var request struct {
+					Engine string `json:"engine"`
+				}
+				if json.Unmarshal(msg.Params, &request) != nil || request.Engine != "ollama" {
+					_ = codec.RespondError(msg.ID, -32601, "unsupported fixture method")
+					continue
+				}
+				h.launchMu.Lock()
+				running, port := h.launch.Running, h.launch.EffectivePort
+				h.launchMu.Unlock()
+				_ = codec.Respond(msg.ID, struct {
+					Running bool `json:"running"`
+					Port    int  `json:"port"`
+				}{Running: running, Port: port})
 			case "engine:configured-ports":
 				_ = codec.Respond(msg.ID, map[string]any{"engines": []any{map[string]any{"engine": "lmstudio", "port": h.otherEnginePort.Load()}}})
 			case "engine:preview-launch":
 				var p settings.Request
 				_ = json.Unmarshal(msg.Params, &p)
 				h.launchMu.Lock()
-				restart := launch.Running && (p.Settings.ServerPort != launch.ServerPort || p.Settings.LaunchText != launch.LaunchText)
+				restart := h.launch.Running && (p.Settings.ServerPort != h.launch.ServerPort || p.Settings.LaunchText != h.launch.LaunchText)
 				h.launchMu.Unlock()
+				if p.Engine == "omlx" {
+					restart = false
+				}
 				_ = codec.Respond(msg.ID, settings.Preview{Settings: p.Settings, Restart: restart})
 			case "engine:configure-launch":
 				// Serve this off the reader loop: a suspended apply must not
@@ -200,41 +292,62 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 					}
 					var p settings.Configure
 					_ = json.Unmarshal(msg.Params, &p)
+					h.launchMu.Lock()
+					h.appliedSettings = append(h.appliedSettings, p)
+					h.launchMu.Unlock()
 					previousProxy := 0
 					if proxy := h.b.settingsProxy(p.Engine); proxy != nil {
 						_, previousProxy = proxy.Status()
 					}
+					// Mirror engine-manager: only a running engine whose server
+					// port or launch text changes is stopped and restarted; oMLX
+					// is never stopped. A running engine that is not restarted
+					// keeps its observed listener, which may differ from the
+					// configured port; a stopped or restarted one takes the
+					// configured port.
 					h.launchMu.Lock()
-					previousLaunch := launch
-					launch.Engine = p.Engine
-					launch.ServerPort = p.Settings.ServerPort
-					launch.LaunchText = p.Settings.LaunchText
-					launch.Running = false
+					previousLaunch := h.launch
+					restart := p.Engine != "omlx" && previousLaunch.Running &&
+						(p.Settings.ServerPort != previousLaunch.ServerPort || p.Settings.LaunchText != previousLaunch.LaunchText)
+					h.launch.Engine = p.Engine
+					h.launch.ServerPort = p.Settings.ServerPort
+					h.launch.LaunchText = p.Settings.LaunchText
+					if restart {
+						h.launch.Running = false
+					}
 					h.launchMu.Unlock()
 					if err := h.b.rebindSettingsProxy(context.Background(), p.Engine, p.Settings.ProxyPort); err != nil {
-						_ = codec.RespondError(msg.ID, -32000, err.Error())
+						// Like engine-manager's rollback: restore the previous
+						// proxy port and launch state, then report the failure.
+						_ = h.b.rebindSettingsProxy(context.Background(), p.Engine, previousProxy)
+						h.launchMu.Lock()
+						h.launch = previousLaunch
+						h.launchMu.Unlock()
+						_ = codec.RespondError(msg.ID, -32000, "Settings could not be applied; previous settings were restored.")
 						return
 					}
 					if h.fail.Load() && (!h.failOllamaOnly.Load() || p.Engine == "ollama") {
 						_ = h.b.rebindSettingsProxy(context.Background(), p.Engine, previousProxy)
 						h.launchMu.Lock()
-						launch = previousLaunch
+						h.launch = previousLaunch
 						h.launchMu.Unlock()
 						_ = codec.RespondError(msg.ID, -32000, "Settings could not be applied; previous settings were restored.")
 						return
 					}
 					h.launchMu.Lock()
-					launch.EffectivePort = p.Settings.ServerPort
-					launch.Running = previousLaunch.Running || p.Resume
-					current := launch
+					if p.Engine != "omlx" && (restart || !previousLaunch.Running) {
+						h.launch.EffectivePort = p.Settings.ServerPort
+					}
+					h.launch.Running = previousLaunch.Running || p.Resume
+					current := h.launch
 					h.launchMu.Unlock()
 					if h.failResultSave.Load() {
 						journal, _ := h.b.engineSettingsPath()
 						if err := os.Remove(journal); err != nil {
-							t.Error(err)
+							t.Error("could not remove the fixture journal before simulating a save failure")
 						}
 						if err := os.Mkdir(journal, 0700); err != nil {
-							t.Error(err)
+							t.Error("could not obstruct the fixture journal path")
 						}
 					}
 					_ = codec.Respond(msg.ID, current)
@@ -251,7 +364,7 @@ func (h *settingsHarness) request(t *testing.T) settings.Request {
 	t.Helper()
 	s, err := h.b.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("could not read the fixture settings baseline")
 	}
 	return settings.Request{Engine: "ollama", ExpectedRevision: s.Revision, RequestID: settingsID(), Settings: s.Settings}
 }
@@ -261,7 +374,7 @@ func TestSettingsCoordinatorRevisionDedupNoopAndFailure(t *testing.T) {
 	p := h.request(t)
 	receipt, err := h.b.applyEngineSettings(context.Background(), p, "")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("no-op apply did not return a receipt")
 	}
 	if h.applies.Load() != 0 || receipt.Phase != "succeeded" {
 		t.Fatal("no-op mutated runtime")
@@ -270,10 +383,10 @@ func TestSettingsCoordinatorRevisionDedupNoopAndFailure(t *testing.T) {
 	p.Settings.LaunchText += " --parallel 2"
 	receipt, err = h.b.applyEngineSettings(context.Background(), p, "")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("changed settings did not return a receipt")
 	}
 	if receipt.Revision != p.ExpectedRevision+1 || receipt.Phase != "succeeded" || h.applies.Load() != 1 {
-		t.Fatalf("receipt=%+v applies=%d", receipt, h.applies.Load())
+		t.Fatal("changed settings did not advance the revision and apply once")
 	}
 	if _, err = h.b.applyEngineSettings(context.Background(), p, ""); err != nil || h.applies.Load() != 1 {
 		t.Fatal("duplicate restarted")
@@ -293,19 +406,19 @@ func TestSettingsCoordinatorRevisionDedupNoopAndFailure(t *testing.T) {
 	h.fail.Store(true)
 	receipt, err = h.b.applyEngineSettings(context.Background(), p, "")
 	if err != nil || receipt.Phase != "failed" {
-		t.Fatalf("failure receipt %+v %v", receipt, err)
+		t.Fatal("failed apply did not return a failed receipt")
 	}
 	s := h.b.engineSettings["ollama"].Snapshot
 	if s.Settings != previousSettings || !s.Running || s.AppliedRevision >= s.Revision || !strings.Contains(s.Error, "previous settings were restored") {
-		t.Fatalf("untruthful failed snapshot: %+v", s)
+		t.Fatal("failed snapshot did not retain the previous settings and running state")
 	}
 	h.fail.Store(false)
 	p = h.request(t)
 	if _, err = h.b.applyEngineSettings(context.Background(), p, ""); err != nil {
-		t.Fatal(err)
+		t.Fatal("apply retry did not return a receipt")
 	}
 	if s := h.b.engineSettings["ollama"].Snapshot; !s.Running || s.Phase != "succeeded" {
-		t.Fatalf("retry lost restored running state: %+v", s)
+		t.Fatal("retry lost restored running state")
 	}
 }
 
@@ -332,15 +445,15 @@ func TestSettingsFailedApplyRestoresOnlyRunningReadyService(t *testing.T) {
 			p.Settings.LaunchText += " --new-option"
 			receipt, err := h.b.applyEngineSettings(context.Background(), p, "")
 			if err != nil || receipt.Phase != "failed" {
-				t.Fatalf("expected failed receipt, got %+v, %v", receipt, err)
+				t.Fatal("expected a failed apply receipt")
 			}
 			registered := h.b.regCache.Snapshot()
 			if tc.advertised {
 				if len(registered) != 1 || registered[0].Service != noderec.ServiceOllama || registered[0].Port != oldPort {
-					t.Fatalf("running engine lost registration: %+v", registered)
+					t.Fatal("running engine lost the previous proxy registration")
 				}
 			} else if len(registered) != 0 {
-				t.Fatalf("unavailable service advertised: %+v", registered)
+				t.Fatal("unavailable service was advertised")
 			}
 		})
 	}
@@ -363,7 +476,7 @@ func TestSettingsCoordinatorSerializesAndCancelsQueuedRequests(t *testing.T) {
 	go func() { _, err := h.b.applyEngineSettings(ctx, other, ""); canceled <- err }()
 	close(h.release)
 	if err := <-done; err != nil {
-		t.Fatal(err)
+		t.Fatal("in-flight apply did not finish after its release")
 	}
 	if err := <-canceled; err == nil {
 		t.Fatal("canceled queued mutation accepted")
@@ -394,7 +507,7 @@ func TestSettingsApplyDoesNotBlockUnrelatedReads(t *testing.T) {
 	select {
 	case err := <-read:
 		if err != nil {
-			t.Fatalf("read during an in-flight apply failed: %v", err)
+			t.Fatal("unrelated settings read failed during an in-flight apply")
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("engine settings read blocked behind an in-flight apply")
@@ -402,7 +515,7 @@ func TestSettingsApplyDoesNotBlockUnrelatedReads(t *testing.T) {
 
 	close(h.release)
 	if err := <-done; err != nil {
-		t.Fatal(err)
+		t.Fatal("apply did not finish after the unrelated settings read")
 	}
 }
 
@@ -413,7 +526,7 @@ func TestSettingsResultPersistenceFailureReturnsFailedReceipt(t *testing.T) {
 	h.failResultSave.Store(true)
 	receipt, err := h.b.applyEngineSettings(context.Background(), p, "")
 	if err != nil || receipt.Phase != "failed" || h.b.engineSettings["ollama"].Snapshot.Phase != "failed" {
-		t.Fatalf("result persistence failure claimed success: %+v %v", receipt, err)
+		t.Fatal("result persistence failure did not preserve the failed outcome")
 	}
 }
 
@@ -423,16 +536,16 @@ func TestSettingsJournalFailureAndInterruptedRecovery(t *testing.T) {
 	p.Settings.LaunchText += " --new"
 	path, _ := h.b.engineSettingsPath()
 	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
+		t.Fatal("could not remove the fixture journal before blocking writes")
 	}
 	if err := os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
+		t.Fatal("could not block writes to the fixture journal")
 	}
 	if _, err := h.b.applyEngineSettings(context.Background(), p, ""); err == nil || h.applies.Load() != 0 {
 		t.Fatal("runtime changed despite failed journal write")
 	}
 	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
+		t.Fatal("could not unblock writes to the fixture journal")
 	}
 	r := h.b.engineSettings["ollama"]
 	r.Snapshot.Settings = p.Settings
@@ -441,7 +554,7 @@ func TestSettingsJournalFailureAndInterruptedRecovery(t *testing.T) {
 	r.Resume = true
 	r.Explicit = true
 	if err := h.b.saveEngineSettingsLocked(); err != nil {
-		t.Fatal(err)
+		t.Fatal("could not save the interrupted operation fixture")
 	}
 	// Simulate a fresh coordinator after its journal was written but component
 	// writes/rebind/start had not completed. The same replay handles later cuts.
@@ -466,7 +579,7 @@ func TestSettingsPortValidationIncludesStoppedEnginesAndAliases(t *testing.T) {
 	p.Settings.ProxyPort = p.Settings.ServerPort
 	preview, err := h.b.previewEngineSettings(context.Background(), p, "")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("could not preview a server and proxy port collision")
 	}
 	if len(preview.Errors) == 0 {
 		t.Fatal("equal ports accepted")
@@ -475,13 +588,13 @@ func TestSettingsPortValidationIncludesStoppedEnginesAndAliases(t *testing.T) {
 	p.Settings.ServerPort = engineControlPort
 	preview, err = h.b.previewEngineSettings(context.Background(), p, "")
 	if err != nil || len(preview.Errors) == 0 {
-		t.Fatalf("reserved control port accepted: %v %v", preview, err)
+		t.Fatal("preview did not reject the reserved control port")
 	}
 	p = h.request(t)
 	h.otherEnginePort.Store(int32(p.Settings.ServerPort))
 	preview, err = h.b.previewEngineSettings(context.Background(), p, "")
 	if err != nil || len(preview.Errors) == 0 {
-		t.Fatalf("stopped engine reservation ignored: %v %v", preview, err)
+		t.Fatal("preview did not reject a stopped engine reservation")
 	}
 	h.otherEnginePort.Store(0)
 	h.b.ollamaHostAliasMu.Lock()
@@ -489,6 +602,104 @@ func TestSettingsPortValidationIncludesStoppedEnginesAndAliases(t *testing.T) {
 	h.b.ollamaHostAliasMu.Unlock()
 	preview, err = h.b.previewEngineSettings(context.Background(), p, "")
 	if err != nil || len(preview.Errors) == 0 {
-		t.Fatalf("proxy alias reservation ignored: %v %v", preview, err)
+		t.Fatal("preview did not reject a proxy alias reservation")
+	}
+}
+
+func TestSettingsProxyMoveOntoRunningListener(t *testing.T) {
+	h := newSettingsHarness(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("could not open the fixture engine listener")
+	}
+	defer ln.Close()
+	effectivePort := ln.Addr().(*net.TCPAddr).Port
+	h.setEffectivePort(effectivePort)
+
+	p := h.request(t)
+	before := p.Settings
+	if before.ServerPort == effectivePort || before.ProxyPort == effectivePort {
+		t.Fatal("fixture effective listener must differ from both configured ports")
+	}
+	p.Settings.ProxyPort = effectivePort
+
+	preview, err := h.b.previewEngineSettings(context.Background(), p, "")
+	if err != nil {
+		t.Fatal("could not preview a move onto the running listener")
+	}
+	if preview.Restart {
+		t.Fatal("proxy-only edit unexpectedly required engine restart")
+	}
+	if msg := preview.Errors["ports"]; !strings.Contains(msg, "already in use") {
+		t.Fatal("preview did not report a port conflict on the running listener")
+	}
+
+	if _, err := h.b.applyEngineSettings(context.Background(), p, ""); err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatal("proxy move onto the running listener was not refused as occupied")
+	}
+	if h.applies.Load() != 0 {
+		t.Fatalf("rejected apply mutated engine %d time(s)", h.applies.Load())
+	}
+	if ready, port := h.b.getProxy().Status(); !ready || port != before.ProxyPort {
+		t.Fatalf("previous proxy binding changed: ready=%v port=%d want=%d", ready, port, before.ProxyPort)
+	}
+
+	h.b.engineConfigMu.Lock()
+	h.b.engineSettingsLoaded = false
+	h.b.engineConfigMu.Unlock()
+	snapshot, err := h.b.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
+	if err != nil {
+		t.Fatal("could not reload settings after the occupied-port rejection")
+	}
+	if snapshot.Settings != before || snapshot.EffectiveServerPort != effectivePort || snapshot.EffectiveProxyPort != before.ProxyPort {
+		t.Fatal("persisted settings or listeners changed after the occupied-port rejection")
+	}
+}
+
+func TestSettingsProxyMoveOntoReportedRunningListener(t *testing.T) {
+	h := newSettingsHarness(t)
+	effectivePort := reserveLoopbackPort(t)
+	if !tcpPortAvailable(effectivePort) {
+		t.Fatalf("expected unbound effective listener port %d to be bindable", effectivePort)
+	}
+	h.setEffectivePort(effectivePort)
+
+	p := h.request(t)
+	before := p.Settings
+	if before.ServerPort == effectivePort || before.ProxyPort == effectivePort {
+		t.Fatal("fixture effective listener must differ from both configured ports")
+	}
+	p.Settings.ProxyPort = effectivePort
+
+	preview, err := h.b.previewEngineSettings(context.Background(), p, "")
+	if err != nil {
+		t.Fatal("could not preview a move onto the reported running listener")
+	}
+	if preview.Restart {
+		t.Fatal("proxy-only edit unexpectedly required engine restart")
+	}
+	if msg := preview.Errors["ports"]; !strings.Contains(msg, "already in use") {
+		t.Fatal("preview did not report a port conflict on the reported running listener")
+	}
+
+	if _, err := h.b.applyEngineSettings(context.Background(), p, ""); err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatal("proxy move onto the reported running listener was not refused as occupied")
+	}
+	if h.applies.Load() != 0 {
+		t.Fatalf("rejected apply mutated engine %d time(s)", h.applies.Load())
+	}
+	if ready, port := h.b.getProxy().Status(); !ready || port != before.ProxyPort {
+		t.Fatalf("previous proxy binding changed: ready=%v port=%d want=%d", ready, port, before.ProxyPort)
+	}
+
+	h.b.engineConfigMu.Lock()
+	h.b.engineSettingsLoaded = false
+	h.b.engineConfigMu.Unlock()
+	snapshot, err := h.b.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
+	if err != nil {
+		t.Fatal("could not reload settings after the reported-listener rejection")
+	}
+	if snapshot.Settings != before || snapshot.EffectiveServerPort != effectivePort || snapshot.EffectiveProxyPort != before.ProxyPort {
+		t.Fatal("persisted settings or listeners changed after the reported-listener rejection")
 	}
 }

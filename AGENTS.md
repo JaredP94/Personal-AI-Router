@@ -184,7 +184,8 @@ Documentation corrections are not runtime fixes or artifact certification.
   `THIRD_PARTY_NOTICES.md`; do not create competing generated notice files.
 - Inspect the actual fork release assets, architecture, signatures, and
   notarization rather than inheriting upstream release claims. The current fork
-  release is **1.0.0, macOS arm64, ad hoc sealed and unnotarized**; it is not an
+  release is **1.1.4 (2026-12-22, built from `ae18ffeb`, service product/installer 3.2.3),
+  macOS arm64, ad hoc sealed and unnotarized**; it is not an
   NVIDIA-certified distribution. Public packaging does not grant NVIDIA signing
   credentials, notarization, or privileged-helper approval. Downloading with
   `curl` grants none of these either.

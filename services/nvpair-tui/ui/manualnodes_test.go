@@ -9,32 +9,32 @@ import (
 )
 
 func TestManualPairPersistsBeforeInviting(t *testing.T) {
-	transport, c := engineWire(t)
-	v := newManualView(transport.client)
+	w := newInviteWire(t)
+	v := newManualView(w.client)
 	v.SetSize(100, 24)
 	v.Update(engineKey("a"))
-	v.input.SetValue("  Workstation.tail.example  ")
-	saved := engineRequest(t, v.submitAdd(), c, "node/add", `{"address":"Workstation.tail.example","kind":"pair"}`, `{"id":"manual:Workstation.tail.example","kind":"pair"}`)
+	v.Update(engineKey("  Workstation.tail.example  "))
+	saved := w.request(t, v.Update(enterInviteKey), "node/add", `{"address":"Workstation.tail.example","kind":"pair"}`, `{"id":"manual:Workstation.tail.example","kind":"pair"}`)
 	invite := v.Update(saved)
-	result := engineRequest(t, invite, c, "cluster:invite-node", `{"address":"Workstation.tail.example"}`, `{"state":"pending","pin":"123456"}`)
+	result := w.request(t, invite, "cluster:invite-node", `{"address":"Workstation.tail.example"}`, pendingResult("inv-saved", outcomePinA))
 	v.Update(result)
-	if !strings.Contains(v.View(), "123456") {
-		t.Fatalf("PIN not shown: %s", v.View())
+	if !strings.Contains(v.View(), outcomePinA) {
+		t.Fatal("saved pair PIN not shown")
 	}
 }
 
 func TestManualEngineChoiceIsExplicitAndDoesNotPair(t *testing.T) {
-	transport, c := engineWire(t)
-	v := newManualView(transport.client)
+	w := newInviteWire(t)
+	v := newManualView(w.client)
 	v.SetSize(100, 24)
 	v.Update(engineKey("e"))
 	if !strings.Contains(v.View(), "trusts no PAIR claims") {
 		t.Fatal("engine bypass not explained")
 	}
-	v.input.SetValue("engine.example")
-	saved := engineRequest(t, v.submitAdd(), c, "node/add", `{"address":"engine.example","kind":"engine"}`, `{"id":"manual:engine.example","kind":"engine"}`)
+	v.Update(engineKey("engine.example"))
+	saved := w.request(t, v.Update(enterInviteKey), "node/add", `{"address":"engine.example","kind":"engine"}`, `{"id":"manual:engine.example","kind":"engine"}`)
 	if _, ok := saved.(manualActionMsg); !ok {
-		t.Fatalf("engine triggered pairing: %T", saved)
+		t.Fatal("engine triggered pairing")
 	}
 }
 

@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.4] - 2026-12-22
+
+Desktop 1.1.4 for Apple Silicon Macs; service product and installer 3.2.3. Relay protocol remains v2.
+
+- An incorrect PIN ends the invitation on both Macs. Send a new invitation to try again. The terminal now clears ended PIN prompts without dismissing a newer invitation.
+- Pairing handles delayed replies and cancellation more reliably. An old invitation cannot replace a newer one, and a late cancellation does not undo a completed pairing.
+- Changing a proxy port now checks the port the running engine actually uses, including on verified peers. If the change does not restart the engine, PAIR keeps routing to its active port.
+
 ## [1.1.3] - 2026-12-07
 
 Desktop 1.1.3 for Apple Silicon Macs; service product and installer 3.2.2. Relay protocol remains v2.
