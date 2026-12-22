@@ -7,7 +7,7 @@ import readline from 'readline'
 import { EventEmitter } from 'events'
 import getErrorString from '@/shared/utils/get-error-string'
 import { createStructuredLogger } from '@/shared/utils/log'
-import { redactSensitiveLogText } from '@/electron/redact-log'
+import { isInspectionMethod, redactSensitiveLogText } from '@/electron/redact-log'
 import { MODULAR_HEARTBEAT_TIMEOUT_MS } from '@/shared/constants/modular-runtime'
 import { decodeRelayFrame, encodeSeq, type JsonRpcMessage } from './relay-envelope'
 
@@ -66,6 +66,7 @@ export interface JsonRpcInboundRequest {
 type LlamaCatalogParams = { query?: string }
 
 interface PendingCall {
+    method: string
     resolve: (value: JsonValue | undefined) => void
     reject: (error: Error) => void
     timeout?: ReturnType<typeof setTimeout>
@@ -208,7 +209,7 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
                           this.pending.delete(id)
                           reject(new Error(`${this.name} ${method} timed out`))
                       }, timeoutMs)
-            this.pending.set(id, { resolve, reject, timeout })
+            this.pending.set(id, { method, resolve, reject, timeout })
             this.write(JSON.stringify(message)).catch(err => {
                 if (timeout) clearTimeout(timeout)
                 this.pending.delete(id)
@@ -387,22 +388,19 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
     }
 
     private handleStdout(line: string): void {
-        if (!line) return
-        // Redact only what is logged; `line` stays intact for the parse below so
-        // the pairing flow still receives the real PIN it has to display.
-        this.emit('log', {
-            source: this.name,
-            stream: 'stdout',
-            text: redactSensitiveLogText(line)
-        })
-
-        if (this.protocolMismatch) return
+        if (!line || this.protocolMismatch) return
 
         const frame = decodeRelayFrame(line)
         if (frame.kind === 'decode-error') {
+            // Parsing failed, so no request context can safely identify this body.
+            this.emit('log', {
+                source: this.name,
+                stream: 'stdout',
+                text: 'Malformed JSON-RPC frame omitted'
+            })
             log.warn({
                 sublevel: this.name,
-                message: `${this.name} relay frame decode error: ${redactSensitiveLogText(frame.reason)}`
+                message: `${this.name} relay frame decode error`
             })
             return
         }
@@ -421,6 +419,18 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
         if (this.child && !this.silencePaused) this.armSilenceDeadline(this.child)
 
         const message = frame.message
+        const pendingMethod =
+            typeof message.id === 'number' ? this.pending.get(message.id)?.method : undefined
+        const method = message.method ?? pendingMethod
+        // Do not log opaque or retired replies: without their request context
+        // they may be late inspection responses. Keep the wire delivery intact.
+        if (method && !isInspectionMethod(method)) {
+            this.emit('log', {
+                source: this.name,
+                stream: 'stdout',
+                text: redactSensitiveLogText(line)
+            })
+        }
         if (message.id !== undefined && message.id !== null && message.method) {
             this.emit('request', {
                 source: this.name,

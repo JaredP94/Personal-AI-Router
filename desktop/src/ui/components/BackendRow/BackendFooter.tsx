@@ -49,9 +49,7 @@ export function BackendFooter({
 
     const installedVersion = backend.installedVersion
         ? displayVersion(backend.installedVersion)
-        : backend.updateAvailable
-          ? displayVersion(backend.updateAvailable.currentVersion)
-          : null
+        : null
 
     return (
         <Stack gap="2">

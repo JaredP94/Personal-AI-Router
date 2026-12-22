@@ -98,8 +98,7 @@ describe('renderer store equality guards', () => {
         await useEngineStatusStore.getState().initialize({
             statuses: [initialStatus],
             models: [],
-            activeProgress: [],
-            updateAvailable: []
+            activeProgress: []
         })
         const before = useEngineStatusStore.getState().statusByNode
 
@@ -141,8 +140,7 @@ describe('renderer store equality guards', () => {
         await useEngineModelsStore.getState().initialize({
             statuses: [],
             models: [initialModels],
-            activeProgress: [],
-            updateAvailable: []
+            activeProgress: []
         })
         const before = useEngineModelsStore.getState().models
 

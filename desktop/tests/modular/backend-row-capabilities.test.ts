@@ -49,18 +49,11 @@ const backend: BackendInfo = {
     processStatus: 'stopped',
     port: 11434,
     proxyPort: 54301,
-    models: [],
-    updateAvailable: {
-        currentVersion: '1',
-        latestVersion: '2',
-        releaseUrl: 'https://example.test',
-        installType: 'managed'
-    }
+    models: []
 }
 let container: HTMLDivElement
 let root: Root
 const install = vi.fn()
-const update = vi.fn()
 
 function render(flags: EngineCapabilityFlags | null, installed = true): void {
     act(() => {
@@ -139,7 +132,6 @@ describe('BackendRow reported capability gates', () => {
         vi.stubGlobal('pairApi', {
             engines: {
                 install,
-                update,
                 getSettings: () => new Promise<EngineSettingsSnapshot>(() => {}),
                 onSettingsChanged: () => () => {},
                 onSettingsDisconnected: () => () => {}
@@ -172,20 +164,13 @@ describe('BackendRow reported capability gates', () => {
         expect(install).toHaveBeenCalledExactlyOnceWith('ollama', 'local')
     })
 
-    it('does not offer uninstall or reinstall-update without the required capabilities', () => {
+    it('offers manual uninstall only when reported and does not offer reinstall', () => {
         render({ ...supported, uninstall: false })
         expand()
         expect(buttons().find(button => button.textContent === 'Uninstall')).toBeUndefined()
-        const updateButton = buttons().find(button => button.textContent === 'Update')
-        expect(updateButton === undefined || updateButton.disabled).toBe(true)
-        act(() => updateButton?.click())
-        expect(update).not.toHaveBeenCalled()
         render(supported)
         expect(buttons().find(button => button.textContent === 'Uninstall')).toBeDefined()
-        expect(buttons().find(button => button.textContent === 'Update')?.disabled).toBe(false)
-        render({ ...supported, install: false })
-        const reinstallButton = buttons().find(button => button.textContent === 'Update')
-        expect(reinstallButton === undefined || reinstallButton.disabled).toBe(true)
+        expect(buttons().find(button => button.textContent === 'Update')).toBeUndefined()
     })
 
     it('uses the revisioned settings authority rather than the old port capability', () => {

@@ -12,6 +12,8 @@ import type {
     EngineHubLookupResponse,
     EngineHubSearchResponse,
     EngineInitialState,
+    EngineInspectionView,
+    EngineInspectionViewAction,
     EngineStatePatch,
     EngineCommandPayload
 } from '@/shared/types/engine-api'
@@ -42,8 +44,10 @@ export interface IEngineApi {
     onSettingsChanged(callback: (snapshot: EngineSettingsSnapshot) => void): () => void
     onSettingsDisconnected(callback: (target: { nodeId: string }) => void): () => void
 
-    /** Fetch initial engine state: statuses, models, progress, and update availability. */
+    /** Fetch initial engine status, models and progress. */
     getInitialState(): Promise<EngineInitialState>
+    setInspectionView(action: EngineInspectionViewAction): Promise<null>
+    onInspection(callback: (view: EngineInspectionView) => void): () => void
 
     /** Start or stop an engine process on a node. */
     toggle(engineType: EngineType, nodeId: string): void
@@ -85,8 +89,6 @@ export interface IEngineApi {
     onProgress(callback: (progress: EngineProgress) => void): () => void
     /** An engine progress entry was removed (operation completed). */
     onProgressRemove(callback: (key: string) => void): () => void
-    /** Trigger a one-click update (managed installs only). Fire-and-forget. */
-    update(engineType: EngineType, nodeId: string): void
 }
 
 function fireCommand(transport: ServiceTransport, payload: EngineCommandPayload): void {
@@ -110,6 +112,8 @@ export function createEngineApi(transport: ServiceTransport): IEngineApi {
         onSettingsDisconnected: callback =>
             transport.subscribePush('engines:settings-disconnected', callback),
         getInitialState: () => transport.invoke('engines:get-initial'),
+        setInspectionView: action => transport.invoke('engines:inspection-view', action),
+        onInspection: cb => transport.subscribePush('engines:inspection', cb),
 
         cancelModelPull: (engineType, nodeId, model, opId) =>
             fireCommand(transport, { command: 'cancelModelPull', engineType, nodeId, model, opId }),
@@ -168,8 +172,6 @@ export function createEngineApi(transport: ServiceTransport): IEngineApi {
         onStateChanged: cb => transport.subscribePush('engines:state-changed', cb),
         onProgress: cb => transport.subscribePush('engines:progress-changed', cb),
         onProgressRemove: cb =>
-            transport.subscribePush('engines:progress-cleared', ({ key }) => cb(key)),
-        update: (engineType, nodeId) =>
-            fireCommand(transport, { command: 'update', engineType, nodeId })
+            transport.subscribePush('engines:progress-cleared', ({ key }) => cb(key))
     }
 }

@@ -188,8 +188,7 @@ function createWindowHarness(options?: {
     const emptyEngineInitial: EngineInitialState = {
         statuses: [],
         models: [],
-        activeProgress: [],
-        updateAvailable: []
+        activeProgress: []
     }
 
     const noopUnsub = (): void => {}
@@ -358,8 +357,7 @@ describe('hidden/minimized renderer store convergence and bootstrap invite order
                 }
             ],
             models: [],
-            activeProgress: [],
-            updateAvailable: []
+            activeProgress: []
         })
         await useClusterInvitationsStore.getState().initialize({
             info: { clusterId: null, isClustered: false, clusterFriendlyName: '' },

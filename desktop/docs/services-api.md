@@ -29,6 +29,7 @@
 - ⚠️ nvpair-engine-manager → engine:describe
 - ⚠️ nvpair-engine-manager → engine:errors
 - ⚠️ nvpair-engine-manager → engine:get-launch
+- ⚠️ nvpair-engine-manager → engine:inspect-updates
 - ⚠️ nvpair-engine-manager → engine:logs
 - ⚠️ nvpair-engine-manager → engine:preview-launch
 - ⚠️ nvpair-engine-manager → engine:remote-apply-load-profile
@@ -54,10 +55,7 @@
 - ⚠️ nvpair-node-settings → settings/set-engine-allow-lan-bind
 - ⚠️ nvpair-node-settings → settings/set-force-ports
 - ⚠️ nvpair-ui-broker → discovery:unsubscribe
-- ⚠️ nvpair-ui-broker → engine:configure-launch
-- ⚠️ nvpair-ui-broker → engine:set-reserved-port
 - ⚠️ nvpair-ui-broker → engine:unsubscribe
-- ⚠️ nvpair-ui-broker → internal:set-reserved-port
 - ⚠️ nvpair-ui-broker → metrics:unsubscribe
 - ⚠️ nvpair-ui-broker → proxy:get-status
 - ⚠️ nvpair-ui-broker → proxy:unsubscribe
@@ -167,6 +165,7 @@
 | `engine:settings-changed` | notification (we consume) | ✅ yes |
 | `engine:settings-disconnected` | notification (we consume) | ✅ yes |
 | `engine:state-changed` | notification (we consume) | ✅ yes |
+| `engine:updates-changed` | notification (we consume) | ➖ ignored |
 | `errors:clear` | notification (we consume) | ✅ yes |
 | `errors:report` | notification (we consume) | ✅ yes |
 | `engine:action` | request (we call) | ✅ yes |
@@ -179,6 +178,7 @@
 | `engine:get-installed` | request (we call) | ✅ yes |
 | `engine:get-launch` | request (we call) | ⚠️ not called |
 | `engine:get-load-profile` | request (we call) | ✅ yes |
+| `engine:inspect-updates` | request (we call) | ⚠️ not called |
 | `engine:install` | request (we call) | ✅ yes |
 | `engine:install-tool` | request (we call) | ✅ yes |
 | `engine:logs` | request (we call) | ⚠️ not called |
@@ -299,6 +299,8 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | Method | Direction | In bridge? |
 |---|---|---|
 | `app:ready` | notification (TUI consumes) | ✅ yes |
+| `broker:engine-updates-changed` | notification (TUI consumes) | ✅ yes |
+| `broker:engine-updates-source` | notification (TUI consumes) | ✅ yes |
 | `cluster:identity-changed` | notification (TUI consumes) | ✅ yes |
 | `cluster:invite-canceled` | notification (TUI consumes) | ✅ yes |
 | `cluster:invite-declined` | notification (TUI consumes) | ✅ yes |
@@ -317,6 +319,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `workers:update` | notification (TUI consumes) | ✅ yes |
 | `workloads:remove` | notification (TUI consumes) | ✅ yes |
 | `workloads:upsert` | notification (TUI consumes) | ✅ yes |
+| `broker:inspect-engine-updates` | request (TUI sends) | ✅ yes |
 | `broker:resync` | request (TUI sends) | ✅ yes |
 | `cluster:get-node-id` | request (TUI sends) | ✅ yes |
 | `cluster:invite-node` | request (TUI sends) | ✅ yes |
@@ -376,6 +379,8 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | Method | Direction | In bridge? |
 |---|---|---|
 | `app:ready` | notification (we consume) | ✅ yes |
+| `broker:engine-updates-changed` | notification (we consume) | ✅ yes |
+| `broker:engine-updates-source` | notification (we consume) | ✅ yes |
 | `broker:epoch` | notification (we consume) | ✅ yes |
 | `discovery:nodes-changed` | notification (we consume) | ✅ yes |
 | `engine:remote-progress` | notification (we consume) | ✅ yes |
@@ -392,6 +397,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `workers:update` | notification (we consume) | ✅ yes |
 | `workloads:progress` | notification (we consume) | ✅ yes |
 | `workloads:upsert` | notification (we consume) | ✅ yes |
+| `broker:inspect-engine-updates` | request (we call) | ✅ yes |
 | `broker:resync` | request (we call) | ✅ yes |
 | `connection/cluster-auto-sync` | request (we call) | ➖ ignored |
 | `connection/cluster-identity` | request (we call) | ✅ yes |
@@ -402,7 +408,6 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `engine:apply-load-profile` | request (we call) | ✅ yes |
 | `engine:apply-settings` | request (we call) | ✅ yes |
 | `engine:cancel-pull` | request (we call) | ✅ yes |
-| `engine:configure-launch` | request (we call) | ⚠️ not called |
 | `engine:get-load-profile` | request (we call) | ✅ yes |
 | `engine:get-settings` | request (we call) | ✅ yes |
 | `engine:install` | request (we call) | ✅ yes |
@@ -412,12 +417,10 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `engine:remote-cancel-pull` | request (we call) | ✅ yes |
 | `engine:remote-pull-model` | request (we call) | ✅ yes |
 | `engine:set-port` | request (we call) | ✅ yes |
-| `engine:set-reserved-port` | request (we call) | ⚠️ not called |
 | `engine:start` | request (we call) | ✅ yes |
 | `engine:subscribe` | request (we call) | ✅ yes |
 | `engine:unsubscribe` | request (we call) | ⚠️ not called |
 | `errors:get-initial` | request (we call) | ✅ yes |
-| `internal:set-reserved-port` | request (we call) | ⚠️ not called |
 | `metrics:get-node-metrics` | request (we call) | ✅ yes |
 | `metrics:subscribe` | request (we call) | ✅ yes |
 | `metrics:unsubscribe` | request (we call) | ⚠️ not called |

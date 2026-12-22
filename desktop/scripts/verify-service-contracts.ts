@@ -22,6 +22,7 @@
 
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
     modularFirewallBinaryBaseNames,
     modularShippedBinaryBaseNames
@@ -161,8 +162,13 @@ function extractSurface(dir: string): BinarySurface {
     for (const file of files) {
         const rel = path.basename(file)
         const lines = readFileSync(file, 'utf8').split('\n')
+        const broker = path.basename(dir) === 'nvpair-ui-broker'
+        let brokerFunction = ''
         lines.forEach((line, idx) => {
             const lineNo = idx + 1
+            if (broker && line.startsWith('func ')) {
+                brokerFunction = /^func \(b \*Broker\) (\w+)\(/.exec(line)?.[1] ?? ''
+            }
             if (!line.includes('signal.Notify')) {
                 for (const m of line.matchAll(NOTIFY_LITERAL_RE)) {
                     if (isMethodish(m[1])) surface.notifications.add(m[1])
@@ -179,6 +185,21 @@ function extractSurface(dir: string): BinarySurface {
                 }
             }
             if (/^\s*case\s+/.test(line)) {
+                // These broker switches receive worker events, not incoming RPCs.
+                if (
+                    brokerFunction === 'forwardEngineNotification' ||
+                    brokerFunction === 'forwardDownloadInstance'
+                )
+                    return
+                // The broker reserves private methods by answering Method Not
+                // Found at ingress. Such rejection cases expose no request.
+                if (
+                    brokerFunction === 'handleMessage' &&
+                    /^\s*(?:if err :=|_ =) b\.codec\.RespondError\(msg\.ID, -32601,/.test(
+                        lines[idx + 1] ?? ''
+                    )
+                )
+                    return
                 for (const m of line.matchAll(QUOTED_RE)) {
                     if (isMethodish(m[1])) surface.requests.add(m[1])
                 }
@@ -190,6 +211,33 @@ function extractSurface(dir: string): BinarySurface {
         })
     }
     return surface
+}
+
+function readGoWithoutComments(file: string): string {
+    return readFileSync(file, 'utf8').replace(
+        /"(?:\\.|[^"\\])*"|`[^`]*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+        token =>
+            token.startsWith('//') || token.startsWith('/*') ? token.replace(/[^\n]/g, ' ') : token
+    )
+}
+
+/** Only package-level string constants, distinct from function-local method assignments. */
+function tuiPackageConstants(sources: readonly string[]): Map<string, string> {
+    const methods = new Map<string, string>()
+    for (const source of sources) {
+        let group = false
+        for (const line of source.split('\n')) {
+            if (/^const\s*\(\s*$/.test(line)) group = true
+            else if (group && /^\s*\)\s*$/.test(line)) group = false
+            else {
+                const declaration = group ? line.trimStart() : /^const\s+(.+)$/.exec(line)?.[1]
+                const match =
+                    declaration && /^(\w+)(?:\s+string)?\s*=\s*"([^"]+)"\s*$/.exec(declaration)
+                if (match && isMethodish(match[2])) methods.set(match[1], match[2])
+            }
+        }
+    }
+    return methods
 }
 
 /**
@@ -208,28 +256,36 @@ function extractTuiSurface(dir: string): BinarySurface {
         dynamic: [],
         dynamicRequests: []
     }
-    for (const file of listGoFiles(dir)) {
-        const source = readFileSync(file, 'utf8').replace(
-            /"(?:\\.|[^"\\])*"|`[^`]*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
-            token =>
-                token.startsWith('//') || token.startsWith('/*')
-                    ? token.replace(/[^\n]/g, ' ')
-                    : token
-        )
+    const sources = listGoFiles(dir).map(file => ({ file, source: readGoWithoutComments(file) }))
+    const packages = new Map<string, Map<string, string>>()
+    for (const { file, source } of sources) {
+        const directory = path.dirname(file)
+        let constants = packages.get(directory)
+        if (!constants) {
+            constants = tuiPackageConstants(
+                sources
+                    .filter(item => path.dirname(item.file) === directory)
+                    .map(item => item.source)
+            )
+            packages.set(directory, constants)
+        }
+        const addNotification = (operand: string): void => {
+            const method = /^"([^"]+)"$/.exec(operand)?.[1] ?? constants.get(operand)
+            if (method && isMethodish(method)) surface.notifications.add(method)
+        }
         let depth = 0
         const methodSwitches: number[] = []
         source.split('\n').forEach(line => {
             if (/\bswitch\s+[\w.]*Method\s*\{/.test(line)) methodSwitches.push(depth + 1)
             if (methodSwitches.includes(depth)) {
-                const cases = /^\s*case\s+((?:"[^"]+"\s*,?\s*)+):/.exec(line)
-                if (cases) {
-                    for (const match of cases[1].matchAll(QUOTED_RE)) {
-                        if (isMethodish(match[1])) surface.notifications.add(match[1])
-                    }
-                }
+                const cases = /^\s*case\s+((?:"[^"]+"|\w+)(?:\s*,\s*(?:"[^"]+"|\w+))*)\s*:/.exec(
+                    line
+                )
+                if (cases)
+                    for (const match of cases[1].matchAll(/"[^"]+"|\w+/g)) addNotification(match[0])
             }
-            for (const match of line.matchAll(/\b(?:[\w.]*Method|method)\s*==\s*"([^"]+)"/g)) {
-                if (isMethodish(match[1])) surface.notifications.add(match[1])
+            for (const match of line.matchAll(/\b(?:[\w.]*Method|method)\s*==\s*("[^"]+"|\w+)/g)) {
+                addNotification(match[1])
             }
             const braces = line.replace(/"(?:\\.|[^"\\])*"|`[^`]*`/g, '')
             depth += [...braces.matchAll(/\{/g)].length - [...braces.matchAll(/\}/g)].length
@@ -260,6 +316,8 @@ function extractTuiSurface(dir: string): BinarySurface {
                     )
                         continue
                 }
+                const constant = constants.get(expression)
+                if (!values.length && constant) values.push(`"${constant}"`)
                 if (!values.length) values.push(expression)
                 for (const value of values) {
                     const literal = /^"([^"]+)"$/.exec(value)
@@ -283,6 +341,10 @@ function extractTuiSurface(dir: string): BinarySurface {
         }
     }
     return surface
+}
+
+export function inventoryGoSurface(dir: string): BinarySurface {
+    return path.basename(dir) === 'nvpair-tui' ? extractTuiSurface(dir) : extractSurface(dir)
 }
 
 function listTsFiles(target: string): string[] {
@@ -373,7 +435,7 @@ function buildReports(
             continue
         }
         const isClient = dir === 'nvpair-tui'
-        const surface = isClient ? extractTuiSurface(abs) : extractSurface(abs)
+        const surface = inventoryGoSurface(abs)
         const rows: MethodRow[] = []
         for (const method of [...surface.notifications].sort()) {
             const referenced = uiText.includes(method)
@@ -696,4 +758,4 @@ function main(): void {
     }
 }
 
-main()
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()

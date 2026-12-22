@@ -28,6 +28,8 @@ import type {
     EngineHubLookupResponse,
     EngineHubSearchResponse,
     EngineInitialState,
+    EngineInspectionView,
+    EngineInspectionViewAction,
     EngineStatePatch
 } from '@/shared/types/engine-api'
 import type { EngineProgress, EngineType } from '@/shared/types/engines'
@@ -138,6 +140,7 @@ export interface WsInvokeChannelMap {
 
     // Engines
     'engines:get-initial': { request: void; response: EngineInitialState }
+    'engines:inspection-view': { request: EngineInspectionViewAction; response: null }
     'engines:get-load-profile': { request: LoadProfileTarget; response: LoadProfileSnapshot }
     'engines:preview-load-profile': { request: LoadProfileRequest; response: LoadProfilePreview }
     'engines:apply-load-profile': { request: LoadProfileRequest; response: LoadProfileSnapshot }
@@ -200,6 +203,7 @@ export interface WsPushChannelMap {
     'engines:settings-disconnected': { nodeId: string }
     'engines:progress-changed': EngineProgress
     'engines:progress-cleared': { key: string }
+    'engines:inspection': EngineInspectionView
 
     // Metrics
     'metrics:update': NodeItemMetrics

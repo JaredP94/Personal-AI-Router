@@ -1888,8 +1888,7 @@ class ModularBridgeState {
         return {
             statuses,
             models,
-            activeProgress: Array.from(this.activePulls.values()),
-            updateAvailable: []
+            activeProgress: Array.from(this.activePulls.values())
         }
     }
 

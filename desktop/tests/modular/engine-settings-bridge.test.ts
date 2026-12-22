@@ -165,9 +165,9 @@ describe('unified settings bridge', () => {
         )
     })
 
-    it('updates llama.cpp through atomic install without uninstalling the working tree', async () => {
+    it('preserves explicit llama.cpp install without uninstalling the working tree', async () => {
         await handleServiceBridgeInvoke('engine:command', {
-            command: 'update',
+            command: 'install',
             engineType: 'llamacpp',
             nodeId: 'local-node'
         })

@@ -24,6 +24,20 @@ import type { JsonValue } from '@/shared/types/json'
 
 const REDACTED = '[redacted]'
 
+const INSPECTION_METHODS = new Set([
+    'broker:inspect-engine-updates',
+    'broker:engine-updates-changed',
+    'broker:engine-updates-source',
+    'engine:inspect-updates',
+    'engine:updates-changed'
+])
+
+// Inspection facts and malformed lookalikes stay in the local read projection,
+// not in regular logs or debug exports (including from older wildcard brokers).
+export function isInspectionMethod(method: string): boolean {
+    return INSPECTION_METHODS.has(method)
+}
+
 /** JSON keys whose values never belong in a log sink. */
 const SENSITIVE_KEYS = new Set([
     'pin',

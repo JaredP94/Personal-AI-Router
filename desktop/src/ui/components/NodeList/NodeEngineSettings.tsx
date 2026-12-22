@@ -6,7 +6,6 @@ import { Stack } from '@nvidia/foundations-react-core'
 import { useNodesStore } from '@/ui/stores/nodes.store'
 import { useEngineModelsStore } from '@/ui/stores/engine-models.store'
 import { useEngineStatusStore } from '@/ui/stores/engine-status.store'
-import { useEngineUpdateAvailableStore } from '@/ui/stores/engine-update-available.store'
 import { useConnectionStore } from '@/ui/stores/connection.store'
 import type { BackendInfo } from '@/ui/types/engine-info'
 import {
@@ -16,6 +15,7 @@ import {
 } from '@/shared/constants/engines'
 import { BackendRow } from '@/ui/components/BackendRow/BackendRow'
 import { InlineErrorBanner } from '@/ui/components/InlineErrorBanner'
+import { EngineInspectionPanel } from './EngineInspectionPanel'
 
 /**
  * Inline engine editor for a single node, rendered inside the overview node
@@ -23,12 +23,18 @@ import { InlineErrorBanner } from '@/ui/components/InlineErrorBanner'
  * used to live in the standalone Edit Node window — minus the window chrome
  * (AppBar / WindowDropDown / ErrorModal / background shell).
  */
-export default function NodeEngineSettings({ nodeId }: { nodeId: string }) {
+export default function NodeEngineSettings({
+    nodeId,
+    inspectionActive
+}: {
+    nodeId: string
+    inspectionActive: boolean
+}) {
     const node = useNodesStore(state => state.nodes.get(nodeId))
     const selfId = useConnectionStore(state => state.selfId)
 
     // The fingerprints below subscribe to the engine stores so this component
-    // re-renders when the underlying status/models/update data changes. The
+    // re-renders when the underlying status/models data changes. The
     // actual data is read from the stores via getState() in the map below.
     const engineFingerprint = useEngineStatusStore(state => {
         const nodeStatuses = state.statusByNode.get(nodeId)
@@ -41,15 +47,6 @@ export default function NodeEngineSettings({ nodeId }: { nodeId: string }) {
         }
         return parts.join('|')
     })
-    const updateAvailableFingerprint = useEngineUpdateAvailableStore(state => {
-        const parts: string[] = []
-        for (const [k, v] of state.entries) {
-            if (!k.startsWith(`${nodeId}:`)) continue
-            parts.push(`${k}:${v.currentVersion}->${v.latestVersion}:${v.installType}`)
-        }
-        return parts.join('|')
-    })
-    void updateAvailableFingerprint
     const modelsFingerprint = useEngineModelsStore(state => {
         let fp = ''
         for (const type of EnabledEngineTypes) {
@@ -84,7 +81,6 @@ export default function NodeEngineSettings({ nodeId }: { nodeId: string }) {
             const statusKnown = statusStore.statusByNode.get(nodeId)?.has(type) ?? false
             const status = statusStore.getStatus(nodeId, type)
             const models = useEngineModelsStore.getState().getModels(nodeId, type)
-            const updateAvailable = useEngineUpdateAvailableStore.getState().getInfo(nodeId, type)
 
             return {
                 backend: {
@@ -97,8 +93,7 @@ export default function NodeEngineSettings({ nodeId }: { nodeId: string }) {
                     models: models.models,
                     docsUrl: EngineDefaultLinks[type]?.docsUrl,
                     installUrl: EngineDefaultLinks[type]?.installUrl,
-                    installedVersion: status.installedVersion,
-                    updateAvailable
+                    installedVersion: status.installedVersion
                 },
                 statusKnown
             }
@@ -107,6 +102,7 @@ export default function NodeEngineSettings({ nodeId }: { nodeId: string }) {
 
     return (
         <Stack gap="6" className="pt-1 pb-2">
+            {inspectionActive && selfId && !isRemote && <EngineInspectionPanel key={nodeId} />}
             {isDisconnected ? (
                 <InlineErrorBanner
                     severity="warning"

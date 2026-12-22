@@ -506,40 +506,6 @@ function routeEngineManagerCommand(payload: WsInvokeRequest<'engine:command'>): 
                 true
             )
             break
-        case 'update':
-            if (payload.engineType === 'llamacpp') {
-                // Archive replacement/rollback belongs to Go. Never uninstall
-                // the working copy first; a running engine asks to stop first.
-                state.beginLocalEngineOp(payload.engineType, 'installing')
-                supervisor.sendProcess(
-                    'broker',
-                    'engine:install',
-                    { engine, start: true },
-                    failPendingOp('update', 'install'),
-                    true
-                )
-                break
-            }
-            // The engine-manager serializes per-engine ops via its lifecycle
-            // lock, so the queued install waits for the uninstall to finish. The
-            // uninstall's engine:state-changed briefly clears this, then the
-            // install's progress re-establishes `installing`.
-            state.beginLocalEngineOp(payload.engineType, 'installing')
-            supervisor.sendProcess(
-                'broker',
-                'engine:uninstall',
-                { engine },
-                failPendingOp('update', 'uninstall'),
-                true
-            )
-            supervisor.sendProcess(
-                'broker',
-                'engine:install',
-                { engine, start: true },
-                failPendingOp('update', 'install'),
-                true
-            )
-            break
         case 'toggle':
             void toggleLocalEngine(engine, payload.engineType)
             break
@@ -706,10 +672,7 @@ function routeRemoteEngineCommand(payload: WsInvokeRequest<'engine:command'>): v
             }
             break
         case 'uninstall':
-        case 'update':
-            refuseRemote(
-                `${payload.command} is only available on the local node — remote uninstall/update is not supported yet.`
-            )
+            refuseRemote('Uninstall is only available on the local node.')
             break
         case 'setPorts':
             refuseRemote(
@@ -740,6 +703,10 @@ function routeRemoteEngineCommand(payload: WsInvokeRequest<'engine:command'>): v
 
 async function handleEngineCommand(payload?: WsInvokeRequest<'engine:command'>): Promise<null> {
     if (!payload) return null
+    // IPC can still carry a command from an older renderer. Never reinterpret
+    // the retired destructive shortcut as either a lifecycle action or a read.
+    const command: string = payload.command
+    if (command === 'update') return null
     const supervisor = getModularSupervisor()
 
     // "Load" loads a model into the engine's memory/VRAM — never proxy routing.
@@ -1388,6 +1355,12 @@ const EMPTY_SERVICE_BRIDGE_HANDLERS: BridgeHandlerMap = {
     'cluster:abandon-if-solo': () => handleClusterAbandonIfSolo(),
 
     'engines:get-initial': () => getModularBridgeState().getEngineInitialState(),
+    'engines:inspection-view': payload => {
+        // The renderer supplies only its view lifetime and intent, never a target or facts.
+        if (payload && typeof payload === 'object' && Object.keys(payload).length === 2)
+            getModularSupervisor().setInspectionView(payload)
+        return null
+    },
     'engines:get-load-profile': async payload =>
         parseLoadProfile(
             await getModularSupervisor().callProcess(

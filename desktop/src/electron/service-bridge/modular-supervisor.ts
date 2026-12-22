@@ -27,6 +27,8 @@ import {
 } from './modular-state'
 import { emitBridgePush } from './broadcaster'
 import { parseEngineSettings } from './engine-settings'
+import { EngineInspection } from './engine-inspection'
+import type { EngineInspectionViewAction } from '@/shared/types/engine-api'
 import { resolvePullCatchError } from './pull-error-handling'
 import { serviceLogLevel } from './service-log-level'
 import { engineManagerEngineName } from './empty-handlers'
@@ -453,6 +455,16 @@ class ModularSupervisor {
     private activeResync: EpochResyncPass | null = null
     private unsubscribePowerEvents: (() => void) | null = null
 
+    private readonly inspection = new EngineInspection(
+        (method, params, timeout) => this.callProcess('broker', method, params, timeout),
+        view => emitBridgePush('engines:inspection', view),
+        () => this.hasProcess('broker') && !this.shuttingDown
+    )
+
+    setInspectionView(action: EngineInspectionViewAction): void {
+        this.inspection.view(action)
+    }
+
     get ready(): boolean {
         return this.isReady && this.brokerReady
     }
@@ -468,6 +480,7 @@ class ModularSupervisor {
             getModularBridgeState().interruptModelPulls()
             this.currentEpoch = epoch
             this.epochObservation++
+            this.inspection.reset(this.hasProcess('broker') && !this.shuttingDown)
             this.releaseWorkloadSnapshot(this.activeResync)
         }
         this.serviceEpochRecovery()
@@ -481,6 +494,7 @@ class ModularSupervisor {
     }
 
     private invalidateEpochRecovery(): void {
+        this.inspection.reset(false)
         getModularBridgeState().interruptModelPulls()
         this.resyncLifecycle++
         this.releaseWorkloadSnapshot(this.activeResync)
@@ -1635,6 +1649,17 @@ class ModularSupervisor {
             if (notification.epoch) {
                 this.noteEpoch(notification.epoch)
             }
+        }
+
+        if (notification.method === 'broker:engine-updates-source') {
+            if (notification.source === 'broker' && notification.epoch)
+                this.inspection.onSource(notification.params)
+            return
+        }
+        if (notification.method === 'broker:engine-updates-changed') {
+            if (notification.source === 'broker' && notification.epoch)
+                this.inspection.onChanged(notification.params)
+            return
         }
 
         if (notification.method === 'heartbeat' || notification.method === 'broker:epoch') {

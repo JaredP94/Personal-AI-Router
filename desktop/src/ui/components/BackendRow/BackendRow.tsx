@@ -19,7 +19,6 @@ import { ConfirmModal } from '@/ui/components/ConfirmModal'
 import { ModelSection } from '@/ui/components/ModelManager/ModelSection'
 import { BackendHeader } from './BackendHeader'
 import { BackendFooter } from './BackendFooter'
-import { BackendUpdateBanner } from './BackendUpdateBanner'
 import { EngineSettingsSection } from './EngineSettingsSection'
 
 /**
@@ -37,7 +36,6 @@ function syntheticPendingStatus(
 ): EngineProcessStatus | null {
     switch (action) {
         case 'install':
-        case 'update':
             return 'installing'
         case 'uninstall':
             return 'uninstalling'
@@ -161,10 +159,6 @@ export function BackendRow({
         window.pairApi.engines.uninstall(backend.type, nodeId)
     }, [backend.type, nodeId])
 
-    const handleUpdate = useCallback(() => {
-        window.pairApi.engines.update(backend.type, nodeId)
-    }, [backend.type, nodeId])
-
     const requestUninstall = useCallback(() => {
         setConfirmUninstall(true)
     }, [])
@@ -175,19 +169,11 @@ export function BackendRow({
     }, [isUnavailable])
 
     // Lifecycle and model actions use the owning peer's reported flags;
-    // uninstall and update remain local-only.
+    // uninstall remains local-only.
     const controlsDisabled = isTransitioning
 
     const content = expanded ? (
         <Stack gap="4" className="max-w-full overflow-hidden pt-4">
-            <BackendUpdateBanner
-                backend={displayBackend}
-                disabled={
-                    controlsDisabled || !isLocalNode || !reported.install || !reported.uninstall
-                }
-                onUpdate={handleUpdate}
-            />
-
             {canShowAccordions && (
                 <ModelSection backend={displayBackend} nodeId={nodeId} disabled={isTransitioning} />
             )}

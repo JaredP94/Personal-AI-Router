@@ -106,22 +106,6 @@ export interface EngineProgress {
     error?: string
 }
 
-/**
- * Available engine-update signal for one engine on one node. The backend
- * reports it per node; PAIR receives it through `engines:state-changed` and
- * the renderer's `engine-update-available.store`, so the Edit Node UI can
- * surface an Update affordance for any node — local or remote — the user can
- * reach in the cluster.
- */
-export interface EngineUpdateAvailable {
-    nodeId: string
-    engineType: EngineType
-    currentVersion: string
-    latestVersion: string
-    releaseUrl: string
-    installType: 'managed' | 'external'
-}
-
 export interface EngineModels {
     /** Engine-scoped, non-sensitive downloaded inventory diagnostic. */
     downloadError?: string
