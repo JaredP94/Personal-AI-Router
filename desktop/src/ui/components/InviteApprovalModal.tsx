@@ -92,11 +92,13 @@ function InviteApprovalForm({ invite }: { invite: Invite }) {
                 mounted.current &&
                 useClusterInvitationsStore.getState().activeInviteId === inviteId
             ) {
-                setError(
-                    accept
-                        ? 'Could not respond to the invitation.'
-                        : 'Could not decline the invitation.'
-                )
+                if (accept) {
+                    setError('Could not respond to the invitation.')
+                } else {
+                    // A worker outage must not block access to Settings. Only
+                    // dismiss the form; the pending card belongs to main.
+                    store.clearActiveInvite()
+                }
             }
         }
     }

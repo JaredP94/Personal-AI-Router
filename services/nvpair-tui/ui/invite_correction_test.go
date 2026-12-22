@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"nvpair-tui/rpc"
+
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -187,6 +189,25 @@ func TestCorrectionSubmissionInvalidatesRemountSnapshot(t *testing.T) {
 	deliver(v, w.respond(t, read, `{"inviteId":"inv-correction","state":"pending","attemptsRemaining":2}`))
 	if !strings.Contains(v.View(), "1 attempt remaining") || strings.Contains(v.View(), "2 attempts remaining") {
 		t.Fatal("pre-submission snapshot overwrote the more recent count")
+	}
+}
+
+func TestCorrectionTransientFailureKeepsInviteForRefresh(t *testing.T) {
+	v, w := correctionFixture(t)
+	deliver(v, w.respond(t, startCorrection(t, v, w), `{"inviteId":"inv-correction","state":"pending","attemptsRemaining":2}`))
+	deliver(v, w.reply(t, startCorrection(t, v, w), rpc.Message{Error: &rpc.RPCError{Code: -32000, Message: "unavailable"}}))
+	if !strings.Contains(v.View(), "accept invite failed") || !strings.Contains(v.View(), "press a to accept") ||
+		strings.Contains(v.View(), "remaining") || v.input.Value() != "" {
+		t.Fatal("transient failure lost prompt or retained stale count or input")
+	}
+	deliver(v, w.request(t, v.refreshInvite(), "cluster:invite-status", `{"inviteId":"inv-correction"}`,
+		`{"inviteId":"inv-correction","state":"pending","attemptsRemaining":1}`))
+	if !strings.Contains(v.View(), "1 attempt remaining") {
+		t.Fatal("status refresh did not recover current count")
+	}
+	deliver(v, w.reply(t, startCorrection(t, v, w), rpc.Message{Error: &rpc.RPCError{Code: -32001, Message: "unknown invitation"}}))
+	if v.pending != nil || v.refreshInvite() != nil {
+		t.Fatal("unknown invite kept a stale prompt")
 	}
 }
 

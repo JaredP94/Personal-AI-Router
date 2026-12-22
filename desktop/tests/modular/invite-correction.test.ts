@@ -136,6 +136,33 @@ afterEach(() => {
 })
 
 describe('inbound PIN correction', () => {
+    it.each(['Close', 'Decline'])(
+        'allows %s during an outage without losing the invite',
+        async label => {
+            const entry = invite({ attemptsRemaining: 1 })
+            respondToInvite.mockRejectedValueOnce(new Error('Worker unavailable'))
+            await act(async () => {
+                selectPending(entry)
+                showModal()
+            })
+            typeSyntheticPin()
+            const control =
+                label === 'Close'
+                    ? document.querySelector<HTMLButtonElement>('button[aria-label="Close"]')
+                    : button(label)
+            expect(control).toBeTruthy()
+            await act(async () => control?.click())
+            expect(store.getState().activeInviteId).toBeNull()
+            expect(document.querySelector('input')).toBeNull()
+            expect(store.getState().pendingInvites).toEqual([entry])
+            await act(async () => store.getState().setActiveInvite(entry.inviteId))
+            expect(pinInput().value).toBe('')
+            expect(document.body.textContent).toContain('1 attempt remaining')
+            expect(respondToInvite).toHaveBeenCalledTimes(1)
+            expect(respondToInvite).toHaveBeenCalledWith(entry.inviteId, false, undefined)
+        }
+    )
+
     it('declines a pending Settings card without selecting it or disturbing another prompt', async () => {
         const entry = invite()
         const other = invite({ inviteId: 'other' })

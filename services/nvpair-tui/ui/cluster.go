@@ -334,7 +334,9 @@ func (v *clusterView) finishInviteResponse(msg clusterRespondMsg) {
 		}
 		return
 	}
-	if v.pending != nil && v.pending.InviteID == id {
+	// A failed call says nothing about admission. Keep the invitation ID
+	// for a status refresh, never the submitted digits or previous count.
+	if v.pending != nil && v.pending.InviteID == id && (valid || unknownInvite(msg.err)) {
 		v.clearInvitePrompt()
 	}
 	if !v.outbound.owns(msg.owner) {
@@ -355,6 +357,12 @@ func (v *clusterView) finishInviteResponse(msg clusterRespondMsg) {
 	}
 }
 
+func unknownInvite(err error) bool {
+	const unknownInviteCode = -32001
+	var rpcErr *rpc.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == unknownInviteCode
+}
+
 func (v *clusterView) finishInviteRefresh(msg clusterInviteStatusMsg) {
 	if msg.owner == nil || msg.owner != v.inviteStatus || v.pending == nil {
 		return
@@ -363,9 +371,7 @@ func (v *clusterView) finishInviteRefresh(msg clusterInviteStatusMsg) {
 	if msg.err != nil {
 		// A transient lookup failure is not a terminal outcome. Do not reuse
 		// a count that could not be refreshed. An unknown invite is gone.
-		const unknownInviteCode = -32001
-		var rpcErr *rpc.RPCError
-		if errors.As(msg.err, &rpcErr) && rpcErr.Code == unknownInviteCode {
+		if unknownInvite(msg.err) {
 			v.clearInvitePrompt()
 		} else {
 			v.pending.AttemptsRemaining = nil
