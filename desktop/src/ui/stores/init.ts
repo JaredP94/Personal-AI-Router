@@ -143,6 +143,7 @@ function cleanupAllStores(): void {
 
 /** Re-reads every domain snapshot in place, keeping existing subscriptions. */
 async function resyncAllStores(): Promise<void> {
+    const applyClusterSnapshot = useClusterInvitationsStore.getState().prepareHydration()
     const appInitial = await fetchAppInitial()
     const clusterInitial = await fetchClusterInitial()
     const isOverview = activeWindowMode === 'overview'
@@ -153,7 +154,7 @@ async function resyncAllStores(): Promise<void> {
         await useDiscoveredNodesStore.getState().refresh()
     }
     if (clusterInitial) {
-        useClusterInvitationsStore.getState().hydrate(clusterInitial)
+        applyClusterSnapshot(clusterInitial)
     } else {
         await useClusterInvitationsStore.getState().refresh()
     }

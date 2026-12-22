@@ -1434,7 +1434,8 @@ class ModularSupervisor {
         const state = getModularBridgeState()
         for (const invite of state.getPendingInvites()) {
             if (!this.ownsEpochRecovery(pass)) return
-            let terminal = false
+            const reconcile = state.capturePendingInviteStatus(invite.inviteId)
+            if (!reconcile) continue
             try {
                 const result = await this.callProcess('broker', 'cluster:invite-status', {
                     inviteId: invite.inviteId
@@ -1445,18 +1446,14 @@ class ModularSupervisor {
                     pass.failed = true
                     continue
                 }
-                terminal = status.state !== 'pending'
+                reconcile(status)
             } catch (error) {
                 if (!this.ownsEpochRecovery(pass)) return
                 if (error instanceof JsonRpcResponseError && error.code === -32001) {
-                    terminal = true
+                    reconcile(null)
                 } else {
                     pass.failed = true
                 }
-            }
-            // A fresh cached object with the same id must not be pruned by an old reply.
-            if (terminal && state.getPendingInvites().includes(invite)) {
-                state.prunePendingInvite(invite.inviteId)
             }
         }
     }
@@ -1864,8 +1861,7 @@ class ModularSupervisor {
      *   invite; drop it so the receiver's PIN prompt dismisses at once.
      * - `cluster:invite-expired`: an unanswered invite hit its TTL. Emitted on
      *   the receiver too, so drop any matching inbound invite.
-     * - `cluster:invite-failed`: a terminal pairing failure (a wrong PIN evicts
-     *   the session); drop any matching inbound invite.
+     * - `cluster:invite-failed`: show the terminal failure and drop the inbound invite.
      * - `nodes:changed`: full membership snapshot.
      * - `cluster:identity-changed`: the local clusterId originated here (create or
      *   adopt-on-join); persist it to node-settings (the cluster_id owner) and
@@ -1908,14 +1904,10 @@ class ModularSupervisor {
             return
         }
         if (notification.method === 'cluster:invite-failed') {
-            // Terminal pairing failure — a wrong PIN evicts the session.
-            // The inviter emits this; on the sender the outbound invite lives in
-            // the renderer pairing hook, reconciled via the cluster:invite-status
-            // poll, so this is normally a no-op here. Prune any matching inbound
-            // invite so a receiver-side PIN prompt / Settings card / CLI cache
-            // dismisses at once (mirror of cluster:invite-canceled).
             const invite = parseInvite(notification.params)
-            getModularBridgeState().prunePendingInvite(invite.inviteId)
+            if (invite.state === 'failed') {
+                getModularBridgeState().capturePendingInviteStatus(invite.inviteId)?.(invite)
+            }
             return
         }
         if (notification.method === 'nodes:changed') {

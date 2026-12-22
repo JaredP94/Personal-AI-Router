@@ -11,6 +11,24 @@ firewall setup, updates and rollback are in scope; Developer ID signing,
 notarization and new platforms are not. Evidence below applies only to the
 stated build and scenario.
 
+## PAIR 1.2.0 qualification
+
+The Apple Silicon package was built from [`1c368658`](https://github.com/JaredP94/Personal-AI-Router/commit/1c368658773afe3ec48db002c17d9da4e3702982) with Node 25.5.0 and Go 1.26.7. Service product and installer are 3.3.0; relay remains v2. The staged app, ZIP and DMG passed resource seal and executable parity checks. All 15 service binaries matched the build revision, arm64 architecture and component versions. The app is ad hoc signed, not Developer ID signed. The DMG is unsigned. Neither is notarized. SHA-256:
+
+- DMG: `54b780ec749eeadfdda000d53947674c55e6482a3c684d9f28acc178575ea27c`
+- App ZIP: `79a7a9aa18f509382204d2cd24f018ed100d045416705a222d5bf4f8673dd170`
+- Service ZIP: `47fd8e33bddcb3f052ea6264d49fa6dbcb79095d0124e9e316213251de370021`
+
+On an M5 Max and an M4 Max running macOS 27.3.1, the packaged cluster managers used disposable profiles over a private network overlay, with explicit addresses rather than multicast discovery. Both Macs took turns inviting with 1.2.0 on both, then with fork 1.1.3 or 1.1.4 on each Mac in turn. All ten cases covered cancellation, a wrong PIN, successful admission, restart and revocation. With two upgraded peers the count fell to two, then one. The third mistake ended the invitation. A correct entry before exhaustion succeeded. With older peers the first mistake ended the invitation, and pairing succeeded on a new one. Switching the older manager to 1.2.0 and back preserved membership in all eight mixed cases.
+
+The packaged Ollama proxies retrieved inventory and routed a synthetic request over the paired connection in all ten configurations. These checks used a supplied discovery snapshot and a loopback fixture, not a live inference engine. They do not qualify Bonjour, automatic updates, clean installation, quarantined first open or recovery of user data from a backup.
+
+In separate expiry runs with each Mac inviting, a wrong entry 35 seconds into the invitation left two attempts. Both peers had cleared the invitation by 315 and 318 seconds respectively, before a new five-minute period from the typo would have elapsed. Both accepted a fresh invitation.
+
+The packaged 1.2.0 terminal on the M5 acted as inviter and receiver against the M4's 1.2.0, 1.1.4 and 1.1.3 managers. The 1.2.0 desktop on the M5 received invitations from all three versions. With two upgraded peers it cleared the input after each mistake, showed two then one remaining, ended the invitation on exhaustion and accepted a correction on a fresh invitation. With older versions it closed after one mistake and paired on a fresh invitation. Desktop outbound pairing was not exercised in this run. The desktop health check found one broker and 13 workers.
+
+Local desktop checks passed (1,079 tests), including contract, dead-code and attribution checks. In disposable Linux arm64 guests, normal and race runs passed for eap-noob, cluster manager, terminal and broker. The cross-process suite passed (134 test events) with a multicast-capable virtual link and no external network.
+
 ## PAIR 1.1.4 qualification
 
 The macOS arm64 package was built from [`ae18ffeb`](https://github.com/JaredP94/Personal-AI-Router/commit/ae18ffeb7ba678b3c6151a5ebc603b9a65b05f8a) with Node 25.5.0 and Go 1.26.7. Service product and installer are 3.2.3. The app has an ad hoc signature, not Developer ID signing or notarization. The staged app, ZIP and DMG passed the resource seal and executable parity checks. Artifact SHA-256:

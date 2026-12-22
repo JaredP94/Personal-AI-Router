@@ -52,6 +52,8 @@ func inviteOutcome(state, reason string) string {
 	switch {
 	case state == "failed" && reason == "incorrect-pin":
 		return "failed (incorrect PIN)"
+	case state == "failed" && reason == "pin-attempts-exhausted":
+		return "failed (PIN attempts exhausted)"
 	case state == "canceled" || state == "declined" || state == "expired" || state == "rejected" || state == "paired":
 		return state
 	default:

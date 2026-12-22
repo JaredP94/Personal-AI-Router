@@ -119,7 +119,7 @@ func TestInviterTerminalOutcomeTransportFailure(t *testing.T) {
 	http.DefaultTransport = transport
 	t.Cleanup(func() { http.DefaultTransport = previousTransport })
 	sess.mu.Lock()
-	err := joiner.runCompletionExchangeLocked(sess, pin)
+	err := joiner.runCompletionExchangeLocked(sess, pin, false)
 	sess.mu.Unlock()
 	var authErr *completionAuthError
 	if transport.calls != 1 || !errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &authErr) {

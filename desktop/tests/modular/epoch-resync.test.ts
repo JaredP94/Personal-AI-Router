@@ -40,6 +40,7 @@ import {
     noteEpoch
 } from '@/electron/service-bridge/modular-supervisor'
 import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
+import { emitBridgePush } from '@/electron/service-bridge/broadcaster'
 
 const EXPECTED_RESYNC_CALLS = [
     'broker:resync',
@@ -203,10 +204,21 @@ describe('broker epoch tracking and resync', () => {
             responses['cluster:invite-status'] = () =>
                 status === 'unknown'
                     ? Promise.reject(new JsonRpcResponseError('opaque error', -32001))
-                    : Promise.resolve(invite({ state: status }))
+                    : Promise.resolve(
+                          invite({
+                              state: status,
+                              reason: status === 'failed' ? 'pin-attempts-exhausted' : ''
+                          })
+                      )
             noteEpoch('invite-terminal')
             await flushMicrotasks()
             expect(state.getPendingInvites()).toEqual([])
+            if (status === 'failed') {
+                expect(emitBridgePush).toHaveBeenCalledWith(
+                    'cluster:invite-failed',
+                    expect.objectContaining({ state: 'failed', reason: 'pin-attempts-exhausted' })
+                )
+            }
             expect(calls.filter(m => m === 'cluster:invite-status')).toHaveLength(1)
             noteEpoch('invite-terminal')
             await flushMicrotasks()
@@ -325,6 +337,29 @@ describe('broker epoch tracking and resync', () => {
                 .map(e => e.id)
         ).toEqual(['fresh'])
         expect(calls.filter(m => m === 'workloads:get-initial')).toHaveLength(1)
+    })
+
+    it('refreshes cached correction counts without increasing them or reviving a dropped invite', async () => {
+        const state = getModularBridgeState()
+        state.addPendingInvite(parseInvite(invite()))
+        responses['cluster:invite-status'] = () => Promise.resolve(invite({ attemptsRemaining: 1 }))
+        noteEpoch('corrected')
+        await flushMicrotasks()
+        expect(state.getPendingInvites()).toMatchObject([{ attemptsRemaining: 1 }])
+
+        responses['cluster:invite-status'] = () => Promise.resolve(invite({ attemptsRemaining: 2 }))
+        noteEpoch('stale-count')
+        await flushMicrotasks()
+        expect(state.getPendingInvites()).toMatchObject([{ attemptsRemaining: 1 }])
+
+        const reply = deferred()
+        responses['cluster:invite-status'] = () => reply.promise
+        noteEpoch('in-flight')
+        await flushMicrotasks()
+        state.prunePendingInvite('invite-resync-1')
+        reply.resolve(invite({ attemptsRemaining: 1 }))
+        await flushMicrotasks()
+        expect(state.getPendingInvites()).toEqual([])
     })
 
     it('does not prune a fresh cached invite from a previous lifetime status response', async () => {

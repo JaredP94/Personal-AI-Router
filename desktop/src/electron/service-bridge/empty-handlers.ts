@@ -25,7 +25,7 @@ import {
 } from '@/shared/constants/modular-runtime'
 import getErrorString from '@/shared/utils/get-error-string'
 import { getEngineHubModels, lookupEngineHubModel } from '@/electron/model-hub'
-import { getModularSupervisor } from './modular-supervisor'
+import { bridgeEpoch, getModularSupervisor } from './modular-supervisor'
 import {
     getModularBridgeState,
     isProxyEngine,
@@ -36,7 +36,7 @@ import {
 } from './modular-state'
 import type { ProxyEngine } from './modular-state'
 import type { WorkerStatus } from '@/shared/types/workers'
-import type { JsonObject, JsonValue } from './json-rpc-subprocess'
+import { JsonRpcResponseError, type JsonObject, type JsonValue } from './json-rpc-subprocess'
 import { emptyInvite, parseClusterNodes, parseInvite, parseNodeIdentity } from './cluster-json'
 import {
     parseEngineSettings,
@@ -56,6 +56,8 @@ type BridgeHandlerMap = {
 
 // The broker allows pairing exchanges up to 30 seconds; keep the UI bridge outside that deadline.
 const CLUSTER_PAIRING_CALL_TIMEOUT_MS = 35_000
+// The invite can be surfaced by more than one renderer window.
+const respondingInvites = new Set<string>()
 
 function wait(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms))
@@ -1003,25 +1005,55 @@ async function handleClusterInviteStatus(
     payload?: WsInvokeRequest<'cluster:invite-status'>
 ): Promise<Invite> {
     if (!payload) return emptyInvite()
-    return parseInvite(await callCluster('cluster:invite-status', { inviteId: payload.inviteId }))
+    return callClusterInvite('cluster:invite-status', payload.inviteId, {
+        inviteId: payload.inviteId
+    })
 }
 
 async function handleClusterRespondToInvite(
     payload?: WsInvokeRequest<'cluster:respond-to-invite'>
 ): Promise<Invite> {
     if (!payload) return emptyInvite()
-    const params: JsonObject = { inviteId: payload.inviteId, accept: payload.accept }
+    const { inviteId } = payload
+    if (respondingInvites.has(inviteId)) throw new Error('A response is already in progress.')
+    const params: JsonObject = { inviteId, accept: payload.accept }
     if (payload.pin !== undefined) params.pin = payload.pin
-    const result = parseInvite(
-        await callCluster('cluster:respond-to-invite', params, CLUSTER_PAIRING_CALL_TIMEOUT_MS)
-    )
-    // Any non-pending outcome is terminal for this invite (a wrong PIN evicts the
-    // backend session, so `failed` is non-retryable too). Drop it from the
-    // authoritative set now rather than waiting for the sweep.
-    if (result.state !== 'pending') {
-        getModularBridgeState().prunePendingInvite(payload.inviteId)
+    respondingInvites.add(inviteId)
+    try {
+        return await callClusterInvite(
+            'cluster:respond-to-invite',
+            inviteId,
+            params,
+            CLUSTER_PAIRING_CALL_TIMEOUT_MS
+        )
+    } finally {
+        respondingInvites.delete(inviteId)
     }
-    return result
+}
+
+async function callClusterInvite(
+    method: 'cluster:invite-status' | 'cluster:respond-to-invite',
+    inviteId: string,
+    params: JsonObject,
+    timeoutMs?: number
+): Promise<Invite> {
+    const epoch = bridgeEpoch()
+    const reconcile = getModularBridgeState().capturePendingInviteStatus(inviteId)
+    try {
+        const reply = await callCluster(method, params, timeoutMs)
+        const invite = parseInvite(reply)
+        if (epoch === bridgeEpoch() && objectValue(reply)?.state) reconcile?.(invite)
+        return invite
+    } catch (error) {
+        if (
+            epoch === bridgeEpoch() &&
+            error instanceof JsonRpcResponseError &&
+            error.code === -32001
+        ) {
+            reconcile?.(null)
+        }
+        throw error
+    }
 }
 
 /**

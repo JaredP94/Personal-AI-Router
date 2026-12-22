@@ -593,7 +593,7 @@ func TestSupersededInitialSessionCannotComplete(t *testing.T) {
 			t.Fatal("P2-ASSERT: joiner has no session to respond with")
 		}
 		joined.mu.Lock()
-		err := f.joiner.runCompletionExchangeLocked(joined, r.pin)
+		err := f.joiner.runCompletionExchangeLocked(joined, r.pin, false)
 		joined.mu.Unlock()
 		if err != nil {
 			t.Fatal("P2-ASSERT: completion against the active session failed")

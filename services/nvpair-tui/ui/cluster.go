@@ -4,6 +4,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -36,11 +37,18 @@ type clusterNode struct {
 	State     string `json:"state"`
 }
 
+// inboundInviteResult is shared by respond-to-invite and invite-status. An
+// absent attemptsRemaining is not a count, including on older peers.
+type inboundInviteResult struct {
+	inviteEnd
+	AttemptsRemaining *int `json:"attemptsRemaining"`
+}
+
 // clusterInvite holds only the fields needed for the inbound prompt.
 type clusterInvite struct {
-	InviteID     string `json:"inviteId"`
+	inboundInviteResult
 	FromNodeName string `json:"fromNodeName"`
-	State        string `json:"state"`
+	invalidPIN   bool   // local format guidance belongs only to this prompt
 }
 
 type clusterInputMode int
@@ -63,8 +71,10 @@ type clusterView struct {
 	pending       *clusterInvite // most recent inbound invite awaiting a response
 	input         textinput.Model
 	mode          clusterInputMode
-	inputInviteID string // invitation that opened PIN entry
-	respondingID  string // in-flight response that still owns the status
+	inputInviteID string        // invitation that opened PIN entry
+	respondingID  string        // invite with a response in flight; empty if ended
+	responding    *inviteAction // response generation, independent of status ownership
+	inviteStatus  *inviteAction // current pending-prompt refresh, if any
 	status        string
 	confirm       *confirmPrompt
 	confirmOwner  *inviteAction
@@ -105,7 +115,13 @@ type clusterRespondMsg struct {
 	owner *inviteAction
 	what  string
 	want  string
-	res   inviteEnd
+	res   inboundInviteResult
+	err   error
+}
+
+type clusterInviteStatusMsg struct {
+	owner *inviteAction
+	res   inboundInviteResult
 	err   error
 }
 
@@ -127,7 +143,24 @@ func newClusterView(client *rpc.Client) *clusterView {
 func (v *clusterView) Title() string { return "Cluster" }
 
 func (v *clusterView) Init() tea.Cmd {
-	return tea.Batch(v.identityCmd(), v.nodesCmd())
+	return tea.Batch(v.identityCmd(), v.nodesCmd(), v.refreshInvite())
+}
+
+// Refresh only a known pending invite, once on activation. A response already
+// in flight for that invite will return the authoritative state instead.
+func (v *clusterView) refreshInvite() tea.Cmd {
+	if v.pending == nil || v.pending.InviteID == v.respondingID || v.inviteStatus != nil {
+		return nil
+	}
+	owner := new(inviteAction)
+	v.inviteStatus = owner
+	return call(v.client, "cluster:invite-status", map[string]string{"inviteId": v.pending.InviteID}, func(msg *rpc.Message, err error) tea.Msg {
+		var res inboundInviteResult
+		if err == nil {
+			err = decodeParams(msg.Result, &res)
+		}
+		return clusterInviteStatusMsg{owner: owner, res: res, err: err}
+	})
 }
 
 func (v *clusterView) identityCmd() tea.Cmd {
@@ -175,9 +208,15 @@ func (v *clusterView) CapturingInput() bool {
 
 func (v *clusterView) Update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
+	case DisconnectedMsg:
+		v.clearInvitePrompt()
+		v.clearInviteResponse()
+		v.replaceStatus(nil, "")
+		return nil
 	case epochChangedMsg:
 		v.identityReady = false
 		v.clearInvitePrompt()
+		v.clearInviteResponse()
 		v.replaceStatus(nil, "")
 		if v.leaveIdentity != nil {
 			v.confirm = nil
@@ -210,24 +249,10 @@ func (v *clusterView) Update(msg tea.Msg) tea.Cmd {
 		v.showInviteResult(msg)
 		return nil
 	case clusterRespondMsg:
-		if !v.outbound.owns(msg.owner) || v.respondingID == "" {
-			return nil
-		}
-		id := v.respondingID
-		v.respondingID = ""
-		switch {
-		case msg.err != nil || msg.res.InviteID != id:
-			v.status = msg.what + " failed"
-		case msg.res.State == msg.want:
-			v.status = msg.what + " ok"
-		case msg.res.State == "rejected":
-			v.status = msg.what + " rejected - this node is already in a cluster"
-		case msg.res.State == "paired":
-			// A paired result is not success for a decline request.
-			v.status = msg.what + " failed"
-		default:
-			v.status = msg.what + " " + inviteOutcome(msg.res.State, msg.res.Reason)
-		}
+		v.finishInviteResponse(msg)
+		return nil
+	case clusterInviteStatusMsg:
+		v.finishInviteRefresh(msg)
 		return nil
 	case NotificationMsg:
 		return v.handleNotification(msg.Msg)
@@ -289,14 +314,93 @@ func (v *clusterView) showInviteResult(msg clusterInviteMsg) {
 	}
 }
 
+func (v *clusterView) finishInviteResponse(msg clusterRespondMsg) {
+	if msg.owner == nil || msg.owner != v.responding {
+		return
+	}
+	id := v.respondingID
+	v.clearInviteResponse()
+	if id == "" {
+		return // a terminal push already settled this invite
+	}
+	valid := msg.err == nil && msg.res.InviteID == id
+	if valid && msg.res.State == "pending" {
+		// A pending result cannot revive an invite superseded by a newer one.
+		if v.pending != nil && v.pending.InviteID == id {
+			v.pending.inboundInviteResult = msg.res
+		}
+		if v.outbound.owns(msg.owner) {
+			v.replaceStatus(nil, "")
+		}
+		return
+	}
+	// A failed call says nothing about admission. Keep the invitation ID
+	// for a status refresh, never the submitted digits or previous count.
+	if v.pending != nil && v.pending.InviteID == id && (valid || unknownInvite(msg.err)) {
+		v.clearInvitePrompt()
+	}
+	if !v.outbound.owns(msg.owner) {
+		return
+	}
+	switch {
+	case !valid:
+		v.status = msg.what + " failed"
+	case msg.res.State == msg.want:
+		v.status = msg.what + " ok"
+	case msg.res.State == "rejected":
+		v.status = msg.what + " rejected - this node is already in a cluster"
+	case msg.res.State == "paired":
+		// A paired result is not success for a decline request.
+		v.status = msg.what + " failed"
+	default:
+		v.status = msg.what + " " + inviteOutcome(msg.res.State, msg.res.Reason)
+	}
+}
+
+func unknownInvite(err error) bool {
+	const unknownInviteCode = -32001
+	var rpcErr *rpc.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == unknownInviteCode
+}
+
+func (v *clusterView) finishInviteRefresh(msg clusterInviteStatusMsg) {
+	if msg.owner == nil || msg.owner != v.inviteStatus || v.pending == nil {
+		return
+	}
+	v.inviteStatus = nil
+	if msg.err != nil {
+		// A transient lookup failure is not a terminal outcome. Do not reuse
+		// a count that could not be refreshed. An unknown invite is gone.
+		if unknownInvite(msg.err) {
+			v.clearInvitePrompt()
+		} else {
+			v.pending.AttemptsRemaining = nil
+		}
+		return
+	}
+	if msg.res.InviteID != v.pending.InviteID || msg.res.State == "" {
+		v.pending.AttemptsRemaining = nil
+		return
+	}
+	if msg.res.State == "pending" {
+		v.pending.inboundInviteResult = msg.res
+		return
+	}
+	v.inviteEnded(msg.res.inviteEnd)
+}
+
 func (v *clusterView) replaceStatus(owner *inviteAction, text string) {
 	v.outbound.claim(owner)
-	v.respondingID = ""
 	v.status = text
+}
+
+func (v *clusterView) clearInviteResponse() {
+	v.respondingID, v.responding = "", nil
 }
 
 func (v *clusterView) clearInvitePrompt() {
 	v.pending = nil
+	v.inviteStatus = nil
 	if v.mode == clusterInputPin {
 		v.cancelInput()
 	}
@@ -310,7 +414,11 @@ func (v *clusterView) inviteEnded(end inviteEnd) {
 		v.status = "invite " + outcome
 	}
 	if v.respondingID == end.InviteID {
-		v.replaceStatus(nil, "invite "+outcome)
+		if v.outbound.owns(v.responding) {
+			v.replaceStatus(nil, "invite "+outcome)
+		}
+		// Retire the result without allowing another response to overlap it.
+		v.respondingID = ""
 	}
 	if v.pending != nil && v.pending.InviteID == end.InviteID {
 		if (v.outbound.owner == nil && v.status == "") || v.outbound.owns(&v.promptStatus) {
@@ -344,6 +452,9 @@ func (v *clusterView) handleKey(msg tea.KeyMsg) tea.Cmd {
 	if v.mode != clusterInputNone {
 		switch msg.String() {
 		case "enter":
+			if v.mode == clusterInputPin && v.responding != nil {
+				return nil
+			}
 			return v.submit()
 		case "esc":
 			v.cancelInput()
@@ -359,7 +470,7 @@ func (v *clusterView) handleKey(msg tea.KeyMsg) tea.Cmd {
 		v.beginInput(clusterInputAddress, "host (or host:port; default 14321)")
 		return textinput.Blink
 	case key.Matches(msg, clAcceptKey):
-		if v.pending != nil {
+		if v.pending != nil && v.pending.InviteID != v.respondingID {
 			v.beginInput(clusterInputPin, "PIN from inviting node")
 			v.inputInviteID = v.pending.InviteID
 			return textinput.Blink
@@ -395,11 +506,12 @@ func (v *clusterView) cancelInput() {
 }
 
 func (v *clusterView) submit() tea.Cmd {
-	val := strings.TrimSpace(v.input.Value())
+	val := v.input.Value()
 	mode, id := v.mode, v.inputInviteID
 	v.cancelInput()
 	switch mode {
 	case clusterInputAddress:
+		val = strings.TrimSpace(val)
 		if val == "" {
 			v.replaceStatus(nil, "address required")
 			return nil
@@ -416,7 +528,6 @@ func (v *clusterView) submit() tea.Cmd {
 			}
 		}
 		owner := v.outbound.begin()
-		v.respondingID = ""
 		v.status = "inviting " + val + "..."
 		return inviteNodeCmd(v.client, params, func(res inviteNodeResult, err error) tea.Msg {
 			return clusterInviteMsg{owner: owner, res: res, err: err}
@@ -428,23 +539,30 @@ func (v *clusterView) submit() tea.Cmd {
 }
 
 func (v *clusterView) respondToInvite(id string, accept bool, pin string) tea.Cmd {
-	if id == "" || v.pending == nil || v.pending.InviteID != id {
+	if id == "" || v.responding != nil || v.pending == nil || v.pending.InviteID != id {
 		return nil
 	}
 	params := map[string]any{"inviteId": id, "accept": accept}
-	if accept && pin != "" {
+	if accept {
+		if !validInvitePIN(&pin) {
+			v.pending.invalidPIN = true
+			return nil
+		}
 		params["pin"] = pin
 	}
-	v.clearInvitePrompt()
+	v.inviteStatus = nil
+	v.pending.invalidPIN = false
+	v.pending.Reason = ""
+	v.pending.AttemptsRemaining = nil
 	what, want := "decline invite", "declined"
 	if accept {
 		what, want = "accept invite", "paired"
 	}
 	owner := new(inviteAction)
 	v.replaceStatus(owner, what+"...")
-	v.respondingID = id
+	v.respondingID, v.responding = id, owner
 	return call(v.client, "cluster:respond-to-invite", params, func(msg *rpc.Message, err error) tea.Msg {
-		var res inviteEnd
+		var res inboundInviteResult
 		if err == nil {
 			err = decodeParams(msg.Result, &res)
 		}
@@ -535,8 +653,19 @@ func (v *clusterView) View() string {
 		b.WriteString(v.table.View())
 	}
 
-	if v.pending != nil {
-		b.WriteString("\n" + footerStyle.Render("invite received from "+v.pending.FromNodeName+" - press a to accept, d to decline"))
+	if v.pending != nil && v.pending.InviteID != v.respondingID {
+		prompt := "invite received from " + v.pending.FromNodeName + " - press a to accept, d to decline"
+		if remaining := v.pending.AttemptsRemaining; remaining != nil {
+			unit := "attempts"
+			if *remaining == 1 {
+				unit = "attempt"
+			}
+			prompt += fmt.Sprintf(" - incorrect PIN (%d %s remaining)", *remaining, unit)
+		}
+		if v.pending.invalidPIN {
+			prompt += " - PIN must be six ASCII digits"
+		}
+		b.WriteString("\n" + footerStyle.Render(prompt))
 	}
 	if v.mode != clusterInputNone {
 		b.WriteString("\n" + v.input.View())

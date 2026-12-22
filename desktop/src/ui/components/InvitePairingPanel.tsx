@@ -3,7 +3,6 @@
 
 import { Button, Flex, Stack, Text } from '@nvidia/foundations-react-core'
 import { InlineErrorBanner } from './InlineErrorBanner'
-import { INCORRECT_PIN_SENDER_MESSAGE } from '@/ui/utils/cluster-invite-error'
 import type { Invite } from '@/shared/types/cluster'
 
 interface InvitePairingPanelProps {
@@ -59,6 +58,12 @@ export function InvitePairingPanel({
                     <span className="spinner-element" role="status" aria-label="" />
                     <Text kind="body/regular/sm">Waiting for the other node to confirm...</Text>
                 </Flex>
+                {invite.attemptsRemaining !== undefined && (
+                    <Text kind="body/regular/sm" role="status">
+                        Incorrect PIN entered on the other node. {invite.attemptsRemaining}{' '}
+                        {invite.attemptsRemaining === 1 ? 'attempt' : 'attempts'} remaining.
+                    </Text>
+                )}
                 <Button kind="secondary" size="small" onClick={onCancel ?? onReset}>
                     Cancel
                 </Button>
@@ -77,14 +82,17 @@ export function InvitePairingPanel({
         )
     }
 
-    // A wrong PIN entered on the joiner is a terminal, non-retryable failure —
-    // the backend evicts the session, so there is no in-session retry. Mirror
-    // the joiner's "Incorrect PIN" error here so the inviter knows to send a
-    // fresh invite (returns to the pre-invite form via Try again → onReset).
-    if (invite.state === 'failed' && invite.reason === 'incorrect-pin') {
+    if (
+        invite.state === 'failed' &&
+        (invite.reason === 'incorrect-pin' || invite.reason === 'pin-attempts-exhausted')
+    ) {
+        const message =
+            invite.reason === 'pin-attempts-exhausted'
+                ? 'No PIN attempts remain on the other node. Send a new invite to try again.'
+                : 'Incorrect PIN entered on the other node. Send a new invite to try again.'
         return (
             <Stack gap="2">
-                <InlineErrorBanner message={INCORRECT_PIN_SENDER_MESSAGE} onClose={onReset} />
+                <InlineErrorBanner message={message} onClose={onReset} />
                 <Flex justify="end">
                     <Button kind="secondary" size="small" onClick={onReset}>
                         Try again

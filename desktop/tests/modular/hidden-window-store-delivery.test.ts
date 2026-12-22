@@ -220,6 +220,7 @@ function createWindowHarness(options?: {
             respondToInvite: vi.fn(async (inviteId: string) => pendingInviteFixture(inviteId)),
             onInviteReceived: (cb: (invite: Invite) => void) =>
                 register(inviteReceivedListeners, cb),
+            onInviteFailed: () => noopUnsub,
             onPendingInvitesChanged: (cb: (invites: Invite[]) => void) =>
                 register(pendingInvitesListeners, cb)
         },

@@ -157,6 +157,7 @@ func (m *Manager) expirePendingInvites(now time.Time) {
 		if inv.FromNodeUUID == self {
 			cp := *inv
 			cp.State = inviteStateExpired
+			cp.AttemptsRemaining = 0
 			ts := now.UnixMilli()
 			cp.RespondedAt = &ts
 			cp.Pin = nil

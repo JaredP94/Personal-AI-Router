@@ -375,7 +375,7 @@ func TestFinalCompletionRetriesLostResponse(t *testing.T) {
 	}))
 	defer server.Close()
 
-	blob, err := postCompletionBlob(server.Client(), server.Listener.Addr().String(),
+	blob, err := (&completionSubmission{}).postCompletionBlob(server.Client(), server.Listener.Addr().String(),
 		"retry-final", []byte(`{"Type":6}`))
 	if err != nil {
 		t.Fatal(err)

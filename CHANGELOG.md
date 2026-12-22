@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-22
+
+Desktop 1.2.0 for Apple Silicon Macs; service product and installer 3.3.0. Relay protocol remains v2.
+
+- When both machines support PIN correction, you can try up to three times on the same invitation. The desktop and terminal clear the incorrect entry and show how many attempts remain. Correcting a PIN does not extend the five-minute deadline.
+- After three incorrect entries, ask for a new invitation. When pairing with an older fork version such as 1.1.3 or 1.1.4, the first incorrect entry still ends the invitation.
+
 ## [1.1.4] - 2026-12-22
 
 Desktop 1.1.4 for Apple Silicon Macs; service product and installer 3.2.3. Relay protocol remains v2.

@@ -26,6 +26,9 @@ interface InvitePairing {
     reset: () => void
 }
 
+// Shared by every consumer: a newer exchange anywhere supersedes an older cancel cleanup.
+let latestExchange = 0
+
 /**
  * Drives an outbound PIN-pairing session: fires `cluster:invite-node`, surfaces
  * the returned PIN, and polls `cluster:invite-status` until the invite leaves the
@@ -37,6 +40,9 @@ export function useInvitePairing(): InvitePairing {
     const [error, setError] = useState<string | null>(null)
     const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
     const inviteIdRef = useRef<string | null>(null)
+    const exchangeRef = useRef(0)
+    const cancelRef = useRef<Promise<void> | null>(null)
+    const generation = useRef(0)
 
     const stopPolling = useCallback(() => {
         if (pollRef.current) {
@@ -46,6 +52,7 @@ export function useInvitePairing(): InvitePairing {
     }, [])
 
     const reset = useCallback(() => {
+        generation.current += 1
         stopPolling()
         inviteIdRef.current = null
         setInvite(null)
@@ -53,55 +60,94 @@ export function useInvitePairing(): InvitePairing {
         setError(null)
     }, [stopPolling])
 
-    useEffect(() => () => stopPolling(), [stopPolling])
+    useEffect(
+        () => () => {
+            generation.current += 1
+            stopPolling()
+        },
+        [stopPolling]
+    )
 
-    const cancel = useCallback(async () => {
+    const cancel = useCallback(() => {
         const id = inviteIdRef.current
+        if (!id) {
+            if (cancelRef.current) return cancelRef.current
+            reset()
+            return Promise.resolve()
+        }
+        const run = ++generation.current
+        const exchange = exchangeRef.current
+        inviteIdRef.current = null
         stopPolling()
-        if (id) {
+        const settle = async () => {
             try {
                 await window.pairApi.cluster.cancelInvite(id)
             } catch {
-                // Best-effort: the backend's session TTL and the client sweep are
-                // the backstops if this fails (e.g. it already resolved).
+                // Best-effort: the service owns the session TTL if this fails
+                // (e.g. the invitation already resolved).
             }
-            // The invite may have auto-created a throwaway solo cluster; drop it
-            // if no peer joined (same as a terminal non-paired outcome).
-            void window.pairApi.cluster.abandonIfSolo()
+            // Drop a throwaway solo cluster if no peer joined. Reset and unmount
+            // do not forfeit this; only a newer exchange does.
+            if (latestExchange === exchange) void window.pairApi.cluster.abandonIfSolo()
+            if (generation.current === run) reset()
         }
-        reset()
+        cancelRef.current = settle()
+        return cancelRef.current
     }, [reset, stopPolling])
 
     const start = useCallback(
         async (ipAddress: string) => {
+            const run = ++generation.current
+            exchangeRef.current = ++latestExchange
+            cancelRef.current = null
+            inviteIdRef.current = null
+            setInvite(null)
             setSubmitting(true)
             setError(null)
             stopPolling()
             try {
                 const result = await window.pairApi.cluster.inviteNode(ipAddress)
+                if (generation.current !== run) return
                 setInvite(result)
                 if (result.state === 'pending' && result.inviteId) {
-                    inviteIdRef.current = result.inviteId
-                    pollRef.current = setInterval(() => {
-                        const id = inviteIdRef.current
-                        if (!id) return
-                        void window.pairApi.cluster
-                            .inviteStatus(id)
-                            .then(status => {
-                                setInvite(status)
-                                if (status.state !== 'pending') {
-                                    stopPolling()
-                                    // A pairing that never completes leaves behind a
-                                    // cluster that may have been auto-created just for
-                                    // this invite; dissolve it if we are still solo.
-                                    if (status.state !== 'paired') {
-                                        void window.pairApi.cluster.abandonIfSolo()
-                                    }
+                    const id = result.inviteId
+                    inviteIdRef.current = id
+                    let reading = false
+                    let current = result
+                    pollRef.current = setInterval(async () => {
+                        if (generation.current !== run || inviteIdRef.current !== id || reading)
+                            return
+                        reading = true
+                        try {
+                            const status = await window.pairApi.cluster.inviteStatus(id)
+                            if (
+                                generation.current !== run ||
+                                inviteIdRef.current !== id ||
+                                status.inviteId !== id
+                            )
+                                return
+                            if (status.state === 'pending') {
+                                const next = status.attemptsRemaining
+                                if (
+                                    next !== undefined &&
+                                    (current.attemptsRemaining === undefined ||
+                                        next < current.attemptsRemaining)
+                                ) {
+                                    current = { ...current, attemptsRemaining: next }
+                                    setInvite(current)
                                 }
-                            })
-                            .catch(() => {
-                                /* transient poll failure; keep trying */
-                            })
+                            } else {
+                                inviteIdRef.current = null
+                                stopPolling()
+                                setInvite(status)
+                                if (status.state !== 'paired')
+                                    void window.pairApi.cluster.abandonIfSolo()
+                            }
+                        } catch {
+                            // Transient read failure; wait for the next scheduled read.
+                        } finally {
+                            reading = false
+                        }
                     }, MODULAR_INVITE_STATUS_POLL_INTERVAL_MS)
                 } else if (result.state !== 'paired') {
                     // Any non-paired terminal initial result (failed / rejected /
@@ -114,10 +160,11 @@ export function useInvitePairing(): InvitePairing {
                     void window.pairApi.cluster.abandonIfSolo()
                 }
             } catch (err) {
+                if (generation.current !== run) return
                 setError(formatClusterInviteError(getErrorString(err)))
                 void window.pairApi.cluster.abandonIfSolo()
             } finally {
-                setSubmitting(false)
+                if (generation.current === run) setSubmitting(false)
             }
         },
         [stopPolling]

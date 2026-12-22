@@ -124,11 +124,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resizeViews()
 			return m, nil
 		case key.Matches(msg, m.keys.NextTab):
-			m.active = (m.active + 1) % len(m.views)
-			return m, nil
+			return m.switchTab(1)
 		case key.Matches(msg, m.keys.PrevTab):
-			m.active = (m.active - 1 + len(m.views)) % len(m.views)
-			return m, nil
+			return m.switchTab(-1)
 		}
 		// Anything else is for the active view only.
 		if v := m.activeView(); v != nil {
@@ -176,11 +174,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case DisconnectedMsg:
 		m.disconnected = true
 		m.listening = false
+		cmds := m.broadcast(msg)
 		if errors.Is(m.client.Err(), rpc.ErrHeartbeatTimeout) {
 			m.connectionLoss = rpc.ErrHeartbeatTimeout
 			return m, tea.Quit
 		}
-		return m, nil
+		return m, tea.Batch(cmds...)
 
 	case recoveryResultMsg:
 		if !m.recoveryActive || msg.generation != m.recoveryGeneration {
@@ -270,6 +269,15 @@ func (m Model) View() string {
 	b.WriteByte('\n')
 	b.WriteString(m.footerView())
 	return b.String()
+}
+
+func (m Model) switchTab(delta int) (tea.Model, tea.Cmd) {
+	previous := m.active
+	m.active = (m.active + delta + len(m.views)) % len(m.views)
+	if v, ok := m.activeView().(*clusterView); ok && m.active != previous && !m.disconnected {
+		return m, v.refreshInvite()
+	}
+	return m, nil
 }
 
 func (m Model) activeView() View {

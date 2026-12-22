@@ -237,9 +237,9 @@ export interface WsPushChannelMap {
 
     // Cluster flow — an inbound pairing arrived; prompt the user for the PIN.
     'cluster:invite-received': Invite
-    // Full authoritative snapshot of every live inbound invite awaiting a PIN,
-    // re-emitted by Electron main on every add/prune (arrival, paired, decline,
-    // status-poll terminal state, or client TTL expiry).
+    // Terminal failure of a cached inbound invite, before its pending entry is removed.
+    'cluster:invite-failed': Invite
+    // Full authoritative snapshot of live inbound invites, including confirmed retry counts.
     'cluster:pending-invites-changed': Invite[]
 
     // Discovery

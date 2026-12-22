@@ -12,18 +12,20 @@ Report vulnerabilities privately as described in [Security](../SECURITY.md).
 
 ## Current Fork Release Is an Unsigned macOS Build
 
-The 1.1.4 fork build (2026-12-22, `ae18ffeb`, service
-product/installer `3.2.3`) targets macOS arm64 only and is not an
+The 1.2.0 fork build (2026-12-22, `1c368658`, service
+product/installer `3.3.0`) targets macOS arm64 only and is not an
 NVIDIA-certified distribution. The app has an ad hoc integrity seal, no Team ID,
 and no Developer ID signature; the DMG is unsigned; and neither app nor DMG is
 notarized or stapled. Its privileged helper and helper-based firewall setup are
 unavailable. Downloading via `curl` or verifying `SHA256SUMS` does not change
 those trust restrictions. No Windows, Linux desktop or Intel Mac artifacts are
-included. The [1.1.4 checks](release-readiness.mdx#pair-114-qualification) used
+included. The [1.2.0 checks](release-readiness.mdx#pair-120-qualification) used
 disposable profiles and synthetic traffic, not live engine inference. Automatic
 updates, clean-machine installation and quarantined Gatekeeper first open remain
-unqualified. After an incorrect PIN, the desktop can close the prompt without
-a persistent error message. Ask the inviter to send a new invitation.
+unqualified. PIN correction requires both peers to support it. When either
+Mac runs 1.1.3 or 1.1.4, ask for a new invitation after a mistake. If the
+service is unavailable, closing the form may leave a pending invitation in
+Settings → Cluster. Reopen it there to check its status.
 
 `nvpair-helper-ctl trust` checks the host app and the tool against helper code-signing
 requirements; when not satisfied, PAIR skips the helper explanation dialog and registration

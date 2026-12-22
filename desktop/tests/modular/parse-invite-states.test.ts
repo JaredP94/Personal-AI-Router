@@ -27,6 +27,35 @@ describe('parseInvite terminal states', () => {
         expect(invite.reason).toBe('already-clustered')
     })
 
+    it('preserves only confirmed retry counts on pending invites', () => {
+        for (const attemptsRemaining of [2, 1]) {
+            expect(
+                parseInvite({ inviteId: 'pending', state: 'pending', attemptsRemaining })
+            ).toHaveProperty('attemptsRemaining', attemptsRemaining)
+        }
+        expect(parseInvite({ inviteId: 'pending', state: 'pending' })).not.toHaveProperty(
+            'attemptsRemaining'
+        )
+        for (const attemptsRemaining of [null, 0, 3, '2']) {
+            expect(
+                parseInvite({ inviteId: 'pending', state: 'pending', attemptsRemaining })
+            ).not.toHaveProperty('attemptsRemaining')
+        }
+        expect(
+            parseInvite({ state: 'failed', attemptsRemaining: 2, reason: 'pin-attempts-exhausted' })
+        ).not.toHaveProperty('attemptsRemaining')
+    })
+
+    it('drops a supplied reason while pending but keeps terminal reasons', () => {
+        const pending = parseInvite({ inviteId: 'p', state: 'pending', reason: 'incorrect-pin' })
+        expect(pending.reason).toBe('')
+        for (const state of ['failed', 'rejected', 'declined', 'canceled', 'expired']) {
+            expect(parseInvite({ state, reason: 'synthetic-reason' }).reason).toBe(
+                'synthetic-reason'
+            )
+        }
+    })
+
     it('recognizes the canceled state', () => {
         expect(parseInvite({ inviteId: 'inv-2', state: 'canceled' }).state).toBe('canceled')
     })
