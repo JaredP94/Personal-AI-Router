@@ -166,7 +166,7 @@ function extractSurface(dir: string): BinarySurface {
         lines.forEach((line, idx) => {
             const lineNo = idx + 1
             if (broker && line.startsWith('func ')) {
-                brokerFunction = /^func \(b \*Broker\) (\w+)\(/.exec(line)?.[1] ?? ''
+                brokerFunction = /^func (?:\(b \*Broker\) )?(\w+)\(/.exec(line)?.[1] ?? ''
             }
             if (!line.includes('signal.Notify')) {
                 for (const m of line.matchAll(NOTIFY_LITERAL_RE)) {
@@ -184,10 +184,11 @@ function extractSurface(dir: string): BinarySurface {
                 }
             }
             if (/^\s*case\s+/.test(line)) {
-                // These broker switches receive worker events, not incoming RPCs.
+                // Worker notification classification and filtering do not dispatch requests.
                 if (
                     brokerFunction === 'forwardEngineNotification' ||
-                    brokerFunction === 'forwardDownloadInstance'
+                    brokerFunction === 'forwardDownloadInstance' ||
+                    brokerFunction === 'reservedInspectionNotification'
                 )
                     return
                 // The broker reserves private methods by answering Method Not

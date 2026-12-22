@@ -172,44 +172,51 @@ describe('broker service contract generation', () => {
     it('inventories supported inspection only, not reserved raw worker methods or notification cases as requests', () => {
         const doc = generate(
             `package main
-func (b *Broker) forwardEngineNotification(method string, params json.RawMessage) {
+func reservedInspectionNotification(method string) bool {
     switch method {
-    case workerInspect, workerChanged, brokerChanged, brokerSource:
+    case inspectionWorkerRequest, inspectionWorkerChanged, inspectionChanged, inspectionSourceChanged:
+        return true
+    default:
+        return false
+    }
+}
+func (b *Broker) forwardEngineNotification(method string, params json.RawMessage) {
+    if reservedInspectionNotification(method) {
         return
     }
 }
 func (b *Broker) forwardDownloadInstance(owner *downloadInstance, method string, params json.RawMessage) {
     switch method {
-    case workerChanged:
+    case inspectionWorkerChanged:
         b.forwardInspectionSnapshot(owner, params)
         return
-    case workerInspect:
+    case inspectionWorkerRequest:
         return
     }
 }
 func (b *Broker) handleMessage(msg *Message) {
     switch msg.Method {
-    case inspect:
+    case inspectionRequest:
         b.inspectEngineUpdates(msg)
-    case workerInspect, workerChanged:
+    case inspectionWorkerRequest, inspectionWorkerChanged:
         if err := b.codec.RespondError(msg.ID, -32601, "method not found: "+msg.Method); err != nil {}
     case "engine:subscribe":
         b.setEngineSubscription(msg)
     }
 }
 func (b *Broker) publishInspection() {
-    _ = b.codec.Notify(brokerChanged, snapshot)
-    _ = b.codec.Notify(brokerSource, source)
+    _ = b.codec.Notify(inspectionChanged, snapshot)
+    _ = b.codec.Notify(inspectionSourceChanged, source)
 }
 `,
             'nvpair-ui-broker',
             `package main
 const (
-    workerInspect = "engine:inspect-updates"
-    workerChanged = "engine:updates-changed"
-    inspect = "broker:inspect-engine-updates"
-    brokerChanged = "broker:engine-updates-changed"
-    brokerSource = "broker:engine-updates-source"
+    inspectionWorkerRequest = "engine:inspect-updates"
+    inspectionWorkerChanged = "engine:updates-changed"
+    inspectionRequest = "broker:inspect-engine-updates"
+    inspectionChanged = "broker:engine-updates-changed"
+    inspectionSourceChanged = "broker:engine-updates-source"
 )
 `
         )

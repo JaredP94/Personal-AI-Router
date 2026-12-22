@@ -409,7 +409,6 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `engine:cancel-pull` | request (we call) | ✅ yes |
 | `engine:get-load-profile` | request (we call) | ✅ yes |
 | `engine:get-settings` | request (we call) | ✅ yes |
-| `engine:inspect-updates` | request (we call) | ➖ ignored |
 | `engine:install` | request (we call) | ✅ yes |
 | `engine:model-catalog` | request (we call) | ✅ yes |
 | `engine:preview-load-profile` | request (we call) | ✅ yes |
@@ -420,7 +419,6 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `engine:start` | request (we call) | ✅ yes |
 | `engine:subscribe` | request (we call) | ✅ yes |
 | `engine:unsubscribe` | request (we call) | ⚠️ not called |
-| `engine:updates-changed` | request (we call) | ➖ ignored |
 | `errors:get-initial` | request (we call) | ✅ yes |
 | `metrics:get-node-metrics` | request (we call) | ✅ yes |
 | `metrics:subscribe` | request (we call) | ✅ yes |
