@@ -253,7 +253,7 @@ func (e *Executor) bringUp(ctx context.Context, st *engineState, engine string, 
 // owns, then waits for readiness.
 func (e *Executor) bringUpProcess(ctx context.Context, st *engineState, engine string, rt Runtime, port int, vars map[string]string) error {
 	if inst := st.plat.Install; inst != nil && inst.Archive != nil {
-		if err := verifyArchivePlatform(ctx, st.installDir, inst.Archive); err != nil {
+		if err := installOpVerify(ctx, st.installDir, inst.Archive); err != nil {
 			return err
 		}
 	}
@@ -857,18 +857,21 @@ func (e *Executor) Restart(ctx context.Context, engine string) error {
 // A later caller does retry the engines whose stop failed through a process
 // handle or a stop command, such as an `lms server stop` that errored, because
 // another attempt can succeed where a declined stop cannot.
-func (e *Executor) StopAll() {
+func (e *Executor) StopAll() { e.stopAll(e.lockedStop) }
+
+// stopAll runs the one sweep, or retries it, stopping each engine with stop.
+func (e *Executor) stopAll(stop func(*engineState, string) error) {
 	swept := false
 	e.stopAllOnce.Do(func() {
 		swept = true
-		e.stopAllNow()
+		e.stopAllNow(stop)
 	})
 	if !swept {
-		e.retryFailedStops()
+		e.retryFailedStops(stop)
 	}
 }
 
-func (e *Executor) stopAllNow() {
+func (e *Executor) stopAllNow(stop func(*engineState, string) error) {
 	e.shuttingDown.Store(true)
 	e.mu.Lock()
 	names := make([]string, 0, len(e.engines))
@@ -876,18 +879,18 @@ func (e *Executor) stopAllNow() {
 		names = append(names, n)
 	}
 	e.mu.Unlock()
-	e.failedStops = e.stopEngines(names)
+	e.failedStops = e.stopEngines(names, stop)
 }
 
 // retryFailedStops tries again to stop the engines whose stop failed in the
 // sweep. Callers take turns, so two retries never stop one engine at once.
-func (e *Executor) retryFailedStops() {
+func (e *Executor) retryFailedStops(stop func(*engineState, string) error) {
 	e.retryMu.Lock()
 	defer e.retryMu.Unlock()
 	if len(e.failedStops) == 0 {
 		return
 	}
-	e.failedStops = e.stopEngines(e.failedStops)
+	e.failedStops = e.stopEngines(e.failedStops, stop)
 }
 
 // stopEngines stops the named engines and returns those whose stop failed
@@ -902,7 +905,7 @@ func (e *Executor) retryFailedStops() {
 // being signaled. Running them in parallel bounds the whole sweep to ~one grace
 // and guarantees every engine gets its stop signal immediately. Each engine
 // still serializes on its own opMu, so this is safe.
-func (e *Executor) stopEngines(names []string) []string {
+func (e *Executor) stopEngines(names []string, stop func(*engineState, string) error) []string {
 	var wg sync.WaitGroup
 	// Each goroutine writes only its own index, so no lock is needed.
 	retry := make([]bool, len(names))
@@ -921,9 +924,7 @@ func (e *Executor) stopEngines(names []string) []string {
 			if cancel != nil {
 				cancel()
 			}
-			st.lockOperation()
-			defer st.unlockOperation()
-			if err := e.doStop(st, n); err != nil {
+			if err := stop(st, n); err != nil {
 				slog.Warn("engine stop during shutdown failed", "engine", n, "err", err)
 				retry[i] = retryable
 			}
@@ -937,6 +938,13 @@ func (e *Executor) stopEngines(names []string) []string {
 		}
 	}
 	return failed
+}
+
+// lockedStop is doStop under the operation lock.
+func (e *Executor) lockedStop(st *engineState, engine string) error {
+	st.lockOperation()
+	defer st.unlockOperation()
+	return e.doStop(st, engine)
 }
 
 func (e *Executor) runHealth(ctx context.Context, st *engineState, engine string, port int, gen int64) {
