@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build linux
+
 package enginecoord
 
 import (
@@ -47,7 +49,7 @@ func (tx *storeTxn) sync(stage storeStage, fd int) error {
 	if err := tx.before(stage); err != nil {
 		return err
 	}
-	return unix.Fsync(fd)
+	return syncDescriptor(fd)
 }
 
 func (tx *storeTxn) markerName() string { return tx.data + ".initialized" }
@@ -269,7 +271,7 @@ func (tx *storeTxn) publish(old *os.File, next []byte) (err error) {
 	}
 	// Keep the identity pinned even after the writable handle is closed.
 	// Otherwise the inode number could be recycled before rename or cleanup.
-	pin, err = unix.Openat(tx.parentFD, temp, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	pin, err = unix.Openat(tx.parentFD, temp, pinFlags, 0)
 	if err != nil {
 		return namespaceError("pin store temp", err)
 	}

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build linux
+
 package enginecoord
 
 import (
@@ -76,7 +78,7 @@ func tryLock(parent string, resource Resource) (*Lock, error) {
 	// either entry visible without flushing it. Only one holder returns with
 	// exclusion, and none reports success without doing all three barriers.
 	for _, fd := range []int{s.lockFD, s.controlFD, s.parentFD} {
-		if err := unix.Fsync(fd); err != nil {
+		if err := syncDescriptor(fd); err != nil {
 			return nil, fmt.Errorf("sync lock namespace: %w", err)
 		}
 	}
@@ -93,8 +95,7 @@ func openParent(path string) (int, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsRune(path, 0) {
 		return -1, fmt.Errorf("%w: parent must be a clean absolute path", ErrUnsafe)
 	}
-	const pathFlags = unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
-	flags := pathFlags
+	flags := traverseFlags
 	if path == "/" {
 		flags = dirFlags
 	}
@@ -105,7 +106,7 @@ func openParent(path string) (int, error) {
 	if path != "/" {
 		parts := strings.Split(path[1:], "/")
 		for i, part := range parts {
-			flags := pathFlags
+			flags := traverseFlags
 			if i == len(parts)-1 {
 				flags = dirFlags
 			}
@@ -184,22 +185,6 @@ func openLockFileAfterStat(dir int, name string, entry unix.Stat_t, err error) (
 		return -1, err
 	}
 	return fd, nil
-}
-
-func checkFilesystem(fd int) error {
-	var st unix.Statfs_t
-	if err := unix.Fstatfs(fd, &st); err != nil {
-		return fmt.Errorf("stat lock filesystem: %w", err)
-	}
-	return checkFilesystemType(uint64(st.Type))
-}
-
-func checkFilesystemType(fs uint64) error {
-	// Only the EXT-family magic is initially qualified, not all mount setups.
-	if fs != 0xef53 {
-		return ErrUnsupported
-	}
-	return nil
 }
 
 type entryKind uint8
