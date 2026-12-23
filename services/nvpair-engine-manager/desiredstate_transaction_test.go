@@ -26,6 +26,10 @@ func desiredIntentFixture(t *testing.T) (parent string, supported bool) {
 	if err != nil {
 		t.Fatal("resolve synthetic fixture")
 	}
+	// TempDir mode follows the umask; the store requires a private parent.
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal("make synthetic fixture private")
+	}
 	lock, err := enginecoord.TryLock(parent, enginecoord.DesiredState)
 	if errors.Is(err, enginecoord.ErrUnsupported) {
 		enabled, known, err := readDesiredIntent(parent, "fixture")
