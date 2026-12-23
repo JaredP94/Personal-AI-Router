@@ -12,6 +12,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var setIDModes = []modeCase{{"setgid", 0o2700}, {"setuid", 0o4700}}
+
 const unsupportedVolumeLog = "verified unsupported Linux filesystem without mutation"
 
 // supportedVolume reads the volume itself, never the product's answer.

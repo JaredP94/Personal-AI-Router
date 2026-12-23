@@ -90,11 +90,29 @@ func tryLock(parent string, resource Resource) (*Lock, error) {
 	return &Lock{state: s}, nil
 }
 
-// openParent walks from the root without following symlinks or requiring read
-// access to ancestors. The final descriptor supports directory fsync.
+// openParent is openDirectory restricted to current-user private directories.
 func openParent(path string) (int, error) {
+	fd, err := openDirectory(path)
+	if err != nil {
+		return -1, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("stat parent: %w", err)
+	}
+	if st.Uid != uint32(os.Geteuid()) || st.Mode&0o7077 != 0 {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("%w: parent must be current-user private", ErrUnsafe)
+	}
+	return fd, nil
+}
+
+// openDirectory walks from the root without following symlinks or requiring read
+// access to ancestors. The final descriptor supports directory fsync.
+func openDirectory(path string) (int, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsRune(path, 0) {
-		return -1, fmt.Errorf("%w: parent must be a clean absolute path", ErrUnsafe)
+		return -1, fmt.Errorf("%w: path must be a clean absolute path", ErrUnsafe)
 	}
 	flags := traverseFlags
 	if path == "/" {
@@ -114,25 +132,21 @@ func openParent(path string) (int, error) {
 			next, err := unix.Openat(fd, part, flags, 0)
 			_ = unix.Close(fd)
 			if err != nil {
-				return -1, namespaceError("open parent component", err)
+				return -1, namespaceError("open path component", err)
 			}
 			fd = next
 		}
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
-		return -1, fmt.Errorf("stat parent: %w", err)
-	}
-	if st.Uid != uint32(os.Geteuid()) || st.Mode&0o7077 != 0 {
-		_ = unix.Close(fd)
-		return -1, fmt.Errorf("%w: parent must be current-user private", ErrUnsafe)
 	}
 	return fd, nil
 }
 
 func verifyParent(path string, fd int) error {
-	current, err := openParent(path)
+	return verifyNamed(openParent, path, fd)
+}
+
+// verifyNamed reports whether path, reopened with open, still refers to fd.
+func verifyNamed(open func(string) (int, error), path string, fd int) error {
+	current, err := open(path)
 	if err != nil {
 		return err
 	}
