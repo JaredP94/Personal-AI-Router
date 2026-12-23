@@ -467,6 +467,7 @@ func TestSettingsOpSetPortRefusedLaunch(t *testing.T) {
 	defer st.unlockOperation()
 	wantCause := errors.New("desired state changed to off")
 	_, err = f.e.setPortLocked(ctx, st, "ollama", newPort, func() error {
+		emitted.Store(0)
 		return wantCause
 	})
 	if !errors.Is(err, wantCause) {
