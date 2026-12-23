@@ -491,7 +491,7 @@ func TestSettingsOpBlockedRecords(t *testing.T) {
 			if _, err := f.e.lmsModelActionOp(context.Background(), f.state("lmstudio"), "delete_model", f.state("lmstudio").manifest.Actions["delete_model"], json.RawMessage(`{"model":"demo/m"}`)); !errors.Is(err, wantErr) {
 				t.Fatalf("lmsModelActionOp %s: %s", how, plain(err))
 			}
-			if f.saved() != beforeIntent || f.ran() || f.overrideContent("ollama") != "" {
+			if f.saved() != beforeIntent || f.ran() || f.seen() != "" || f.overrideContent("ollama") != "" {
 				t.Fatalf("blocked op had effects: intent=%q seen=%s override=%q", f.saved(), f.seen(), f.overrideContent("ollama"))
 			}
 		})
@@ -520,15 +520,16 @@ func TestSettingsOpIntentRules(t *testing.T) {
 				}
 				before := f.saved()
 				newPort := fixturePort(t)
+				rebindCalled := false
 				_, err := f.e.configureLaunchOp(context.Background(), settings.Configure{
 					Engine:      "ollama",
 					OperationID: "op-resume",
 					Resume:      true,
 					Settings:    settings.Config{ServerPort: newPort, ProxyPort: fixturePort(t), LaunchText: "--resume"},
-				}, func(context.Context, bool) error { return nil })
+				}, func(context.Context, bool) error { rebindCalled = true; return nil })
 				if state == "damaged" {
-					if err == nil || f.overrideContent("ollama") != "" || f.portOpen(newPort) {
-						t.Fatalf("damaged should fail without effects: err=%s override=%q", plain(err), f.overrideContent("ollama"))
+					if err == nil || rebindCalled || f.overrideContent("ollama") != "" || f.portOpen(newPort) {
+						t.Fatalf("damaged should fail without effects: err=%s rebind=%t override=%q", plain(err), rebindCalled, f.overrideContent("ollama"))
 					}
 				} else {
 					if err != nil {
