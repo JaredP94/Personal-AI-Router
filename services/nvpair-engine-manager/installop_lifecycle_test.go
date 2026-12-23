@@ -1029,6 +1029,39 @@ func TestLifecycleShutdown(t *testing.T) {
 		}
 		f.free("lmstudio")
 	})
+	t.Run("orphan-retried-after-release", func(t *testing.T) {
+		lookup := portLookupTool()
+		if !lookup && runtime.GOOS == "darwin" {
+			t.Fatal("S1 no tool to look up a port")
+		}
+		f := newLifeFix(t)
+		ended := f.orphan("ollama")
+		holder := f.peer("hold", "ollama")
+		waitFor(t, "the holder", func() bool { return f.flag("held") })
+		f.swept()
+		if !f.serving("ollama") || strings.Contains(f.seen(), "signal-ollama") {
+			t.Fatalf("S1 first sweep %s", f.seen())
+		}
+		f.set("release")
+		_ = holder.Wait()
+		f.swept()
+		if lookup {
+			if f.serving("ollama") || !strings.Contains(f.seen(), "signal-ollama") {
+				t.Fatalf("S1 the second sweep did not stop the orphan %s", f.seen())
+			}
+		} else {
+			if !f.serving("ollama") || strings.Contains(f.seen(), "signal-ollama") {
+				t.Fatalf("S1 %s", f.seen())
+			}
+			f.set("stopped-ollama")
+			select {
+			case <-ended:
+			case <-time.After(10 * time.Second):
+				t.Fatal("S1 the orphan did not end")
+			}
+		}
+		f.free("ollama")
+	})
 	t.Run("blocked-for-good", func(t *testing.T) {
 		f := newLifeFix(t)
 		f.external("lmstudio")

@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"nvpair-shared/enginecoord"
 	"nvpair-shared/httpcon"
 )
 
@@ -855,8 +856,9 @@ func (e *Executor) Restart(ctx context.Context, engine string) error {
 // engine whose stop it declines, each time.
 //
 // A later caller does retry the engines whose stop failed through a process
-// handle or a stop command, such as an `lms server stop` that errored, because
-// another attempt can succeed where a declined stop cannot.
+// handle, a stop command (such as an `lms server stop` that errored), or a busy
+// engine lock, because another attempt can succeed where a declined or
+// unfinished stop cannot.
 func (e *Executor) StopAll() { e.stopAll(e.lockedStop) }
 
 // stopAll runs the one sweep, or retries it, stopping each engine with stop.
@@ -894,9 +896,11 @@ func (e *Executor) retryFailedStops(stop func(*engineState, string) error) {
 }
 
 // stopEngines stops the named engines and returns those whose stop failed
-// through a process handle or a stop command, the failures a later attempt can
-// fix. Without either, doStop declines a foreign listener or has already
-// escalated against PAIR's own orphan, and a retry would only repeat that.
+// through a process handle, a stop command, or a busy engine lock, the failures
+// a later attempt can fix. Without any of those, doStop declines a foreign
+// listener, has already escalated against PAIR's own orphan, or the engine lock
+// is blocked by an unfinished or uncertain record, and a retry would only
+// repeat that.
 //
 // Engines stop concurrently. Each doStop can wait up to the manifest grace
 // (default 5s) for its engine to exit, so a sequential sweep would take
@@ -926,7 +930,8 @@ func (e *Executor) stopEngines(names []string, stop func(*engineState, string) e
 			}
 			if err := stop(st, n); err != nil {
 				slog.Warn("engine stop during shutdown failed", "engine", n, "err", err)
-				retry[i] = retryable
+				blocked := errors.Is(err, enginecoord.ErrUnfinished) || errors.Is(err, enginecoord.ErrUncertain)
+				retry[i] = !blocked && (retryable || errors.Is(err, enginecoord.ErrBusy))
 			}
 		}(i, st, n)
 	}

@@ -83,7 +83,9 @@ func onOpen(t *testing.T, do func(p string)) (dir string) {
 	t.Cleanup(func() { installOpOpen = old })
 	installOpOpen = func(p string) (*os.File, error) {
 		file, err := old(p)
-		do(p)
+		if err == nil {
+			do(p)
+		}
 		return file, err
 	}
 	return dir
@@ -92,16 +94,21 @@ func onOpen(t *testing.T, do func(p string)) (dir string) {
 // An entry renamed during the walk is synced under its new name.
 func TestFlushSyncsRenamedEntry(t *testing.T) {
 	var dir string
-	renamed := false
+	didRename, syncedDir, syncedZ := false, false, false
 	dir = onOpen(t, func(p string) {
-		if p == dir+"/z" {
-			renamed = true
-		} else if p == dir+"/a" && exists(dir+"/b") && os.Rename(dir+"/b", dir+"/z") != nil {
-			t.Error("fixture")
+		if p == dir && didRename {
+			syncedDir = true
+		} else if p == dir+"/z" {
+			syncedZ = true
+		} else if p == dir+"/a" && exists(dir+"/b") {
+			if os.Rename(dir+"/b", dir+"/z") != nil {
+				t.Error("fixture")
+			}
+			didRename = true
 		}
 	})
-	if err := flushWritten(filepath.Dir(dir), "", []string{dir}); err != nil || !renamed {
-		t.Fatalf("F1 synced=%t %s", renamed, plain(err))
+	if err := flushWritten(filepath.Dir(dir), "", []string{dir}); err != nil || !syncedDir || !syncedZ {
+		t.Fatalf("F1 dir=%t z=%t %s", syncedDir, syncedZ, plain(err))
 	}
 }
 
