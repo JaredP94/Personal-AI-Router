@@ -16,6 +16,8 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
+const failureLimit = 1000
+
 type desiredIntent struct {
 	enabled bool
 	known   bool
@@ -57,19 +59,29 @@ func (e *Executor) syncOverride(st *engineState, engine string) error {
 	if !found {
 		return nil
 	}
+	reloaded, err := adoptSaved(st, saved)
+	if reloaded {
+		e.emitState(engine)
+	}
+	return err
+}
+
+// adoptSaved makes a stopped engine take the saved values that differ from
+// memory, and reports whether it did.
+func adoptSaved(st *engineState, saved Runtime) (bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	// The configured values, not the listener: a per-call port is not a change.
 	memory := &st.plat.Runtime
 	if memory.Port == saved.Port && sameList(memory.LaunchArgs, saved.LaunchArgs) && sameList(memory.LaunchEnv, saved.LaunchEnv) {
-		return nil
+		return false, nil
 	}
 	if st.running {
-		return errors.New("settings changed by another PAIR process; stop the engine and try again")
+		return false, errors.New("settings changed by another PAIR process; stop the engine and try again")
 	}
 	memory.Port, memory.LaunchArgs, memory.LaunchEnv = saved.Port, saved.LaunchArgs, saved.LaunchEnv
 	st.port = saved.Port
-	return nil
+	return true, nil
 }
 
 // sameList tells an absent override from an empty one; empty and nil lists match.
@@ -85,14 +97,24 @@ func settleContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), settingsCallbackLimit)
 }
 
+// failureText is err's text, short enough to store: a failed stop carries the
+// vendor command's whole output.
 func failureText(err error) string {
 	if err == nil {
 		return ""
 	}
-	if text := err.Error(); text != "" && utf8.ValidString(text) {
-		return text
+	text := err.Error()
+	if text == "" || !utf8.ValidString(text) {
+		return "the settings change failed"
 	}
-	return "the settings change failed"
+	if len(text) > failureLimit {
+		cut := failureLimit
+		for !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut]
+	}
+	return text
 }
 
 // setPortOp persists and applies an engine's server port under both the

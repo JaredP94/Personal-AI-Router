@@ -2621,6 +2621,83 @@ func TestSettingsOpOverrideOtherNames(t *testing.T) {
 	})
 }
 
+func TestSettingsOpOverrideEmits(t *testing.T) {
+	f := newSettingsFix(t)
+	refused := errors.New("refused by the broker")
+	var ports []int
+	var held []bool
+	hook := f.installEmitHook()
+	record := func(method string, params any) {
+		if status, ok := params.(EngineStatus); ok && method == "engine:state-changed" {
+			ports = append(ports, status.Port)
+			held = append(held, f.settingsPeer("probe", "ollama", 0) == peerExitBusy)
+		}
+	}
+	hook.Store(&record)
+	apply := func() {
+		_, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t),
+			func(context.Context) error { return refused }, allowCommit)
+		if !errors.Is(err, refused) {
+			t.Fatalf("set port: %s", plain(err))
+		}
+	}
+	apply()
+	if len(ports) != 0 {
+		t.Fatalf("no reload emitted %d states", len(ports))
+	}
+	peers := fixturePort(t)
+	f.writeOverride("ollama.json", fmt.Sprintf(`"port":%d`, peers))
+	apply()
+	if len(ports) != 1 || ports[0] != peers || !held[0] {
+		t.Fatalf("reload: states=%d", len(ports))
+	}
+	apply()
+	if len(ports) != 1 {
+		t.Fatalf("second check emitted %d states", len(ports)-1)
+	}
+}
+
+func TestSettingsOpFailureText(t *testing.T) {
+	for _, c := range []struct {
+		text string
+		keep int
+	}{
+		{strings.Repeat("a", 1000), 1000},
+		{strings.Repeat("a", 1001), 1000},
+		{"a" + strings.Repeat("é", 600), 999},
+		{"aaa" + strings.Repeat("\U0001F600", 300), 999},
+	} {
+		got := failureText(errors.New(c.text))
+		if len(got) != c.keep || !utf8.ValidString(got) || !strings.HasPrefix(c.text, got) {
+			t.Fatalf("length %d kept %d valid=%t", len(c.text), len(got), utf8.ValidString(got))
+		}
+	}
+
+	f := newSettingsFix(t)
+	f.installLMSActions(false)
+	f.state("lmstudio").plat.Runtime.EditableLaunch = &EditableLaunch{FixedArgs: []string{}, Controls: []LaunchControl{
+		{Env: []string{"PAIR_PORT"}, Value: "{server.port}"},
+		{Env: []string{"PAIR_HOST"}, Value: "{server.host}"},
+	}}
+	port := f.ports["lmstudio"]
+	t.Cleanup(func() { f.stopEnginesOnPorts("lmstudio", port) })
+	f.mustStartLMS()
+	// Without a probe the failed command's own output is what gets reported.
+	f.state("lmstudio").plat.Runtime.Ready = nil
+	writeFileChecked(t, f.home+"/.lmstudio/bin/lms", []byte("#!/bin/sh\n"+
+		"i=0; while [ $i -lt 200 ]; do printf 'sortie \\303\\251chou\\303\\251e '; i=$((i+1)); done\nexit 1\n"), 0o700)
+	var failure string
+	_, err := f.e.configureLaunchOp(context.Background(), settings.Configure{Engine: "lmstudio", OperationID: "op-stop",
+		Settings: settings.Config{ServerPort: fixturePort(t), ProxyPort: 1}}, allowRebind, allowAdmit,
+		func(_ context.Context, text string) error { failure = text; return nil })
+	if err == nil || len(err.Error()) <= 1000 {
+		t.Fatalf("stop did not fail with long output: %s", plain(err))
+	}
+	if failure == "" || len(failure) > 1000 || !utf8.ValidString(failure) || !strings.HasPrefix(err.Error(), failure) {
+		t.Fatalf("failure length %d", len(failure))
+	}
+}
+
 // fakeBroker answers the manager's settings requests on the calling goroutine.
 type fakeBroker struct {
 	m        *Manager
