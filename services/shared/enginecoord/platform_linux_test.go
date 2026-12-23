@@ -41,6 +41,33 @@ func testUnsupportedFilesystem(t *testing.T) {
 	}
 }
 
+// With the configuration directory in another tree, only the home rule can
+// refuse these.
+func TestMakePrivateProtectsHomeApartFromConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		make func(*testing.T, fakeUser) string
+	}{
+		{"home", func(_ *testing.T, u fakeUser) string { return u.home }},
+		{"above home", func(_ *testing.T, u fakeUser) string { return filepath.Dir(u.home) }},
+		{"no home", func(t *testing.T, u fakeUser) string {
+			t.Setenv("HOME", "")
+			return makeDir(t, filepath.Join(u.root, "plain"), 0o755)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, ok := privateFixture(t)
+			if !ok {
+				return
+			}
+			t.Setenv("XDG_CONFIG_HOME", makeDir(t, filepath.Join(u.root, "xdg", "conf"), 0o700))
+			must(t, os.Chmod(u.home, 0o755))
+			must(t, os.Chmod(filepath.Dir(u.home), 0o755))
+			wantRefused(t, tc.make(t, u), ErrUnsafe)
+		})
+	}
+}
+
 // checkInheritedFDs inspects only the re-executed synthetic process's
 // descriptors and compares them with the three expected fixture objects.
 func checkInheritedFDs(t *testing.T, parent string) {

@@ -164,6 +164,14 @@ func TestMakePrivateProtectsUserDirectories(t *testing.T) {
 			t.Setenv("HOME", alias)
 			return filepath.Dir(u.home)
 		}},
+		// Only the ancestors of the name itself reach this folder.
+		{"holds the home link", func(t *testing.T, u fakeUser) string {
+			holder := makeDir(t, filepath.Join(u.root, "holder"), 0o755)
+			alias := filepath.Join(holder, "me")
+			must(t, os.Symlink(u.home, alias))
+			t.Setenv("HOME", alias)
+			return holder
+		}},
 		{"above a linked config", func(t *testing.T, u fakeUser) string {
 			outside := makeDir(t, filepath.Join(u.root, "outside"), 0o755)
 			target := makeDir(t, filepath.Join(outside, "conf"), 0o755)
