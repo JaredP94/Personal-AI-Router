@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -887,6 +888,36 @@ func TestLifecycleShutdown(t *testing.T) {
 			t.Fatalf("H9 %s", f.seen())
 		}
 		f.free("lmstudio")
+	})
+	t.Run("health-cancelled-before-signal", func(t *testing.T) {
+		f := newLifeFix(t)
+		f.ready("ollama")
+		f.state("ollama").plat.Runtime.Health = &Probe{HTTP: "http://127.0.0.1:{port}/", IntervalS: 1}
+		if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil {
+			t.Fatalf("start: %s", plain(err))
+		}
+		f.set("slow-stop")
+		done := make(chan struct{})
+		go func() { f.e.shutdownOp(); close(done) }()
+		waitFor(t, "the signal", func() bool { return strings.Contains(f.seen(), "signal-ollama") })
+		f.set("unready-ollama")
+		reported := func() bool {
+			return slices.ContainsFunc(f.e.reporter.snapshot(), func(e serviceError) bool { return e.ID == unhealthyID("ollama") })
+		}
+		// Longer than one probe interval: only a loop that still runs can report in it.
+		for deadline := time.Now().Add(1500 * time.Millisecond); !reported() && time.Now().Before(deadline); {
+			time.Sleep(2 * time.Millisecond)
+		}
+		early := reported()
+		f.set("release-stop")
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("H10 did not return")
+		}
+		if early {
+			t.Fatal("H11 the health loop reported an engine that was being stopped")
+		}
 	})
 	t.Run("adopted-clear", func(t *testing.T) {
 		f := newLifeFix(t)

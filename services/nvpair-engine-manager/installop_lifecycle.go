@@ -105,6 +105,10 @@ func (e *Executor) stopOwned(st *engineState, engine string) {
 	proc := st.proc
 	if proc != nil {
 		st.stopping = true
+		if st.healthStop != nil {
+			st.healthStop()
+			st.healthStop = nil
+		}
 	}
 	st.mu.Unlock()
 	if proc != nil {
