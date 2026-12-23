@@ -293,11 +293,21 @@ func (f *opFix) block(engine, how string) {
 
 func TestLifecycleBlockedStartsNothing(t *testing.T) {
 	for _, engine := range allEngines {
+		// Installed once: a blocked operation changes nothing but the record.
+		shared := newLifeFix(t)
+		shared.ready(engine)
+		path := shared.base + "/engine-operation-" + engine + ".json"
+		finished := content(path)
 		for _, how := range []string{"this-boot", "earlier-boot", "unreadable"} {
 			t.Run(engine+"-"+how, func(t *testing.T) {
-				f := newLifeFix(t)
-				f.ready(engine)
+				sub := *shared
+				f := &sub
+				f.t = t
+				if os.WriteFile(path, []byte(finished), 0o600) != nil {
+					t.Fatal("restore the record")
+				}
 				f.load() // a manager that has not looked at the engine
+				f.forget()
 				f.want(engine, "on")
 				f.block(engine, how)
 				var probes atomic.Int32
