@@ -113,3 +113,26 @@ func TestInstallOpRefusesTargetInModels(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallOpResolvesBeforeDownload(t *testing.T) {
+	cases := map[string]func(f *opFix){
+		"target": func(f *opFix) { f.setUninstall("ollama", func(u *Uninstall) { u.Remove = []string{"{nope}"} }) },
+		"argument": func(f *opFix) {
+			f.setInstall("ollama", func(i *Install) { i.Run = []string{"{download}", "{nope}"} })
+		},
+		"leftovers": func(f *opFix) {
+			f.half("ollama")
+			f.earlierBoot("ollama")
+			f.setUninstall("ollama", func(u *Uninstall) { u.Remove = nil })
+		},
+	}
+	for name, prepare := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newOpFix(t)
+			prepare(f)
+			if err := f.install("ollama"); err == nil {
+				t.Fatalf("R5 %s %s", f.seen(), plain(err))
+			}
+		})
+	}
+}

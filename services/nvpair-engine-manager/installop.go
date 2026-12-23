@@ -114,6 +114,9 @@ func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, 
 		return err
 	}
 
+	if err := r.resolve(fromOutside); err != nil {
+		return err
+	}
 	if !fromOutside {
 		if err := r.fetch(ctx); err != nil {
 			return err
@@ -132,8 +135,10 @@ func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, 
 			}
 		}
 	}
-	if err := r.resolve(fromOutside); err != nil {
-		return err
+	if r.download != "" {
+		if err := r.command(fromOutside, r.download); err != nil {
+			return err
+		}
 	}
 	installOpPoint("downloaded")
 	if err := ctx.Err(); err != nil {
@@ -171,7 +176,8 @@ func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, 
 	return r.finish("done")
 }
 
-// resolve turns the manifest's paths and command into what the operation uses.
+// resolve turns the manifest's paths and command into what the operation uses,
+// before anything is downloaded.
 func (r *installRun) resolve(fromOutside bool) (err error) {
 	if r.targets, err = removalTargets(r.st); err != nil {
 		return err
@@ -181,6 +187,12 @@ func (r *installRun) resolve(fromOutside bool) (err error) {
 			return err
 		}
 	}
+	// The download has no path yet; this finds every other bad argument.
+	return r.command(fromOutside, "pending")
+}
+
+// command resolves the script or run command for a download at that path.
+func (r *installRun) command(fromOutside bool, download string) (err error) {
 	if fromOutside || r.archive {
 		return nil
 	}
@@ -193,8 +205,8 @@ func (r *installRun) resolve(fromOutside bool) (err error) {
 		declared = inst.Script
 	}
 	vars := map[string]string{"install_dir": r.st.installDir}
-	if r.download != "" {
-		vars["download"] = r.download
+	if len(inst.Script) == 0 && (inst.Fetch != nil || len(inst.FetchVariants) > 0) {
+		vars["download"] = download
 	}
 	r.argv, err = resolveCommand(declared, vars)
 	return err
