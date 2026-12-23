@@ -74,6 +74,7 @@ func tryLock(parent string, resource Resource) (*Lock, error) {
 		}
 		return nil, fmt.Errorf("flock: %w", err)
 	}
+	s.locked = true
 	// Sync even on an existing open: another initializer may have just made
 	// either entry visible without flushing it. Only one holder returns with
 	// exclusion, and none reports success without doing all three barriers.
@@ -251,6 +252,11 @@ func namespaceError(operation string, err error) error {
 
 func (s *lockState) release() error {
 	var result error
+	// Closing alone would leave the lock held by any duplicate descriptor,
+	// such as one in a just-forked child that has not reached exec.
+	if s.locked {
+		result = unix.Flock(s.lockFD, unix.LOCK_UN)
+	}
 	for _, fd := range []int{s.lockFD, s.controlFD, s.parentFD} {
 		if fd >= 0 {
 			result = errors.Join(result, unix.Close(fd))

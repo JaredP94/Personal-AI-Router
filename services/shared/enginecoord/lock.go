@@ -61,6 +61,7 @@ type lockState struct {
 	once                        sync.Once
 	err                         error
 	parentFD, controlFD, lockFD int
+	locked                      bool
 }
 
 // TryLock attempts to acquire the resource at parent without waiting for
@@ -84,8 +85,9 @@ func TryLock(parent string, resource Resource) (*Lock, error) {
 	return tryLock(parent, resource)
 }
 
-// Close releases the lock once by closing its descriptors. Repeated calls
-// return the original result. The persistent lock file is not removed.
+// Close releases the lock once by unlocking it and closing its descriptors.
+// Repeated calls return the original result. The persistent lock file is not
+// removed.
 func (l *Lock) Close() error {
 	if l == nil || l.state == nil {
 		return nil

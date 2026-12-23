@@ -87,9 +87,9 @@ func TestSlotSurvivesReplacement(t *testing.T) {
 	}
 }
 
-// Without CLOEXEC the fresh open is busy while the helper is alive. The
-// helper also checks descriptor identity directly, so an explicit LOCK_UN
-// cannot make an inherited descriptor look safe.
+// The helper checks descriptor identity directly, because the explicit
+// LOCK_UN in Close would let the fresh open succeed despite an inherited
+// descriptor.
 func TestExecDoesNotInherit(t *testing.T) {
 	parent := testParent(t)
 	held := acquire(t, parent, Ollama)
@@ -105,6 +105,25 @@ func TestExecDoesNotInherit(t *testing.T) {
 		t.Cleanup(func() { closeLock(t, fresh) })
 	}
 	finish()
+}
+
+// A just-forked child can briefly hold a duplicate of the lock descriptor.
+// Close must release exclusion anyway.
+func TestCloseReleasesDespiteDuplicate(t *testing.T) {
+	parent := testParent(t)
+	held := acquire(t, parent, Ollama)
+	if held == nil {
+		return
+	}
+	dup, err := unix.FcntlInt(uintptr(held.state.lockFD), unix.F_DUPFD_CLOEXEC, 0)
+	must(t, err)
+	defer unix.Close(dup)
+	closeLock(t, held)
+	fresh, err := TryLock(parent, Ollama)
+	if err != nil {
+		t.Fatalf("acquisition while a duplicate descriptor stays open: %v", err)
+	}
+	closeLock(t, fresh)
 }
 
 // The child must really own exclusion before it exits; no persistent PID
