@@ -318,7 +318,11 @@ func TestLifecycleBlockedStartsNothing(t *testing.T) {
 						continue
 					}
 					err := op(f, engine)
-					if err == nil || how != "unreadable" && !errors.Is(err, enginecoord.ErrUnfinished) {
+					why := enginecoord.ErrUnfinished
+					if how == "unreadable" {
+						why = enginecoord.ErrUncertain
+					}
+					if !errors.Is(err, why) || errors.Is(err, enginecoord.ErrBusy) {
 						t.Fatalf("U1 %s %s", name, plain(err))
 					}
 					f.st0(engine, name)
@@ -384,6 +388,43 @@ func (f *opFix) started(engine string) {
 	f.forget()
 }
 
+// orphan installs engine, makes its binary a real program, runs it as a manager
+// that died would have left it, and adopts it.
+func (f *opFix) orphan(engine string) {
+	f.t.Helper()
+	f.ready(engine)
+	exe, err := os.Executable()
+	if err != nil {
+		f.t.Fatal("no executable")
+	}
+	data, err := os.ReadFile(exe)
+	bin := f.dir(engine) + "/Ollama.app/bin/ollama"
+	if err != nil || os.Remove(bin) != nil || os.WriteFile(bin, data, 0o700) != nil {
+		f.t.Fatal("copy the engine")
+	}
+	cmd := exec.Command(bin, "-test.run=^TestInstallOpEngine$", "--", "engine", engine, strconv.Itoa(f.ports[engine]))
+	// Its own group, as a manager starts it: a stop signals the group.
+	configureSysProcAttr(cmd)
+	if err := cmd.Start(); err != nil {
+		f.t.Fatal("start orphan")
+	}
+	// Reaped at once: an unreaped child still counts as alive.
+	ended := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(ended) }()
+	f.t.Cleanup(func() { _ = cmd.Process.Kill(); <-ended })
+	waitFor(f.t, "the orphan", func() bool { return f.serving(engine) })
+	if err := f.e.startOp(context.Background(), engine, startOpts{}); err != nil {
+		f.t.Fatalf("adopt: %s", plain(err))
+	}
+	st := f.state(engine)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.adopted || st.proc != nil {
+		f.t.Fatal("not adopted")
+	}
+	f.forget()
+}
+
 // external starts an engine that no manager owns, and adopts it.
 func (f *opFix) external(engine string) {
 	f.t.Helper()
@@ -391,6 +432,8 @@ func (f *opFix) external(engine string) {
 	st := f.state(engine)
 	_, _ = f.e.Detect(engine)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestInstallOpEngine$", "--", "engine", engine, strconv.Itoa(f.ports[engine]))
+	// Its own group, as a manager starts it: a stop signals the group.
+	configureSysProcAttr(cmd)
 	if err := cmd.Start(); err != nil {
 		f.t.Fatal("start external")
 	}
@@ -467,6 +510,40 @@ func TestLifecycleStop(t *testing.T) {
 			t.Fatalf("P10 an adopted service was forgotten %s", plain(err))
 		}
 		f.free("lmstudio")
+	})
+	t.Run("unreadable-own", func(t *testing.T) {
+		f := newLifeFix(t)
+		f.started("ollama")
+		f.block("ollama", "unreadable")
+		err := f.e.stopOp("ollama")
+		if !errors.Is(err, enginecoord.ErrUncertain) || f.serving("ollama") || f.intent("ollama") != "off" {
+			t.Fatalf("P11 %s %t %s", f.intent("ollama"), f.serving("ollama"), plain(err))
+		}
+		// The record cannot be opened, so only the lock is checked.
+		held, lockErr := enginecoord.TryLock(f.base, mustResource("ollama"))
+		if lockErr != nil {
+			t.Fatalf("P11 the engine lock is still held: %s", plain(lockErr))
+		}
+		held.Close()
+	})
+	t.Run("unreadable-adopted", func(t *testing.T) {
+		f := newLifeFix(t)
+		f.external("lmstudio")
+		f.block("lmstudio", "unreadable")
+		err := f.e.stopOp("lmstudio")
+		if !errors.Is(err, enginecoord.ErrUncertain) || !f.serving("lmstudio") || f.ran() || f.intent("lmstudio") != "off" {
+			t.Fatalf("P12 %s %s %s", f.intent("lmstudio"), f.seen(), plain(err))
+		}
+	})
+	// A PAIR orphan is the managed binary itself, so it is reclaimed by its port.
+	t.Run("orphan", func(t *testing.T) {
+		f := newLifeFix(t)
+		f.orphan("ollama")
+		err := f.e.stopOp("ollama")
+		if err != nil || f.serving("ollama") || !strings.Contains(f.seen(), "signal-ollama record=finished intent=off") {
+			t.Fatalf("P13 %s %s", f.seen(), plain(err))
+		}
+		f.free("ollama")
 	})
 	t.Run("blocked-not-running", func(t *testing.T) {
 		f := newLifeFix(t)
@@ -712,11 +789,12 @@ func TestLifecycleInstallStart(t *testing.T) {
 					check(method)
 				}
 			}
+			at("finished", func() { check("finished") })
 			err := f.e.installStartOp(context.Background(), engine, true, startOpts{})
 			if err != nil || !f.serving(engine) || f.intent(engine) != "on" || f.phase(engine) != "finished" {
 				t.Fatalf("I1 %s %s %s", f.phase(engine), f.intent(engine), plain(err))
 			}
-			if !locked["download"] || !locked["authorize-start"] {
+			if !locked["download"] || !locked["finished"] || !locked["authorize-start"] {
 				t.Fatalf("I2 %v", locked)
 			}
 			f.free(engine)
@@ -749,6 +827,32 @@ func TestLifecycleInstallStart(t *testing.T) {
 		err := f.e.installStartOp(ctx, "ollama", true, startOpts{})
 		if !errors.Is(err, context.Canceled) || f.ran() && strings.Contains(f.seen(), "serve-") || f.intent("ollama") != "unknown" {
 			t.Fatalf("I5 %s %s", f.seen(), plain(err))
+		}
+		f.free("ollama")
+	})
+	t.Run("cancelled-while-installing", func(t *testing.T) {
+		f := newLifeFix(t)
+		f.want("ollama", "off")
+		before := f.saved()
+		f.set("hang-ollama")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- f.e.installStartOp(ctx, "ollama", true, startOpts{}) }()
+		waitFor(t, "the installer", func() bool { return f.flag("started") || len(done) == 1 })
+		during := f.phase("ollama")
+		cancel()
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("I9 did not return")
+		}
+		// A killed installer reports its exit status, not the cancellation.
+		if during != "effects" || err == nil || f.phase("ollama") != "finished" ||
+			exists(f.dir("ollama")+"/Ollama.app/bin") || exists(f.dir("ollama")+"/Ollama.app/lib") || exists(installMarkerPath(f.dir("ollama"))) ||
+			strings.Contains(f.seen(), "serve-") || f.saved() != before {
+			t.Fatalf("I10 %s %s %s", during, f.phase("ollama"), plain(err))
 		}
 		f.free("ollama")
 	})
@@ -933,6 +1037,32 @@ func TestLifecycleShutdown(t *testing.T) {
 		if early {
 			t.Fatal("H11 the health loop reported an engine that was being stopped")
 		}
+	})
+	t.Run("unreadable", func(t *testing.T) {
+		f := newLifeFix(t)
+		f.started("ollama")
+		f.external("lmstudio")
+		f.block("ollama", "unreadable")
+		f.block("lmstudio", "unreadable")
+		before := f.saved()
+		f.swept()
+		if f.serving("ollama") || !f.serving("lmstudio") || f.ran() && strings.Contains(f.seen(), "stopcmd-") || f.saved() != before {
+			t.Fatalf("H12 %t %t %s", f.serving("ollama"), f.serving("lmstudio"), f.seen())
+		}
+	})
+	t.Run("during-command-start", func(t *testing.T) {
+		f := newLifeFix(t)
+		f.ready("lmstudio")
+		f.set("unready-lmstudio")
+		before := f.saved()
+		done := make(chan error, 1)
+		go func() { done <- f.e.startOp(context.Background(), "lmstudio", startOpts{}) }()
+		waitFor(t, "the engine", func() bool { return f.serving("lmstudio") || len(done) == 1 })
+		f.swept()
+		if err := <-done; !errors.Is(err, context.Canceled) || f.serving("lmstudio") || f.saved() != before {
+			t.Fatalf("H13 %t %s", f.serving("lmstudio"), plain(err))
+		}
+		f.free("lmstudio")
 	})
 	t.Run("adopted-clear", func(t *testing.T) {
 		f := newLifeFix(t)

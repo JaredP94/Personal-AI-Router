@@ -166,6 +166,32 @@ func TestInstallOpRefusesTargetInModels(t *testing.T) {
 	}
 }
 
+// The target is in the store only once the link in its parent is followed.
+func TestInstallOpRefusesLinkedTargetInModels(t *testing.T) {
+	for _, op := range []string{"install", "uninstall"} {
+		t.Run(op, func(t *testing.T) {
+			f := newOpFix(t)
+			if op == "uninstall" {
+				f.installed("ollama")
+			}
+			link := f.apps + "/link"
+			if fixtureWrite(f.models+"/sub/m", "model") != nil || os.Symlink(f.models, link) != nil {
+				t.Fatal("fixture")
+			}
+			f.setUninstall("ollama", func(u *Uninstall) { u.Remove = []string{link + "/sub"} })
+			_ = f.lock("ollama").Close() // creates the control files
+			before := snapshot(f.base)
+			err := f.run(t.Context(), op, "ollama")
+			if err == nil || !strings.Contains(err.Error(), "model store") {
+				t.Fatalf("R3c %s", plain(err))
+			}
+			if snapshot(f.base) != before || strings.Contains(f.seen(), "cmd-ollama") {
+				t.Fatal("R3d something changed or ran")
+			}
+		})
+	}
+}
+
 func TestInstallOpResolvesBeforeDownload(t *testing.T) {
 	cases := map[string]func(f *opFix){
 		"target": func(f *opFix) { f.setUninstall("ollama", func(u *Uninstall) { u.Remove = []string{"{nope}"} }) },
