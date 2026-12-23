@@ -1,0 +1,798 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"nvpair-shared/enginecoord"
+)
+
+// The install and uninstall operations under an engine lock. The caller holds
+// the engine's operation lock and held. No production path calls them yet.
+
+var (
+	installOpDiskImage    = installAppFromDiskImage
+	installOpVerify       = verifyArchivePlatform
+	installOpPoint        = func(string) {}
+	installOpCommandBound = 5 * time.Minute
+)
+
+const archiveStagePrefix = ".engine-stage-"
+
+func engineResource(engine string) (enginecoord.Resource, error) {
+	switch engine {
+	case "ollama":
+		return enginecoord.Ollama, nil
+	case "llamacpp":
+		return enginecoord.LlamaCPP, nil
+	case "lmstudio":
+		return enginecoord.LMStudio, nil
+	case "omlx":
+		return enginecoord.OMLX, nil
+	default:
+		return 0, fmt.Errorf("unknown engine %q", engine)
+	}
+}
+
+// installRun is one installOp.
+type installRun struct {
+	e       *Executor
+	st      *engineState
+	engine  string
+	op      *enginecoord.Operation
+	inst    *Install
+	archive bool
+
+	download  string
+	exists    bool // archive: an earlier install is being replaced
+	oldID     string
+	stage     string
+	published bool
+}
+
+func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, engine string) (err error) {
+	resource, err := engineResource(engine)
+	if err != nil {
+		return err
+	}
+	st, err := e.state(engine)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			e.reportInstallFailed(engine, err)
+		}
+	}()
+	op, err := held.Begin(enginecoord.Install)
+	if err != nil {
+		return err
+	}
+	r := &installRun{e: e, st: st, engine: engine, op: op, inst: st.plat.Install}
+	r.archive = r.inst != nil && r.inst.Archive != nil
+	if r.archive {
+		if err := r.inst.validateArchive(); err != nil {
+			return err
+		}
+	}
+
+	fromOutside := false
+	if op.Retry() {
+		// An earlier attempt stopped part way, so nothing on disk is trusted.
+		if e.portInUse(ctx, st) {
+			return fmt.Errorf("stop %s before installing it again; its server port must be available", st.manifest.DisplayName)
+		}
+		fromOutside = e.copyOutside(st)
+	} else if done, err := r.precheck(ctx); done || err != nil {
+		return err
+	}
+
+	if !fromOutside {
+		if err := r.fetch(ctx); err != nil {
+			return err
+		}
+		if r.download != "" {
+			defer os.Remove(r.download)
+		}
+		if r.archive {
+			if err := rejectArchiveQuarantine(r.download); err != nil {
+				return err
+			}
+			if !op.Retry() {
+				if r.exists, r.oldID, err = archiveTarget(st.installDir); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	installOpPoint("downloaded")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := op.Effects(); err != nil {
+		return err
+	}
+	installOpPoint("effects")
+
+	if fromOutside {
+		if err := e.removeAll(e.leftovers(st), st.modelsDir); err != nil {
+			return err
+		}
+		return e.finishInstall(st, engine, op, "already-installed")
+	}
+	if err := r.apply(ctx); err != nil {
+		// LM Studio and oMLX stay blocked: a vendor script can leave a
+		// detached child that nothing here can rule out.
+		undoable := resource == enginecoord.Ollama || resource == enginecoord.LlamaCPP
+		if !undoable || r.published || errors.Is(err, errCommandStillRunning) {
+			return err
+		}
+		return r.undo(err)
+	}
+	return e.finishInstall(st, engine, op, "done")
+}
+
+// precheck refuses or completes a first attempt before anything is downloaded.
+func (r *installRun) precheck(ctx context.Context) (done bool, err error) {
+	e, st, engine, inst := r.e, r.st, r.engine, r.inst
+	already := func() (bool, error) {
+		e.reporter.clear(installFailedID(engine))
+		e.emitInstallProgress(engine, "already-installed", 100)
+		return true, nil
+	}
+	detected, _ := e.Detect(engine)
+	st.mu.Lock()
+	port := st.port
+	running := st.running
+	st.mu.Unlock()
+	if r.archive {
+		if detected {
+			if !installedByPAIR(st.installDir, st.installDir) {
+				return false, fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", engine)
+			}
+			data, readErr := os.ReadFile(installMarkerPath(st.installDir))
+			var marker installMarker
+			if readErr == nil && json.Unmarshal(data, &marker) == nil && marker.Engine == engine && strings.EqualFold(marker.ArtifactSHA256, inst.Fetch.SHA256) {
+				if err := installOpVerify(ctx, st.installDir, inst.Archive); err != nil {
+					return false, err
+				}
+				return already()
+			}
+		}
+		presence := e.reconcilePresence(ctx, engine, st, fileExists(filepath.Join(st.installDir, inst.Archive.Codesign)), port, false)
+		if running || presence.Occupied {
+			return false, fmt.Errorf("stop %s before installing or updating it; its server port must be available", st.manifest.DisplayName)
+		}
+	} else {
+		if detected {
+			return already()
+		}
+		presence := e.reconcilePresence(ctx, engine, st, false, port, false)
+		if presence.Identified {
+			return already()
+		}
+		if presence.Occupied && st.plat.Runtime.modeOrDefault() == "process" {
+			return false, fmt.Errorf("cannot install engine %q for port %d: the port is occupied by a service that did not identify as %s; use the existing service or choose another port", engine, port, st.manifest.DisplayName)
+		}
+	}
+	if inst == nil {
+		return false, fmt.Errorf("engine %q has no install block for this platform", engine)
+	}
+	if inst.ModeOrDefault() == "admin" {
+		return false, fmt.Errorf("engine %q declares an admin install, which is refused (engine-manager is user-mode only)", engine)
+	}
+	return false, nil
+}
+
+func (r *installRun) fetch(ctx context.Context) error {
+	inst := r.inst
+	if inst == nil {
+		return fmt.Errorf("engine %q has no install block for this platform", r.engine)
+	}
+	if len(inst.Script) > 0 || (len(inst.FetchVariants) == 0 && inst.Fetch == nil) {
+		return nil
+	}
+	fetch := inst.fetchFor(hostOSMajorVersion())
+	if fetch == nil {
+		return fmt.Errorf("%s has no build for this version of the operating system", r.st.manifest.DisplayName)
+	}
+	r.e.emitInstallProgress(r.engine, "downloading", 0)
+	path, err := r.e.download(ctx, r.engine, fetch)
+	if err != nil {
+		return err
+	}
+	r.download = path
+	r.e.emitInstallProgress(r.engine, "verified", 0)
+	return nil
+}
+
+// apply makes the changes, after effects are on record.
+func (r *installRun) apply(ctx context.Context) error {
+	if r.op.Retry() {
+		if err := r.e.removeAll(r.e.leftovers(r.st), r.st.modelsDir); err != nil {
+			return err
+		}
+	}
+	if r.archive {
+		return r.applyArchive(ctx)
+	}
+	return r.applyCommand(ctx)
+}
+
+func (r *installRun) applyArchive(ctx context.Context) error {
+	e, st := r.e, r.st
+	e.emitInstallProgress(r.engine, "installing", 0)
+	stage, err := os.MkdirTemp(e.baseDir, archiveStagePrefix+"*")
+	if err != nil {
+		return err
+	}
+	r.stage = stage
+	if stage, err = filepath.EvalSymlinks(stage); err != nil {
+		return err
+	}
+	r.stage = stage
+	if err := buildArchiveStage(ctx, r.download, stage, r.inst.Archive, installOpVerify); err != nil {
+		return err
+	}
+	if err := publishArchiveStage(stage, st.installDir, r.engine, r.inst.Fetch.SHA256, r.exists, r.oldID); err != nil {
+		return err
+	}
+	r.published = true
+	if r.exists {
+		if err := removeTreePreserving(stage, st.modelsDir); err != nil {
+			return fmt.Errorf("remove the replaced install: %w", err)
+		}
+	}
+	e.Detect(r.engine)
+	return nil
+}
+
+func (r *installRun) applyCommand(ctx context.Context) error {
+	e, st, engine, inst := r.e, r.st, r.engine, r.inst
+	if inst == nil {
+		return fmt.Errorf("engine %q has no install block for this platform", engine)
+	}
+	if err := os.MkdirAll(st.installDir, 0o755); err != nil {
+		return fmt.Errorf("create install dir: %w", err)
+	}
+	// Claim only what this install puts at Creates, not a copy already there.
+	claims := true
+	createdID := ""
+	if inst.Creates != "" {
+		if _, err := os.Lstat(expandPath(inst.Creates)); err == nil {
+			claims = false
+		}
+	}
+	vars := map[string]string{"install_dir": st.installDir}
+	if r.download != "" {
+		vars["download"] = r.download
+	}
+	runArgv := func(declared []string) error {
+		argv, err := resolveArgs(declared, vars)
+		if err != nil {
+			return err
+		}
+		for i := range argv {
+			argv[i] = expandPath(argv[i])
+		}
+		return e.runCommand(ctx, argv)
+	}
+	e.emitInstallProgress(engine, "installing", 0)
+	if len(inst.Script) > 0 {
+		slog.Warn("running UNPINNED script install (no checksum verification)", "engine", engine)
+		if err := runArgv(inst.Script); err != nil {
+			return fmt.Errorf("script install failed: %w", err)
+		}
+	} else {
+		if inst.DiskImage != nil {
+			id, err := installOpDiskImage(ctx, r.download, inst.DiskImage)
+			if err != nil {
+				return fmt.Errorf("install from disk image failed: %w", err)
+			}
+			createdID = id
+		}
+		if len(inst.Run) > 0 {
+			if err := runArgv(inst.Run); err != nil {
+				return fmt.Errorf("install command failed: %w", err)
+			}
+		}
+	}
+	installOpPoint("child")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if inst.Creates != "" {
+		if inst.DiskImage == nil && claims {
+			createdID = fileIdentity(expandPath(inst.Creates))
+		}
+		if createdID == "" || fileIdentity(expandPath(inst.Creates)) != createdID {
+			claims = false
+		}
+	}
+	if !e.waitDetect(engine, true, e.detectTimeout) {
+		return fmt.Errorf("engine %q was not detected after install", engine)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Without a claim only uninstall is declined, so this never fails the install.
+	if !claims {
+		clearInstallMarker(st.installDir)
+		slog.Info("engine was already in place; not recording it as installed by PAIR", "engine", engine, "path", inst.Creates)
+	} else if err := writeInstallMarker(st.installDir, engine, inst.Creates, createdID); err != nil {
+		clearInstallMarker(st.installDir)
+		slog.Warn("could not record that PAIR installed this engine; uninstall will decline it", "engine", engine, "err", err)
+	}
+	installOpPoint("marked")
+	return nil
+}
+
+// undo removes what a failed install left, then finishes the record. It takes
+// no context: a cancelled install is undone too.
+func (r *installRun) undo(cause error) error {
+	e, st := r.e, r.st
+	var targets []string
+	if r.archive {
+		if r.stage != "" {
+			targets = []string{r.stage}
+		}
+	} else {
+		for _, t := range removalTargets(st) {
+			if t != e.baseDir && pathWithinRoot(e.baseDir, t) {
+				targets = append(targets, t)
+			}
+		}
+		targets = append(targets, installMarkerPath(st.installDir))
+	}
+	err := e.removeAll(targets, st.modelsDir)
+	for _, t := range targets {
+		if err == nil {
+			err = checkRemoved(t, st.modelsDir)
+		}
+	}
+	if err == nil {
+		err = flushWritten(e.baseDir, st.modelsDir, targets)
+	}
+	if err == nil {
+		err = r.op.Finish()
+	}
+	if err != nil {
+		return fmt.Errorf("%w; clean-up failed, the engine stays blocked: %w", cause, err)
+	}
+	installOpPoint("undone")
+	e.Detect(r.engine)
+	e.emitState(r.engine)
+	return cause
+}
+
+func (e *Executor) finishInstall(st *engineState, engine string, op *enginecoord.Operation, stage string) error {
+	paths := []string{st.installDir}
+	if engine == "lmstudio" || engine == "omlx" {
+		if creates := installCreates(st.plat); creates != "" {
+			paths = append(paths, expandPath(creates))
+		}
+		paths = append(paths, removalTargets(st)...)
+		st.mu.Lock()
+		if st.binPath != "" {
+			paths = append(paths, filepath.Dir(st.binPath))
+		}
+		st.mu.Unlock()
+	}
+	if err := flushWritten(e.baseDir, st.modelsDir, paths); err != nil {
+		return fmt.Errorf("save the installed files: %w", err)
+	}
+	installOpPoint("flushed")
+	if err := op.Finish(); err != nil {
+		return err
+	}
+	installOpPoint("finished")
+	e.reporter.clear(installFailedID(engine))
+	e.emitInstallProgress(engine, stage, 100)
+	e.emitState(engine)
+	return nil
+}
+
+func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock, engine string) (err error) {
+	if _, err := engineResource(engine); err != nil {
+		return err
+	}
+	st, err := e.state(engine)
+	if err != nil {
+		return err
+	}
+	action := "none"
+	defer func() {
+		if err != nil {
+			e.reporter.report(serviceError{ID: uninstallFailedID(engine), Message: err.Error(), Severity: "error", Action: action, EngineType: engine, Operation: "uninstall"})
+		}
+	}()
+	op, err := held.Begin(enginecoord.Uninstall)
+	if err != nil {
+		return err
+	}
+	un := st.plat.Uninstall
+	targets := removalTargets(st)
+
+	if op.Retry() {
+		if e.portInUse(ctx, st) {
+			return fmt.Errorf("cannot uninstall engine %q: stop it first; its server port must be available", engine)
+		}
+	} else {
+		installed, _ := e.Detect(engine)
+		if !installed && !claimsInstalled(st, targets) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := writeDesiredIntent(e.baseDir, engine, false); err != nil {
+				return err
+			}
+			clearInstallMarker(st.installDir)
+			e.reporter.clear(uninstallFailedID(engine))
+			e.emitState(engine)
+			return nil
+		}
+		if err := e.refuseUninstall(ctx, st, engine, installed); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// OFF is saved before the stop so a restart never brings the engine back.
+	if err := writeDesiredIntent(e.baseDir, engine, false); err != nil {
+		return err
+	}
+	installOpPoint("off")
+	if !op.Retry() {
+		if err := e.doStop(st, engine); err != nil {
+			return fmt.Errorf("cannot uninstall engine %q: %w", engine, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := op.Effects(); err != nil {
+		return err
+	}
+	installOpPoint("effects")
+	action = "retry"
+	// From here a cancel would only leave a half-removed engine.
+	ctx = context.WithoutCancel(ctx)
+
+	var runErr error
+	var extra []string
+	if op.Retry() {
+		extra = e.leftovers(st)
+		runErr = e.removeAll(extra, st.modelsDir)
+	} else {
+		var argv []string
+		if un != nil {
+			if argv, err = resolveArgs(un.Run, st.pathVars()); err != nil {
+				return err
+			}
+			for i := range argv {
+				argv[i] = expandPath(argv[i])
+			}
+		}
+		attempt := func() error {
+			if len(argv) > 0 {
+				bounded, cancel := context.WithTimeout(ctx, installOpCommandBound)
+				defer cancel()
+				if err := e.runCommand(bounded, argv); err != nil {
+					return err
+				}
+			}
+			return e.removeAll(targets, st.modelsDir)
+		}
+		for i := 1; i <= uninstallRetries; i++ {
+			if runErr = attempt(); runErr == nil {
+				break
+			}
+			if i < uninstallRetries {
+				slog.Warn("uninstall command failed; retrying", "engine", engine, "attempt", i, "of", uninstallRetries, "err", runErr)
+				<-time.After(uninstallBackoff)
+			}
+		}
+	}
+	for _, t := range targets {
+		if err := checkRemoved(t, st.modelsDir); err != nil {
+			return errors.Join(err, runErr)
+		}
+	}
+	if runErr != nil {
+		if len(targets) == 0 {
+			return fmt.Errorf("uninstall failed: %w", runErr)
+		}
+		slog.Warn("engine removed, but its uninstall command failed", "engine", engine, "err", runErr)
+	}
+	installOpPoint("removed")
+	clearInstallMarker(st.installDir)
+	if _, err := os.Lstat(installMarkerPath(st.installDir)); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("could not clear the record that PAIR installed %s", engine)
+	}
+	written := append([]string{st.installDir}, targets...)
+	if err := flushWritten(e.baseDir, st.modelsDir, append(written, extra...)); err != nil {
+		return fmt.Errorf("save the removal: %w", err)
+	}
+	installOpPoint("flushed")
+	if err := op.Finish(); err != nil {
+		return err
+	}
+	st.mu.Lock()
+	st.binPath = ""
+	st.mu.Unlock()
+	e.reporter.clear(uninstallFailedID(engine))
+	e.Detect(engine)
+	e.emitState(engine)
+	return nil
+}
+
+// claimsInstalled reports that PAIR's claim still covers files that detection misses.
+func claimsInstalled(st *engineState, targets []string) bool {
+	creates := installCreates(st.plat)
+	if st.plat.Install != nil && st.plat.Install.Archive != nil {
+		creates = st.installDir
+	}
+	for _, t := range targets {
+		if pathWithinRoot(st.installDir, t) {
+			if _, err := os.Lstat(t); err == nil && installedByPAIR(st.installDir, creates) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *Executor) refuseUninstall(ctx context.Context, st *engineState, engine string, installed bool) error {
+	un := st.plat.Uninstall
+	if un == nil || (len(un.Run) == 0 && len(un.Remove) == 0) {
+		return fmt.Errorf("engine %q has no uninstall defined for this platform", engine)
+	}
+	st.mu.Lock()
+	binPath, port := st.binPath, st.port
+	st.mu.Unlock()
+	mode := st.plat.Runtime.modeOrDefault()
+	if installed {
+		if mode == "command" && !uninstallerCoversCLI(un, binPath, st.installDir, runtime.GOOS) {
+			return fmt.Errorf("cannot uninstall engine %q: declared uninstaller does not cover the resolved CLI (%s); remove this installation using its original package manager or installer", engine, binPath)
+		}
+		if mode == "process" && !isOwnedInstallPath(binPath, st.installDir) {
+			return fmt.Errorf("cannot uninstall engine %q: its executable is outside NVPAIR's managed install directory (%s)", engine, binPath)
+		}
+	}
+	if mode == "command" && !installedByPAIR(st.installDir, installCreates(st.plat)) {
+		return fmt.Errorf("cannot uninstall engine %q: NVIDIA PAIR has no record of installing it, so it may be your own installation; remove it with %s's own uninstaller", engine, st.manifest.DisplayName)
+	}
+	if st.plat.Install != nil && st.plat.Install.Archive != nil && !installedByPAIR(st.installDir, st.installDir) {
+		return fmt.Errorf("cannot uninstall %s: PAIR has no identity-bound record of installing it", engine)
+	}
+	presence := e.reconcilePresence(ctx, engine, st, true, port, false)
+	st.mu.Lock()
+	owned := st.proc != nil
+	external := st.running && st.adopted && st.proc == nil && mode != "command"
+	port = st.port
+	st.mu.Unlock()
+	if presence.Occupied && !presence.Identified && !owned {
+		return fmt.Errorf("cannot uninstall engine %q: port %d is occupied by an unidentified service", engine, port)
+	}
+	if external && presence.Occupied {
+		listener, ok := findLegacyListener(port)
+		defer listener.close()
+		if !ok || !isOwnedInstallPath(binPath, st.installDir) || !isOurEngineImage(listener.imagePath(), binPath) {
+			return fmt.Errorf("cannot uninstall engine %q: it is running under external management", engine)
+		}
+	}
+	return nil
+}
+
+// portInUse reports that something may be serving the engine's port.
+func (e *Executor) portInUse(ctx context.Context, st *engineState) bool {
+	st.mu.Lock()
+	running, port := st.running, st.port
+	st.mu.Unlock()
+	if running {
+		return true
+	}
+	plat, installDir := st.platformSnapshot()
+	ready := llamaRuntimeProbes(plat.Runtime, installDir).Ready
+	if port == 0 || ready == nil {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, presenceRefusalWindow)
+	defer cancel()
+	return probeListener(probeCtx, ready, port) != listenerProbeRefused
+}
+
+// copyOutside reports a detected copy that PAIR's install directory does not hold.
+func (e *Executor) copyOutside(st *engineState) bool {
+	plat, installDir := st.platformSnapshot()
+	resolvedDir, err := filepath.EvalSymlinks(installDir)
+	if err != nil {
+		resolvedDir = installDir
+	}
+	for _, path := range plat.Detect {
+		one := plat
+		one.Detect = []string{path}
+		bin := detectedExecutable(&one, installDir, runtime.GOOS)
+		if bin == "" {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(bin)
+		if err == nil && !pathWithinRoot(resolvedDir, resolved) && !pathWithinRoot(installDir, bin) {
+			return true
+		}
+	}
+	return false
+}
+
+func removalTargets(st *engineState) []string {
+	un := st.plat.Uninstall
+	if un == nil {
+		return nil
+	}
+	targets, err := resolveArgs(un.Remove, st.pathVars())
+	if err != nil {
+		return nil
+	}
+	for i := range targets {
+		targets[i] = filepath.Clean(expandPath(targets[i]))
+	}
+	return targets
+}
+
+// leftovers is what an earlier attempt may have left in PAIR's own directory.
+func (e *Executor) leftovers(st *engineState) []string {
+	var out []string
+	for _, t := range removalTargets(st) {
+		if t != e.baseDir && pathWithinRoot(e.baseDir, t) {
+			out = append(out, t)
+		}
+	}
+	out = append(out, installMarkerPath(st.installDir))
+	if st.plat.Install != nil && st.plat.Install.Archive != nil {
+		entries, err := os.ReadDir(e.baseDir)
+		if err != nil {
+			slog.Warn("could not list the engines directory", "err", err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), archiveStagePrefix) {
+				out = append(out, filepath.Join(e.baseDir, entry.Name()))
+			}
+		}
+	}
+	return out
+}
+
+func (e *Executor) removeAll(paths []string, models string) error {
+	var failures []error
+	for _, p := range paths {
+		if err := removeTreePreserving(p, models); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// checkRemoved accepts target only if it is gone or holds nothing but the model
+// store and the directories leading to it.
+func checkRemoved(target, models string) error {
+	remnant := func(p string) error { return fmt.Errorf("%s was not removed", p) }
+	if _, err := os.Lstat(target); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if models == "" {
+		return remnant(target)
+	}
+	store := locateStore(expandPath(models))
+	return filepath.WalkDir(target, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case store.is(info):
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		case store.under(info):
+			return nil
+		}
+		return remnant(p)
+	})
+}
+
+// flushWritten syncs what an operation wrote or removed, so a finished record
+// never outlives the files it speaks for. The model store is not touched.
+func flushWritten(base, models string, paths []string) error {
+	done := map[string]bool{}
+	sync := func(p string) error {
+		if done[p] {
+			return nil
+		}
+		done[p] = true
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		return errors.Join(f.Sync(), f.Close())
+	}
+	var store modelStore
+	if models != "" {
+		store = locateStore(expandPath(models))
+	}
+	tree := func(root string) error {
+		return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				info, err := d.Info()
+				if err != nil {
+					return err
+				}
+				if store.is(info) {
+					return filepath.SkipDir
+				}
+				return sync(p)
+			}
+			if d.Type().IsRegular() {
+				return sync(p)
+			}
+			return nil
+		})
+	}
+	for _, p := range paths {
+		info, err := os.Lstat(p)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return err
+		case info.IsDir():
+			if err := tree(p); err != nil {
+				return err
+			}
+		case info.Mode().IsRegular():
+			if err := sync(p); err != nil {
+				return err
+			}
+		}
+		// The parents hold the names, up to base and at least the first that exists.
+		for dir := filepath.Dir(p); ; dir = filepath.Dir(dir) {
+			info, err := os.Lstat(dir)
+			if errors.Is(err, fs.ErrNotExist) && filepath.Dir(dir) != dir {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.IsDir() {
+				break
+			}
+			if err := sync(dir); err != nil {
+				return err
+			}
+			if dir == base || !pathWithinRoot(base, dir) {
+				break
+			}
+		}
+	}
+	return nil
+}

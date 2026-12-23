@@ -219,15 +219,8 @@ func installArchive(ctx context.Context, source, target, engine, digest string, 
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		return err
 	}
-	exists := false
-	oldID := ""
-	if _, err := os.Lstat(target); err == nil {
-		if !installedByPAIR(target, target) {
-			return fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", target)
-		}
-		exists = true
-		oldID = fileIdentity(target)
-	} else if !os.IsNotExist(err) {
+	exists, oldID, err := archiveTarget(target)
+	if err != nil {
 		return err
 	}
 	stage, err := os.MkdirTemp(filepath.Dir(target), ".engine-stage-*")
@@ -239,6 +232,28 @@ func installArchive(ctx context.Context, source, target, engine, digest string, 
 	if err != nil {
 		return err
 	}
+	if err := buildArchiveStage(ctx, source, stage, spec, verify); err != nil {
+		return err
+	}
+	// After an exchange stage holds the previous tree, removed by the defer.
+	return publishArchiveStage(stage, target, engine, digest, exists, oldID)
+}
+
+// archiveTarget reports whether target holds an earlier install that PAIR may replace.
+func archiveTarget(target string) (exists bool, oldID string, err error) {
+	if _, err := os.Lstat(target); err == nil {
+		if !installedByPAIR(target, target) {
+			return false, "", fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", target)
+		}
+		return true, fileIdentity(target), nil
+	} else if !os.IsNotExist(err) {
+		return false, "", err
+	}
+	return false, "", nil
+}
+
+// buildArchiveStage fills and verifies stage without touching the installed copy.
+func buildArchiveStage(ctx context.Context, source, stage string, spec *ArchiveInstall, verify func(context.Context, string, *ArchiveInstall) error) error {
 	if err := extractTarGzip(ctx, source, stage, archiveMaxBytes, archiveMaxFiles); err != nil {
 		return err
 	}
@@ -262,6 +277,10 @@ func installArchive(ctx context.Context, source, target, engine, digest string, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return nil
+}
+
+func publishArchiveStage(stage, target, engine, digest string, exists bool, oldID string) error {
 	marker := installMarker{Engine: engine, InstalledAt: time.Now().UTC().Format(time.RFC3339), Creates: target, Identity: fileIdentity(stage), ArtifactSHA256: digest}
 	if marker.Identity == "" {
 		return fmt.Errorf("cannot establish install directory identity")
@@ -274,7 +293,7 @@ func installArchive(ctx context.Context, source, target, engine, digest string, 
 			return fmt.Errorf("PAIR install identity changed during update; leaving it unchanged")
 		}
 		// Exchange is a single atomic filesystem operation. After success stage
-		// holds the previous tree and its previous claim, removed by the defer.
+		// holds the previous tree and its previous claim.
 		return swapArchiveDirectories(stage, target)
 	}
 	return renameArchiveNew(stage, target)
