@@ -171,6 +171,22 @@ func TestMakePrivateProtectsUserDirectories(t *testing.T) {
 			must(t, os.Symlink(target, u.config))
 			return outside
 		}},
+		// A dangling link cannot be resolved, so the folder it points into
+		// cannot be compared and the request is refused.
+		{"above a dangling config link", func(t *testing.T, u fakeUser) string {
+			outside := makeDir(t, filepath.Join(u.root, "outside"), 0o755)
+			must(t, os.Remove(u.config))
+			must(t, os.Symlink(filepath.Join(outside, "missing"), u.config))
+			return outside
+		}},
+		{"above a dangling config parent link", func(t *testing.T, u fakeUser) string {
+			outside := makeDir(t, filepath.Join(u.root, "outside"), 0o755)
+			parent := filepath.Dir(u.config)
+			must(t, os.Remove(u.config))
+			must(t, os.Remove(parent))
+			must(t, os.Symlink(filepath.Join(outside, "missing"), parent))
+			return outside
+		}},
 		{"above missing directories", func(t *testing.T, u fakeUser) string {
 			other := makeDir(t, filepath.Join(u.root, "other"), 0o755)
 			t.Setenv("HOME", filepath.Join(other, "missing", "me"))

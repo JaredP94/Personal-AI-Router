@@ -83,6 +83,13 @@ func refuseUserDirectories(target *unix.Stat_t) error {
 			if !errors.Is(err, fs.ErrNotExist) {
 				return fmt.Errorf("%w: resolve user directory: %w", ErrUnsafe, err)
 			}
+			// What a dangling link points into cannot be compared.
+			switch info, err := os.Lstat(path); {
+			case err == nil && info.Mode()&fs.ModeSymlink != 0:
+				return fmt.Errorf("%w: user directory has a dangling link", ErrUnsafe)
+			case err != nil && !errors.Is(err, fs.ErrNotExist):
+				return fmt.Errorf("%w: stat user directory: %w", ErrUnsafe, err)
+			}
 			if path == filepath.Dir(path) {
 				break
 			}
