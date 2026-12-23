@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1193,8 +1194,11 @@ func TestLifecycleRestartCancelBeforeStop(t *testing.T) {
 	})
 	st := f.state("ollama")
 	st.lockOperation()
+	var unlockOnce sync.Once
+	unlock := func() { unlockOnce.Do(st.unlockOperation) }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	finished := make(chan struct{})
 	entered := make(chan struct{})
 	f.hook = func(method, engine string) {
 		if method == "prepare-start" && engine == "ollama" {
@@ -1202,16 +1206,24 @@ func TestLifecycleRestartCancelBeforeStop(t *testing.T) {
 		}
 	}
 	go func() {
+		defer close(finished)
 		done <- f.e.restartOp(ctx, "ollama")
 	}()
+	t.Cleanup(func() {
+		cancel()
+		unlock()
+		select {
+		case <-finished:
+		case <-time.After(10 * time.Second):
+		}
+	})
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
-		st.unlockOperation()
 		t.Fatal("restartOp did not call prepare-start")
 	}
 	cancel()
-	st.unlockOperation()
+	unlock()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {

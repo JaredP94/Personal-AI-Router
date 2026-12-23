@@ -218,15 +218,60 @@ func (f *opFix) startRealInstallPeer(engine string) func() {
 			return
 		}
 		cleaned = true
+		defer func() {
+			_ = os.Remove(f.ctl + "/hang-" + engine)
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}()
 		f.set("release")
 		waitFor(f.t, "child ended for "+engine, func() bool { return f.flag("ended") })
-		_ = os.Remove(f.ctl + "/hang-" + engine)
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
 	}
 	f.t.Cleanup(cleanup)
 	waitFor(f.t, "child started for "+engine, func() bool { return f.flag("started") })
 	return cleanup
+}
+
+func (f *opFix) installEmitHook() *atomic.Pointer[func(method string, params any)] {
+	var fn atomic.Pointer[func(method string, params any)]
+	origEmit := f.e.emit
+	f.e.emit = func(method string, params any) {
+		if origEmit != nil {
+			origEmit(method, params)
+		}
+		if cb := fn.Load(); cb != nil {
+			(*cb)(method, params)
+		}
+	}
+	return &fn
+}
+
+func (f *opFix) seedValidLoadProfile(t *testing.T, model string) (string, []byte) {
+	t.Helper()
+	profileFile := filepath.Join(f.base, "lmstudio-load-profiles.json")
+	profileBytes := []byte(`{"revision":1,"profiles":{"` + model + `":{"revision":1,"loadText":""}}}`)
+	writeFileChecked(t, profileFile, profileBytes, 0o600)
+	state, err := f.e.readLoadProfiles()
+	if err != nil {
+		t.Fatalf("seeded load profile unreadable: %s", plain(err))
+	}
+	if _, ok := state.Profiles[model]; !ok {
+		t.Fatalf("seeded load profile missing %q: %+v", model, state.Profiles)
+	}
+	return profileFile, profileBytes
+}
+
+func (f *opFix) setLMSDeleteRemovePath(modelsRoot string, restartAfter bool) string {
+	st := f.state("lmstudio")
+	st.manifest.Actions["delete_model"] = Action{
+		RemovePath: &ActionRemovePath{
+			Root: modelsRoot,
+			Path: filepath.Join(modelsRoot, "{model}"),
+		},
+		RestartAfter: restartAfter,
+	}
+	modelDir := filepath.Join(modelsRoot, "demo", "m")
+	writeFileChecked(f.t.(*testing.T), filepath.Join(modelDir, "weights.gguf"), []byte("lms-model"), 0o600)
+	return modelDir
 }
 
 func (f *opFix) assertLocksFree(engine string) {
@@ -298,6 +343,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 			writeFileChecked(t, f.overridePath("ollama"), []byte(`{"engine":"wrong"}`), 0o600)
 		}
 		beforeIntent := f.saved()
+		beforeSeen := f.seen()
 		var (
 			status EngineStatus
 			err    error
@@ -317,7 +363,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 			snap:     f.norm(f.settingsSnapshot("ollama"), oldPort, newPort),
 			oldOpen:  f.portOpen("ollama", oldPort),
 			newOpen:  f.portOpen("ollama", newPort),
-			seen:     f.norm(f.seen(), oldPort, newPort),
+			seen:     f.norm(strings.TrimPrefix(f.seen(), beforeSeen), oldPort, newPort),
 		}
 		f.assertLocksFree("ollama")
 		return out
@@ -338,9 +384,20 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 			if oldOut != newOut {
 				t.Fatalf("mismatch:\nold=%+v\nnew=%+v", oldOut, newOut)
 			}
-			if tc.failWrite {
-				if newOut.errText == "nil" || !newOut.oldOpen || newOut.newOpen {
-					t.Fatalf("port-write-fail expected error and restored old port: %+v", newOut)
+			sigCount := strings.Count(newOut.seen, "signal-ollama")
+			serveCount := strings.Count(newOut.seen, "serve-ollama")
+			switch tc.name {
+			case "port-stopped":
+				if newOut.errText != "nil" || newOut.oldOpen || newOut.newOpen || !strings.Contains(newOut.override, "<NEW>") || newOut.rebinds != 0 || sigCount != 0 || serveCount != 0 {
+					t.Fatalf("port-stopped concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
+				}
+			case "port-running":
+				if newOut.errText != "nil" || newOut.oldOpen || !newOut.newOpen || !strings.Contains(newOut.override, "<NEW>") || newOut.rebinds != 0 || sigCount != 1 || serveCount != 1 {
+					t.Fatalf("port-running concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
+				}
+			case "port-write-fail":
+				if !strings.Contains(newOut.errText, "override engine does not match") || !newOut.oldOpen || newOut.newOpen || newOut.override != `{"engine":"wrong"}` || newOut.rebinds != 0 || sigCount != 1 || serveCount != 1 {
+					t.Fatalf("port-write-fail concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
 				}
 			}
 		})
@@ -365,7 +422,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 		if mode == "write-fail" {
 			writeFileChecked(t, f.overridePath("ollama"), []byte(`{"engine":"wrong"}`), 0o600)
 		}
-		if mode == "start-fail" || mode == "comp-fail" {
+		if mode == "start-fail" || mode == "comp-fail" || mode == "rollback-rebind-fail" {
 			f.set("crash-ollama")
 		}
 		rebinds := 0
@@ -377,12 +434,13 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 			if rollback && mode == "start-fail" {
 				_ = os.Remove(f.ctl + "/crash-ollama")
 			}
-			if rollback && mode == "comp-fail" {
+			if rollback && mode == "rollback-rebind-fail" {
 				return errors.New("rollback boom")
 			}
 			return nil
 		}
 		beforeIntent := f.saved()
+		beforeSeen := f.seen()
 		cfg := settings.Configure{
 			Engine:      "ollama",
 			OperationID: "op-1",
@@ -411,28 +469,54 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 			snap:     f.norm(f.settingsSnapshot("ollama"), oldPort, newPort),
 			oldOpen:  f.portOpen("ollama", oldPort),
 			newOpen:  f.portOpen("ollama", newPort),
-			seen:     f.norm(f.seen(), oldPort, newPort),
+			seen:     f.norm(strings.TrimPrefix(f.seen(), beforeSeen), oldPort, newPort),
 			rebinds:  rebinds,
 		}
 		f.assertLocksFree("ollama")
 		return out
 	}
 
-	for _, mode := range []string{"stopped", "running", "unchanged", "write-fail", "rebind-fail", "start-fail", "comp-fail"} {
+	for _, mode := range []string{"stopped", "running", "unchanged", "write-fail", "rebind-fail", "start-fail", "comp-fail", "rollback-rebind-fail"} {
 		t.Run("launch-"+mode, func(t *testing.T) {
 			oldOut := runConfigure(t, false, mode)
 			newOut := runConfigure(t, true, mode)
 			if oldOut != newOut {
 				t.Fatalf("mismatch:\nold=%+v\nnew=%+v", oldOut, newOut)
 			}
+			sigCount := strings.Count(newOut.seen, "signal-ollama")
+			serveCount := strings.Count(newOut.seen, "serve-ollama")
 			switch mode {
-			case "write-fail", "rebind-fail", "start-fail":
-				if !strings.Contains(newOut.errText, "previous settings were restored") || !newOut.oldOpen || newOut.newOpen {
-					t.Fatalf("launch-%s expected restored old port: %+v", mode, newOut)
+			case "stopped":
+				if newOut.errText != "nil" || newOut.oldOpen || newOut.newOpen || !strings.Contains(newOut.override, "<NEW>") || !strings.Contains(newOut.override, "--ctx-size") || newOut.rebinds != 1 || sigCount != 0 || serveCount != 0 {
+					t.Fatalf("launch-stopped concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
+				}
+			case "running":
+				if newOut.errText != "nil" || newOut.oldOpen || !newOut.newOpen || !strings.Contains(newOut.override, "<NEW>") || !strings.Contains(newOut.override, "--ctx-size") || newOut.rebinds != 1 || sigCount != 1 || serveCount != 1 {
+					t.Fatalf("launch-running concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
+				}
+			case "unchanged":
+				if newOut.errText != "nil" || newOut.oldOpen || newOut.newOpen || newOut.rebinds != 1 || sigCount != 0 || serveCount != 0 {
+					t.Fatalf("launch-unchanged concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
+				}
+			case "write-fail":
+				if !strings.Contains(newOut.errText, "previous settings were restored") || !newOut.oldOpen || newOut.newOpen || newOut.override != `{"engine":"wrong"}` || newOut.rebinds != 1 || sigCount != 1 || serveCount != 1 {
+					t.Fatalf("launch-write-fail concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
+				}
+			case "rebind-fail":
+				if !strings.Contains(newOut.errText, "previous settings were restored") || !newOut.oldOpen || newOut.newOpen || newOut.override != "" || newOut.rebinds != 2 || sigCount != 1 || serveCount != 1 {
+					t.Fatalf("launch-rebind-fail concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
+				}
+			case "start-fail":
+				if !strings.Contains(newOut.errText, "previous settings were restored") || !newOut.oldOpen || newOut.newOpen || newOut.override != "" || newOut.rebinds != 2 || sigCount < 1 || serveCount != 2 {
+					t.Fatalf("launch-start-fail concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
 				}
 			case "comp-fail":
-				if !strings.Contains(newOut.errText, "left stopped") || newOut.oldOpen || newOut.newOpen {
-					t.Fatalf("launch-comp-fail expected left stopped: %+v", newOut)
+				if !strings.Contains(newOut.errText, "left stopped") || newOut.oldOpen || newOut.newOpen || newOut.override != "" || newOut.rebinds != 2 || serveCount != 2 {
+					t.Fatalf("launch-comp-fail concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
+				}
+			case "rollback-rebind-fail":
+				if !strings.Contains(newOut.errText, "left stopped") || newOut.oldOpen || newOut.newOpen || newOut.override != "" || newOut.rebinds != 2 || serveCount != 1 {
+					t.Fatalf("launch-rollback-rebind-fail concrete outcome mismatch: %+v sig=%d serve=%d", newOut, sigCount, serveCount)
 				}
 			}
 		})
@@ -442,6 +526,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 func TestSettingsOpSetPortRefusedLaunch(t *testing.T) {
 	f := newSettingsFix(t)
 	f.installOllamaWrapper()
+	emitHook := f.installEmitHook()
 	oldPort := f.ports["ollama"]
 	newPort := fixturePort(t)
 	f.mustStartOllama()
@@ -449,15 +534,12 @@ func TestSettingsOpSetPortRefusedLaunch(t *testing.T) {
 		f.stopEnginesOnPorts("ollama", oldPort, newPort)
 	})
 	var emitted atomic.Int32
-	origEmit := f.e.emit
-	f.e.emit = func(method string, params any) {
+	onEmit := func(method string, _ any) {
 		if method == "engine:state-changed" {
 			emitted.Add(1)
 		}
-		if origEmit != nil {
-			origEmit(method, params)
-		}
 	}
+	emitHook.Store(&onEmit)
 	ctx, err := f.e.prepareStart(context.Background(), "ollama")
 	if err != nil {
 		t.Fatalf("prepareStart: %s", plain(err))
@@ -508,19 +590,16 @@ func TestSettingsOpBusyFromPeer(t *testing.T) {
 	if err := os.Remove(f.dir("ollama") + "/Ollama.app/bin/ollama"); err != nil {
 		t.Fatalf("remove ollama binary: %v", err)
 	}
-	modelFile := filepath.Join(f.models, "kept.gguf")
-	writeFileChecked(t, modelFile, []byte("keep-model"), 0o600)
-	profileFile := filepath.Join(f.base, "lmstudio-load-profiles.json")
-	writeFileChecked(t, profileFile, []byte(`{"profiles":{"demo/m":{}}}`), 0o600)
+	modelsRoot := filepath.Join(f.home, ".lmstudio", "models")
+	modelDir := f.setLMSDeleteRemovePath(modelsRoot, true)
+	profileFile, _ := f.seedValidLoadProfile(t, "demo/m")
 
 	var callbackCount atomic.Int32
-	origEmit := f.e.emit
-	f.e.emit = func(method string, params any) {
+	emitHook := f.installEmitHook()
+	onEmit := func(string, any) {
 		callbackCount.Add(1)
-		if origEmit != nil {
-			origEmit(method, params)
-		}
 	}
+	emitHook.Store(&onEmit)
 
 	releaseOllama := f.startRealInstallPeer("ollama")
 	ollamaRecPath := f.base + "/engine-operation-ollama.json"
@@ -587,7 +666,7 @@ func TestSettingsOpBusyFromPeer(t *testing.T) {
 	beforeLMSSeen := f.seen()
 	beforeLMSCB := callbackCount.Load()
 	beforeLMSProfiles := readBytesIfExists(profileFile)
-	beforeLMSModel := readBytesIfExists(modelFile)
+	beforeLMSModel := readBytesIfExists(filepath.Join(modelDir, "weights.gguf"))
 
 	for _, action := range []string{"load_model", "unload_model", "delete_model"} {
 		_, err = f.e.lmsModelActionOp(context.Background(), f.state("lmstudio"), action, f.state("lmstudio").manifest.Actions[action], json.RawMessage(`{"model":"demo/m"}`))
@@ -605,7 +684,8 @@ func TestSettingsOpBusyFromPeer(t *testing.T) {
 		f.saved() != beforeLMSIntent ||
 		callbackCount.Load() != beforeLMSCB ||
 		!bytes.Equal(readBytesIfExists(profileFile), beforeLMSProfiles) ||
-		!bytes.Equal(readBytesIfExists(modelFile), beforeLMSModel) ||
+		!exists(modelDir) ||
+		!bytes.Equal(readBytesIfExists(filepath.Join(modelDir, "weights.gguf")), beforeLMSModel) ||
 		f.portOpen("lmstudio", newLMSPort) {
 		t.Fatalf("busy lmstudio op mutated state")
 	}
@@ -627,7 +707,9 @@ func TestSettingsOpHoldsLockAcrossRebindAndCompensation(t *testing.T) {
 	closeRollback := func() { rollbackOnce.Do(func() { close(releaseRollback) }) }
 
 	done := make(chan error, 1)
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		_, err := f.e.configureLaunchOp(context.Background(), settings.Configure{
 			Engine:      "ollama",
 			OperationID: "op-hold",
@@ -648,7 +730,7 @@ func TestSettingsOpHoldsLockAcrossRebindAndCompensation(t *testing.T) {
 		closeRebind()
 		closeRollback()
 		select {
-		case <-done:
+		case <-finished:
 		case <-time.After(10 * time.Second):
 		}
 		f.stopEnginesOnPorts("ollama", oldPort, newPort)
@@ -720,11 +802,9 @@ func TestSettingsOpBlockedRecords(t *testing.T) {
 	ollamaRec := content(ollamaRecPath)
 	lmsRec := content(lmsRecPath)
 
-	modelFile := filepath.Join(shared.home, ".lmstudio", "models", "demo-model.gguf")
-	writeFileChecked(t, modelFile, []byte("lms-model"), 0o600)
-	profileFile := filepath.Join(shared.base, "lmstudio-load-profiles.json")
-	profileBytes := []byte(`{"profiles":{"demo/m":{}}}`)
-	writeFileChecked(t, profileFile, profileBytes, 0o600)
+	modelsRoot := filepath.Join(shared.home, ".lmstudio", "models")
+	modelDir := shared.setLMSDeleteRemovePath(modelsRoot, true)
+	profileFile, profileBytes := shared.seedValidLoadProfile(t, "demo/m")
 
 	for _, how := range []string{"this-boot", "earlier-boot", "unreadable"} {
 		t.Run(how, func(t *testing.T) {
@@ -790,13 +870,36 @@ func TestSettingsOpBlockedRecords(t *testing.T) {
 			if f.saved() != beforeIntent || f.overrideContent("ollama") != "" {
 				t.Fatalf("blocked op %s had effects: intent=%q override=%q", how, f.saved(), f.overrideContent("ollama"))
 			}
-			if !exists(modelFile) || !bytes.Equal(readBytesIfExists(profileFile), profileBytes) {
+			if !exists(modelDir) || !bytes.Equal(readBytesIfExists(profileFile), profileBytes) {
 				t.Fatalf("blocked delete_model %s removed model or load profile", how)
 			}
 			f.assertLocksFree("ollama")
 			f.assertLocksFree("lmstudio")
 		})
 	}
+
+	t.Run("unblocked-delete-removes-folder-and-profile", func(t *testing.T) {
+		f := newSettingsFix(t)
+		f.installLMSActions(false)
+		posModelsRoot := filepath.Join(f.home, ".lmstudio", "models")
+		posModelDir := f.setLMSDeleteRemovePath(posModelsRoot, false)
+		posProfileFile, _ := f.seedValidLoadProfile(t, "demo/m")
+		st := f.state("lmstudio")
+		if _, err := f.e.lmsModelActionOp(context.Background(), st, "delete_model", st.manifest.Actions["delete_model"], json.RawMessage(`{"model":"demo/m"}`)); err != nil {
+			t.Fatalf("unblocked delete_model: %s", plain(err))
+		}
+		if exists(posModelDir) {
+			t.Fatalf("unblocked delete_model left model folder %s", posModelDir)
+		}
+		afterProfiles, err := f.e.readLoadProfiles()
+		if err != nil {
+			t.Fatalf("readLoadProfiles after delete: %s", plain(err))
+		}
+		if _, ok := afterProfiles.Profiles["demo/m"]; ok {
+			t.Fatalf("unblocked delete_model left profile demo/m in %s", posProfileFile)
+		}
+		f.assertLocksFree("lmstudio")
+	})
 }
 
 func TestSettingsOpIntentRules(t *testing.T) {
@@ -951,6 +1054,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 			t.Run(flip, func(t *testing.T) {
 				f := newSettingsFix(t)
 				f.installOllamaWrapper()
+				emitHook := f.installEmitHook()
 				oldPort := f.ports["ollama"]
 				newPort := fixturePort(t)
 				f.mustStartOllama()
@@ -958,11 +1062,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 				beforeSeen := f.seen()
 				st := f.state("ollama")
 				var flipped atomic.Bool
-				origEmit := f.e.emit
-				f.e.emit = func(method string, params any) {
-					if origEmit != nil {
-						origEmit(method, params)
-					}
+				onEmit := func(method string, _ any) {
 					if method == "engine:state-changed" && flipped.CompareAndSwap(false, true) {
 						if flip == "off" {
 							f.want("ollama", "off")
@@ -971,6 +1071,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 						}
 					}
 				}
+				emitHook.Store(&onEmit)
 				_, err := f.e.setPortOp(context.Background(), "ollama", newPort)
 				if err == nil || !strings.Contains(err.Error(), "saved") || !strings.Contains(err.Error(), "left stopped") {
 					t.Fatalf("setPortOp %s: want saved+left-stopped error, got %v", flip, err)
@@ -995,6 +1096,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 			t.Run(flip, func(t *testing.T) {
 				f := newSettingsFix(t)
 				f.installOllamaWrapper()
+				emitHook := f.installEmitHook()
 				oldPort := f.ports["ollama"]
 				newPort := fixturePort(t)
 				f.mustStartOllama()
@@ -1002,11 +1104,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 				writeFileChecked(t, f.overridePath("ollama"), []byte(`{"engine":"wrong"}`), 0o600)
 				beforeSeen := f.seen()
 				var flipped atomic.Bool
-				origEmit := f.e.emit
-				f.e.emit = func(method string, params any) {
-					if origEmit != nil {
-						origEmit(method, params)
-					}
+				onEmit := func(method string, _ any) {
 					if method == "engine:state-changed" && flipped.CompareAndSwap(false, true) {
 						if flip == "off" {
 							f.want("ollama", "off")
@@ -1015,6 +1113,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 						}
 					}
 				}
+				emitHook.Store(&onEmit)
 				_, err := f.e.setPortOp(context.Background(), "ollama", newPort)
 				if err == nil {
 					t.Fatalf("setPortOp comp %s: expected error", flip)
@@ -1085,9 +1184,14 @@ func TestSettingsOpIntentRules(t *testing.T) {
 				Cmd:          []string{"/bin/sh", "-c", "printf '{\"engines\":{\"lmstudio\":false}}' > '" + f.base + "/engine-state.json' && printf 'lms-delete:%s\\n' \"$1\" >> '" + f.ctl + "/seen'", "sh", "{model}"},
 				RestartAfter: true,
 			}
+			beforeSeen := f.seen()
 			_, err := f.e.lmsModelActionOp(context.Background(), st, "delete_model", st.manifest.Actions["delete_model"], json.RawMessage(`{"model":"demo/m"}`))
-			if err == nil || f.serving("lmstudio") {
-				t.Fatalf("newer-off delete: want refused restart and stopped engine, got err=%s serving=%t", plain(err), f.serving("lmstudio"))
+			newSeen := strings.TrimPrefix(f.seen(), beforeSeen)
+			if err == nil || !strings.Contains(err.Error(), "desired state changed to off") || f.serving("lmstudio") {
+				t.Fatalf("newer-off delete: want refused restart and stopped engine, got err=%s serving=%t seen=%s", plain(err), f.serving("lmstudio"), newSeen)
+			}
+			if !strings.Contains(newSeen, "lms-delete:demo/m") || !strings.Contains(newSeen, "stopcmd-lmstudio") || strings.Contains(newSeen, "startcmd-lmstudio") {
+				t.Fatalf("newer-off delete commands mismatch: seen=%s", newSeen)
 			}
 			f.assertLocksFree("lmstudio")
 		})
@@ -1140,19 +1244,17 @@ func TestSettingsOpIntentRules(t *testing.T) {
 		t.Run("newer-off-before-launch", func(t *testing.T) {
 			f := newSettingsFix(t)
 			f.installOllamaWrapper()
+			emitHook := f.installEmitHook()
 			f.mustStartOllama()
 			t.Cleanup(func() { f.stopEnginesOnPorts("ollama", f.ports["ollama"]) })
 			beforeSeen := f.seen()
 			var flipped atomic.Bool
-			origEmit := f.e.emit
-			f.e.emit = func(method string, params any) {
-				if origEmit != nil {
-					origEmit(method, params)
-				}
+			onEmit := func(method string, _ any) {
 				if method == "engine:state-changed" && flipped.CompareAndSwap(false, true) {
 					f.want("ollama", "off")
 				}
 			}
+			emitHook.Store(&onEmit)
 			err := f.e.restartAfterActionOp(context.Background(), f.state("ollama"), "ollama", "custom_restart")
 			newSeen := strings.TrimPrefix(f.seen(), beforeSeen)
 			if err == nil || !strings.Contains(newSeen, "signal-ollama") || strings.Contains(newSeen, "serve-ollama") || f.serving("ollama") {
@@ -1189,22 +1291,34 @@ func TestSettingsOpCancel(t *testing.T) {
 		f.installLMSActions(true)
 		st := f.state("lmstudio")
 		st.lockOperation()
+		var unlockOnce sync.Once
+		unlock := func() { unlockOnce.Do(st.unlockOperation) }
 		entered := make(chan struct{})
 		f.hook = func(method, engine string) {
 			if method == "prepare-start" && engine == "lmstudio" {
 				close(entered)
 			}
 		}
+		beforeSeen := f.seen()
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
+		finished := make(chan struct{})
 		go func() {
+			defer close(finished)
 			_, err := f.e.lmsModelActionOp(ctx, st, "delete_model", st.manifest.Actions["delete_model"], json.RawMessage(`{"model":"demo/m"}`))
 			done <- err
 		}()
+		t.Cleanup(func() {
+			cancel()
+			unlock()
+			select {
+			case <-finished:
+			case <-time.After(10 * time.Second):
+			}
+		})
 		select {
 		case <-entered:
 		case <-time.After(5 * time.Second):
-			st.unlockOperation()
 			t.Fatal("lmsModelActionOp did not reach prepare-start")
 		}
 		cancel()
@@ -1214,10 +1328,13 @@ func TestSettingsOpCancel(t *testing.T) {
 				t.Fatal("expected cancel error")
 			}
 		case <-time.After(5 * time.Second):
-			st.unlockOperation()
 			t.Fatal("lmsModelActionOp did not cancel while waiting for opMu")
 		}
-		st.unlockOperation()
+		unlock()
+		newSeen := strings.TrimPrefix(f.seen(), beforeSeen)
+		if strings.Contains(newSeen, "lms-delete") || strings.Contains(newSeen, "stopcmd-lmstudio") {
+			t.Fatalf("wait-for-op-lock-lms ran delete or stop: %s", newSeen)
+		}
 		f.assertLocksFree("lmstudio")
 	})
 
@@ -1228,14 +1345,17 @@ func TestSettingsOpCancel(t *testing.T) {
 		t.Cleanup(func() { f.stopEnginesOnPorts("ollama", f.ports["ollama"]) })
 		st := f.state("ollama")
 		for _, tc := range []struct {
-			name string
-			run  func(context.Context) error
+			name        string
+			waitForPrep bool
+			run         func(context.Context) error
 		}{
-			{"setPortOp", func(ctx context.Context) error {
+			{"setPortOp", true, func(ctx context.Context) error {
 				_, err := f.e.setPortOp(ctx, "ollama", fixturePort(t))
 				return err
 			}},
-			{"configureLaunchOp", func(ctx context.Context) error {
+			// configureLaunchOp does not call prepareStart and reads ctx only
+			// after taking both locks, which we release after cancel.
+			{"configureLaunchOp", false, func(ctx context.Context) error {
 				_, err := f.e.configureLaunchOp(ctx, settings.Configure{
 					Engine:      "ollama",
 					OperationID: "op-cancel",
@@ -1243,18 +1363,50 @@ func TestSettingsOpCancel(t *testing.T) {
 				}, func(context.Context, bool) error { return errors.New("rebind should not run") })
 				return err
 			}},
-			{"restartAfterActionOp", func(ctx context.Context) error {
+			{"restartAfterActionOp", true, func(ctx context.Context) error {
 				return f.e.restartAfterActionOp(ctx, st, "ollama", "custom_restart")
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				beforeSeen := f.seen()
 				st.lockOperation()
+				var unlockOnce sync.Once
+				unlock := func() { unlockOnce.Do(st.unlockOperation) }
+				entered := make(chan struct{})
+				if tc.waitForPrep {
+					var enteredOnce sync.Once
+					f.hook = func(method, engine string) {
+						if method == "prepare-start" && engine == "ollama" {
+							enteredOnce.Do(func() { close(entered) })
+						}
+					}
+				} else {
+					f.hook = nil
+				}
 				ctx, cancel := context.WithCancel(context.Background())
 				done := make(chan error, 1)
-				go func() { done <- tc.run(ctx) }()
+				finished := make(chan struct{})
+				go func() {
+					defer close(finished)
+					done <- tc.run(ctx)
+				}()
+				t.Cleanup(func() {
+					cancel()
+					unlock()
+					select {
+					case <-finished:
+					case <-time.After(10 * time.Second):
+					}
+				})
+				if tc.waitForPrep {
+					select {
+					case <-entered:
+					case <-time.After(5 * time.Second):
+						t.Fatalf("%s did not reach prepare-start", tc.name)
+					}
+				}
 				cancel()
-				st.unlockOperation()
+				unlock()
 				select {
 				case err := <-done:
 					if !errors.Is(err, context.Canceled) {
@@ -1269,6 +1421,309 @@ func TestSettingsOpCancel(t *testing.T) {
 				f.assertLocksFree("ollama")
 			})
 		}
+	})
+
+	t.Run("setport-after-stop-before-save", func(t *testing.T) {
+		run := func(t *testing.T, useNew bool) (error, string, bool, bool, bool, string) {
+			f := newSettingsFix(t)
+			f.installOllamaWrapper()
+			emitHook := f.installEmitHook()
+			oldPort := f.ports["ollama"]
+			newPort := fixturePort(t)
+			f.mustStartOllama()
+			t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort, newPort) })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var canceled atomic.Bool
+			onEmit := func(method string, _ any) {
+				if method == "engine:state-changed" && canceled.CompareAndSwap(false, true) {
+					cancel()
+				}
+			}
+			emitHook.Store(&onEmit)
+			var err error
+			if useNew {
+				_, err = f.e.setPortOp(ctx, "ollama", newPort)
+			} else {
+				_, err = f.e.SetPort(ctx, "ollama", newPort)
+			}
+			st := f.state("ollama")
+			st.mu.Lock()
+			keptOldPort := st.port == oldPort && st.plat.Runtime.Port == oldPort
+			st.mu.Unlock()
+			f.assertLocksFree("ollama")
+			return err, f.fullErr(err, oldPort, newPort), f.portOpen("ollama", oldPort), f.portOpen("ollama", newPort), keptOldPort, f.overrideContent("ollama")
+		}
+		errOld, textOld, oldOpenOld, newOpenOld, portOld, ovOld := run(t, false)
+		errNew, textNew, oldOpenNew, newOpenNew, portNew, ovNew := run(t, true)
+		if textOld != textNew || oldOpenOld != oldOpenNew || newOpenOld != newOpenNew || portOld != portNew || ovOld != ovNew {
+			t.Fatalf("old/new mismatch: old=(%s,%t,%t,%t,%q) new=(%s,%t,%t,%t,%q)", textOld, oldOpenOld, newOpenOld, portOld, ovOld, textNew, oldOpenNew, newOpenNew, portNew, ovNew)
+		}
+		if !errors.Is(errOld, context.Canceled) || !errors.Is(errNew, context.Canceled) {
+			t.Fatalf("want context.Canceled: old=%s new=%s", textOld, textNew)
+		}
+		if oldOpenNew || newOpenNew || !portNew || ovNew != "" {
+			t.Fatalf("expected stopped, old port, no override; oldOpen=%t newOpen=%t keptOldPort=%t ov=%q", oldOpenNew, newOpenNew, portNew, ovNew)
+		}
+	})
+
+	t.Run("setport-after-save-before-launch", func(t *testing.T) {
+		run := func(t *testing.T, useNew bool) (error, string, bool, bool, bool, bool) {
+			f := newSettingsFix(t)
+			f.installOllamaWrapper()
+			emitHook := f.installEmitHook()
+			oldPort := f.ports["ollama"]
+			newPort := fixturePort(t)
+			f.mustStartOllama()
+			t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort, newPort) })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var stopped, canceled atomic.Bool
+			onEmit := func(method string, _ any) {
+				if method == "engine:state-changed" {
+					stopped.Store(true)
+				}
+			}
+			emitHook.Store(&onEmit)
+			f.hook = func(method, engine string) {
+				if method == "authorize-start" && engine == "ollama" && stopped.Load() && canceled.CompareAndSwap(false, true) {
+					cancel()
+				}
+			}
+			var err error
+			if useNew {
+				_, err = f.e.setPortOp(ctx, "ollama", newPort)
+			} else {
+				_, err = f.e.SetPort(ctx, "ollama", newPort)
+			}
+			st := f.state("ollama")
+			st.mu.Lock()
+			keptPort := st.port == newPort && st.plat.Runtime.Port == newPort
+			st.mu.Unlock()
+			ov := f.overrideContent("ollama")
+			keptOverride := strings.Contains(ov, strconv.Itoa(newPort))
+			f.assertLocksFree("ollama")
+			return err, f.fullErr(err, oldPort, newPort), f.portOpen("ollama", oldPort), f.portOpen("ollama", newPort), keptPort, keptOverride
+		}
+		errOld, textOld, oldOpenOld, newOpenOld, keptPortOld, keptOvOld := run(t, false)
+		errNew, textNew, oldOpenNew, newOpenNew, keptPortNew, keptOvNew := run(t, true)
+		if textOld != textNew || oldOpenOld != oldOpenNew || newOpenOld != newOpenNew || keptPortOld != keptPortNew || keptOvOld != keptOvNew {
+			t.Fatalf("old/new mismatch: old=(%s,%t,%t,%t,%t) new=(%s,%t,%t,%t,%t)", textOld, oldOpenOld, newOpenOld, keptPortOld, keptOvOld, textNew, oldOpenNew, newOpenNew, keptPortNew, keptOvNew)
+		}
+		if errOld == nil || errNew == nil || oldOpenNew || newOpenNew || !keptPortNew || !keptOvNew {
+			t.Fatalf("expected stopped with new port and override kept: err=%s oldOpen=%t newOpen=%t keptPort=%t keptOv=%t", textNew, oldOpenNew, newOpenNew, keptPortNew, keptOvNew)
+		}
+	})
+
+	t.Run("configure-launch-cancel-in-forward-rebind", func(t *testing.T) {
+		run := func(t *testing.T, useNew bool) (string, bool, bool, bool, string, int) {
+			f := newSettingsFix(t)
+			f.installOllamaWrapper()
+			oldPort := f.ports["ollama"]
+			newPort := fixturePort(t)
+			f.mustStartOllama()
+			t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort, newPort) })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			rebinds := 0
+			rebind := func(_ context.Context, rollback bool) error {
+				rebinds++
+				if !rollback {
+					cancel()
+					return ctx.Err()
+				}
+				return nil
+			}
+			cfg := settings.Configure{
+				Engine:      "ollama",
+				OperationID: "op-cancel-fwd",
+				Settings:    settings.Config{ServerPort: newPort, ProxyPort: fixturePort(t), LaunchText: "--cf"},
+			}
+			var err error
+			if useNew {
+				_, err = f.e.configureLaunchOp(ctx, cfg, rebind)
+			} else {
+				_, err = f.e.ConfigureLaunch(ctx, cfg, rebind)
+			}
+			st := f.state("ollama")
+			st.mu.Lock()
+			portRestored := st.port == oldPort && st.plat.Runtime.Port == oldPort
+			st.mu.Unlock()
+			f.assertLocksFree("ollama")
+			return f.fullErr(err, oldPort, newPort), f.portOpen("ollama", oldPort), f.portOpen("ollama", newPort), portRestored, f.overrideContent("ollama"), rebinds
+		}
+		textOld, oldOpenOld, newOpenOld, portOld, ovOld, rbOld := run(t, false)
+		textNew, oldOpenNew, newOpenNew, portNew, ovNew, rbNew := run(t, true)
+		if textOld != textNew || oldOpenOld != oldOpenNew || newOpenOld != newOpenNew || portOld != portNew || ovOld != ovNew || rbOld != rbNew {
+			t.Fatalf("old/new mismatch: old=(%s,%t,%t,%t,%q,%d) new=(%s,%t,%t,%t,%q,%d)", textOld, oldOpenOld, newOpenOld, portOld, ovOld, rbOld, textNew, oldOpenNew, newOpenNew, portNew, ovNew, rbNew)
+		}
+		if !strings.Contains(textNew, "previous settings were restored") || !oldOpenNew || newOpenNew || !portNew || ovNew != "" || rbNew != 2 {
+			t.Fatalf("expected rollback restored old port/override: err=%s oldOpen=%t newOpen=%t portRestored=%t ov=%q rebinds=%d", textNew, oldOpenNew, newOpenNew, portNew, ovNew, rbNew)
+		}
+	})
+
+	t.Run("restart-after-action-cancel-after-stop", func(t *testing.T) {
+		run := func(t *testing.T, useNew bool) (string, bool, bool, string, string) {
+			f := newSettingsFix(t)
+			f.installOllamaWrapper()
+			emitHook := f.installEmitHook()
+			oldPort := f.ports["ollama"]
+			f.mustStartOllama()
+			t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort) })
+			beforeIntent := f.saved()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var canceled atomic.Bool
+			onEmit := func(method string, _ any) {
+				if method == "engine:state-changed" && canceled.CompareAndSwap(false, true) {
+					cancel()
+				}
+			}
+			emitHook.Store(&onEmit)
+			st := f.state("ollama")
+			var err error
+			if useNew {
+				err = f.e.restartAfterActionOp(ctx, st, "ollama", "custom_restart")
+			} else {
+				err = f.e.restartAfterAction(ctx, st, "ollama", "custom_restart")
+			}
+			st.mu.Lock()
+			portUnchanged := st.port == oldPort && st.plat.Runtime.Port == oldPort
+			st.mu.Unlock()
+			if !portUnchanged {
+				t.Fatalf("port changed: got %d/%d want %d", st.port, st.plat.Runtime.Port, oldPort)
+			}
+			f.assertLocksFree("ollama")
+			return f.fullErr(err, oldPort, oldPort), f.portOpen("ollama", oldPort), f.saved() == beforeIntent, f.overrideContent("ollama"), f.settingsSnapshot("ollama")
+		}
+		textOld, openOld, intentOld, ovOld, _ := run(t, false)
+		textNew, openNew, intentNew, ovNew, _ := run(t, true)
+		if textOld != textNew || openOld != openNew || intentOld != intentNew || ovOld != ovNew {
+			t.Fatalf("old/new mismatch: old=(%s,%t,%t,%q) new=(%s,%t,%t,%q)", textOld, openOld, intentOld, ovOld, textNew, openNew, intentNew, ovNew)
+		}
+		if textNew == "nil" || openNew || !intentNew || ovNew != "" {
+			t.Fatalf("expected stopped, unchanged intent/override, error: err=%s open=%t intentOK=%t ov=%q", textNew, openNew, intentNew, ovNew)
+		}
+	})
+
+	t.Run("restartOp-cancel-after-stop", func(t *testing.T) {
+		f := newSettingsFix(t)
+		f.installOllamaWrapper()
+		emitHook := f.installEmitHook()
+		oldPort := f.ports["ollama"]
+		f.mustStartOllama()
+		t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort) })
+		beforeIntent := f.saved()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var canceled atomic.Bool
+		onEmit := func(method string, _ any) {
+			if method == "engine:state-changed" && canceled.CompareAndSwap(false, true) {
+				cancel()
+			}
+		}
+		emitHook.Store(&onEmit)
+		err := f.e.restartOp(ctx, "ollama")
+		st := f.state("ollama")
+		st.mu.Lock()
+		portUnchanged := st.port == oldPort && st.plat.Runtime.Port == oldPort
+		st.mu.Unlock()
+		if err == nil || f.portOpen("ollama", oldPort) || !portUnchanged || f.saved() != beforeIntent || f.overrideContent("ollama") != "" {
+			t.Fatalf("restartOp cancel after stop: err=%s open=%t portOK=%t intentOK=%t ov=%q", plain(err), f.portOpen("ollama", oldPort), portUnchanged, f.saved() == beforeIntent, f.overrideContent("ollama"))
+		}
+		f.assertLocksFree("ollama")
+	})
+
+	t.Run("lms-delete-cancel-after-stop", func(t *testing.T) {
+		f := newSettingsFix(t)
+		f.installLMSActions(true)
+		emitHook := f.installEmitHook()
+		modelsRoot := filepath.Join(f.home, ".lmstudio", "models")
+		modelDir := f.setLMSDeleteRemovePath(modelsRoot, true)
+		f.seedValidLoadProfile(t, "demo/m")
+		oldPort := f.ports["lmstudio"]
+		f.mustStartLMS()
+		t.Cleanup(func() { f.stopEnginesOnPorts("lmstudio", oldPort) })
+		beforeIntent := f.saved()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var canceled atomic.Bool
+		onEmit := func(method string, _ any) {
+			if method == "engine:state-changed" && canceled.CompareAndSwap(false, true) {
+				cancel()
+			}
+		}
+		emitHook.Store(&onEmit)
+		st := f.state("lmstudio")
+		_, err := f.e.lmsModelActionOp(ctx, st, "delete_model", st.manifest.Actions["delete_model"], json.RawMessage(`{"model":"demo/m"}`))
+		st.mu.Lock()
+		portUnchanged := st.port == oldPort && st.plat.Runtime.Port == oldPort
+		st.mu.Unlock()
+		if err == nil || f.portOpen("lmstudio", oldPort) || !portUnchanged || f.saved() != beforeIntent || f.overrideContent("lmstudio") != "" {
+			t.Fatalf("lms delete cancel after stop: err=%s open=%t portOK=%t intentOK=%t ov=%q", plain(err), f.portOpen("lmstudio", oldPort), portUnchanged, f.saved() == beforeIntent, f.overrideContent("lmstudio"))
+		}
+		if exists(modelDir) {
+			t.Fatalf("lms delete cancel after stop restored deleted model %s", modelDir)
+		}
+		profiles, readErr := f.e.readLoadProfiles()
+		if readErr != nil {
+			t.Fatalf("readLoadProfiles: %s", plain(readErr))
+		}
+		if _, ok := profiles.Profiles["demo/m"]; ok {
+			t.Fatal("lms delete cancel after stop restored deleted profile")
+		}
+		f.assertLocksFree("lmstudio")
+	})
+
+	t.Run("lms-cancel-under-lock-before-stop", func(t *testing.T) {
+		f := newSettingsFix(t)
+		f.installLMSActions(true)
+		oldPort := f.ports["lmstudio"]
+		f.mustStartLMS()
+		t.Cleanup(func() { f.stopEnginesOnPorts("lmstudio", oldPort) })
+		st := f.state("lmstudio")
+		inAction := f.ctl + "/in-action"
+		goAction := f.ctl + "/go-action"
+		st.manifest.Actions["delete_model"] = Action{
+			Cmd: []string{"/bin/sh", "-c",
+				"touch '" + inAction + "'; while [ ! -f '" + goAction + "' ]; do sleep 0.01; done; printf 'lms-delete:%s\\n' \"$1\" >> '" + f.ctl + "/seen'",
+				"sh", "{model}",
+			},
+			RestartAfter: true,
+		}
+		beforeSeen := f.seen()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			_, err := f.e.lmsModelActionOp(ctx, st, "delete_model", st.manifest.Actions["delete_model"], json.RawMessage(`{"model":"demo/m"}`))
+			done <- err
+		}()
+		t.Cleanup(func() {
+			cancel()
+			_ = os.WriteFile(goAction, []byte("1"), 0o600)
+			select {
+			case <-finished:
+			case <-time.After(10 * time.Second):
+			}
+		})
+		waitFor(t, "lms action entered under lock", func() bool { return exists(inAction) })
+		cancel()
+		writeFileChecked(t, goAction, []byte("1"), 0o600)
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("lms cancel before stop: expected error, got nil")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("lms cancel before stop did not return")
+		}
+		newSeen := strings.TrimPrefix(f.seen(), beforeSeen)
+		if strings.Contains(newSeen, "stopcmd-lmstudio") || !f.serving("lmstudio") {
+			t.Fatalf("lms cancel before stop stopped engine: serving=%t seen=%s", f.serving("lmstudio"), newSeen)
+		}
+		f.assertLocksFree("lmstudio")
 	})
 }
 
