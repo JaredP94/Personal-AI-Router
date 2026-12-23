@@ -71,3 +71,21 @@ func TestFlushAcceptsVanishedEntry(t *testing.T) {
 		})
 	}
 }
+
+// A manager killed while writing the marker leaves its temporary file in install_dir.
+func TestInstallOpRetryRemovesMarkerTemporary(t *testing.T) {
+	for _, op := range []string{"install", "uninstall"} {
+		t.Run(op, func(t *testing.T) {
+			f := newOpFix(t)
+			f.half("ollama")
+			f.earlierBoot("ollama")
+			tmp := f.dir("ollama") + "/.override-123.tmp"
+			if fixtureWrite(tmp, "half marker") != nil {
+				t.Fatal("fixture")
+			}
+			if err := f.run(t.Context(), op, "ollama"); err != nil || exists(tmp) {
+				t.Fatalf("R2 %t %s", exists(tmp), plain(err))
+			}
+		})
+	}
+}

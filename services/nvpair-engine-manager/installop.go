@@ -746,8 +746,18 @@ func (e *Executor) leftovers(st *engineState, targets []string) ([]string, error
 		return nil, fmt.Errorf("engine %q has no removal target in the engines folder, so what an earlier attempt left is unknown", st.manifest.Engine)
 	}
 	out = append(out, installMarkerPath(st.installDir))
+	// A manager killed while writing the marker leaves its temporary file.
+	entries, err := os.ReadDir(st.installDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("list the install folder: %w", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".override-") && strings.HasSuffix(entry.Name(), ".tmp") {
+			out = append(out, filepath.Join(st.installDir, entry.Name()))
+		}
+	}
 	if st.plat.Install != nil && st.plat.Install.Archive != nil {
-		entries, err := os.ReadDir(e.baseDir)
+		entries, err = os.ReadDir(e.baseDir)
 		if err != nil {
 			return nil, fmt.Errorf("list the engines folder: %w", err)
 		}
