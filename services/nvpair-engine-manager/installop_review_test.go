@@ -136,3 +136,27 @@ func TestInstallOpResolvesBeforeDownload(t *testing.T) {
 		})
 	}
 }
+
+func TestUninstallOpRetryFailedFlushStays(t *testing.T) {
+	f := newOpFix(t)
+	f.half("ollama")
+	f.earlierBoot("ollama")
+	at("removed", func() { _ = os.Chmod(f.dir("ollama"), 0o300) })
+	err := f.uninstall("ollama")
+	_ = os.Chmod(f.dir("ollama"), 0o700)
+	if err == nil || !strings.Contains(err.Error(), "save the removal") || f.phase("ollama") != "effects" {
+		t.Fatalf("R4a %s %s", f.phase("ollama"), plain(err))
+	}
+}
+
+// Something that writes a leftover again after its removal stops the retry.
+func TestInstallOpRetryChecksForRemnants(t *testing.T) {
+	f := newOpFix(t)
+	junk := f.half("ollama")
+	f.earlierBoot("ollama")
+	at("cleared", func() { _ = fixtureWrite(junk+"/x", "written again") })
+	err := f.install("ollama")
+	if err == nil || !strings.Contains(err.Error(), "was not removed") || strings.Contains(f.seen(), "installcmd-ollama") {
+		t.Fatalf("R4b %s", plain(err))
+	}
+}
