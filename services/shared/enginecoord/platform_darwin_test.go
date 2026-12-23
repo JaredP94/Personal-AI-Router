@@ -72,8 +72,24 @@ func TestSearchOnlyAncestor(t *testing.T) {
 	wantLockError(t, inner, Ollama, ErrBusy)
 }
 
+// caseInsensitive asks the volume with a probe file, never the product.
+func caseInsensitive(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, "CaseProbe")
+	must(t, os.WriteFile(probe, nil, 0o600))
+	named, err := os.Stat(probe)
+	must(t, err)
+	other, err := os.Stat(filepath.Join(dir, "caseprobe"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	must(t, err)
+	return os.SameFile(named, other)
+}
+
 // On a case-insensitive volume a differently cased name reaches the same
-// lock file, so a held lock must still exclude through it.
+// lock file, so a held lock must still exclude through it. On a case-sensitive
+// volume it names another directory with its own lock.
 func TestExclusionAcrossNameCase(t *testing.T) {
 	parent := filepath.Join(testParent(t), "slotparent")
 	must(t, os.Mkdir(parent, 0o700))
@@ -82,6 +98,10 @@ func TestExclusionAcrossNameCase(t *testing.T) {
 		return
 	}
 	recased := filepath.Join(filepath.Dir(parent), "SlotParent")
+	if !caseInsensitive(t, filepath.Dir(parent)) {
+		testSeparateNameCase(t, parent, recased)
+		return
+	}
 	named, err := os.Stat(parent)
 	must(t, err)
 	other, err := os.Stat(recased)
@@ -95,6 +115,27 @@ func TestExclusionAcrossNameCase(t *testing.T) {
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
 		t.Errorf("differently cased lock name was not excluded: %v", err)
 	}
+}
+
+// testSeparateNameCase expects the caller to hold Ollama at parent.
+func testSeparateNameCase(t *testing.T, parent, recased string) {
+	t.Helper()
+	mustBeAbsent(t, recased)
+	must(t, os.Mkdir(recased, 0o700))
+	must(t, os.Chmod(recased, 0o700))
+	named, err := os.Stat(parent)
+	must(t, err)
+	other, err := os.Stat(recased)
+	must(t, err)
+	if os.SameFile(named, other) {
+		t.Fatal("differently cased name is the same directory")
+	}
+	held := acquire(t, recased, Ollama)
+	wantLockError(t, parent, Ollama, ErrBusy)
+	wantLockError(t, recased, Ollama, ErrBusy)
+	closeLock(t, held)
+	wantLockError(t, parent, Ollama, ErrBusy)
+	acquire(t, recased, Ollama)
 }
 
 // checkInheritedFDs probes every descriptor number of the re-executed
