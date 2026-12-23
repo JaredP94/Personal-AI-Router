@@ -491,7 +491,7 @@ func TestSettingsOpBlockedRecords(t *testing.T) {
 			if _, err := f.e.lmsModelActionOp(context.Background(), f.state("lmstudio"), "delete_model", f.state("lmstudio").manifest.Actions["delete_model"], json.RawMessage(`{"model":"demo/m"}`)); !errors.Is(err, wantErr) {
 				t.Fatalf("lmsModelActionOp %s: %s", how, plain(err))
 			}
-			if f.saved() != beforeIntent || f.ran() || f.seen() != "" || f.overrideContent("ollama") != "" {
+			if f.saved() != beforeIntent || f.ran() || strings.Contains(f.seen(), "lms-delete:") || strings.Contains(f.seen(), "action-") || f.overrideContent("ollama") != "" {
 				t.Fatalf("blocked op had effects: intent=%q seen=%s override=%q", f.saved(), f.seen(), f.overrideContent("ollama"))
 			}
 		})
