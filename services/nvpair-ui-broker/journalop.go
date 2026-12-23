@@ -94,3 +94,34 @@ func reclaimAttempt(parent, engine string, baseline *engineSettingsRecord, attem
 		return record, nil
 	})
 }
+
+const settingsRestoredError = "Settings could not be applied; previous settings were restored."
+
+// settleAttempt records the outcome of an attempt; an empty failure is success.
+func settleAttempt(parent, engine, attempt, failure string) (*engineSettingsRecord, error) {
+	return updateSettingsRecord(parent, engine, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+		if record == nil || attempt == "" || record.Attempt != attempt || record.Snapshot.Phase != "applying" && record.Snapshot.Phase != "failed" {
+			return nil, errSettingsConflict
+		}
+		record.Attempt, record.Resume = "", false
+		if record.Snapshot.Phase == "failed" {
+			// A recovery: the original receipt and applied revision stay.
+			record.Snapshot.Error = failure
+			if failure == "" {
+				record.Snapshot.Error = settingsRestoredError
+			}
+			return record, nil
+		}
+		record.Snapshot.Error = failure
+		if failure == "" {
+			record.Snapshot.Phase, record.Snapshot.AppliedRevision = "succeeded", record.Snapshot.Revision
+		} else {
+			record.Snapshot.Phase, record.Snapshot.Settings = "failed", record.Previous
+		}
+		if receipt, exists := record.Receipts[record.Snapshot.RequestID]; exists {
+			receipt.Phase = record.Snapshot.Phase
+			record.Receipts[record.Snapshot.RequestID] = receipt
+		}
+		return record, nil
+	})
+}

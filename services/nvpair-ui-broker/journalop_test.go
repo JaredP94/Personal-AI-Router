@@ -487,3 +487,178 @@ func TestJournalOpReclaim(t *testing.T) {
 		requireWorld(t, parent, want)
 	})
 }
+
+const restoredText = "Settings could not be applied; previous settings were restored."
+
+func settleOn(parent, attempt, failure string) func() (*engineSettingsRecord, error) {
+	return func() (*engineSettingsRecord, error) { return settleAttempt(parent, "ollama", attempt, failure) }
+}
+
+// underAttempt is a record in one of the two settleable phases.
+func underAttempt(phase string) *engineSettingsRecord {
+	r := recordIn(phase)
+	r.Attempt, r.Resume = "a0", true
+	return r
+}
+
+func settledFrom(phase, failure string) *engineSettingsRecord {
+	r := recordIn(phase)
+	r.Attempt, r.Resume = "", false
+	switch {
+	case phase == "applying" && failure == "":
+		r.Snapshot.Phase, r.Snapshot.AppliedRevision, r.Snapshot.Error = "succeeded", 3, ""
+		r.Receipts["r0"] = settingsReceipt{Hash: "h0", Revision: 3, Phase: "succeeded"}
+	case phase == "applying":
+		r.Snapshot.Phase, r.Snapshot.Error, r.Snapshot.Settings = "failed", failure, r.Previous
+		r.Receipts["r0"] = settingsReceipt{Hash: "h0", Revision: 3, Phase: "failed"}
+	case failure == "":
+		r.Snapshot.Error = restoredText
+	default:
+		r.Snapshot.Error = failure
+	}
+	return r
+}
+
+func TestJournalOpSettle(t *testing.T) {
+	for _, phase := range []string{"applying", "failed"} {
+		for name, failure := range map[string]string{"success": "", "failure": "new failure"} {
+			t.Run(phase+"-"+name, func(t *testing.T) {
+				from := underAttempt(phase)
+				parent, supported := opStore(t, from)
+				if !supported {
+					return
+				}
+				got, err := settleOn(parent, "a0", failure)()
+				requireResult(t, got, err, settledFrom(phase, failure))
+				requireWorld(t, parent, settledFrom(phase, failure))
+				requireNoEffect(t, parent, errSettingsConflict, settleOn(parent, "a0", failure))
+			})
+		}
+	}
+	for name, c := range map[string]struct {
+		phase, attempt, given string
+	}{
+		"no-record":       {"", "", "a0"},
+		"other-attempt":   {"applying", "a0", "a1"},
+		"other-on-failed": {"failed", "a0", "a1"},
+		"empty-attempt":   {"applying", "a0", ""},
+		"record-has-none": {"failed", "", ""},
+		"idle":            {"idle", "a0", "a0"},
+		"succeeded":       {"succeeded", "a0", "a0"},
+	} {
+		t.Run("refused-"+name, func(t *testing.T) {
+			var records []*engineSettingsRecord
+			if c.phase != "" {
+				r := recordIn(c.phase)
+				r.Attempt = c.attempt
+				records = append(records, r)
+			}
+			parent, supported := opStore(t, records...)
+			if !supported {
+				return
+			}
+			requireNoEffect(t, parent, errSettingsConflict, settleOn(parent, c.given, ""))
+			requireNoEffect(t, parent, errSettingsConflict, settleOn(parent, c.given, "new failure"))
+		})
+	}
+	t.Run("running-receipt-survives-the-limit", func(t *testing.T) {
+		from := underAttempt("applying")
+		for i := range 255 {
+			from.Receipts[receiptID(i)] = settingsReceipt{Hash: "h", Revision: 100, Phase: "succeeded"}
+		}
+		parent, supported := opStore(t, from)
+		if !supported {
+			return
+		}
+		got, err := settleOn(parent, "a0", "")()
+		if err != nil || got == nil || len(got.Receipts) != 256 || got.Receipts["r0"].Phase != "succeeded" {
+			t.Fatal("running receipt did not survive the limit")
+		}
+	})
+}
+
+// run fails the test on a refused transition and returns the stored record.
+func run(t *testing.T, op func() (*engineSettingsRecord, error)) *engineSettingsRecord {
+	t.Helper()
+	record, err := op()
+	if err != nil || record == nil {
+		t.Fatal("transition refused")
+	}
+	return record
+}
+
+func TestJournalOpSequence(t *testing.T) {
+	for name, failure := range map[string]string{"success": "", "failure": "new failure"} {
+		t.Run("accept-admit-settle-"+name, func(t *testing.T) {
+			parent, supported := opStore(t, recordIn("idle"))
+			if !supported {
+				return
+			}
+			run(t, acceptOn(parent, "r1", "h1", 3, opNext, true, "a1"))
+			run(t, func() (*engineSettingsRecord, error) { return admitAttempt(parent, "ollama", "a1") })
+			got := run(t, settleOn(parent, "a1", failure))
+			want := "succeeded"
+			if failure != "" {
+				want = "failed"
+			}
+			if got.Snapshot.Phase != want || got.Receipts["r1"].Phase != want || got.Attempt != "" || got.Resume {
+				t.Fatal("sequence did not end as expected")
+			}
+		})
+	}
+	t.Run("accept-crash-reclaim-settle", func(t *testing.T) {
+		parent, supported := opStore(t, recordIn("idle"))
+		if !supported {
+			return
+		}
+		run(t, acceptOn(parent, "r1", "h1", 3, opNext, true, "a1"))
+		run(t, reclaimOn(parent, readJournal(t, parent)["ollama"], "a2"))
+		run(t, func() (*engineSettingsRecord, error) { return admitAttempt(parent, "ollama", "a2") })
+		got := run(t, settleOn(parent, "a2", ""))
+		if got.Snapshot.Phase != "succeeded" || got.Receipts["r1"].Phase != "succeeded" || got.Snapshot.Settings != opNext {
+			t.Fatal("reclaimed operation did not succeed")
+		}
+	})
+	t.Run("failed-reclaim-settle-never-becomes-succeeded", func(t *testing.T) {
+		parent, supported := opStore(t, recordIn("failed"))
+		if !supported {
+			return
+		}
+		run(t, reclaimOn(parent, readJournal(t, parent)["ollama"], "a2"))
+		got := run(t, settleOn(parent, "a2", ""))
+		if got.Snapshot.Phase != "failed" || got.Receipts["r0"].Phase != "failed" {
+			t.Fatal("failed receipt changed")
+		}
+	})
+	for _, name := range []string{"old-first", "new-first"} {
+		t.Run("overtaken-"+name, func(t *testing.T) {
+			parent, supported := opStore(t, recordIn("idle"))
+			if !supported {
+				return
+			}
+			run(t, acceptOn(parent, "r1", "h1", 3, opNext, false, "a1"))
+			run(t, reclaimOn(parent, readJournal(t, parent)["ollama"], "a2"))
+			oldRefused := func() {
+				requireNoEffect(t, parent, errSettingsConflict, func() (*engineSettingsRecord, error) { return admitAttempt(parent, "ollama", "a1") })
+				requireNoEffect(t, parent, errSettingsConflict, settleOn(parent, "a1", ""))
+				requireNoEffect(t, parent, errSettingsConflict, settleOn(parent, "a1", "old"))
+			}
+			if name == "old-first" {
+				oldRefused()
+				run(t, settleOn(parent, "a2", ""))
+			} else {
+				run(t, settleOn(parent, "a2", ""))
+				oldRefused()
+			}
+		})
+	}
+	t.Run("accept-over-a-recovery-refuses-its-settle", func(t *testing.T) {
+		parent, supported := opStore(t, recordIn("failed"))
+		if !supported {
+			return
+		}
+		run(t, reclaimOn(parent, readJournal(t, parent)["ollama"], "a2"))
+		run(t, acceptOn(parent, "r1", "h1", 3, opNext, false, "a3"))
+		requireNoEffect(t, parent, errSettingsConflict, settleOn(parent, "a2", ""))
+	})
+}
