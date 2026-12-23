@@ -854,7 +854,9 @@ func checkAllRemoved(targets []string, models string) error {
 
 // flushWritten syncs what an operation wrote or removed, so a finished record
 // never outlives the files it speaks for. The model store is not touched.
-// Names below a parent that is a symlink are not flushed.
+// Names below a parent that is a symlink are not flushed. A binary that is a
+// symlink is not followed, only its folder is synced; the bundled engines flush
+// the real files as removal targets.
 func flushWritten(base, models string, paths []string) error {
 	done := map[string]bool{}
 	sync := func(p string) error {
