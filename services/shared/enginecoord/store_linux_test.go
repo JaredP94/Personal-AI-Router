@@ -21,9 +21,75 @@ const desiredFile = "engine-state.json"
 const journalFile = "engine-settings-operations.json"
 const storeHelperEnv = "PAIR_ENGINECOORD_STORE_TEST"
 
+// On unsupported volumes, exercise the store API's refusal instead of running
+// assertions that require a transaction to acquire the lock.
+func supportedStoreFixture(t *testing.T, parent string) bool {
+	t.Helper()
+	if supportedFixture(t, parent, DesiredState) {
+		return true
+	}
+
+	files := [...]struct {
+		resource Resource
+		name     string
+		contents string
+	}{
+		{DesiredState, desiredFile, "existing desired state"},
+		{SettingsJournal, journalFile, "existing settings journal"},
+	}
+	var before [len(files)]os.FileInfo
+	for i, file := range files {
+		path := filepath.Join(parent, file.name)
+		must(t, os.WriteFile(path, []byte(file.contents), 0o600))
+		info, err := os.Lstat(path)
+		must(t, err)
+		before[i] = info
+	}
+	assertUnchanged := func() {
+		t.Helper()
+		entries, err := os.ReadDir(parent)
+		must(t, err)
+		// The two original files must be the only entries; no control or temp.
+		if len(entries) != len(files) {
+			t.Error("unsupported store operation changed the directory entries")
+		}
+		for i, file := range files {
+			path := filepath.Join(parent, file.name)
+			after, err := os.Lstat(path)
+			must(t, err)
+			if !os.SameFile(before[i], after) || before[i].Mode() != after.Mode() || !before[i].ModTime().Equal(after.ModTime()) {
+				t.Fatalf("unsupported store operation changed %s", file.name)
+			}
+			assertFile(t, path, file.contents)
+		}
+	}
+	for _, file := range files {
+		if got, err := Read(parent, file.resource); got != nil || !errors.Is(err, ErrUnsupported) {
+			t.Errorf("read of %s did not refuse unsupported filesystem without returning bytes", file.name)
+		}
+		assertUnchanged()
+		called := false
+		err := Update(parent, file.resource, func([]byte) ([]byte, error) {
+			called = true
+			return []byte("replacement"), nil
+		})
+		if called || !errors.Is(err, ErrUnsupported) {
+			t.Errorf("update of %s did not refuse unsupported filesystem before the transform", file.name)
+		}
+		assertUnchanged()
+	}
+	if !t.Failed() {
+		t.Log("verified store refusal for both resources without mutation")
+	}
+	return false
+}
+
 // Moving exclusion after the transform would let the contender act on stale input.
 func TestUpdateExcludesStaleRead(t *testing.T) {
 	p := testParent(t)
+	if !supportedStoreFixture(t, p) {
+		return
+	}
 	must(t, os.WriteFile(filepath.Join(p, desiredFile), []byte("baseline"), 0o600))
 	finish := startStoreHelper(t, p, "transform")
 	called := false
@@ -59,6 +125,9 @@ func TestMissingAfterInitialization(t *testing.T) {
 	for _, tc := range []string{"first publication", "adopted by read", "adopted by update"} {
 		t.Run(tc, func(t *testing.T) {
 			p := testParent(t)
+			if !supportedStoreFixture(t, p) {
+				return
+			}
 			path := filepath.Join(p, desiredFile)
 			if tc != "first publication" {
 				must(t, os.WriteFile(path, nil, 0o600))
@@ -103,6 +172,9 @@ func TestMissingAfterInitialization(t *testing.T) {
 
 func TestFirstAbsenceRemainsUninitialized(t *testing.T) {
 	p := testParent(t)
+	if !supportedStoreFixture(t, p) {
+		return
+	}
 	if got, err := Read(p, DesiredState); got != nil || err != nil {
 		t.Fatal("first read did not report absence")
 	}
@@ -132,6 +204,9 @@ func TestUnsafeStore(t *testing.T) {
 	for _, kind := range []string{"symlink", "hard link", "directory", "fifo", "exposed"} {
 		t.Run(kind, func(t *testing.T) {
 			p := testParent(t)
+			if !supportedStoreFixture(t, p) {
+				return
+			}
 			path, sentinel := filepath.Join(p, desiredFile), filepath.Join(p, "sentinel")
 			must(t, os.WriteFile(sentinel, []byte("untouched"), 0o600))
 			switch kind {
@@ -164,6 +239,9 @@ func TestUnsafeStore(t *testing.T) {
 	}
 	t.Run("malformed marker", func(t *testing.T) {
 		p := testParent(t)
+		if !supportedStoreFixture(t, p) {
+			return
+		}
 		control := filepath.Join(p, ".pair-control")
 		must(t, os.Mkdir(control, 0o700))
 		marker := filepath.Join(control, "engine-state.json.initialized")
@@ -194,6 +272,9 @@ func assertUnsafeStore(t *testing.T, p string) {
 // The transform receives detached bytes and cannot publish on error.
 func TestRejectedChangePreservesBytes(t *testing.T) {
 	p := testParent(t)
+	if !supportedStoreFixture(t, p) {
+		return
+	}
 	path := filepath.Join(p, journalFile)
 	must(t, os.WriteFile(path, []byte("original"), 0o600))
 	before, err := os.Stat(path)
@@ -224,6 +305,9 @@ func TestPublicationFailures(t *testing.T) {
 	for _, phase := range []storeStage{"write temp", "sync temp", "close temp", "rename"} {
 		t.Run(string(phase), func(t *testing.T) {
 			p := testParent(t)
+			if !supportedStoreFixture(t, p) {
+				return
+			}
 			path := filepath.Join(p, desiredFile)
 			neighbor := filepath.Join(p, ".engine-state.json.tmp-unrelated")
 			must(t, os.WriteFile(path, []byte("old"), 0o600))
@@ -243,6 +327,9 @@ func TestPublicationFailures(t *testing.T) {
 	}
 	t.Run("after rename", func(t *testing.T) {
 		p := testParent(t)
+		if !supportedStoreFixture(t, p) {
+			return
+		}
 		path := filepath.Join(p, desiredFile)
 		must(t, os.WriteFile(path, []byte("old"), 0o600))
 		_, err := transactStoreWithProbe(p, DesiredState, writeNew, failStoreStage("sync publication", fault))
@@ -264,6 +351,9 @@ func TestPublicationFailures(t *testing.T) {
 	})
 	t.Run("initial marker barrier", func(t *testing.T) {
 		p := testParent(t)
+		if !supportedStoreFixture(t, p) {
+			return
+		}
 		_, err := transactStoreWithProbe(p, DesiredState, writeNew, failStoreStage("sync control", fault))
 		if !errors.Is(err, ErrUncertain) {
 			t.Error("unconfirmed initialization was accepted")
@@ -292,6 +382,9 @@ func TestStoreRevalidatesBeforeRename(t *testing.T) {
 	for _, entry := range []string{"data", "marker", "temp"} {
 		t.Run(entry, func(t *testing.T) {
 			p := testParent(t)
+			if !supportedStoreFixture(t, p) {
+				return
+			}
 			path := filepath.Join(p, desiredFile)
 			must(t, os.WriteFile(path, []byte("old"), 0o600))
 			var swapped string
@@ -341,6 +434,9 @@ func TestStoreWriterProcessDeath(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				p := testParent(t)
+				if !supportedStoreFixture(t, p) {
+					return
+				}
 				path := filepath.Join(p, desiredFile)
 				if !initial {
 					must(t, os.WriteFile(path, []byte("old"), 0o600))
