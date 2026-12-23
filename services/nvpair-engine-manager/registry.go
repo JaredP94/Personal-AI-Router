@@ -469,10 +469,54 @@ func parseManifest(src string, data []byte) (*Manifest, error) {
 	return &m, nil
 }
 
-// resolveOverride returns the host runtime that loading engine's override file
-// in dir would give now; a missing file means the bundled values. found is false
-// when neither a file nor a bundled manifest says anything about the engine.
+// isManifestFile is the loader's rule for which directory entries it reads.
+func isManifestFile(e fs.DirEntry) bool {
+	return !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".json")
+}
+
+// namedEngine is the engine an override file says it is for.
+func namedEngine(data []byte) (string, error) {
+	var named struct {
+		Engine string `json:"engine"`
+	}
+	err := json.Unmarshal(data, &named)
+	return named.Engine, err
+}
+
+// otherOverrideNames reports whether a file other than <engine>.json in dir
+// names engine. A file that cannot be read or parsed does not count.
+func otherOverrideNames(dir, engine string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, e := range entries {
+		if !isManifestFile(e) || e.Name() == engine+".json" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		if name, err := namedEngine(data); err == nil && name == engine {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// resolveOverride returns the host runtime that <engine>.json in dir gives over
+// the bundled manifest; a missing file means the bundled values. The loader
+// applies every file naming the engine, so when another one does, that file
+// alone says nothing about memory: found is false, as it is when neither a file
+// nor a bundled manifest says anything about the engine.
 func (r *Registry) resolveOverride(dir, engine string) (rt Runtime, found bool, err error) {
+	if other, err := otherOverrideNames(dir, engine); err != nil || other {
+		return Runtime{}, false, err
+	}
 	data, ok := r.bundledRaw[engine]
 	path := filepath.Join(dir, engine+".json")
 	override, err := os.ReadFile(path)
@@ -484,13 +528,11 @@ func (r *Registry) resolveOverride(dir, engine string) (rt Runtime, found bool, 
 	case err != nil:
 		return Runtime{}, false, err
 	default:
-		var named struct {
-			Engine string `json:"engine"`
-		}
-		if err := json.Unmarshal(override, &named); err != nil {
+		name, err := namedEngine(override)
+		if err != nil {
 			return Runtime{}, false, err
 		}
-		if named.Engine != engine {
+		if name != engine {
 			return Runtime{}, false, errors.New("override names another engine")
 		}
 		if data, err = r.mergeOntoBundled(override); err != nil {
@@ -527,7 +569,7 @@ func (r *Registry) LoadOverrideDir(dir string) error {
 	}
 	sort.Slice(entries, func(a, b int) bool { return entries[a].Name() < entries[b].Name() })
 	for _, e := range entries {
-		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".json") {
+		if !isManifestFile(e) {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())

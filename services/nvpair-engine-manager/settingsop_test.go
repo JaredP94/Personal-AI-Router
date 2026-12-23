@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2480,6 +2481,142 @@ func TestSettingsOpOverrideFiles(t *testing.T) {
 		waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", mine) })
 		if !strings.Contains(f.seen(), "--plat") {
 			t.Fatal("platform launch arguments not used")
+		}
+	})
+}
+
+// reloadedManager is a new manager over the installed engine that loaded the
+// override folder as at startup.
+func (f *opFix) reloadedManager() {
+	f.t.Helper()
+	dir := f.e.overrideDir
+	f.load()
+	f.e.overrideDir = dir
+	f.enableEditableOllama()
+	if err := f.e.reg.LoadOverrideDir(dir); err != nil {
+		f.t.Fatal("load overrides")
+	}
+	delete(f.e.engines, "ollama")
+}
+
+func (f *opFix) writeOverride(name, runtimeJSON string) {
+	f.t.Helper()
+	writeFileChecked(f.t.(*testing.T), filepath.Join(f.e.overrideDir, name), []byte(fmt.Sprintf(
+		`{"engine":"ollama","platforms":{%q:{"runtime":{%s}}}}`, runtime.GOOS+"/"+runtime.GOARCH, runtimeJSON)), 0o600)
+}
+
+// ownCopy gives a subtest its own view of the one installed engine, with no
+// override files, saved intent on and everything stopped afterwards.
+func (f *opFix) ownCopy(t *testing.T, ports ...int) *opFix {
+	t.Helper()
+	sub := *f
+	sub.t = t
+	if err := os.RemoveAll(sub.e.overrideDir); err != nil {
+		t.Fatal("clear overrides")
+	}
+	if err := os.MkdirAll(sub.e.overrideDir, 0o700); err != nil {
+		t.Fatal("override dir")
+	}
+	sub.want("ollama", "on")
+	sub.forget()
+	t.Cleanup(func() {
+		_ = sub.e.stopOp("ollama")
+		for _, p := range append(ports, sub.ports["ollama"]) {
+			waitFor(t, "ollama down", func() bool { return !sub.portOpen("ollama", p) })
+		}
+	})
+	return &sub
+}
+
+func TestSettingsOpOverrideOtherNames(t *testing.T) {
+	shared := newSettingsFix(t)
+	shared.installOllamaWrapper()
+	const marker = "ollama-args:--extra"
+	for _, withOwn := range []bool{false, true} {
+		for _, running := range []bool{false, true} {
+			for _, op := range []string{"start", "setPort"} {
+				t.Run(fmt.Sprintf("own=%t running=%t %s", withOwn, running, op), func(t *testing.T) {
+					theirs, moved, next := fixturePort(t), fixturePort(t), fixturePort(t)
+					f := shared.ownCopy(t, theirs, moved, next)
+					f.writeOverride("my-ollama.json", fmt.Sprintf(`"port":%d,"launch_args":["--extra"]`, theirs))
+					f.reloadedManager()
+					want := theirs
+					if running {
+						if err := f.e.Start(context.Background(), "ollama"); err != nil {
+							t.Fatalf("start: %s", plain(err))
+						}
+						waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", theirs) })
+					}
+					if withOwn {
+						if _, err := f.e.SetPort(context.Background(), "ollama", moved); err != nil {
+							t.Fatalf("move: %s", plain(err))
+						}
+						want = moved
+					}
+					var err error
+					if op == "start" {
+						err = f.e.startOp(context.Background(), "ollama", startOpts{})
+					} else {
+						want = next
+						_, err = f.e.setPortOp(context.Background(), "ollama", next, allowAdmit, allowCommit)
+						if err == nil && !running {
+							err = f.e.Start(context.Background(), "ollama")
+						}
+					}
+					if err != nil {
+						t.Fatalf("%s: %s", op, plain(err))
+					}
+					waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", want) })
+					args := f.state("ollama").plat.Runtime.LaunchArgs
+					if args == nil || !slices.Equal(*args, []string{"--extra"}) || !strings.Contains(f.seen(), marker) {
+						t.Fatalf("%s lost the other file's launch arguments", op)
+					}
+					if f.state("ollama").plat.Runtime.Port != want {
+						t.Fatalf("%s lost the port", op)
+					}
+				})
+			}
+		}
+	}
+	// None of these switches the check off, so they can share one folder.
+	for _, running := range []bool{false, true} {
+		t.Run(fmt.Sprintf("uncounted files running=%t", running), func(t *testing.T) {
+			peers := fixturePort(t)
+			f := shared.ownCopy(t, peers)
+			f.reloadedManager()
+			if running {
+				f.mustStartOllama()
+			}
+			for name, data := range map[string]string{"damaged.json": "damaged", "lm.json": `{"engine":"lmstudio"}`,
+				"unnamed.json": `{}`, "ollama.json.bak": `{"engine":"ollama"}`} {
+				writeFileChecked(t, filepath.Join(f.e.overrideDir, name), []byte(data), 0o600)
+			}
+			if err := os.Mkdir(filepath.Join(f.e.overrideDir, "folder.json"), 0o700); err != nil {
+				t.Fatal("make folder")
+			}
+			f.writeOverride("ollama.json", fmt.Sprintf(`"port":%d`, peers))
+			err := f.e.startOp(context.Background(), "ollama", startOpts{})
+			if running && (err == nil || !strings.HasSuffix(err.Error(), changedElsewhere)) {
+				t.Fatal("peer change not refused")
+			}
+			if !running && (err != nil || f.state("ollama").plat.Runtime.Port != peers) {
+				t.Fatalf("peer change not reloaded: %s", plain(err))
+			}
+		})
+	}
+	t.Run("folder cannot be listed", func(t *testing.T) {
+		f := shared.ownCopy(t)
+		f.reloadedManager()
+		if err := os.Chmod(f.e.overrideDir, 0o300); err != nil {
+			t.Fatal("chmod")
+		}
+		t.Cleanup(func() { _ = os.Chmod(f.e.overrideDir, 0o700) })
+		if _, err := os.ReadDir(f.e.overrideDir); err == nil {
+			t.Fatal("folder is still listable")
+		}
+		err := f.e.startOp(context.Background(), "ollama", startOpts{})
+		if err == nil || !strings.Contains(err.Error(), "could not be read") {
+			t.Fatalf("unlistable folder: %s", plain(err))
 		}
 	})
 }
