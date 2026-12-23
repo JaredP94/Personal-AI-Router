@@ -49,6 +49,9 @@ const (
 	decisionRetire  = "retire"
 	decisionBusy    = "busy"
 
+	// failedSuffix marks a successor decision that came with an error.
+	failedSuffix = "-error"
+
 	// The kill point inside the very first publication of the store.
 	pointFirstSave = "first-save"
 
@@ -290,8 +293,11 @@ func applyEffects(root string, engine Resource, kind string, lifetime time.Durat
 		return syncPaths(engines, root)
 	}
 	payload, err := os.ReadFile(filepath.Join(staging, "bin", "engine"))
-	if err != nil || string(payload) != modelPayload {
+	if err != nil {
 		return fmt.Errorf("incomplete payload: %w", err)
+	}
+	if string(payload) != modelPayload {
+		return errors.New("incomplete payload")
 	}
 	if err := syncTree(staging); err != nil {
 		return err
@@ -369,8 +375,11 @@ func startWriter(root string, engine Resource, kind, work string, lifetime time.
 		return nil, err
 	}
 	got, err := io.ReadAll(ready)
-	if err != nil || string(got) != "ready" {
+	if err != nil {
 		return nil, fmt.Errorf("writer did not become ready: %w", err)
+	}
+	if string(got) != "ready" {
+		return nil, errors.New("writer did not become ready")
 	}
 	return cmd, nil
 }
@@ -427,9 +436,14 @@ func TestModelProcess(t *testing.T) {
 	case "writer":
 		writeUntilReleased(t, root, engine, kind, point, lifetime)
 	case "successor":
-		automatic, _ := decide(root, engine, false)
-		explicit, _ := decide(root, engine, true)
-		fmt.Println("decision " + automatic + " " + explicit)
+		report := func(explicit bool) string {
+			decision, err := decide(root, engine, explicit)
+			if err != nil {
+				decision += failedSuffix
+			}
+			return decision
+		}
+		fmt.Println("decision " + report(false) + " " + report(true))
 	case "manager":
 		err := runOperation(root, engine, kind, modelOptions{lifetime: lifetime, pause: func(at string) {
 			if at != point {
@@ -478,6 +492,7 @@ func killManagerAt(t *testing.T, root string, engine Resource, kind, point strin
 }
 
 // successor asks a new process for the automatic and the explicit decision.
+// A decision that came with an error ends in failedSuffix.
 func successor(t *testing.T, root string, engine Resource) (automatic, explicit string) {
 	t.Helper()
 	cmd, err := modelCommand("successor", root, engine, kindInstall, "", sameBootLifetime)

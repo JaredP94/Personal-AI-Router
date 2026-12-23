@@ -23,7 +23,7 @@ type restartCase struct {
 	// bootOverride replaces the recorded boot value when set is true.
 	override bool
 	boot     string
-	// secondRetry marks the case a case whose retry is killed again.
+	// secondRetry marks a case whose retry is killed again.
 	secondRetry bool
 }
 
@@ -70,7 +70,7 @@ func restartCases() []restartCase {
 
 func (c restartCase) expected() string {
 	if c.point == pointFirstSave {
-		return decisionBlocked
+		return decisionBlocked + failedSuffix
 	}
 	for _, point := range killPoints {
 		if point.name == c.point {
@@ -103,7 +103,9 @@ func TestRestartProof(t *testing.T) {
 	}
 	prepared, err := os.ReadFile(saved)
 	must(t, err)
-	if (phase == "same") != (string(prepared) == current) {
+	then, err := parseBootID(string(prepared))
+	must(t, err)
+	if (phase == "same") != (then == current) {
 		t.Fatalf("boot value does not fit phase %s", phase)
 	}
 	// Writers first, so that no later retry can hide a survivor.
@@ -137,11 +139,7 @@ func prepareRestartCase(t *testing.T, data string, c restartCase) {
 	}
 	prepareKill(t, root, c.engine, c.kind, c.point, opts)
 	if c.override {
-		records, err := loadRecords(root)
-		must(t, err)
-		record := records[engineNames[c.engine]]
-		record.Boot = c.boot
-		must(t, saveRecord(root, c.engine, &record, nil))
+		setRecordedBoot(t, root, c.engine, c.boot)
 	}
 }
 
@@ -184,13 +182,7 @@ func retryAllowedCases(t *testing.T, data, current string) {
 	for _, c := range restartCases() {
 		root := c.dir(data)
 		if c.point == "K7" {
-			must(t, runRetirement(root, c.engine))
-			if _, explicit := successor(t, root, c.engine); explicit != decisionClear {
-				t.Errorf("%s was not retired: %s", c.label(), explicit)
-			}
-			if installed(root, c.engine) != (c.kind == kindInstall) {
-				t.Errorf("%s retirement changed the result", c.label())
-			}
+			completeRetirement(t, root, c.engine, c.kind)
 			t.Logf("B1B %s: retired", c.label())
 			continue
 		}
@@ -209,50 +201,7 @@ func retryAllowedCases(t *testing.T, data, current string) {
 			stopWriter(t, root, c.engine)
 			continue
 		}
-		// Plant leftovers that a retry must not take over.
-		leftovers := []string{filepath.Join(stagingDir(root, c.engine), "leftover")}
-		if c.kind == kindInstall {
-			leftovers = append(leftovers, filepath.Join(installDir(root, c.engine), "leftover"))
-		}
-		for _, leftover := range leftovers {
-			must(t, os.MkdirAll(filepath.Dir(leftover), 0o700))
-			must(t, os.WriteFile(leftover, nil, 0o600))
-		}
-		recorded := false
-		retry := opts
-		retry.pause = func(at string) {
-			// The new boot value is on record before any effect.
-			if at == "K2" {
-				recorded = true
-				assertRecordedBoot(t, root, c.engine, current)
-			}
-		}
-		must(t, runOperation(root, c.engine, c.kind, retry))
-		for _, leftover := range leftovers {
-			mustBeAbsent(t, leftover)
-		}
-		records, err := loadRecords(root)
-		must(t, err)
-		if !recorded || len(records) != 0 || installed(root, c.engine) != (c.kind == kindInstall) {
-			t.Errorf("%s retry did not finish", c.label())
-		}
+		finishAllowedRetry(t, root, c.engine, c.kind, current)
 		t.Logf("B1B %s retry: finished", c.label())
-	}
-}
-
-func runRetirement(root string, engine Resource) error {
-	lock, err := TryLock(root, engine)
-	if err != nil {
-		return err
-	}
-	return errors.Join(saveRecord(root, engine, nil, nil), lock.Close())
-}
-
-func assertRecordedBoot(t *testing.T, root string, engine Resource, current string) {
-	t.Helper()
-	records, err := loadRecords(root)
-	must(t, err)
-	if record := records[engineNames[engine]]; record.Boot != current || record.Phase != phaseEffects {
-		t.Errorf("retry recorded phase %q before its effects, with the new boot: %v", record.Phase, record.Boot == current)
 	}
 }

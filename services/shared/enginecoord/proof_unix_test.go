@@ -8,6 +8,7 @@ package enginecoord
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 )
@@ -85,6 +86,8 @@ func TestKilledManager(t *testing.T) {
 	for _, kind := range modelKinds {
 		for _, point := range killPoints {
 			t.Run(kind+"/"+point.name, func(t *testing.T) {
+				// Waits on child processes dominate, and each root is separate.
+				t.Parallel()
 				root := testParent(t)
 				if !supportedStoreFixture(t, root) {
 					return
@@ -118,11 +121,14 @@ func TestKilledManager(t *testing.T) {
 	}
 }
 
-// completeRetirement drops a finished record and repeats nothing.
+// completeRetirement drops a finished record under the engine lock and repeats
+// nothing.
 func completeRetirement(t *testing.T, root string, engine Resource, kind string) {
 	t.Helper()
 	before := writerStarted(root, engine) && writerAlive(t, root, engine)
-	must(t, saveRecord(root, engine, nil, nil))
+	lock, err := TryLock(root, engine)
+	must(t, err)
+	must(t, errors.Join(saveRecord(root, engine, nil, nil), lock.Close()))
 	if _, explicit := successor(t, root, engine); explicit != decisionClear {
 		t.Errorf("retired engine decided %s", explicit)
 	}
@@ -136,6 +142,128 @@ func completeRetirement(t *testing.T, root string, engine Resource, kind string)
 	}
 	if installed(root, engine) != (kind == kindInstall) {
 		t.Error("retirement changed the result")
+	}
+}
+
+func TestNewRequestRetiresFinishedRecord(t *testing.T) {
+	root := testParent(t)
+	if !supportedStoreFixture(t, root) {
+		return
+	}
+	t.Cleanup(func() { stopWriter(t, root, Ollama) })
+	prepareKill(t, root, Ollama, kindInstall, "K7", modelOptions{lifetime: sameBootLifetime})
+	retired := false
+	must(t, runOperation(root, Ollama, kindUninstall, modelOptions{lifetime: sameBootLifetime, pause: func(at string) {
+		if at == "K0" {
+			records, err := loadRecords(root)
+			must(t, err)
+			retired = len(records) == 0
+		}
+	}}))
+	if !retired {
+		t.Error("finished record was not retired before the new request")
+	}
+	records, err := loadRecords(root)
+	must(t, err)
+	if len(records) != 0 || installed(root, Ollama) {
+		t.Error("new request did not complete")
+	}
+}
+
+func setRecordedBoot(t *testing.T, root string, engine Resource, boot string) {
+	t.Helper()
+	records, err := loadRecords(root)
+	must(t, err)
+	record, ok := records[engineNames[engine]]
+	if !ok {
+		t.Fatal("no record to change")
+	}
+	record.Boot = boot
+	must(t, saveRecord(root, engine, &record, nil))
+}
+
+func assertRecordedBoot(t *testing.T, root string, engine Resource, current string) {
+	t.Helper()
+	records, err := loadRecords(root)
+	must(t, err)
+	if record := records[engineNames[engine]]; record.Boot != current || record.Phase != phaseEffects {
+		t.Errorf("retry recorded phase %q before its effects, with the new boot: %v", record.Phase, record.Boot == current)
+	}
+}
+
+// finishAllowedRetry runs an allowed retry to its end over planted leftovers.
+func finishAllowedRetry(t *testing.T, root string, engine Resource, kind, current string) {
+	t.Helper()
+	old, err := loadRecords(root)
+	must(t, err)
+	// Plant leftovers that a retry must not take over.
+	leftovers := []string{filepath.Join(stagingDir(root, engine), "leftover")}
+	if kind == kindInstall {
+		leftovers = append(leftovers, filepath.Join(installDir(root, engine), "leftover"))
+	}
+	for _, leftover := range leftovers {
+		must(t, os.MkdirAll(filepath.Dir(leftover), 0o700))
+		must(t, os.WriteFile(leftover, nil, 0o600))
+	}
+	recorded := false
+	must(t, runOperation(root, engine, kind, modelOptions{lifetime: sameBootLifetime, pause: func(at string) {
+		switch at {
+		case "K1":
+			t.Error("retry saved the reserved phase over an unfinished record")
+		case "K2":
+			// The new boot value is on record before any effect.
+			recorded = true
+			assertRecordedBoot(t, root, engine, current)
+			records, err := loadRecords(root)
+			must(t, err)
+			if id := records[engineNames[engine]].Operation; id == "" || id == old[engineNames[engine]].Operation {
+				t.Error("retry did not record its own operation")
+			}
+		}
+	}}))
+	for _, leftover := range leftovers {
+		mustBeAbsent(t, leftover)
+	}
+	records, err := loadRecords(root)
+	must(t, err)
+	if !recorded || len(records) != 0 || installed(root, engine) != (kind == kindInstall) {
+		t.Errorf("%s %s retry did not finish", engineNames[engine], kind)
+	}
+}
+
+// A changed boot value stands in for a restart, which only the restart proof
+// makes, so that the ordinary suite reaches the retry decision.
+func TestChangedBootRetry(t *testing.T) {
+	current, err := BootID()
+	must(t, err)
+	for _, kind := range modelKinds {
+		for _, tc := range []struct {
+			engine   Resource
+			explicit string
+		}{
+			{Ollama, decisionRetry},
+			{LMStudio, decisionBlocked},
+		} {
+			t.Run(engineNames[tc.engine]+"/"+kind, func(t *testing.T) {
+				// Waits on child processes dominate, and each root is separate.
+				t.Parallel()
+				root := testParent(t)
+				if !supportedStoreFixture(t, root) {
+					return
+				}
+				t.Cleanup(func() { stopWriter(t, root, tc.engine) })
+				// At K4 the writer is joined, so none is alive.
+				prepareKill(t, root, tc.engine, kind, "K4", modelOptions{lifetime: sameBootLifetime})
+				setRecordedBoot(t, root, tc.engine, otherBootID)
+				automatic, explicit := successor(t, root, tc.engine)
+				if automatic != decisionBlocked || explicit != tc.explicit {
+					t.Errorf("successor decided %s and %s, want %s and %s", automatic, explicit, decisionBlocked, tc.explicit)
+				}
+				if tc.explicit == decisionRetry {
+					finishAllowedRetry(t, root, tc.engine, kind, current)
+				}
+			})
+		}
 	}
 }
 
@@ -205,8 +333,9 @@ func TestCrashInFirstSaveStaysUncertain(t *testing.T) {
 		t.Errorf("store after a first publication crash: %v", err)
 	}
 	for _, engine := range []Resource{Ollama, LlamaCPP} {
-		if _, explicit := successor(t, root, engine); explicit != decisionBlocked {
-			t.Errorf("%s decided %s", engineNames[engine], explicit)
+		automatic, explicit := successor(t, root, engine)
+		if want := decisionBlocked + failedSuffix; automatic != want || explicit != want {
+			t.Errorf("%s decided %s and %s", engineNames[engine], automatic, explicit)
 		}
 		if err := runOperation(root, engine, kindInstall, modelOptions{lifetime: sameBootLifetime}); !errors.Is(err, ErrUncertain) {
 			t.Errorf("%s request was not refused: %v", engineNames[engine], err)
