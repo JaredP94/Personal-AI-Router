@@ -2405,15 +2405,65 @@ func TestSettingsOpOverridePerCallPort(t *testing.T) {
 	f.addGenericRestartAction("ollama")
 	other, next := fixturePort(t), fixturePort(t)
 	t.Cleanup(func() { f.stopEnginesOnPorts("ollama", f.ports["ollama"], other, next) })
-	if err := f.e.startOp(context.Background(), "ollama", startOpts{Port: other}); err != nil {
-		t.Fatalf("start: %s", plain(err))
+	perCall := func() {
+		if err := f.e.stopOp("ollama"); err != nil {
+			t.Fatalf("stop: %s", plain(err))
+		}
+		waitFor(t, "ollama down", func() bool { return !f.portOpen("ollama", other) && !f.portOpen("ollama", next) })
+		if err := f.e.startOp(context.Background(), "ollama", startOpts{Port: other}); err != nil {
+			t.Fatalf("start: %s", plain(err))
+		}
+		waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", other) })
 	}
-	waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", other) })
+	meets := func(name string) {
+		st := f.state("ollama")
+		st.mu.Lock()
+		ok := st.running && st.port == other && st.plat.Runtime.Port != other
+		st.mu.Unlock()
+		if !ok || !f.portOpen("ollama", other) {
+			t.Fatalf("%s does not meet an engine on a per-call port", name)
+		}
+	}
+	perCall()
 	ops := f.ollamaOps(next, nil)
-	for _, name := range []string{"start", "restore", "installStart", "restartAfterAction", "configure", "setPort"} {
+	for _, name := range []string{"start", "restore", "installStart", "restart", "restartAfterAction", "configure", "setPort"} {
+		if name == "setPort" {
+			perCall()
+		}
+		meets(name)
 		if err := ops[name](); err != nil {
 			t.Fatalf("%s on a per-call port: %s", name, plain(err))
 		}
+	}
+
+	// A save that fails leaves both ports as they were.
+	perCall()
+	meets("failed save")
+	configured := f.state("ollama").plat.Runtime.Port
+	if _, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t), f.spoilOverride(true), allowCommit); err == nil {
+		t.Fatal("spoiled save succeeded")
+	}
+	st := f.state("ollama")
+	st.mu.Lock()
+	listener, saved := st.port, st.plat.Runtime.Port
+	st.mu.Unlock()
+	waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", other) })
+	if listener != other || saved != configured {
+		t.Fatalf("failed save: listener kept=%t configured kept=%t", listener == other, saved == configured)
+	}
+	if err := os.Remove(f.overridePath("ollama")); err != nil {
+		t.Fatal("remove spoiled file")
+	}
+	f.want("ollama", "on")
+	writeFileChecked(t, f.overridePath("ollama"), []byte(fmt.Sprintf(
+		`{"engine":"ollama","platforms":{%q:{"runtime":{"port":%d,"launch_args":["--mine"]}}}}`,
+		runtime.GOOS+"/"+runtime.GOARCH, configured)), 0o600)
+	st.mu.Lock()
+	args := []string{"--mine"}
+	st.plat.Runtime.LaunchArgs, st.plat.Runtime.LaunchEnv = &args, nil
+	st.mu.Unlock()
+	if err := ops["start"](); err != nil {
+		t.Fatalf("after a failed save: %s", plain(err))
 	}
 }
 
@@ -2654,6 +2704,37 @@ func TestSettingsOpOverrideEmits(t *testing.T) {
 	apply()
 	if len(ports) != 1 {
 		t.Fatalf("second check emitted %d states", len(ports)-1)
+	}
+}
+
+func TestSettingsOpOverrideEnvironment(t *testing.T) {
+	shared := newSettingsFix(t)
+	shared.installOllamaWrapper()
+	const assignment = "PAIR_MARK=peer"
+	has := func(f *opFix) bool {
+		env := f.state("ollama").plat.Runtime.LaunchEnv
+		return env != nil && slices.Contains(*env, assignment)
+	}
+	for _, running := range []bool{false, true} {
+		t.Run(fmt.Sprintf("running=%t", running), func(t *testing.T) {
+			f := shared.ownCopy(t)
+			f.reloadedManager()
+			if running {
+				f.mustStartOllama()
+			}
+			f.writeOverride("ollama.json", `"launch_env":["`+assignment+`"]`)
+			err := f.e.startOp(context.Background(), "ollama", startOpts{})
+			if running {
+				if err == nil || !strings.HasSuffix(err.Error(), changedElsewhere) || has(f) {
+					t.Fatal("environment change not refused")
+				}
+				return
+			}
+			if err != nil || !has(f) {
+				t.Fatalf("environment not reloaded: %s", plain(err))
+			}
+			waitFor(t, "ollama serving", func() bool { return f.serving("ollama") })
+		})
 	}
 }
 
