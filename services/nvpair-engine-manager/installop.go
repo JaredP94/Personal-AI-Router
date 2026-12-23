@@ -328,6 +328,7 @@ func (r *installRun) applyArchive(ctx context.Context) error {
 		return err
 	}
 	r.published = true
+	installOpPoint("published")
 	if r.exists {
 		if err := removeTreePreserving(stage, st.modelsDir); err != nil {
 			return fmt.Errorf("remove the replaced install: %w", err)

@@ -216,6 +216,26 @@ func TestInstallOpLlamaAfterTheSwap(t *testing.T) {
 			t.Fatal("I3 not updated")
 		}
 	})
+	t.Run("cancel-at-swap", func(t *testing.T) {
+		// The atomic swap of an update exists on macOS only.
+		var f *opFix
+		want := "new server"
+		if runtime.GOOS == "darwin" {
+			f, want = update(t), "newer server"
+		} else {
+			f = newOpFix(t)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		at("published", cancel)
+		if err := f.run(ctx, "install", "llamacpp"); err != nil || f.phase("llamacpp") != "finished" || ctx.Err() == nil {
+			t.Fatalf("I6 %s %s", f.phase("llamacpp"), plain(err))
+		}
+		left, _ := filepath.Glob(f.base + "/" + archiveStagePrefix + "*")
+		if content(f.dir("llamacpp")+"/llama-server") != want || len(left) != 0 {
+			t.Fatal("I7 not a complete update")
+		}
+	})
 	t.Run("old-removal-fails", func(t *testing.T) {
 		f := update(t)
 		if err := fixtureWrite(f.dir("llamacpp")+"/locked/f", "x"); err != nil || os.Chmod(f.dir("llamacpp")+"/locked", 0o500) != nil {

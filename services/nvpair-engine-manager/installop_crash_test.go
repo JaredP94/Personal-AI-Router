@@ -9,6 +9,8 @@ import (
 	"flag"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -25,6 +27,13 @@ func TestInstallOpManager(t *testing.T) {
 	f := &opFix{t: t, opEnv: opEnv{root: os.Getenv("INSTALLOP_ROOT"), base: os.Getenv("INSTALLOP_BASE"), ctl: os.Getenv("INSTALLOP_CTL"),
 		apps: os.Getenv("INSTALLOP_APPS"), home: os.Getenv("HOME"), models: os.Getenv("INSTALLOP_MODELS")}}
 	f.load()
+	if point == "unpacking" {
+		// The stage is unpacked but not yet published.
+		installOpVerify = func(context.Context, string, *ArchiveInstall) error {
+			installOpPoint(point)
+			return nil
+		}
+	}
 	installOpPoint = func(p string) {
 		if p == point {
 			f.set("at")
@@ -105,10 +114,11 @@ func crashes() []crash {
 	add("install", "ollama", false, "download", "finished")
 	add("install", "ollama", true, "effects", "writing", "child", "marked", "flushed")
 	add("install", "llamacpp", false, "download", "finished")
-	add("install", "llamacpp", true, "effects", "flushed")
+	add("install", "llamacpp", true, "effects", "unpacking", "flushed")
 	add("install", "lmstudio", false, "download", "finished")
 	add("install", "lmstudio", true, "effects", "writing", "child", "marked", "flushed")
-	add("install", "omlx", true, "effects", "marked")
+	add("install", "omlx", false, "download")
+	add("install", "omlx", true, "effects", "writing", "marked", "flushed")
 	add("uninstall", "ollama", false, "off")
 	add("uninstall", "ollama", true, "effects", "removing", "removed", "flushed")
 	add("uninstall", "llamacpp", false, "off")
@@ -124,7 +134,19 @@ func TestInstallOpManagerKilled(t *testing.T) {
 			if c.op == "uninstall" {
 				f.installed(c.engine)
 			}
+			if c.engine == "omlx" && c.point == "writing" {
+				// macOS copies from a disk image; a command stands for its child.
+				f.set("omlx-child")
+				f.writeManifests()
+				f.load()
+			}
 			f.killAt(c.op, c.engine, c.point)
+			if c.point == "unpacking" {
+				stages, _ := filepath.Glob(f.base + "/" + archiveStagePrefix + "*")
+				if len(stages) != 1 || content(stages[0]+"/llama-server") != "new server" || exists(f.dir(c.engine)) {
+					t.Fatal("V10 not killed while unpacking")
+				}
+			}
 			err := f.decide(c.engine)
 			if c.blocked != errors.Is(err, enginecoord.ErrUnfinished) || (!c.blocked && err != nil) {
 				t.Fatalf("V1 wrong decision: %s", plain(err))
@@ -167,6 +189,43 @@ func TestInstallOpManagerKilled(t *testing.T) {
 				t.Fatal("V7 not removed")
 			}
 		})
+	}
+}
+
+// The kill falls between the new tree taking its place and the old one going.
+func TestInstallOpManagerKilledAfterSwap(t *testing.T) {
+	f := newOpFix(t)
+	// The atomic swap of an update exists on macOS only.
+	update := runtime.GOOS == "darwin"
+	if update {
+		f.installed("llamacpp")
+		f.archive = fixtureArchive(map[string]string{"llama-server": "newer server"})
+		f.writeManifests()
+		f.load()
+	}
+	bin := f.dir("llamacpp") + "/llama-server"
+	f.killAt("install", "llamacpp", "published")
+	stages, _ := filepath.Glob(f.base + "/" + archiveStagePrefix + "*")
+	want := "new server"
+	if update {
+		want = "newer server"
+		if len(stages) != 1 || content(stages[0]+"/llama-server") != "new server" {
+			t.Fatal("V11 the old tree is not in the stage")
+		}
+	}
+	if content(bin) != want || f.phase("llamacpp") != "effects" {
+		t.Fatal("V12 not killed after the swap")
+	}
+	if err := f.decide("llamacpp"); !errors.Is(err, enginecoord.ErrUnfinished) {
+		t.Fatalf("V13 %s", plain(err))
+	}
+	f.earlierBoot("llamacpp")
+	if err := f.install("llamacpp"); err != nil {
+		t.Fatalf("V14 %s", plain(err))
+	}
+	left, _ := filepath.Glob(f.base + "/" + archiveStagePrefix + "*")
+	if content(bin) != want || len(left) != 0 || f.phase("llamacpp") != "finished" {
+		t.Fatal("V15 not a complete new install")
 	}
 }
 

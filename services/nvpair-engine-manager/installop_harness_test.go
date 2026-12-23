@@ -168,6 +168,9 @@ func (f *opFix) writeManifests() {
 		omlxInstall = map[string]any{"mode": "user", "fetch": fetch("omlx"), "creates": f.apps + "/oMLX.app",
 			"disk_image": map[string]any{"app": "oMLX.app", "into": f.apps}}
 		omlxBin = f.apps + "/oMLX.app/bin/omlx"
+		if f.flag("omlx-child") {
+			omlxInstall["run"] = child("install", "omlx", "{install_dir}")
+		}
 	}
 	platforms := map[string]map[string]any{
 		"ollama": {
