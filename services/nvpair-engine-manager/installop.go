@@ -26,6 +26,7 @@ var (
 	installOpDiskImage    = installAppFromDiskImage
 	installOpVerify       = verifyArchivePlatform
 	installOpPoint        = func(string) {}
+	installOpOpen         = os.Open
 	installOpCommandBound = 5 * time.Minute
 )
 
@@ -455,7 +456,7 @@ func (r *installRun) finish(stage string) error {
 		paths = append(paths, r.targets...)
 		st.mu.Lock()
 		if st.binPath != "" {
-			paths = append(paths, filepath.Dir(st.binPath))
+			paths = append(paths, st.binPath)
 		}
 		st.mu.Unlock()
 	}
@@ -822,7 +823,7 @@ func flushWritten(base, models string, paths []string) error {
 			return nil
 		}
 		done[p] = true
-		f, err := os.Open(p)
+		f, err := installOpOpen(p)
 		if err != nil {
 			return err
 		}
@@ -832,26 +833,53 @@ func flushWritten(base, models string, paths []string) error {
 	if models != "" {
 		store = locateStore(expandPath(models))
 	}
-	tree := func(root string) error {
-		return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	visit := func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			info, err := d.Info()
 			if err != nil {
 				return err
 			}
-			if d.IsDir() {
-				info, err := d.Info()
-				if err != nil {
-					return err
-				}
-				if store.is(info) {
-					return filepath.SkipDir
-				}
-				return sync(p)
+			if store.is(info) {
+				return filepath.SkipDir
 			}
-			if d.Type().IsRegular() {
-				return sync(p)
+			return sync(p)
+		}
+		if d.Type().IsRegular() {
+			return sync(p)
+		}
+		return nil
+	}
+	// An entry below root may vanish while another process tidies up; the
+	// folder that lost it is synced again after the walk.
+	tree := func(root string) error {
+		var lost []string
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			err = visit(p, d, err)
+			if p != root && errors.Is(err, fs.ErrNotExist) {
+				lost = append(lost, filepath.Dir(p))
+				return nil
 			}
-			return nil
+			return err
 		})
+		if err != nil {
+			return err
+		}
+		for _, dir := range lost {
+			delete(done, dir)
+			err := sync(dir)
+			for errors.Is(err, fs.ErrNotExist) && dir != root {
+				dir = filepath.Dir(dir)
+				delete(done, dir)
+				err = sync(dir)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	for _, p := range paths {
 		info, err := os.Lstat(p)

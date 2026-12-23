@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// A vendor binary in a folder that holds other people's files is flushed alone.
+func TestInstallOpFlushesOnlyTheDetectedBinary(t *testing.T) {
+	f := newOpFix(t)
+	bin := f.apps + "/bin/omlx"
+	st, err := f.e.state("omlx")
+	if err != nil {
+		t.Fatal("state")
+	}
+	st.plat.Detect, st.plat.Runtime.CLI = []string{bin}, bin
+	image := installOpDiskImage
+	installOpDiskImage = func(ctx context.Context, path string, di *DiskImage) (string, error) {
+		if fixtureWrite(bin, "omlx") != nil || fixtureWrite(f.apps+"/bin/other", "other") != nil || os.Chmod(f.apps+"/bin/other", 0) != nil {
+			t.Error("fixture")
+		}
+		return image(ctx, path, di)
+	}
+	if err := f.install("omlx"); err != nil || f.phase("omlx") != "finished" {
+		t.Fatalf("R1a %s %s", f.phase("omlx"), plain(err))
+	}
+}
+
+// An entry that vanishes during the flush is accepted, and its folder is synced again.
+func TestFlushAcceptsVanishedEntry(t *testing.T) {
+	for name, c := range map[string]struct{ at, gone string }{
+		"file":            {"a", "b"},
+		"folder":          {"a", "c"},
+		"listed-folder":   {"c", "c"},
+		"nested-ancestor": {"c/d", "c"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir() + "/tree"
+			for _, p := range []string{"a", "b", "c/d/e"} {
+				if fixtureWrite(dir+"/"+p, "x") != nil {
+					t.Fatal("fixture")
+				}
+			}
+			after, removed := 0, false
+			old := installOpOpen
+			t.Cleanup(func() { installOpOpen = old })
+			installOpOpen = func(p string) (*os.File, error) {
+				file, err := old(p)
+				if removed && p == dir {
+					after++
+				}
+				if !removed && p == dir+"/"+c.at {
+					removed = true
+					if os.RemoveAll(dir+"/"+c.gone) != nil {
+						t.Error("fixture")
+					}
+				}
+				return file, err
+			}
+			if err := flushWritten(filepath.Dir(dir), "", []string{dir}); err != nil {
+				t.Fatalf("R1b %s", plain(err))
+			}
+			if !removed || after == 0 {
+				t.Fatal("R1c the folder was not synced after the walk")
+			}
+		})
+	}
+}
