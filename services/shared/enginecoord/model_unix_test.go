@@ -464,6 +464,12 @@ func killManagerAt(t *testing.T, root string, engine Resource, kind, point strin
 	t.Helper()
 	cmd, err := modelCommand("manager", root, engine, kind, point, lifetime)
 	must(t, err)
+	killAt(t, cmd, point)
+}
+
+// killAt starts cmd, waits until it reports point and kills it with SIGKILL.
+func killAt(t *testing.T, cmd *exec.Cmd, point string) {
+	t.Helper()
 	in, err := cmd.StdinPipe()
 	must(t, err)
 	defer in.Close()

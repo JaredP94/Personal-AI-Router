@@ -20,6 +20,14 @@ func (r Resource) storeName() (string, error) {
 		return "engine-state.json", nil
 	case SettingsJournal:
 		return "engine-settings-operations.json", nil
+	case ollamaRecord:
+		return "engine-operation-ollama.json", nil
+	case llamaCPPRecord:
+		return "engine-operation-llamacpp.json", nil
+	case lmStudioRecord:
+		return "engine-operation-lmstudio.json", nil
+	case omlxRecord:
+		return "engine-operation-omlx.json", nil
 	default:
 		return "", fmt.Errorf("%w: resource has no store", ErrUnsafe)
 	}

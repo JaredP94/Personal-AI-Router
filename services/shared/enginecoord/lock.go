@@ -47,6 +47,14 @@ func (r Resource) lockName() (string, error) {
 		return "lmstudio.lock", nil
 	case OMLX:
 		return "omlx.lock", nil
+	case ollamaRecord:
+		return "ollama-operation.lock", nil
+	case llamaCPPRecord:
+		return "llamacpp-operation.lock", nil
+	case lmStudioRecord:
+		return "lmstudio-operation.lock", nil
+	case omlxRecord:
+		return "omlx-operation.lock", nil
 	default:
 		return "", fmt.Errorf("%w: invalid resource", ErrUnsafe)
 	}
