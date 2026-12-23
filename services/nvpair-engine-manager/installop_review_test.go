@@ -4,7 +4,6 @@
 package main
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,13 +19,11 @@ func TestInstallOpFlushesOnlyTheDetectedBinary(t *testing.T) {
 		t.Fatal("state")
 	}
 	st.plat.Detect, st.plat.Runtime.CLI = []string{bin}, bin
-	image := installOpDiskImage
-	installOpDiskImage = func(ctx context.Context, path string, di *DiskImage) (string, error) {
+	at("effects", func() {
 		if fixtureWrite(bin, "omlx") != nil || fixtureWrite(f.apps+"/bin/other", "other") != nil || os.Chmod(f.apps+"/bin/other", 0) != nil {
 			t.Error("fixture")
 		}
-		return image(ctx, path, di)
-	}
+	})
 	if err := f.install("omlx"); err != nil || f.phase("omlx") != "finished" {
 		t.Fatalf("R1a %s %s", f.phase("omlx"), plain(err))
 	}
