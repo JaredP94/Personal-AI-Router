@@ -821,7 +821,7 @@ func TestLifecycleShutdown(t *testing.T) {
 		go func() { done <- f.e.startOp(context.Background(), "ollama", startOpts{}) }()
 		waitFor(t, "the engine", func() bool { return f.serving("ollama") || len(done) == 1 })
 		f.swept()
-		if err := <-done; err == nil || f.serving("ollama") || f.saved() != before {
+		if err := <-done; !errors.Is(err, context.Canceled) || f.serving("ollama") || f.saved() != before {
 			t.Fatalf("H2 %s", plain(err))
 		}
 		f.free("ollama")
