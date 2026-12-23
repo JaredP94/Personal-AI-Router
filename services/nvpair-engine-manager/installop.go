@@ -138,6 +138,10 @@ func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, 
 		if err := e.removeAll(r.leftovers, st.modelsDir); err != nil {
 			return err
 		}
+		installOpPoint("cleared")
+		if err := checkAllRemoved(r.leftovers, st.modelsDir); err != nil {
+			return err
+		}
 		return r.finish("already-installed")
 	}
 	if err := r.apply(ctx); err != nil {
@@ -272,6 +276,10 @@ func (r *installRun) apply(ctx context.Context) error {
 		if err := r.e.removeAll(r.leftovers, r.st.modelsDir); err != nil {
 			return err
 		}
+		installOpPoint("cleared")
+		if err := checkAllRemoved(r.leftovers, r.st.modelsDir); err != nil {
+			return err
+		}
 	}
 	if r.archive {
 		return r.applyArchive(ctx)
@@ -375,23 +383,22 @@ func (r *installRun) applyCommand(ctx context.Context) error {
 // no context: a cancelled install is undone too.
 func (r *installRun) undo(cause error) error {
 	e, st := r.e, r.st
-	var targets []string
+	// A retry answers for the earlier attempt's leftovers as well as its own.
+	targets := append([]string(nil), r.leftovers...)
 	if r.archive {
 		if r.stage != "" {
-			targets = []string{r.stage}
+			targets = append(targets, r.stage)
 		}
-	} else {
-		targets = e.inBase(r.targets)
-		if len(targets) == 0 {
+	} else if !r.op.Retry() {
+		inside := e.inBase(r.targets)
+		if len(inside) == 0 {
 			return fmt.Errorf("%w; what it left is unknown, the engine stays blocked", cause)
 		}
-		targets = append(targets, installMarkerPath(st.installDir))
+		targets = append(inside, installMarkerPath(st.installDir))
 	}
 	err := e.removeAll(targets, st.modelsDir)
-	for _, t := range targets {
-		if err == nil {
-			err = checkRemoved(t, st.modelsDir)
-		}
+	if err == nil {
+		err = checkAllRemoved(targets, st.modelsDir)
 	}
 	if err == nil {
 		err = flushWritten(e.baseDir, st.modelsDir, targets)
@@ -513,9 +520,15 @@ func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock
 	// From here a cancel would only leave a half-removed engine.
 	ctx = context.WithoutCancel(ctx)
 
+	// What is removed, checked and flushed. A retry leaves declared targets
+	// outside PAIR's directory alone.
+	paths := targets
+	if op.Retry() {
+		paths = leftovers
+	}
 	var runErr error
 	if op.Retry() {
-		runErr = e.removeAll(leftovers, st.modelsDir)
+		runErr = e.removeAll(paths, st.modelsDir)
 	} else {
 		attempt := func() error {
 			if len(argv) > 0 {
@@ -537,24 +550,18 @@ func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock
 			}
 		}
 	}
-	for _, t := range targets {
-		if err := checkRemoved(t, st.modelsDir); err != nil {
-			return errors.Join(err, runErr)
-		}
-	}
-	if runErr != nil {
-		if len(targets) == 0 {
-			return fmt.Errorf("uninstall failed: %w", runErr)
-		}
-		slog.Warn("engine removed, but its uninstall command failed", "engine", engine, "err", runErr)
+	if err := errors.Join(checkAllRemoved(paths, st.modelsDir), runErr); err != nil {
+		return fmt.Errorf("uninstall failed: %w", err)
 	}
 	installOpPoint("removed")
 	clearInstallMarker(st.installDir)
 	if _, err := os.Lstat(installMarkerPath(st.installDir)); !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("could not clear the record that PAIR installed %s", engine)
 	}
-	written := append([]string{st.installDir}, targets...)
-	if err := flushWritten(e.baseDir, st.modelsDir, append(written, leftovers...)); err != nil {
+	if !op.Retry() {
+		paths = append([]string{st.installDir}, targets...)
+	}
+	if err := flushWritten(e.baseDir, st.modelsDir, paths); err != nil {
 		return fmt.Errorf("save the removal: %w", err)
 	}
 	installOpPoint("flushed")
@@ -757,6 +764,15 @@ func checkRemoved(target, models string) error {
 		}
 		return remnant(p)
 	})
+}
+
+func checkAllRemoved(targets []string, models string) error {
+	for _, t := range targets {
+		if err := checkRemoved(t, models); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // flushWritten syncs what an operation wrote or removed, so a finished record

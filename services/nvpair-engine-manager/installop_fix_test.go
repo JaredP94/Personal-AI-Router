@@ -4,8 +4,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -118,24 +120,33 @@ func TestInstallOpNoTargetInside(t *testing.T) {
 	})
 }
 
+// apart moves the llama.cpp files out of the folder that holds the records.
+func (f *opFix) apart() (engines string) {
+	records := f.base
+	engines = f.root + "/engines"
+	if os.Mkdir(engines, 0o700) != nil {
+		f.t.Fatal("fixture")
+	}
+	for _, name := range []string{"llamacpp", archiveStagePrefix + "junk"} {
+		if os.Rename(records+"/"+name, engines+"/"+name) != nil {
+			f.t.Fatal("fixture")
+		}
+	}
+	f.base = engines
+	f.load()
+	f.base = records
+	f.t.Cleanup(func() { _ = os.Chmod(engines, 0o700) })
+	return engines
+}
+
 // The engine files live apart from the record here, so that only the listing fails.
 func TestInstallOpUnlistableBase(t *testing.T) {
 	for _, op := range []string{"install", "uninstall"} {
 		t.Run(op, func(t *testing.T) {
 			f := newOpFix(t)
 			f.attempt(op, true, "llamacpp")
-			records, engines := f.base, f.root+"/engines"
-			if os.Mkdir(engines, 0o700) != nil {
-				t.Fatal("fixture")
-			}
-			for _, name := range []string{"llamacpp", archiveStagePrefix + "junk"} {
-				if os.Rename(records+"/"+name, engines+"/"+name) != nil {
-					t.Fatal("fixture")
-				}
-			}
-			f.base = engines
-			f.load()
-			f.base = records
+			records := f.base
+			engines := f.apart()
 			// Already OFF, so that saving it again does not need to list the folder.
 			if err := writeDesiredIntent(engines, "llamacpp", false); err != nil {
 				t.Fatalf("fixture intent: %s", plain(err))
@@ -144,7 +155,6 @@ func TestInstallOpUnlistableBase(t *testing.T) {
 			if os.Chmod(engines, 0o300) != nil {
 				t.Fatal("fixture")
 			}
-			t.Cleanup(func() { _ = os.Chmod(engines, 0o700) })
 			err := f.run(t.Context(), op, "llamacpp")
 			if os.Chmod(engines, 0o700) != nil {
 				t.Fatal("fixture")
@@ -156,5 +166,156 @@ func TestInstallOpUnlistableBase(t *testing.T) {
 				t.Fatal("Y7 something changed")
 			}
 		})
+	}
+}
+
+// gone checks that nothing of a half installation from f.half is left.
+func (f *opFix) gone(engine, junk string) {
+	f.t.Helper()
+	bin := f.dir(engine) + wholeBins[engine].path
+	if exists(junk) || exists(bin) || exists(installMarkerPath(f.dir(engine))) {
+		f.t.Fatal("X3 leftovers remain")
+	}
+}
+
+func TestInstallOpRetryLeftoverStays(t *testing.T) {
+	for engine := range wholeBins {
+		t.Run(engine, func(t *testing.T) {
+			f := newOpFix(t)
+			junk := f.half(engine)
+			f.earlierBoot(engine)
+			if os.Chmod(junk, 0o500) != nil {
+				t.Fatal("fixture")
+			}
+			err := f.install(engine)
+			if err == nil || !strings.Contains(err.Error(), "clean-up failed") {
+				t.Fatalf("Z1 %s", plain(err))
+			}
+			f.stays(engine)
+			if !exists(junk+"/x") || exists(installMarkerPath(f.dir(engine))) || f.intent(engine) != "unknown" {
+				t.Fatal("Z2 wrong files or intent")
+			}
+		})
+	}
+}
+
+func TestInstallOpRetryNoStage(t *testing.T) {
+	for name, c := range map[string]struct {
+		mode  os.FileMode
+		phase string
+	}{"flushed": {0o500, "finished"}, "not-flushed": {0o100, "effects"}} {
+		t.Run(name, func(t *testing.T) {
+			f := newOpFix(t)
+			f.half("llamacpp")
+			f.earlierBoot("llamacpp")
+			engines := f.apart()
+			at("cleared", func() { _ = os.Chmod(engines, c.mode) })
+			err := f.install("llamacpp")
+			if os.Chmod(engines, 0o700) != nil {
+				t.Fatal("fixture")
+			}
+			if err == nil || f.phase("llamacpp") != c.phase {
+				t.Fatalf("Z3 record is %s: %s", f.phase("llamacpp"), plain(err))
+			}
+			if exists(engines+"/llamacpp") || exists(engines+"/"+archiveStagePrefix+"junk") || f.intent("llamacpp") != "unknown" {
+				t.Fatal("Z4 wrong files or intent")
+			}
+		})
+	}
+}
+
+func TestInstallOpRetryFails(t *testing.T) {
+	for engine := range wholeBins {
+		t.Run(engine, func(t *testing.T) {
+			f := newOpFix(t)
+			model := f.keepModel()
+			junk := f.half(engine)
+			f.earlierBoot(engine)
+			f.set("fail-ollama")
+			installOpVerify = func(context.Context, string, *ArchiveInstall) error { return errors.New("bad signature") }
+			if err := f.install(engine); err == nil {
+				t.Fatal("Z5 a failed install succeeded")
+			}
+			if f.phase(engine) != "finished" || f.intent(engine) != "unknown" || !model() {
+				t.Fatalf("Z6 record is %s", f.phase(engine))
+			}
+			f.gone(engine, junk)
+			if left, _ := filepath.Glob(f.base + "/" + archiveStagePrefix + "*"); len(left) != 0 {
+				t.Fatal("Z7 a stage was left")
+			}
+		})
+	}
+}
+
+// A leftover that is back after its removal must not be called gone.
+func TestInstallOpRetryOutsideCopyChecks(t *testing.T) {
+	f := newOpFix(t)
+	junk := f.half("ollama")
+	f.earlierBoot("ollama")
+	if err := fixtureWrite(f.home+"/Applications/ollama", "users"); err != nil {
+		t.Fatal("fixture")
+	}
+	at("cleared", func() { _ = fixtureWrite(junk+"/late", "late") })
+	err := f.install("ollama")
+	if err == nil {
+		t.Fatal("Z8 a remnant was accepted")
+	}
+	f.stays("ollama")
+	if content(junk+"/late") != "late" || content(f.home+"/Applications/ollama") != "users" || f.intent("ollama") != "unknown" {
+		t.Fatal("Z9 wrong files or intent")
+	}
+}
+
+func TestUninstallOpRetryStuckStage(t *testing.T) {
+	f := newOpFix(t)
+	junk := f.half("llamacpp")
+	f.earlierBoot("llamacpp")
+	if os.Chmod(junk, 0o500) != nil {
+		t.Fatal("fixture")
+	}
+	if err := f.uninstall("llamacpp"); err == nil {
+		t.Fatal("V8 a remnant was accepted")
+	}
+	f.stays("llamacpp")
+	if !exists(junk+"/x") || exists(f.dir("llamacpp")) || f.intent("llamacpp") != "off" {
+		t.Fatal("V9 wrong files or intent")
+	}
+}
+
+func TestUninstallOpRetryIgnoresOutsideTarget(t *testing.T) {
+	f := newOpFix(t)
+	junk := f.half("ollama")
+	f.earlierBoot("ollama")
+	outside := f.root + "/outside"
+	if err := fixtureWrite(outside+"/x", "users"); err != nil {
+		t.Fatal("fixture")
+	}
+	f.setUninstall("ollama", func(u *Uninstall) { u.Remove = append(u.Remove[:len(u.Remove):len(u.Remove)], outside) })
+	before := snapshot(outside)
+	if err := f.uninstall("ollama"); err != nil {
+		t.Fatalf("W3 %s", plain(err))
+	}
+	if snapshot(outside) != before {
+		t.Fatal("W4 the outside copy changed")
+	}
+	f.gone("ollama", junk)
+	if f.phase("ollama") != "finished" || f.intent("ollama") != "off" {
+		t.Fatal("W5 wrong record or intent")
+	}
+}
+
+func TestUninstallOpCommandFailsAfterRemoving(t *testing.T) {
+	quickRetries(t)
+	f := newOpFix(t)
+	f.installed("ollama")
+	f.set("wipe-uninstall")
+	f.set("fail-uninstall-ollama")
+	err := f.uninstall("ollama")
+	if err == nil {
+		t.Fatal("W6 a failed command was accepted")
+	}
+	f.stays("ollama")
+	if exists(f.dir("ollama")+"/Ollama.app") || !exists(installMarkerPath(f.dir("ollama"))) || f.intent("ollama") != "off" {
+		t.Fatal("W7 wrong files or intent")
 	}
 }

@@ -392,6 +392,9 @@ func TestInstallOpChild(t *testing.T) {
 		if env.flag("hang-uninstall") {
 			hang()
 		}
+		if env.flag("wipe-uninstall") {
+			_ = os.RemoveAll(dir + "/Ollama.app")
+		}
 		if env.flag("fail-uninstall-" + engine) {
 			os.Exit(1)
 		}
