@@ -14,12 +14,14 @@ var ErrUnfinished = errors.New("unfinished engine operation")
 // RetryAfterRestart returns nil only when an unfinished operation of engine,
 // recorded during boot recordedBoot, belongs to an earlier boot, so none of its
 // processes remain. Only Ollama and LlamaCPP qualify. Any other case, including
-// a boot value that is missing, invalid or unreadable, is ErrUnfinished.
+// a boot value that is missing, invalid or unreadable, is ErrUnfinished. An
+// unreadable current value also matches ErrNoBootID.
 //
 // A different boot proves that only if one running kernel at a time can write
-// the folder, which is why the locks accept only EXT and local APFS. A disk
-// attached to two running systems, or a VM memory snapshot resumed against a
-// newer disk, breaks it.
+// the lock folder and the engine folder, which is why the locks accept only EXT
+// and local APFS. They check only their own folder. A disk attached to two
+// running systems, a VM memory snapshot resumed against a newer disk, or a
+// process restored from a checkpoint breaks it.
 //
 // Call it only for an explicit user Install or Uninstall while holding the
 // engine lock. It is not permission for start, restore or automatic work.
