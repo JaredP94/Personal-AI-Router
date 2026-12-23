@@ -68,6 +68,8 @@ type installRun struct {
 	published bool
 }
 
+// installOp makes one Begin on held, so a refused or already installed call uses
+// the lock up for another install or uninstall; Unfinished still answers.
 func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, engine string) (err error) {
 	resource, err := engineResource(engine)
 	if err != nil {
@@ -153,9 +155,14 @@ func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, 
 	}
 	if err := r.apply(ctx); err != nil {
 		// LM Studio and oMLX stay blocked: a vendor script can leave a
-		// detached child that nothing here can rule out.
+		// detached child that nothing here can rule out. For the others
+		// runCommand has waited for its direct child and, on Unix, for every
+		// process still holding the child's output (on Windows one second, then
+		// the job is closed). A process that closed its output or left by itself
+		// is not seen: the bundled Ollama and llama.cpp installs start none, a
+		// user's own manifest could.
 		undoable := resource == enginecoord.Ollama || resource == enginecoord.LlamaCPP
-		if !undoable || r.published || errors.Is(err, errCommandStillRunning) {
+		if !undoable || r.published {
 			return err
 		}
 		return r.undo(err)
@@ -465,6 +472,7 @@ func (r *installRun) finish(stage string) error {
 	return nil
 }
 
+// uninstallOp makes one Begin on held, as installOp does.
 func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock, engine string) (err error) {
 	resource, err := engineResource(engine)
 	if err != nil {
@@ -653,7 +661,9 @@ func (e *Executor) refuseUninstall(ctx context.Context, st *engineState, engine 
 	}
 	if external && presence.Occupied {
 		listener, ok := findLegacyListener(port)
-		defer listener.close()
+		if ok {
+			defer listener.close()
+		}
 		if !ok || !isOwnedInstallPath(binPath, st.installDir) || !isOurEngineImage(listener.imagePath(), binPath) {
 			return fmt.Errorf("cannot uninstall engine %q: it is running under external management", engine)
 		}
@@ -803,6 +813,7 @@ func checkAllRemoved(targets []string, models string) error {
 
 // flushWritten syncs what an operation wrote or removed, so a finished record
 // never outlives the files it speaks for. The model store is not touched.
+// Names below a parent that is a symlink are not flushed.
 func flushWritten(base, models string, paths []string) error {
 	done := map[string]bool{}
 	sync := func(p string) error {
