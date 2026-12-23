@@ -19,6 +19,14 @@ const (
 	pinFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC | unix.O_NOCTTY
 )
 
+func readBootID() (string, error) {
+	id, err := unix.Sysctl("kern.bootsessionuuid")
+	if err != nil {
+		return "", fmt.Errorf("read boot session identity: %w", err)
+	}
+	return id, nil
+}
+
 // syncDescriptor never falls back to fsync, which does not flush the drive cache.
 func syncDescriptor(fd int) error {
 	for {

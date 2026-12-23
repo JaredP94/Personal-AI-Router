@@ -252,6 +252,10 @@ func TestLockProcess(t *testing.T) {
 	case "fifo":
 		fmt.Println("fifo helper entered")
 		wantLockError(t, parent, Ollama, ErrUnsafe)
+	case "boot":
+		id, err := BootID()
+		must(t, err)
+		fmt.Println("boot id " + id)
 	default:
 		t.Fatal("unknown synthetic helper mode")
 	}

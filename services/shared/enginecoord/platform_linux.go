@@ -5,6 +5,7 @@ package enginecoord
 
 import (
 	"fmt"
+	"os"
 
 	"golang.org/x/sys/unix"
 )
@@ -15,6 +16,14 @@ const (
 	// pinFlags holds a file's identity without access to its contents.
 	pinFlags = unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC
 )
+
+func readBootID() (string, error) {
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", fmt.Errorf("read boot identity: %w", err)
+	}
+	return string(data), nil
+}
 
 func syncDescriptor(fd int) error { return unix.Fsync(fd) }
 

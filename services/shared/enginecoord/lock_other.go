@@ -7,3 +7,4 @@ package enginecoord
 
 func tryLock(_ string, _ Resource) (*Lock, error) { return nil, ErrUnsupported }
 func (*lockState) release() error                 { return nil }
+func readBootID() (string, error)                 { return "", ErrUnsupported }
