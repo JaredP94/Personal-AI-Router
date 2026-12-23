@@ -127,6 +127,10 @@ func TestInstallOpPeer(t *testing.T) {
 		err = held.Close()
 	case "stop":
 		err = f.e.stopOp(engine)
+	case "start":
+		err = f.e.startOp(context.Background(), engine, startOpts{})
+	case "install":
+		err = f.e.installStartOp(context.Background(), engine, false, startOpts{})
 	case "start-stop":
 		// Killed between the saved OFF and the signal.
 		installOpPoint = func(p string) {
@@ -140,11 +144,16 @@ func TestInstallOpPeer(t *testing.T) {
 			err = f.e.stopOp(engine)
 		}
 	}
+	if errors.Is(err, enginecoord.ErrBusy) {
+		os.Exit(peerExitBusy)
+	}
 	if err != nil {
 		os.Exit(5)
 	}
 	os.Exit(0)
 }
+
+const peerExitBusy = 6
 
 func (f *opFix) peer(op, engine string) *exec.Cmd {
 	f.t.Helper()
@@ -1170,4 +1179,49 @@ func TestLifecycleShutdown(t *testing.T) {
 		}
 		<-first
 	})
+}
+
+func TestLifecycleRestartCancelBeforeStop(t *testing.T) {
+	f := newLifeFix(t)
+	f.ready("ollama")
+	if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil {
+		t.Fatalf("start: %s", plain(err))
+	}
+	t.Cleanup(func() {
+		f.set("quit")
+		waitFor(t, "ollama down", func() bool { return !f.serving("ollama") })
+	})
+	st := f.state("ollama")
+	st.lockOperation()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	entered := make(chan struct{})
+	f.hook = func(method, engine string) {
+		if method == "prepare-start" && engine == "ollama" {
+			close(entered)
+		}
+	}
+	go func() {
+		done <- f.e.restartOp(ctx, "ollama")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		st.unlockOperation()
+		t.Fatal("restartOp did not call prepare-start")
+	}
+	cancel()
+	st.unlockOperation()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("P1 restartOp: want context.Canceled, got %s", plain(err))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("restartOp did not return")
+	}
+	if !f.serving("ollama") || strings.Contains(f.seen(), "signal-ollama") {
+		t.Fatalf("P1 restartOp stopped a running engine after cancel: serving=%t seen=%s", f.serving("ollama"), f.seen())
+	}
+	f.free("ollama")
 }
