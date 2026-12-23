@@ -5,12 +5,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
+	"nvpair-shared/enginecoord"
 	settings "nvpair-shared/enginesettings"
 )
 
@@ -775,4 +780,175 @@ func TestJournalOpProject(t *testing.T) {
 			}
 		})
 	}
+}
+
+const journalOpRole = "journal-op-process"
+
+// startOpChild re-executes this test binary as a second broker process.
+func startOpChild(t *testing.T, ctx context.Context, role, parent string) *journalChild {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal("locate current test binary")
+	}
+	c := &journalChild{stderr: &boundedStderr{}}
+	c.cmd = exec.CommandContext(ctx, exe, "-test.run=^TestJournalOpProcess$", "-test.timeout=18s", "--", journalOpRole, role, parent)
+	c.cmd.Stderr = c.stderr
+	c.cmd.WaitDelay = time.Second
+	if c.in, err = c.cmd.StdinPipe(); err != nil {
+		t.Fatal("open child command pipe")
+	}
+	if c.out, err = c.cmd.StdoutPipe(); err != nil {
+		t.Fatal("open child acknowledgement pipe")
+	}
+	if err := c.cmd.Start(); err != nil {
+		t.Fatal("start synthetic child")
+	}
+	t.Cleanup(func() {
+		if !c.waited {
+			_ = c.cmd.Process.Kill()
+			_ = c.cmd.Wait()
+		}
+	})
+	return c
+}
+
+func childAck(t *testing.T, ack string) {
+	t.Helper()
+	if _, err := io.WriteString(os.Stdout, ack); err != nil {
+		t.Fatal("acknowledge parent")
+	}
+}
+
+func childAwait(t *testing.T) {
+	t.Helper()
+	var got [1]byte
+	if _, err := io.ReadFull(os.Stdin, got[:]); err != nil || got[0] != 'C' {
+		t.Fatal("missing parent signal")
+	}
+}
+
+func runOpChild(t *testing.T, role, parent string) {
+	switch role {
+	case "overtaken":
+		run(t, acceptOn(parent, "r1", "h1", 3, opNext, false, "a1"))
+		childAck(t, "A")
+		childAwait(t)
+		before := journalOpBytes(t, parent)
+		if _, err := admitAttempt(parent, "ollama", "a1"); !errors.Is(err, errSettingsConflict) {
+			t.Fatal("overtaken attempt was admitted")
+		}
+		if _, err := settleAttempt(parent, "ollama", "a1", ""); !errors.Is(err, errSettingsConflict) {
+			t.Fatal("overtaken attempt was settled")
+		}
+		record := run(t, acceptOn(parent, "r1", "h1", 3, opNext, false, "a3"))
+		if record.Receipts["r1"].Phase != "failed" {
+			t.Fatal("receipt is not the winners result")
+		}
+		requireUnchanged(t, parent, before)
+		childAck(t, "D")
+	case "accept-ollama", "accept-lmstudio":
+		engine := role[len("accept-"):]
+		record := readJournal(t, parent)[engine]
+		childAck(t, "V")
+		childAwait(t)
+		config := settings.Config{ServerPort: record.Snapshot.Settings.ServerPort, ProxyPort: record.Snapshot.Settings.ProxyPort, LaunchText: engine}
+		// The other child may hold the store; the store itself retries.
+		if _, err := acceptSettings(parent, engine, "r-"+engine, "h", record.Snapshot.Revision, config, false, "a-"+engine); err != nil {
+			t.Fatal("accept refused")
+		}
+		childAck(t, "D")
+	case "seed":
+		got, err := seedSettings(parent, "node", "ollama", opConfig)
+		if !errors.Is(err, enginecoord.ErrBusy) || got != nil {
+			t.Fatal("held store was not reported busy")
+		}
+		childAck(t, "B")
+	default:
+		t.Fatal("unknown role")
+	}
+}
+
+func TestJournalOpProcess(t *testing.T) {
+	// Only this test binary is re-executed, with a single selected test.
+	if args := os.Args; len(args) >= 4 && args[len(args)-4] == "--" && args[len(args)-3] == journalOpRole {
+		runOpChild(t, args[len(args)-2], args[len(args)-1])
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	defer cancel()
+	t.Run("overtaken-process-cannot-admit-or-settle", func(t *testing.T) {
+		parent, supported := opStore(t, recordIn("idle"))
+		if !supported {
+			return
+		}
+		a := startOpChild(t, ctx, "overtaken", parent)
+		a.expect(t, 'A')
+		run(t, reclaimOn(parent, readJournal(t, parent)["ollama"], "a2"))
+		run(t, func() (*engineSettingsRecord, error) { return admitAttempt(parent, "ollama", "a2") })
+		run(t, settleOn(parent, "a2", "winner failure"))
+		a.signal(t, "C")
+		a.expect(t, 'D')
+		a.finish(t)
+	})
+	t.Run("killed-after-accept-is-reclaimed", func(t *testing.T) {
+		parent, supported := opStore(t, recordIn("idle"))
+		if !supported {
+			return
+		}
+		a := startOpChild(t, ctx, "overtaken", parent)
+		a.expect(t, 'A')
+		if err := a.cmd.Process.Kill(); err != nil {
+			t.Fatal("kill synthetic child")
+		}
+		_ = a.cmd.Wait()
+		a.waited = true
+		run(t, reclaimOn(parent, readJournal(t, parent)["ollama"], "a2"))
+		got := run(t, settleOn(parent, "a2", ""))
+		if got.Snapshot.Phase != "succeeded" || got.Receipts["r1"].Phase != "succeeded" {
+			t.Fatal("reclaimed operation did not succeed")
+		}
+	})
+	t.Run("different-engines-both-survive", func(t *testing.T) {
+		lm := journalRecord("lmstudio", 11003, 11004)
+		parent, supported := opStore(t, recordIn("idle"), lm)
+		if !supported {
+			return
+		}
+		a, b := startOpChild(t, ctx, "accept-ollama", parent), startOpChild(t, ctx, "accept-lmstudio", parent)
+		a.expect(t, 'V')
+		b.expect(t, 'V')
+		a.signal(t, "C")
+		b.signal(t, "C")
+		a.expect(t, 'D')
+		b.expect(t, 'D')
+		a.finish(t)
+		b.finish(t)
+		view := readJournal(t, parent)
+		for _, engine := range []string{"ollama", "lmstudio"} {
+			record := view[engine]
+			if record == nil || record.Attempt != "a-"+engine || record.Snapshot.Settings.LaunchText != engine || record.Snapshot.Phase != "applying" {
+				t.Fatal("a record was lost")
+			}
+		}
+		if !reflect.DeepEqual(view["omlx"], bystander()) {
+			t.Fatal("bystander changed")
+		}
+	})
+	t.Run("seed-while-store-held", func(t *testing.T) {
+		parent, supported := opStore(t)
+		if !supported {
+			return
+		}
+		lock, err := enginecoord.TryLock(parent, enginecoord.SettingsJournal)
+		if err != nil {
+			t.Fatal("hold synthetic store")
+		}
+		defer lock.Close()
+		before := journalOpBytes(t, parent)
+		b := startOpChild(t, ctx, "seed", parent)
+		b.expect(t, 'B')
+		b.finish(t)
+		requireUnchanged(t, parent, before)
+	})
 }
