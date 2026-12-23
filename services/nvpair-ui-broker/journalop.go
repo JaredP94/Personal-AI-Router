@@ -17,7 +17,7 @@ func (requestReusedError) Is(target error) bool { return target == errInvalidSet
 
 // seedSettings creates the first record of an engine; an existing one wins.
 func seedSettings(parent, node, engine string, config settings.Config) (*engineSettingsRecord, error) {
-	return updateSettingsRecord(parent, engine, func(current *engineSettingsRecord) (*engineSettingsRecord, error) {
+	return updateSettingsRecord(parent, engine, false, func(current *engineSettingsRecord) (*engineSettingsRecord, error) {
 		if current != nil {
 			return nil, nil
 		}
@@ -32,7 +32,7 @@ func acceptSettings(parent, engine, requestID, hash string, expected uint64, con
 	if requestID == "" || attempt == "" {
 		return nil, errInvalidSettingsCandidate
 	}
-	return updateSettingsRecord(parent, engine, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+	return updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
 		if record != nil {
 			if receipt, exists := record.Receipts[requestID]; exists {
 				if receipt.Hash != hash {
@@ -86,7 +86,7 @@ func reclaimAttempt(parent, engine string, baseline *engineSettingsRecord, attem
 	if attempt == "" || attempt == baseline.Attempt {
 		return nil, errInvalidSettingsCandidate
 	}
-	return updateSettingsRecord(parent, engine, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+	return updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
 		if record == nil || !sameDurableRecord(baseline, record) || record.Snapshot.Phase != "applying" && record.Snapshot.Phase != "failed" {
 			return nil, errSettingsConflict
 		}
@@ -99,7 +99,7 @@ const settingsRestoredError = "Settings could not be applied; previous settings 
 
 // settleAttempt records the outcome of an attempt; an empty failure is success.
 func settleAttempt(parent, engine, attempt, failure string) (*engineSettingsRecord, error) {
-	return updateSettingsRecord(parent, engine, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+	return updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
 		if record == nil || attempt == "" || record.Attempt != attempt || record.Snapshot.Phase != "applying" && record.Snapshot.Phase != "failed" {
 			return nil, errSettingsConflict
 		}
@@ -121,6 +121,34 @@ func settleAttempt(parent, engine, attempt, failure string) (*engineSettingsReco
 		if receipt, exists := record.Receipts[record.Snapshot.RequestID]; exists {
 			receipt.Phase = record.Snapshot.Phase
 			record.Receipts[record.Snapshot.RequestID] = receipt
+		}
+		return record, nil
+	})
+}
+
+// commitLegacyPort records a confirmed legacy change of the server port.
+func commitLegacyPort(parent, engine string, baseline *engineSettingsRecord, serverPort int) (*engineSettingsRecord, error) {
+	if baseline == nil {
+		return nil, errSettingsConflict
+	}
+	if serverPort < 1 || serverPort > 65535 {
+		return nil, errInvalidSettingsCandidate
+	}
+	// A moved port is a new reservation even though the phase is not applying.
+	return updateSettingsRecord(parent, engine, true, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+		if record == nil || !sameDurableRecord(baseline, record) || record.Attempt != "" || record.Snapshot.Phase == "applying" {
+			return nil, errSettingsConflict
+		}
+		if record.Snapshot.Settings.ServerPort == serverPort {
+			return nil, nil
+		}
+		record.Snapshot.Settings.ServerPort = serverPort
+		record.Snapshot.Revision++
+		if record.Snapshot.Phase == "failed" {
+			// Recovery restores Previous, which must not undo the user's port.
+			record.Previous.ServerPort = serverPort
+		} else {
+			record.Snapshot.AppliedRevision = record.Snapshot.Revision
 		}
 		return record, nil
 	})

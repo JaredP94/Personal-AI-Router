@@ -662,3 +662,83 @@ func TestJournalOpSequence(t *testing.T) {
 		requireNoEffect(t, parent, errSettingsConflict, settleOn(parent, "a2", ""))
 	})
 }
+
+func portOn(parent string, baseline *engineSettingsRecord, port int) func() (*engineSettingsRecord, error) {
+	return func() (*engineSettingsRecord, error) { return commitLegacyPort(parent, "ollama", baseline, port) }
+}
+
+func TestJournalOpLegacyPort(t *testing.T) {
+	for _, phase := range []string{"idle", "succeeded", "failed"} {
+		t.Run("changes-server-port-from-"+phase, func(t *testing.T) {
+			parent, supported := opStore(t, recordIn(phase))
+			if !supported {
+				return
+			}
+			want := recordIn(phase)
+			want.Snapshot.Settings.ServerPort, want.Snapshot.Revision = 13001, 4
+			if phase == "failed" {
+				want.Previous.ServerPort = 13001
+			} else {
+				want.Snapshot.AppliedRevision = 4
+			}
+			got, err := portOn(parent, recordIn(phase), 13001)()
+			requireResult(t, got, err, want)
+			requireWorld(t, parent, want)
+		})
+		t.Run("same-port-writes-nothing-from-"+phase, func(t *testing.T) {
+			parent, supported := opStore(t, recordIn(phase))
+			if !supported {
+				return
+			}
+			before := journalOpBytes(t, parent)
+			got, err := portOn(parent, recordIn(phase), recordIn(phase).Snapshot.Settings.ServerPort)()
+			requireResult(t, got, err, recordIn(phase))
+			requireUnchanged(t, parent, before)
+		})
+		for name, port := range map[string]int{"reserved-server": 11005, "reserved-proxy": 11006} {
+			t.Run(name+"-from-"+phase, func(t *testing.T) {
+				parent, supported := opStore(t, recordIn(phase))
+				if !supported {
+					return
+				}
+				requireNoEffect(t, parent, errSettingsConflict, portOn(parent, recordIn(phase), port))
+			})
+		}
+		t.Run("attempt-refused-from-"+phase, func(t *testing.T) {
+			from := recordIn(phase)
+			from.Attempt = "a0"
+			parent, supported := opStore(t, from)
+			if !supported {
+				return
+			}
+			requireNoEffect(t, parent, errSettingsConflict, portOn(parent, readJournal(t, parent)["ollama"], 13001))
+		})
+	}
+	stale := recordIn("idle")
+	stale.Snapshot.Revision = 2
+	for name, c := range map[string]struct {
+		from, baseline *engineSettingsRecord
+		kind           error
+		port           int
+	}{
+		"applying":    {recordIn("applying"), recordIn("applying"), errSettingsConflict, 13001},
+		"stale":       {recordIn("idle"), stale, errSettingsConflict, 13001},
+		"no-baseline": {recordIn("idle"), nil, errSettingsConflict, 13001},
+		"no-record":   {nil, recordIn("idle"), errSettingsConflict, 13001},
+		"port-zero":   {recordIn("idle"), recordIn("idle"), errInvalidSettingsCandidate, 0},
+		"port-low":    {recordIn("idle"), recordIn("idle"), errInvalidSettingsCandidate, -1},
+		"port-high":   {recordIn("idle"), recordIn("idle"), errInvalidSettingsCandidate, 65536},
+	} {
+		t.Run("refused-"+name, func(t *testing.T) {
+			var records []*engineSettingsRecord
+			if c.from != nil {
+				records = append(records, c.from)
+			}
+			parent, supported := opStore(t, records...)
+			if !supported {
+				return
+			}
+			requireNoEffect(t, parent, c.kind, portOn(parent, c.baseline, c.port))
+		})
+	}
+}

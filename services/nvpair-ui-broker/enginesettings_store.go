@@ -190,7 +190,7 @@ func commitSettingsRecord(parent, engine string, baseline map[string]*engineSett
 	if next == nil || next.Snapshot.Engine != engine {
 		return errInvalidSettingsCandidate
 	}
-	_, err := updateSettingsRecord(parent, engine, func(current *engineSettingsRecord) (*engineSettingsRecord, error) {
+	_, err := updateSettingsRecord(parent, engine, false, func(current *engineSettingsRecord) (*engineSettingsRecord, error) {
 		if !sameDurableRecord(baseline[engine], current) {
 			return nil, errSettingsConflict
 		}
@@ -205,8 +205,9 @@ func sameDurableRecord(a, b *engineSettingsRecord) bool {
 
 // updateSettingsRecord runs one store transaction for one engine. change gets a
 // private copy of the fresh record, nil when absent, and returns the record to
-// publish or nil to write nothing. It returns the record as stored.
-func updateSettingsRecord(parent, engine string, change func(current *engineSettingsRecord) (*engineSettingsRecord, error)) (*engineSettingsRecord, error) {
+// publish or nil to write nothing. It returns the record as stored. Ports are
+// checked against other engines for an applying record or when reserves is set.
+func updateSettingsRecord(parent, engine string, reserves bool, change func(current *engineSettingsRecord) (*engineSettingsRecord, error)) (*engineSettingsRecord, error) {
 	var result *engineSettingsRecord
 	err := enginecoord.Update(parent, enginecoord.SettingsJournal, func(current []byte) ([]byte, error) {
 		fresh, err := decodeSettingsJournal(current)
@@ -241,7 +242,7 @@ func updateSettingsRecord(parent, engine string, change func(current *engineSett
 				}
 			}
 		}
-		if next.Snapshot.Phase == "applying" && admissionConflict(engine, fresh, next) {
+		if (reserves || next.Snapshot.Phase == "applying") && admissionConflict(engine, fresh, next) {
 			return nil, errSettingsConflict
 		}
 		published := *next
