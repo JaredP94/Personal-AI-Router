@@ -19,8 +19,8 @@ const otherDiskEnv = "PAIR_ENGINECOORD_TEST_OTHER_DISK"
 // A child in its own user and mount namespace puts a tmpfs on the engine folder,
 // which it owns there, so only the device differs.
 func TestEngineFolderOnAnotherDisk(t *testing.T) {
-	root := testParent(t)
-	if !supportedVolume(t, root) {
+	root, ok := engineRoot(t)
+	if !ok {
 		return
 	}
 	requireMountNamespace(t, testParent(t))

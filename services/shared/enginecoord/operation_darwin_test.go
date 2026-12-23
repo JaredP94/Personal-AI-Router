@@ -26,8 +26,8 @@ func diskImage(t *testing.T, args ...string) {
 
 // A small disk image attached on the engine folder needs no privileges.
 func TestEngineFolderOnAnotherDisk(t *testing.T) {
-	root := testParent(t)
-	if !supportedVolume(t, root) {
+	root, ok := engineRoot(t)
+	if !ok {
 		return
 	}
 	folder := filepath.Join(root, "ollama")
