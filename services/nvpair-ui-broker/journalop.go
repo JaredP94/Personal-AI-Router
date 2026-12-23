@@ -153,3 +153,24 @@ func commitLegacyPort(parent, engine string, baseline *engineSettingsRecord, ser
 		return record, nil
 	})
 }
+
+// projectSettings adds observed facts to a copy of the record's snapshot.
+// Observation never replaces the saved settings or revision.
+func projectSettings(record *engineSettingsRecord, launch settings.LaunchState, proxyReady bool, proxyPort int) settings.Snapshot {
+	snapshot := record.Snapshot
+	snapshot.EffectiveServerPort = launch.EffectivePort
+	snapshot.EffectiveProxyPort = proxyPort
+	snapshot.Running = launch.Running
+	snapshot.Adopted = launch.Adopted
+	snapshot.Format = launch.Format
+	snapshot.Editable = launch.Editable && proxyReady
+	snapshot.Reason = launch.Reason
+	if !proxyReady {
+		snapshot.Reason = "The proxy service is unavailable."
+	}
+	if snapshot.Phase == "applying" {
+		snapshot.Editable = false
+		snapshot.Reason = "Settings are being applied."
+	}
+	return snapshot
+}

@@ -742,3 +742,37 @@ func TestJournalOpLegacyPort(t *testing.T) {
 		})
 	}
 }
+
+func TestJournalOpProject(t *testing.T) {
+	observed := settings.LaunchState{Engine: "ollama", ServerPort: 14001, EffectivePort: 14002, LaunchText: "observed",
+		Running: true, Adopted: true, Editable: true, Reason: "launch reason", Format: "args"}
+	for name, c := range map[string]struct {
+		phase           string
+		editable, ready bool
+		wantEditable    bool
+		wantReason      string
+	}{
+		"ready":                  {"idle", true, true, true, "launch reason"},
+		"launch-not-editable":    {"succeeded", false, true, false, "launch reason"},
+		"proxy-not-ready":        {"idle", true, false, false, "The proxy service is unavailable."},
+		"applying":               {"applying", true, true, false, "Settings are being applied."},
+		"applying-without-proxy": {"applying", true, false, false, "Settings are being applied."},
+		"failed":                 {"failed", true, true, true, "launch reason"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			record, launch := recordIn(c.phase), observed
+			launch.Editable = c.editable
+			want := recordIn(c.phase).Snapshot
+			want.EffectiveServerPort, want.EffectiveProxyPort = 14002, 14003
+			want.Running, want.Adopted, want.Format = true, true, "args"
+			want.Editable, want.Reason = c.wantEditable, c.wantReason
+			if got := projectSettings(record, launch, c.ready, 14003); got != want {
+				t.Fatalf("projection differs: settings=%t revision=%t editable=%t reason=%t",
+					got.Settings == want.Settings, got.Revision == want.Revision, got.Editable == want.Editable, got.Reason == want.Reason)
+			}
+			if !reflect.DeepEqual(record, recordIn(c.phase)) {
+				t.Fatal("projection changed the record")
+			}
+		})
+	}
+}
