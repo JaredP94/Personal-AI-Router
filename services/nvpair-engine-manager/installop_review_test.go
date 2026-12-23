@@ -127,7 +127,7 @@ func TestInstallOpResolvesBeforeDownload(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newOpFix(t)
 			prepare(f)
-			if err := f.install("ollama"); err == nil {
+			if err := f.install("ollama"); err == nil || strings.Contains(f.seen(), "download-") {
 				t.Fatalf("R5 %s %s", f.seen(), plain(err))
 			}
 		})
