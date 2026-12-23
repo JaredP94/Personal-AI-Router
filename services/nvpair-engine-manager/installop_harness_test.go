@@ -46,6 +46,7 @@ type opFix struct {
 	url     string
 	archive []byte
 	serve   func(w http.ResponseWriter, engine string) bool // true when handled
+	hook    func(method, engine string)                     // in the start grant calls
 }
 
 func plain(err error) string {
@@ -178,7 +179,7 @@ func (f *opFix) writeManifests() {
 			"models_dir": "$INSTALLOP_MODELS",
 			"install":    map[string]any{"mode": "user", "fetch": fetch("ollama"), "run": child("install", "ollama", "{install_dir}")},
 			"uninstall":  map[string]any{"run": child("uninstall", "ollama", "{install_dir}"), "remove": []string{"{install_dir}/Ollama.app"}},
-			"runtime":    runtimeFor("ollama", map[string]any{"bin": "{install_dir}/Ollama.app/bin/ollama"}),
+			"runtime":    runtimeFor("ollama", map[string]any{"bin": "{install_dir}/Ollama.app/bin/ollama", "args": []string{"{port}"}}),
 		},
 		"llamacpp": {
 			"detect":     []string{"{install_dir}/llama-server"},
@@ -186,7 +187,7 @@ func (f *opFix) writeManifests() {
 			"install": map[string]any{"mode": "user", "fetch": fetch("llamacpp"),
 				"archive": map[string]any{"required": []string{"llama-server"}, "codesign": "llama-server"}},
 			"uninstall": map[string]any{"remove": []string{"{install_dir}"}},
-			"runtime":   runtimeFor("llamacpp", map[string]any{"bin": "{install_dir}/llama-server"}),
+			"runtime":   runtimeFor("llamacpp", map[string]any{"bin": "{install_dir}/llama-server", "args": []string{"{port}"}}),
 		},
 		"lmstudio": {
 			"detect":     []string{lms},
@@ -194,14 +195,14 @@ func (f *opFix) writeManifests() {
 			"install":    map[string]any{"mode": "user", "fetch": fetch("lmstudio"), "run": child("install", "lmstudio", "{install_dir}")},
 			"uninstall": map[string]any{"cli_roots": []string{"~/.lmstudio/bin"}, "run": child("uninstall", "lmstudio", "{install_dir}"),
 				"remove": []string{"~/.lmstudio/bin"}},
-			"runtime": runtimeFor("lmstudio", map[string]any{"mode": "command", "cli": lms, "start": [][]string{{lms, "start"}}}),
+			"runtime": runtimeFor("lmstudio", map[string]any{"mode": "command", "cli": lms, "start": [][]string{{lms, "start", "{port}"}}, "stop": map[string]any{"cmd": []string{lms, "stop"}}}),
 		},
 		"omlx": {
 			"detect":     []string{omlxBin},
 			"models_dir": "~/.omlx/models",
 			"install":    omlxInstall,
 			"uninstall":  map[string]any{"cli_roots": []string{"$INSTALLOP_APPS/oMLX.app"}, "remove": []string{"$INSTALLOP_APPS/oMLX.app"}},
-			"runtime":    runtimeFor("omlx", map[string]any{"mode": "command", "cli": omlxBin, "start": [][]string{{omlxBin, "start"}}}),
+			"runtime":    runtimeFor("omlx", map[string]any{"mode": "command", "cli": omlxBin, "start": [][]string{{omlxBin, "start", "{port}"}}, "stop": map[string]any{"cmd": []string{omlxBin, "stop"}}}),
 		},
 	}
 	for name, p := range platforms {
@@ -233,10 +234,11 @@ func (f *opFix) load() {
 		}
 	}, f.base)
 	f.e.detectTimeout = 100 * time.Millisecond
+	f.e.settingsParent = f.parent
 	installOpVerify = func(context.Context, string, *ArchiveInstall) error { return nil }
 	installOpDiskImage = func(_ context.Context, _ string, di *DiskImage) (string, error) {
 		app := filepath.Join(di.Into, di.App)
-		if err := fixtureWrite(app+"/bin/omlx", "omlx"); err != nil {
+		if err := fixtureWrite(app+"/bin/omlx", f.content("omlx", "omlx")); err != nil {
 			return "", err
 		}
 		return fileIdentity(app), nil
@@ -429,7 +431,7 @@ func TestInstallOpChild(t *testing.T) {
 	if env.flag("fail-" + engine) {
 		os.Exit(1)
 	}
-	_ = fixtureWrite(bin, "whole "+engine)
+	_ = fixtureWrite(bin, env.content(engine, "whole "+engine))
 }
 
 // writable lets the temporary folder be removed after a test locked part of it.

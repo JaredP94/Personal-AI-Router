@@ -1,0 +1,256 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"sync"
+
+	"nvpair-shared/enginecoord"
+)
+
+func (e *Executor) underEngineLock(engine string, do func(held *enginecoord.EngineLock, err error) error) error {
+	resource, err := engineResource(engine)
+	if err != nil {
+		return err
+	}
+	held, err := enginecoord.OpenEngine(e.baseDir, resource)
+	if err != nil {
+		return do(nil, fmt.Errorf("lock engine %q: %w", engine, err))
+	}
+	defer func() {
+		if err := held.Close(); err != nil {
+			slog.Warn("close engine lock", "engine", engine, "err", err)
+		}
+	}()
+	if held.Resource() != resource {
+		return fmt.Errorf("the held engine lock is not the one for %q", engine)
+	}
+	return do(held, nil)
+}
+
+func (e *Executor) withEngine(st *engineState, engine string, do func(held *enginecoord.EngineLock, err error) error) error {
+	st.lockOperation()
+	defer st.unlockOperation()
+	return e.underEngineLock(engine, do)
+}
+
+// blocked is why the engine may not be started, or nil.
+func blocked(held *enginecoord.EngineLock, err error) error {
+	if err != nil {
+		return err
+	}
+	return held.Unfinished()
+}
+
+func (e *Executor) saveIntent(engine string, enabled bool) error {
+	if err := writeDesiredIntent(e.baseDir, engine, enabled); err != nil {
+		return fmt.Errorf("persist %s desired state: %w", engine, err)
+	}
+	return nil
+}
+
+func (e *Executor) startOp(ctx context.Context, engine string, opts startOpts) error {
+	st, err := e.state(engine)
+	if err != nil {
+		return err
+	}
+	ctx, err = e.prepareStart(ctx, engine)
+	if err != nil {
+		return err
+	}
+	return e.withEngine(st, engine, func(held *enginecoord.EngineLock, err error) error {
+		if err := blocked(held, err); err != nil {
+			return err
+		}
+		if err := e.doStart(ctx, st, engine, opts); err != nil {
+			return err
+		}
+		return e.saveIntent(engine, true)
+	})
+}
+
+// stopOp saves OFF before any stop signal, so a manager that dies part way
+// leaves an engine that restore does not start.
+func (e *Executor) stopOp(engine string) error {
+	st, err := e.state(engine)
+	if err != nil {
+		return err
+	}
+	return e.withEngine(st, engine, func(held *enginecoord.EngineLock, err error) error {
+		if errors.Is(err, enginecoord.ErrBusy) {
+			return err
+		}
+		if err := e.saveIntent(engine, false); err != nil {
+			return err
+		}
+		installOpPoint("stopping")
+		if why := blocked(held, err); why != nil {
+			e.stopOwned(st, engine)
+			return why
+		}
+		return e.doStop(st, engine)
+	})
+}
+
+// stopOwned signals only the process this manager started and still holds.
+// The caller holds the operation lock.
+func (e *Executor) stopOwned(st *engineState, engine string) {
+	st.mu.Lock()
+	proc := st.proc
+	if proc != nil {
+		st.stopping = true
+	}
+	st.mu.Unlock()
+	if proc != nil {
+		proc.stop()
+		e.markStopped(st, engine)
+	}
+}
+
+// restartOp never saves OFF, so a failed start leaves the intent as it was.
+func (e *Executor) restartOp(ctx context.Context, engine string) error {
+	st, err := e.state(engine)
+	if err != nil {
+		return err
+	}
+	ctx, err = e.prepareStart(ctx, engine)
+	if err != nil {
+		return err
+	}
+	return e.withEngine(st, engine, func(held *enginecoord.EngineLock, err error) error {
+		if err := blocked(held, err); err != nil {
+			return err
+		}
+		if err := e.doStop(st, engine); err != nil {
+			return err
+		}
+		if err := e.doStart(ctx, st, engine, startOpts{}); err != nil {
+			return err
+		}
+		return e.saveIntent(engine, true)
+	})
+}
+
+// restoreOp starts an engine only on an explicit ON read under the engine lock.
+// It never writes the intent.
+func (e *Executor) restoreOp(ctx context.Context, engine string) error {
+	// This read only saves work: an engine that is not ON asks for no grant.
+	if enabled, _, err := readDesiredIntent(e.baseDir, engine); err != nil || !enabled {
+		return err
+	}
+	st, err := e.state(engine)
+	if err != nil {
+		return err
+	}
+	ctx, err = e.prepareStart(ctx, engine)
+	if err != nil {
+		return err
+	}
+	return e.withEngine(st, engine, func(held *enginecoord.EngineLock, err error) error {
+		if err := blocked(held, err); err != nil {
+			return err
+		}
+		if enabled, _, err := readDesiredIntent(e.baseDir, engine); err != nil || !enabled {
+			return err
+		}
+		if installed, err := e.Detect(engine); err != nil || !installed {
+			return err
+		}
+		return e.doStart(ctx, st, engine, startOpts{})
+	})
+}
+
+func (e *Executor) restoreAllOp(ctx context.Context, excluded ...string) error {
+	names := e.reg.Names()
+	errs := make([]error, len(names))
+	var wg sync.WaitGroup
+	for i, engine := range names {
+		if slices.Contains(excluded, engine) {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := e.restoreOp(ctx, engine); err != nil {
+				errs[i] = fmt.Errorf("restore %s: %w", engine, err)
+			}
+		}()
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// installStartOp installs and, if asked, starts under one hold of both locks.
+func (e *Executor) installStartOp(ctx context.Context, engine string, start bool, opts startOpts) error {
+	st, err := e.state(engine)
+	if err != nil {
+		return err
+	}
+	if start {
+		if ctx, err = e.prepareStart(ctx, engine); err != nil {
+			return err
+		}
+	}
+	return e.withEngine(st, engine, func(held *enginecoord.EngineLock, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := e.installOp(ctx, held, engine); err != nil || !start {
+			return err
+		}
+		err = held.Unfinished()
+		if err == nil {
+			err = e.doStart(ctx, st, engine, opts)
+		}
+		if err != nil {
+			return fmt.Errorf("engine %q was installed but did not start: %w", engine, err)
+		}
+		return e.saveIntent(engine, true)
+	})
+}
+
+func (e *Executor) uninstallHeldOp(ctx context.Context, engine string) error {
+	st, err := e.state(engine)
+	if err != nil {
+		return err
+	}
+	return e.withEngine(st, engine, func(held *enginecoord.EngineLock, err error) error {
+		if err != nil {
+			return err
+		}
+		return e.uninstallOp(ctx, held, engine)
+	})
+}
+
+// shutdownOp is StopAll under the engine lock.
+func (e *Executor) shutdownOp() { e.stopAll(e.shutdownStop) }
+
+// shutdownStop always stops the process this manager started. Anything else
+// that runs is stopped only while the engine lock is held and clear.
+func (e *Executor) shutdownStop(st *engineState, engine string) error {
+	st.lockOperation()
+	defer st.unlockOperation()
+	st.mu.Lock()
+	own, running := st.proc != nil, st.running
+	st.mu.Unlock()
+	switch {
+	case own:
+		e.stopOwned(st, engine)
+		return nil
+	case !running:
+		return e.doStop(st, engine) // signals nothing
+	}
+	return e.underEngineLock(engine, func(held *enginecoord.EngineLock, err error) error {
+		if why := blocked(held, err); why != nil {
+			slog.Warn("engine left running at shutdown", "engine", engine, "err", why)
+			return nil
+		}
+		return e.doStop(st, engine)
+	})
+}
