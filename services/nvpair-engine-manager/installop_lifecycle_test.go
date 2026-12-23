@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -399,8 +400,8 @@ func (f *opFix) started(engine string) {
 }
 
 // orphan installs engine, makes its binary a real program, runs it as a manager
-// that died would have left it, and adopts it.
-func (f *opFix) orphan(engine string) {
+// that died would have left it, and adopts it. The channel closes when it ends.
+func (f *opFix) orphan(engine string) <-chan struct{} {
 	f.t.Helper()
 	f.ready(engine)
 	exe, err := os.Executable()
@@ -433,6 +434,7 @@ func (f *opFix) orphan(engine string) {
 		f.t.Fatal("not adopted")
 	}
 	f.forget()
+	return ended
 }
 
 // external starts an engine that no manager owns, and adopts it.
@@ -546,12 +548,32 @@ func TestLifecycleStop(t *testing.T) {
 		}
 	})
 	// A PAIR orphan is the managed binary itself, so it is reclaimed by its port.
+	// With no tool to name the port's owner, Stop has to refuse it.
 	t.Run("orphan", func(t *testing.T) {
+		lookup := portLookupTool()
+		if !lookup && runtime.GOOS == "darwin" {
+			t.Fatal("P13 no tool to look up a port")
+		}
 		f := newLifeFix(t)
-		f.orphan("ollama")
+		ended := f.orphan("ollama")
 		err := f.e.stopOp("ollama")
-		if err != nil || f.serving("ollama") || !strings.Contains(f.seen(), "signal-ollama record=finished intent=off") {
-			t.Fatalf("P13 %s %s", f.seen(), plain(err))
+		if lookup {
+			if err != nil || f.serving("ollama") || !strings.Contains(f.seen(), "signal-ollama record=finished intent=off") {
+				t.Fatalf("P13 %s %s", f.seen(), plain(err))
+			}
+		} else {
+			if err == nil || !strings.Contains(err.Error(), "running under external management") || f.intent("ollama") != "off" || !f.serving("ollama") {
+				t.Fatalf("P14 %s %s %s", f.intent("ollama"), f.seen(), plain(err))
+			}
+			f.set("stopped-ollama")
+			select {
+			case <-ended:
+			case <-time.After(10 * time.Second):
+				t.Fatal("P15 the orphan did not end")
+			}
+			if strings.Contains(f.seen(), "signal-") {
+				t.Fatalf("P16 %s", f.seen())
+			}
 		}
 		f.free("ollama")
 	})
