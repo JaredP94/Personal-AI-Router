@@ -14,6 +14,10 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
+// settingsCallbackLimit bounds each admit, settle and commit, which run while
+// the engine lock is held.
+const settingsCallbackLimit = 15 * time.Second
+
 // Only this read is relayed upward; the worker cannot mutate node settings.
 const lanBindSettingMethod = "settings/get-engine-allow-lan-bind"
 
@@ -30,9 +34,15 @@ type settingsRelay struct {
 }
 
 func (r *settingsRelay) call(ctx context.Context, method string, request settings.Request, caller string) (json.RawMessage, error) {
+	return r.roundTrip(ctx, settings.Relay{Method: method, Request: request, Caller: caller})
+}
+
+// roundTrip sends message under a new id and waits for its reply.
+func (r *settingsRelay) roundTrip(ctx context.Context, message settings.Relay) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, settings.RelayBudget)
 	defer cancel()
 	id := newOpID()
+	message.ID = id
 	ch := make(chan settingsReply, 1)
 	r.mu.Lock()
 	if len(r.pending) >= 64 {
@@ -45,7 +55,7 @@ func (r *settingsRelay) call(ctx context.Context, method string, request setting
 	r.pending[id] = ch
 	r.mu.Unlock()
 	defer func() { r.mu.Lock(); delete(r.pending, id); r.mu.Unlock() }()
-	if err := r.send("engine:settings-request", settings.Relay{ID: id, Method: method, Request: request, Caller: caller}); err != nil {
+	if err := r.send("engine:settings-request", message); err != nil {
 		return nil, err
 	}
 	select {
@@ -173,14 +183,7 @@ func (m *Manager) handleSettingsMessage(ctx context.Context, msg *Message) bool 
 				if !m.parse(msg, &configure) {
 					return
 				}
-				result, err := m.exec.ConfigureLaunch(configureCtx, configure, func(callbackCtx context.Context, rollback bool) error {
-					method := "rebind"
-					if rollback {
-						method = "rollback"
-					}
-					_, err := m.settingsRelay.call(callbackCtx, method, settings.Request{Engine: configure.Engine, RequestID: configure.OperationID, Settings: configure.Settings}, "")
-					return err
-				})
+				result, err := m.exec.ConfigureLaunch(configureCtx, configure, m.rebindCallback(configure))
 				m.respondOrErr(msg, result, err)
 			}
 		}()
@@ -193,4 +196,54 @@ func (m *Manager) handleSettingsMessage(ctx context.Context, msg *Message) bool 
 		return true
 	}
 	return false
+}
+
+func (m *Manager) rebindCallback(configure settings.Configure) func(context.Context, bool) error {
+	return func(ctx context.Context, rollback bool) error {
+		method := "rebind"
+		if rollback {
+			method = "rollback"
+		}
+		_, err := m.settingsRelay.call(ctx, method, settings.Request{Engine: configure.Engine, RequestID: configure.OperationID, Settings: configure.Settings}, "")
+		return err
+	}
+}
+
+// settingsCallback asks the broker to admit or record a change. A timeout, a
+// lost broker and an error reply all count as refused.
+func (m *Manager) settingsCallback(ctx context.Context, message settings.Relay) error {
+	limit := m.callbackLimit
+	if limit == 0 {
+		limit = settingsCallbackLimit
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	_, err := m.settingsRelay.roundTrip(ctx, message)
+	return err
+}
+
+// configureLaunchSettings is configureLaunchOp with the broker answering.
+func (m *Manager) configureLaunchSettings(ctx context.Context, p settings.Configure) (settings.LaunchState, error) {
+	request := settings.Request{Engine: p.Engine, RequestID: p.OperationID}
+	return m.exec.configureLaunchOp(ctx, p, m.rebindCallback(p),
+		func(ctx context.Context) error {
+			return m.settingsCallback(ctx, settings.Relay{Method: "admit-attempt", Request: request})
+		},
+		func(ctx context.Context, failure string) error {
+			return m.settingsCallback(ctx, settings.Relay{Method: "settle-attempt", Request: request, Failure: failure})
+		})
+}
+
+// setPortSettings is setPortOp with the broker answering.
+func (m *Manager) setPortSettings(ctx context.Context, engine string, port int, operationID string) (EngineStatus, error) {
+	request := settings.Request{Engine: engine, RequestID: operationID}
+	return m.exec.setPortOp(ctx, engine, port,
+		func(ctx context.Context) error {
+			return m.settingsCallback(ctx, settings.Relay{Method: "admit-port", Request: request})
+		},
+		func(ctx context.Context, port int) error {
+			saved := request
+			saved.Settings.ServerPort = port
+			return m.settingsCallback(ctx, settings.Relay{Method: "commit-port", Request: saved})
+		})
 }

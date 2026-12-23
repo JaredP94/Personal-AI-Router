@@ -73,6 +73,7 @@ type Manager struct {
 	remotePulls          map[string]*remotePull
 	codec                *Codec
 	settingsRelay        settingsRelay
+	callbackLimit        time.Duration // 0 means settingsCallbackLimit; tests shorten it
 	managedPortsMu       sync.Mutex
 	managedPorts         map[string]*managedPortMove
 	exec                 *Executor

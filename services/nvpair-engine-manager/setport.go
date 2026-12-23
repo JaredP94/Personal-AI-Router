@@ -51,7 +51,7 @@ func (e *Executor) SetPort(ctx context.Context, engine string, port int) (Engine
 }
 
 // setPortLocked persists and applies port while the caller holds st.opMu.
-func (e *Executor) setPortLocked(ctx context.Context, st *engineState, engine string, port int, allowStart func() error) (EngineStatus, error) {
+func (e *Executor) setPortLocked(ctx context.Context, st *engineState, engine string, port int, allowStart func() error, onSaved ...func()) (EngineStatus, error) {
 	// Waiting for opMu can outlive the caller or a newer settings apply.
 	// Fence stopped-engine persistence too, not only the restart at doStart.
 	if err := ctx.Err(); err != nil {
@@ -103,6 +103,9 @@ func (e *Executor) setPortLocked(ctx context.Context, st *engineState, engine st
 			restartErr = e.doStart(ctx, st, engine, startOpts{})
 		}
 		return EngineStatus{}, errors.Join(err, restartErr)
+	}
+	for _, saved := range onSaved {
+		saved()
 	}
 
 	st.mu.Lock()

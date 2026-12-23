@@ -110,4 +110,5 @@ type Relay struct {
 	Method  string  `json:"method"`
 	Caller  string  `json:"caller,omitempty"`
 	Request Request `json:"request"`
+	Failure string  `json:"failure,omitempty"`
 }

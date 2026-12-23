@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"unicode/utf8"
 
 	"nvpair-shared/enginecoord"
 	settings "nvpair-shared/enginesettings"
@@ -42,9 +44,62 @@ func (e *Executor) readIntentGate(engine string) (desiredIntent, func() error, e
 	return first, allow, nil
 }
 
+// syncOverride brings memory in line with the engine's override file, which
+// another PAIR process may have written. The caller holds the engine lock.
+func (e *Executor) syncOverride(st *engineState, engine string) error {
+	if e.overrideDir == "" {
+		return nil
+	}
+	saved, found, err := e.reg.resolveOverride(e.overrideDir, engine)
+	if err != nil {
+		return fmt.Errorf("the saved settings of %s could not be read; fix or remove its settings file", engine)
+	}
+	if !found {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	// The configured values, not the listener: a per-call port is not a change.
+	memory := &st.plat.Runtime
+	if memory.Port == saved.Port && sameList(memory.LaunchArgs, saved.LaunchArgs) && sameList(memory.LaunchEnv, saved.LaunchEnv) {
+		return nil
+	}
+	if st.running {
+		return errors.New("settings changed by another PAIR process; stop the engine and try again")
+	}
+	memory.Port, memory.LaunchArgs, memory.LaunchEnv = saved.Port, saved.LaunchArgs, saved.LaunchEnv
+	st.port = saved.Port
+	return nil
+}
+
+// sameList tells an absent override from an empty one; empty and nil lists match.
+func sameList(a, b *[]string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return slices.Equal(*a, *b)
+}
+
+// settleContext outlives the operation's cancellation, with its own limit.
+func settleContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), settingsCallbackLimit)
+}
+
+func failureText(err error) string {
+	if err == nil {
+		return ""
+	}
+	if text := err.Error(); text != "" && utf8.ValidString(text) {
+		return text
+	}
+	return "the settings change failed"
+}
+
 // setPortOp persists and applies an engine's server port under both the
-// operation lock and the engine lock, without writing desired intent.
-func (e *Executor) setPortOp(ctx context.Context, engine string, port int) (EngineStatus, error) {
+// operation lock and the engine lock, without writing desired intent. admit
+// runs before the first effect; commit runs once the port is saved.
+func (e *Executor) setPortOp(ctx context.Context, engine string, port int,
+	admit func(context.Context) error, commit func(context.Context, int) error) (EngineStatus, error) {
 	if engine == "omlx" {
 		return EngineStatus{}, fmt.Errorf("oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed")
 	}
@@ -71,7 +126,33 @@ func (e *Executor) setPortOp(ctx context.Context, engine string, port int) (Engi
 		if err != nil {
 			return err
 		}
-		status, err = e.setPortLocked(ctx, st, engine, port, allowStart)
+		if err := e.syncOverride(st, engine); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := admit(ctx); err != nil {
+			return err
+		}
+		st.mu.Lock()
+		configured := st.plat.Runtime.Port
+		st.mu.Unlock()
+		saved := false
+		status, err = e.setPortLocked(ctx, st, engine, port, allowStart, func() { saved = true })
+		if !saved {
+			// A failed save leaves the listener's port in memory, which a later
+			// override check would take for another process's change.
+			st.mu.Lock()
+			st.plat.Runtime.Port = configured
+			st.mu.Unlock()
+			return err
+		}
+		commitCtx, cancel := settleContext(ctx)
+		defer cancel()
+		if cerr := commit(commitCtx, port); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("port %d was saved, but PAIR's settings record was not updated: %w", port, cerr))
+		}
 		return err
 	})
 	if err != nil {
@@ -82,8 +163,10 @@ func (e *Executor) setPortOp(ctx context.Context, engine string, port int) (Engi
 
 // configureLaunchOp applies launch settings and any compensation under one hold
 // of both the operation lock and the engine lock, without calling prepareStart
-// or writing desired intent. The broker's operation ID authorizes starts.
-func (e *Executor) configureLaunchOp(ctx context.Context, p settings.Configure, rebind func(context.Context, bool) error) (settings.LaunchState, error) {
+// or writing desired intent. The broker's operation ID authorizes starts. After
+// a successful admit, settle records the result before the locks are released.
+func (e *Executor) configureLaunchOp(ctx context.Context, p settings.Configure, rebind func(context.Context, bool) error,
+	admit func(context.Context) error, settle func(context.Context, string) error) (settings.LaunchState, error) {
 	st, err := e.state(p.Engine)
 	if err != nil {
 		return settings.LaunchState{}, err
@@ -107,7 +190,21 @@ func (e *Executor) configureLaunchOp(ctx context.Context, p settings.Configure, 
 			}
 			return true
 		}
+		if err := e.syncOverride(st, p.Engine); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := admit(ctx); err != nil {
+			return err
+		}
 		result, err = e.configureLaunchLocked(ctx, st, p, rebind, allowLaunch)
+		settleCtx, cancel := settleContext(ctx)
+		defer cancel()
+		if serr := settle(settleCtx, failureText(err)); serr != nil {
+			err = errors.Join(err, errors.New("the result of this settings change could not be saved; reload the device"))
+		}
 		return err
 	})
 	return result, err
@@ -152,6 +249,9 @@ func (e *Executor) restartAfterActionOp(ctx context.Context, st *engineState, en
 		}
 		_, allowStart, err := e.readIntentGate(engine)
 		if err != nil {
+			return fmt.Errorf("action %q: engine %q failed to restart: %w", action, engine, err)
+		}
+		if err := e.syncOverride(st, engine); err != nil {
 			return fmt.Errorf("action %q: engine %q failed to restart: %w", action, engine, err)
 		}
 		slog.Info("restarting engine after action", "engine", engine, "action", action)
@@ -204,6 +304,9 @@ func (e *Executor) lmsModelActionOp(ctx context.Context, st *engineState, action
 		if act.RestartAfter && running {
 			_, allowStart, err = e.readIntentGate("lmstudio")
 			if err != nil {
+				return err
+			}
+			if err := e.syncOverride(st, "lmstudio"); err != nil {
 				return err
 			}
 		}

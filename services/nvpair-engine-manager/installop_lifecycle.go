@@ -68,6 +68,9 @@ func (e *Executor) startOp(ctx context.Context, engine string, opts startOpts) e
 		if err := blocked(held, err); err != nil {
 			return err
 		}
+		if err := e.syncOverride(st, engine); err != nil {
+			return err
+		}
 		if err := e.doStart(ctx, st, engine, opts); err != nil {
 			return err
 		}
@@ -135,6 +138,9 @@ func (e *Executor) restartOp(ctx context.Context, engine string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := e.syncOverride(st, engine); err != nil {
+			return err
+		}
 		if err := e.doStop(st, engine); err != nil {
 			return err
 		}
@@ -168,6 +174,9 @@ func (e *Executor) restoreOp(ctx context.Context, engine string) error {
 			return err
 		}
 		if installed, err := e.Detect(engine); err != nil || !installed {
+			return err
+		}
+		if err := e.syncOverride(st, engine); err != nil {
 			return err
 		}
 		return e.doStart(ctx, st, engine, startOpts{})
@@ -213,6 +222,9 @@ func (e *Executor) installStartOp(ctx context.Context, engine string, start bool
 			return err
 		}
 		err = held.Unfinished()
+		if err == nil {
+			err = e.syncOverride(st, engine)
+		}
 		if err == nil {
 			err = e.doStart(ctx, st, engine, opts)
 		}

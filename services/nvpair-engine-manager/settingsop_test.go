@@ -8,21 +8,55 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"nvpair-shared/enginecoord"
 	settings "nvpair-shared/enginesettings"
 )
+
+func allowAdmit(context.Context) error          { return nil }
+func allowCommit(context.Context, int) error    { return nil }
+func allowSettle(context.Context, string) error { return nil }
+
+// spoilOverride makes the save fail. forOp returns an admit that does it after
+// the override check; otherwise the file is written now.
+func (f *opFix) spoilOverride(forOp bool) func(context.Context) error {
+	write := func() {
+		if err := os.WriteFile(f.overridePath("ollama"), []byte(`{"engine":"wrong"}`), 0o600); err != nil {
+			f.t.Fatal("spoil override")
+		}
+	}
+	if !forOp {
+		write()
+		return allowAdmit
+	}
+	return func(context.Context) error { write(); return nil }
+}
+
+// effects is what the fixture saw, without the grant asked before any lock and
+// installStartOp finding the engine installed, which precedes its launch.
+func (f *opFix) effects() string {
+	var lines []string
+	for _, line := range strings.Split(f.seen(), "\n") {
+		if !strings.HasPrefix(line, "prepare-start") && !strings.HasPrefix(line, "already-installed") {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
 
 func newSettingsFix(t *testing.T) *opFix {
 	t.Helper()
@@ -39,14 +73,35 @@ func newSettingsFix(t *testing.T) *opFix {
 	return f
 }
 
+// enableEditableOllama also gives the registry the bundled bytes the loader
+// resolves override files onto, with the same editable definition.
 func (f *opFix) enableEditableOllama() {
 	f.t.Helper()
-	st := f.state("ollama")
-	st.plat.Runtime.EditableLaunch = &EditableLaunch{
+	policy := &EditableLaunch{
 		FixedArgs: []string{},
 		Controls: []LaunchControl{
 			{Env: []string{"PAIR_PORT"}, Value: "{server.port}"},
+			{Env: []string{"PAIR_HOST"}, Value: "{server.host}"},
 		},
+	}
+	f.state("ollama").plat.Runtime.EditableLaunch = policy
+	for _, name := range allEngines {
+		data, err := os.ReadFile(f.root + "/manifests/" + name + ".json")
+		if err != nil {
+			f.t.Fatal("read manifest")
+		}
+		if name == "ollama" {
+			var m map[string]any
+			if err := json.Unmarshal(data, &m); err != nil {
+				f.t.Fatal("decode manifest")
+			}
+			host := m["platforms"].(map[string]any)[runtime.GOOS+"/"+runtime.GOARCH].(map[string]any)
+			host["runtime"].(map[string]any)["editable_launch"] = policy
+			if data, err = json.Marshal(m); err != nil {
+				f.t.Fatal("encode manifest")
+			}
+		}
+		f.e.reg.bundledRaw[name] = data
 	}
 }
 
@@ -339,8 +394,9 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 		t.Cleanup(func() {
 			f.stopEnginesOnPorts("ollama", oldPort, newPort)
 		})
+		admit := allowAdmit
 		if failWrite {
-			writeFileChecked(t, f.overridePath("ollama"), []byte(`{"engine":"wrong"}`), 0o600)
+			admit = f.spoilOverride(useNew)
 		}
 		beforeIntent := f.saved()
 		beforeSeen := f.seen()
@@ -349,7 +405,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 			err    error
 		)
 		if useNew {
-			status, err = f.e.setPortOp(context.Background(), "ollama", newPort)
+			status, err = f.e.setPortOp(context.Background(), "ollama", newPort, admit, allowCommit)
 		} else {
 			status, err = f.e.SetPort(context.Background(), "ollama", newPort)
 		}
@@ -419,8 +475,9 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 		t.Cleanup(func() {
 			f.stopEnginesOnPorts("ollama", oldPort, newPort)
 		})
+		admit := allowAdmit
 		if mode == "write-fail" {
-			writeFileChecked(t, f.overridePath("ollama"), []byte(`{"engine":"wrong"}`), 0o600)
+			admit = f.spoilOverride(useNew)
 		}
 		if mode == "start-fail" || mode == "comp-fail" || mode == "rollback-rebind-fail" {
 			f.set("crash-ollama")
@@ -455,7 +512,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 			err error
 		)
 		if useNew {
-			res, err = f.e.configureLaunchOp(context.Background(), cfg, rebind)
+			res, err = f.e.configureLaunchOp(context.Background(), cfg, rebind, admit, allowSettle)
 		} else {
 			res, err = f.e.ConfigureLaunch(context.Background(), cfg, rebind)
 		}
@@ -613,7 +670,7 @@ func TestSettingsOpBusyFromPeer(t *testing.T) {
 	beforeCB := callbackCount.Load()
 	rebindCalled := false
 
-	_, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t))
+	_, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t), allowAdmit, allowCommit)
 	if !errors.Is(err, enginecoord.ErrBusy) {
 		t.Fatalf("setPortOp: want ErrBusy, got %s", plain(err))
 	}
@@ -621,7 +678,7 @@ func TestSettingsOpBusyFromPeer(t *testing.T) {
 		Engine:      "ollama",
 		OperationID: "op-busy",
 		Settings:    settings.Config{ServerPort: fixturePort(t), ProxyPort: fixturePort(t), LaunchText: "--busy"},
-	}, func(context.Context, bool) error { rebindCalled = true; return nil })
+	}, func(context.Context, bool) error { rebindCalled = true; return nil }, allowAdmit, allowSettle)
 	if !errors.Is(err, enginecoord.ErrBusy) || rebindCalled {
 		t.Fatalf("configureLaunchOp: want ErrBusy and no rebind, got %s rebind=%t", plain(err), rebindCalled)
 	}
@@ -647,7 +704,7 @@ func TestSettingsOpBusyFromPeer(t *testing.T) {
 	}
 
 	// Independent engine can still change while ollama is locked in a real install.
-	if _, err := f.e.setPortOp(context.Background(), "lmstudio", newLMSPort); err != nil {
+	if _, err := f.e.setPortOp(context.Background(), "lmstudio", newLMSPort, allowAdmit, allowCommit); err != nil {
 		t.Fatalf("lmstudio setPortOp blocked by ollama peer: %s", plain(err))
 	}
 	releaseOllama()
@@ -723,7 +780,7 @@ func TestSettingsOpHoldsLockAcrossRebindAndCompensation(t *testing.T) {
 			close(inRollback)
 			<-releaseRollback
 			return nil
-		})
+		}, allowAdmit, allowSettle)
 		done <- err
 	}()
 	t.Cleanup(func() {
@@ -840,14 +897,14 @@ func TestSettingsOpBlockedRecords(t *testing.T) {
 			beforeSeen := f.seen()
 			rebindCalled := false
 
-			if _, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t)); !errors.Is(err, wantErr) {
+			if _, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t), allowAdmit, allowCommit); !errors.Is(err, wantErr) {
 				t.Fatalf("setPortOp %s: %s", how, plain(err))
 			}
 			if _, err := f.e.configureLaunchOp(context.Background(), settings.Configure{
 				Engine:      "ollama",
 				OperationID: "op-blk",
 				Settings:    settings.Config{ServerPort: fixturePort(t), ProxyPort: fixturePort(t), LaunchText: "--blk"},
-			}, func(context.Context, bool) error { rebindCalled = true; return nil }); !errors.Is(err, wantErr) || rebindCalled {
+			}, func(context.Context, bool) error { rebindCalled = true; return nil }, allowAdmit, allowSettle); !errors.Is(err, wantErr) || rebindCalled {
 				t.Fatalf("configureLaunchOp %s: %s rebind=%t", how, plain(err), rebindCalled)
 			}
 			if err := f.e.restartAfterActionOp(context.Background(), f.state("ollama"), "ollama", "custom_restart"); !errors.Is(err, wantErr) {
@@ -927,7 +984,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 					OperationID: "op-resume",
 					Resume:      true,
 					Settings:    settings.Config{ServerPort: newPort, ProxyPort: fixturePort(t), LaunchText: "--resume"},
-				}, func(context.Context, bool) error { rebindCalled = true; return nil })
+				}, func(context.Context, bool) error { rebindCalled = true; return nil }, allowAdmit, allowSettle)
 				if state == "damaged" {
 					if err == nil || rebindCalled || f.overrideContent("ollama") != "" || f.portOpen("ollama", newPort) {
 						t.Fatalf("damaged should fail without effects: err=%s rebind=%t override=%q", plain(err), rebindCalled, f.overrideContent("ollama"))
@@ -981,7 +1038,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 						}
 					}
 					return nil
-				})
+				}, allowAdmit, allowSettle)
 				if err == nil || !strings.Contains(err.Error(), "left stopped") {
 					t.Fatalf("flip=%s want left stopped error, got %s", flip, plain(err))
 				}
@@ -1030,7 +1087,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 						}
 					}
 					return nil
-				})
+				}, allowAdmit, allowSettle)
 				if err == nil || !strings.Contains(err.Error(), "left stopped") {
 					t.Fatalf("comp flip=%s want left stopped error, got %s", flip, plain(err))
 				}
@@ -1072,7 +1129,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 					}
 				}
 				emitHook.Store(&onEmit)
-				_, err := f.e.setPortOp(context.Background(), "ollama", newPort)
+				_, err := f.e.setPortOp(context.Background(), "ollama", newPort, allowAdmit, allowCommit)
 				if err == nil || !strings.Contains(err.Error(), "saved") || !strings.Contains(err.Error(), "left stopped") {
 					t.Fatalf("setPortOp %s: want saved+left-stopped error, got %v", flip, err)
 				}
@@ -1101,7 +1158,6 @@ func TestSettingsOpIntentRules(t *testing.T) {
 				newPort := fixturePort(t)
 				f.mustStartOllama()
 				t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort, newPort) })
-				writeFileChecked(t, f.overridePath("ollama"), []byte(`{"engine":"wrong"}`), 0o600)
 				beforeSeen := f.seen()
 				var flipped atomic.Bool
 				onEmit := func(method string, _ any) {
@@ -1114,7 +1170,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 					}
 				}
 				emitHook.Store(&onEmit)
-				_, err := f.e.setPortOp(context.Background(), "ollama", newPort)
+				_, err := f.e.setPortOp(context.Background(), "ollama", newPort, f.spoilOverride(true), allowCommit)
 				if err == nil {
 					t.Fatalf("setPortOp comp %s: expected error", flip)
 				}
@@ -1350,7 +1406,7 @@ func TestSettingsOpCancel(t *testing.T) {
 			run         func(context.Context) error
 		}{
 			{"setPortOp", true, func(ctx context.Context) error {
-				_, err := f.e.setPortOp(ctx, "ollama", fixturePort(t))
+				_, err := f.e.setPortOp(ctx, "ollama", fixturePort(t), allowAdmit, allowCommit)
 				return err
 			}},
 			// configureLaunchOp does not call prepareStart and reads ctx only
@@ -1360,7 +1416,7 @@ func TestSettingsOpCancel(t *testing.T) {
 					Engine:      "ollama",
 					OperationID: "op-cancel",
 					Settings:    settings.Config{ServerPort: fixturePort(t), ProxyPort: fixturePort(t), LaunchText: "--c"},
-				}, func(context.Context, bool) error { return errors.New("rebind should not run") })
+				}, func(context.Context, bool) error { return errors.New("rebind should not run") }, allowAdmit, allowSettle)
 				return err
 			}},
 			{"restartAfterActionOp", true, func(ctx context.Context) error {
@@ -1443,7 +1499,7 @@ func TestSettingsOpCancel(t *testing.T) {
 			emitHook.Store(&onEmit)
 			var err error
 			if useNew {
-				_, err = f.e.setPortOp(ctx, "ollama", newPort)
+				_, err = f.e.setPortOp(ctx, "ollama", newPort, allowAdmit, allowCommit)
 			} else {
 				_, err = f.e.SetPort(ctx, "ollama", newPort)
 			}
@@ -1492,7 +1548,7 @@ func TestSettingsOpCancel(t *testing.T) {
 			}
 			var err error
 			if useNew {
-				_, err = f.e.setPortOp(ctx, "ollama", newPort)
+				_, err = f.e.setPortOp(ctx, "ollama", newPort, allowAdmit, allowCommit)
 			} else {
 				_, err = f.e.SetPort(ctx, "ollama", newPort)
 			}
@@ -1541,7 +1597,7 @@ func TestSettingsOpCancel(t *testing.T) {
 			}
 			var err error
 			if useNew {
-				_, err = f.e.configureLaunchOp(ctx, cfg, rebind)
+				_, err = f.e.configureLaunchOp(ctx, cfg, rebind, allowAdmit, allowSettle)
 			} else {
 				_, err = f.e.ConfigureLaunch(ctx, cfg, rebind)
 			}
@@ -1766,7 +1822,7 @@ func TestSettingsOpPrepareStartBeforeLocks(t *testing.T) {
 
 	t.Run("setPortOp", func(t *testing.T) {
 		checkBeforeLocks(t, "ollama", func(f *opFix) error {
-			_, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t))
+			_, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t), allowAdmit, allowCommit)
 			return err
 		})
 	})
@@ -1795,7 +1851,7 @@ func TestSettingsOpPrepareStartBeforeLocks(t *testing.T) {
 			Engine:      "ollama",
 			OperationID: "op-no-prep",
 			Settings:    settings.Config{ServerPort: fixturePort(t), ProxyPort: fixturePort(t), LaunchText: "--np"},
-		}, func(context.Context, bool) error { return nil }); err != nil {
+		}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 			t.Fatalf("configureLaunchOp: %s", plain(err))
 		}
 		if called {
@@ -1824,5 +1880,761 @@ func TestSettingsOpStopEnginesDoesNotRetryUnfinished(t *testing.T) {
 				t.Fatalf("stopEngines(%s): got %v, want len %d", tc.name, failed, tc.want)
 			}
 		})
+	}
+}
+
+// TestSettingsOpPeer is a second manager process over the same folders.
+func TestSettingsOpPeer(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 4 || args[0] != "settingsop-peer" {
+		return
+	}
+	mode, engine := args[1], args[2]
+	port, _ := strconv.Atoi(args[3])
+	f := &opFix{t: t, opEnv: opEnv{root: os.Getenv("INSTALLOP_ROOT"), base: os.Getenv("INSTALLOP_BASE"), ctl: os.Getenv("INSTALLOP_CTL"),
+		apps: os.Getenv("INSTALLOP_APPS"), home: os.Getenv("HOME"), models: os.Getenv("INSTALLOP_MODELS")}}
+	f.load()
+	f.e.overrideDir = f.root + "/overrides"
+	f.enableEditableOllama()
+	var err error
+	switch mode {
+	case "probe":
+		resource, _ := engineResource(engine)
+		held, lockErr := enginecoord.OpenEngine(f.base, resource)
+		if errors.Is(lockErr, enginecoord.ErrBusy) {
+			os.Exit(peerExitBusy)
+		}
+		if err = lockErr; err == nil {
+			err = held.Close()
+		}
+	case "launch":
+		_, err = f.e.ConfigureLaunch(context.Background(), settings.Configure{Engine: engine, OperationID: "op-peer",
+			Settings: settings.Config{ServerPort: port, ProxyPort: 1, LaunchText: "--peer"}},
+			func(context.Context, bool) error { return nil })
+	case "port":
+		_, err = f.e.SetPort(context.Background(), engine, port)
+	}
+	if err != nil {
+		os.Exit(5)
+	}
+	os.Exit(0)
+}
+
+func (f *opFix) settingsPeer(mode, engine string, port int) int {
+	f.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSettingsOpPeer$", "--", "settingsop-peer", mode, engine, strconv.Itoa(port))
+	if err := cmd.Start(); err != nil {
+		f.t.Fatal("start settings peer")
+	}
+	return f.waitPeerExit(cmd)
+}
+
+// world is what is true of an ollama change from oldPort to newPort right now.
+func (f *opFix) world(oldPort, newPort int) string {
+	return fmt.Sprintf("old=%t new=%t saved=%t launched=%t", f.portOpen("ollama", oldPort), f.portOpen("ollama", newPort),
+		strings.Contains(f.overrideContent("ollama"), strconv.Itoa(newPort)),
+		strings.Contains(f.seen(), "serve-ollama"))
+}
+
+func launchRequest(port int, text string) settings.Configure {
+	return settings.Configure{Engine: "ollama", OperationID: "op-arb",
+		Settings: settings.Config{ServerPort: port, ProxyPort: 1, LaunchText: text}}
+}
+
+func allowRebind(context.Context, bool) error { return nil }
+
+func TestSettingsOpArbitrationOrder(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installOllamaWrapper()
+	oldPort, newPort, thirdPort := f.ports["ollama"], fixturePort(t), fixturePort(t)
+	t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort, newPort, thirdPort) })
+	f.mustStartOllama()
+	f.forget()
+
+	var events []string
+	note := func(name string, from, to int) {
+		busy := f.settingsPeer("probe", "ollama", 0) == peerExitBusy
+		events = append(events, fmt.Sprintf("%s %s held=%t", name, f.world(from, to), busy))
+	}
+	_, err := f.e.configureLaunchOp(context.Background(), launchRequest(newPort, "--order"),
+		func(context.Context, bool) error { note("rebind", oldPort, newPort); return nil },
+		func(context.Context) error { note("admit", oldPort, newPort); return nil },
+		func(_ context.Context, failure string) error {
+			note("settle("+failure+")", oldPort, newPort)
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("configure: %s", plain(err))
+	}
+	want := []string{
+		"admit old=true new=false saved=false launched=false held=true",
+		"rebind old=false new=false saved=true launched=false held=true",
+		"settle() old=false new=true saved=true launched=true held=true",
+	}
+	if strings.Join(events, ", ") != strings.Join(want, ", ") {
+		t.Fatalf("configure order: %s", strings.Join(events, ", "))
+	}
+	f.assertLocksFree("ollama")
+
+	events = nil
+	f.forget()
+	_, err = f.e.setPortOp(context.Background(), "ollama", thirdPort,
+		func(context.Context) error { note("admit", newPort, thirdPort); return nil },
+		func(_ context.Context, port int) error {
+			note(fmt.Sprintf("commit(%t)", port == thirdPort), newPort, thirdPort)
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("set port: %s", plain(err))
+	}
+	want = []string{
+		"admit old=true new=false saved=false launched=false held=true",
+		"commit(true) old=false new=true saved=true launched=true held=true",
+	}
+	if strings.Join(events, ", ") != strings.Join(want, ", ") {
+		t.Fatalf("set port order: %s", strings.Join(events, ", "))
+	}
+	f.assertLocksFree("ollama")
+
+	// The blocked check comes before admit.
+	f.block("ollama", "this-boot")
+	events = nil
+	admit := func(context.Context) error { events = append(events, "admit"); return nil }
+	_, err = f.e.configureLaunchOp(context.Background(), launchRequest(oldPort, "--b"), allowRebind, admit, allowSettle)
+	_, portErr := f.e.setPortOp(context.Background(), "ollama", oldPort, admit, allowCommit)
+	if !errors.Is(err, enginecoord.ErrUnfinished) || !errors.Is(portErr, enginecoord.ErrUnfinished) || len(events) != 0 {
+		t.Fatalf("blocked engine: admits=%d", len(events))
+	}
+}
+
+func TestSettingsOpAdmitRefused(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installOllamaWrapper()
+	oldPort, newPort := f.ports["ollama"], fixturePort(t)
+	t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort, newPort) })
+	refused := errors.New("refused by the broker")
+	for _, running := range []bool{false, true} {
+		if running {
+			f.mustStartOllama()
+		}
+		for _, op := range []string{"configure", "port"} {
+			after := 0
+			admit := func(context.Context) error { return refused }
+			snap, file, intent, seen := f.settingsSnapshot("ollama"), f.overrideContent("ollama"), f.saved(), f.effects()
+			var err error
+			if op == "configure" {
+				_, err = f.e.configureLaunchOp(context.Background(), launchRequest(newPort, "--no"),
+					func(context.Context, bool) error { after++; return nil }, admit,
+					func(context.Context, string) error { after++; return nil })
+			} else {
+				_, err = f.e.setPortOp(context.Background(), "ollama", newPort, admit,
+					func(context.Context, int) error { after++; return nil })
+			}
+			if !errors.Is(err, refused) || after != 0 {
+				t.Fatalf("%s running=%t: refused=%t callbacks=%d", op, running, errors.Is(err, refused), after)
+			}
+			if f.settingsSnapshot("ollama") != snap || f.overrideContent("ollama") != file || f.saved() != intent || f.effects() != seen {
+				t.Fatalf("%s running=%t had an effect", op, running)
+			}
+			if f.portOpen("ollama", oldPort) != running || f.portOpen("ollama", newPort) {
+				t.Fatalf("%s running=%t changed the listener", op, running)
+			}
+			f.assertLocksFree("ollama")
+		}
+	}
+	// A caller already gone asks for no admission.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	asked := 0
+	admit := func(context.Context) error { asked++; return nil }
+	_, _ = f.e.configureLaunchOp(ctx, launchRequest(newPort, "--gone"), allowRebind, admit, allowSettle)
+	_, _ = f.e.setPortOp(ctx, "ollama", newPort, admit, allowCommit)
+	if asked != 0 {
+		t.Fatalf("canceled operation asked for admission %d times", asked)
+	}
+}
+
+// failingContext reports its error only once failed is set.
+type failingContext struct {
+	context.Context
+	failed *bool
+	err    error
+}
+
+func (c failingContext) Err() error {
+	if *c.failed {
+		return c.err
+	}
+	return nil
+}
+
+func TestSettingsOpSettle(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installOllamaWrapper()
+	oldPort := f.ports["ollama"]
+	ports := []int{oldPort}
+	t.Cleanup(func() { f.stopEnginesOnPorts("ollama", ports...) })
+	type run struct {
+		calls   int
+		failure string
+		live    bool
+		err     error
+	}
+	configure := func(ctx context.Context, text string, port int, rebind func(context.Context, bool) error, admit func(context.Context) error, settleErr error) run {
+		var r run
+		_, r.err = f.e.configureLaunchOp(ctx, launchRequest(port, text), rebind, admit, func(sctx context.Context, failure string) error {
+			r.calls++
+			r.failure = failure
+			deadline, ok := sctx.Deadline()
+			left := time.Until(deadline)
+			r.live = sctx.Err() == nil && ok && left > 10*time.Second && left <= 15*time.Second
+			return settleErr
+		})
+		f.assertLocksFree("ollama")
+		return r
+	}
+	port := func() int {
+		p := fixturePort(t)
+		ports = append(ports, p)
+		return p
+	}
+	failed := func(name string, r run) {
+		if r.calls != 1 || r.err == nil || r.failure != r.err.Error() || !r.live {
+			t.Fatalf("%s: calls=%d err=%t same=%t live=%t", name, r.calls, r.err != nil, r.err != nil && r.failure == r.err.Error(), r.live)
+		}
+	}
+	bg := context.Background()
+	rebindFails := func(_ context.Context, rollback bool) error {
+		if rollback {
+			return nil
+		}
+		return errors.New("rebind failed")
+	}
+	alwaysFails := func(context.Context, bool) error { return errors.New("rebind failed") }
+
+	if r := configure(bg, "--ok", port(), allowRebind, allowAdmit, nil); r.calls != 1 || r.err != nil || r.failure != "" || !r.live {
+		t.Fatalf("success: calls=%d err=%t empty=%t live=%t", r.calls, r.err != nil, r.failure == "", r.live)
+	}
+	failed("validation", configure(bg, "--v", -1, allowRebind, allowAdmit, nil))
+	failed("rebind", configure(bg, "--r", port(), rebindFails, allowAdmit, nil))
+	failed("compensation", configure(bg, "--c", port(), alwaysFails, allowAdmit, nil))
+
+	for _, text := range []string{"", "bad\xff"} {
+		var set bool
+		ctx := failingContext{Context: bg, failed: &set, err: errors.New(text)}
+		r := configure(ctx, "--e", port(), allowRebind, func(context.Context) error { set = true; return nil }, nil)
+		if r.calls != 1 || r.err == nil || r.failure == "" || !utf8.ValidString(r.failure) {
+			t.Fatalf("unusable text of length %d: calls=%d failure length %d", len(text), r.calls, len(r.failure))
+		}
+	}
+
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	failed("cancel before stop", configure(ctx, "--cb", port(), allowRebind, func(context.Context) error { cancel(); return nil }, nil))
+
+	after := port()
+	if r := configure(bg, "--ok2", after, allowRebind, allowAdmit, errors.New("disk full")); r.calls != 1 || r.err == nil ||
+		!strings.Contains(r.err.Error(), "could not be saved; reload the device") {
+		t.Fatalf("settle failed after success: calls=%d err=%t", r.calls, r.err != nil)
+	}
+	if f.state("ollama").port != after {
+		t.Fatal("settle failed after success: effects undone")
+	}
+	if r := configure(bg, "--r2", port(), rebindFails, allowAdmit, errors.New("disk full")); r.calls != 1 || r.err == nil ||
+		!strings.Contains(r.err.Error(), "previous settings were restored") || !strings.Contains(r.err.Error(), "could not be saved; reload the device") {
+		t.Fatalf("settle failed after failure: calls=%d err=%t", r.calls, r.err != nil)
+	}
+
+	f.mustStartOllamaOn(after)
+	f.set("crash-ollama")
+	failed("start", configure(bg, "--s", port(), func(_ context.Context, rollback bool) error {
+		if rollback {
+			_ = os.Remove(f.ctl + "/crash-ollama")
+		}
+		return nil
+	}, allowAdmit, nil))
+	_ = os.Remove(f.ctl + "/crash-ollama")
+
+	f.mustStartOllamaOn(after)
+	ctx2, cancel2 := context.WithCancel(bg)
+	defer cancel2()
+	failed("cancel after stop", configure(ctx2, "--ca", port(), func(_ context.Context, rollback bool) error {
+		if rollback {
+			return nil
+		}
+		cancel2()
+		return ctx2.Err()
+	}, allowAdmit, nil))
+}
+
+func (f *opFix) mustStartOllamaOn(port int) {
+	f.t.Helper()
+	if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil {
+		f.t.Fatalf("start ollama: %s", plain(err))
+	}
+	waitFor(f.t, "ollama serving", func() bool { return f.portOpen("ollama", port) })
+}
+
+func TestSettingsOpCommit(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installOllamaWrapper()
+	ports := []int{f.ports["ollama"]}
+	t.Cleanup(func() { f.stopEnginesOnPorts("ollama", ports...) })
+	port := func() int {
+		p := fixturePort(t)
+		ports = append(ports, p)
+		return p
+	}
+	type run struct {
+		calls, port int
+		live        bool
+		err         error
+	}
+	apply := func(ctx context.Context, p int, admit func(context.Context) error, commitErr error) run {
+		var r run
+		_, r.err = f.e.setPortOp(ctx, "ollama", p, admit, func(cctx context.Context, got int) error {
+			r.calls++
+			r.port = got
+			deadline, ok := cctx.Deadline()
+			left := time.Until(deadline)
+			r.live = cctx.Err() == nil && ok && left > 10*time.Second && left <= 15*time.Second
+			return commitErr
+		})
+		f.assertLocksFree("ollama")
+		return r
+	}
+	const unrecorded = "was saved, but PAIR's settings record was not updated"
+	committed := func(name string, r run, p int) {
+		if r.calls != 1 || r.port != p || !r.live {
+			t.Fatalf("%s: calls=%d port=%t live=%t", name, r.calls, r.port == p, r.live)
+		}
+	}
+	bg := context.Background()
+
+	p := port()
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	hook := f.installEmitHook()
+	cancelNow := func(string, any) { cancel() }
+	hook.Store(&cancelNow)
+	r := apply(ctx, p, allowAdmit, nil)
+	hook.Store(nil)
+	committed("stopped", r, p)
+	if r.err != nil {
+		t.Fatalf("stopped: %s", plain(r.err))
+	}
+
+	f.mustStartOllamaOn(p)
+	p = port()
+	r = apply(bg, p, allowAdmit, nil)
+	committed("running", r, p)
+	if r.err != nil || !f.portOpen("ollama", p) {
+		t.Fatalf("running: %s", plain(r.err))
+	}
+
+	p = port()
+	f.set("crash-ollama")
+	r = apply(bg, p, allowAdmit, errors.New("refused"))
+	_ = os.Remove(f.ctl + "/crash-ollama")
+	committed("launch failed", r, p)
+	if r.err == nil || !strings.Contains(r.err.Error(), unrecorded) || !strings.Contains(r.err.Error(), "\n") {
+		t.Fatalf("launch failed and commit refused: errors not joined err=%t", r.err != nil)
+	}
+
+	f.mustStartOllamaOn(p)
+	p = port()
+	r = apply(bg, p, func(context.Context) error { f.want("ollama", "off"); return nil }, nil)
+	committed("launch refused", r, p)
+	if r.err == nil || !strings.Contains(r.err.Error(), "left stopped") {
+		t.Fatalf("launch refused: %s", plain(r.err))
+	}
+	f.want("ollama", "on")
+
+	p = port()
+	r = apply(bg, p, allowAdmit, errors.New("refused"))
+	committed("commit refused", r, p)
+	if r.err == nil || !strings.Contains(r.err.Error(), unrecorded) || f.state("ollama").port != p ||
+		!strings.Contains(f.overrideContent("ollama"), strconv.Itoa(p)) {
+		t.Fatalf("commit refused: err=%t", r.err != nil)
+	}
+
+	r = apply(bg, port(), func(context.Context) error {
+		writeFileChecked(t, f.overridePath("ollama"), []byte("damaged"), 0o600)
+		return nil
+	}, nil)
+	if r.calls != 0 || r.err == nil {
+		t.Fatalf("save failed: calls=%d err=%t", r.calls, r.err != nil)
+	}
+}
+
+const changedElsewhere = "settings changed by another PAIR process; stop the engine and try again"
+
+// ollamaOps runs each operation that applies the override check to ollama.
+func (f *opFix) ollamaOps(port int, admitted *int) map[string]func() error {
+	bg := context.Background()
+	admit := func(context.Context) error {
+		if admitted != nil {
+			*admitted++
+		}
+		return nil
+	}
+	return map[string]func() error{
+		"setPort": func() error {
+			_, err := f.e.setPortOp(bg, "ollama", port, admit, allowCommit)
+			return err
+		},
+		"configure": func() error {
+			_, err := f.e.configureLaunchOp(bg, launchRequest(port, "--mine"), allowRebind, admit, allowSettle)
+			return err
+		},
+		"start":        func() error { return f.e.startOp(bg, "ollama", startOpts{}) },
+		"restart":      func() error { return f.e.restartOp(bg, "ollama") },
+		"restore":      func() error { return f.e.restoreOp(bg, "ollama") },
+		"installStart": func() error { return f.e.installStartOp(bg, "ollama", true, startOpts{}) },
+		"restartAfterAction": func() error {
+			return f.e.restartAfterActionOp(bg, f.state("ollama"), "ollama", "custom_restart")
+		},
+	}
+}
+
+func TestSettingsOpOverrideStopped(t *testing.T) {
+	shared := newSettingsFix(t)
+	shared.installOllamaWrapper()
+	for _, name := range []string{"setPort", "configure", "start", "restart", "restore", "installStart"} {
+		t.Run(name, func(t *testing.T) {
+			sub := *shared
+			f := &sub
+			f.t = t
+			// A fresh manager over the one installed engine, on bundled values.
+			_ = os.Remove(f.overridePath("ollama"))
+			f.load()
+			f.e.overrideDir = shared.e.overrideDir
+			f.enableEditableOllama()
+			f.want("ollama", "on")
+			peerPort, minePort := fixturePort(t), fixturePort(t)
+			t.Cleanup(func() {
+				_ = f.e.stopOp("ollama")
+				for _, p := range []int{f.ports["ollama"], peerPort, minePort} {
+					waitFor(t, "ollama down", func() bool { return !f.portOpen("ollama", p) })
+				}
+			})
+			if code := f.settingsPeer("launch", "ollama", peerPort); code != 0 {
+				t.Fatalf("peer exit %d", code)
+			}
+			f.forget()
+			if err := f.ollamaOps(minePort, nil)[name](); err != nil {
+				t.Fatalf("%s: %s", name, plain(err))
+			}
+			want, wantText := peerPort, "--peer"
+			switch name {
+			case "setPort":
+				want = minePort
+				f.mustStartOllamaOn(want)
+			case "configure":
+				want, wantText = minePort, "--mine"
+				f.mustStartOllamaOn(want)
+			default:
+				waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", want) })
+			}
+			launched := "ollama-args:" + wantText
+			if !strings.Contains(f.seen(), launched) || f.portOpen("ollama", f.ports["ollama"]) {
+				t.Fatalf("%s did not launch with the file values", name)
+			}
+		})
+	}
+}
+
+func TestSettingsOpOverrideRunning(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installOllamaWrapper()
+	f.addGenericRestartAction("ollama")
+	oldPort, peerPort, minePort := f.ports["ollama"], fixturePort(t), fixturePort(t)
+	t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort, peerPort, minePort) })
+	f.mustStartOllama()
+	if code := f.settingsPeer("launch", "ollama", peerPort); code != 0 {
+		t.Fatalf("peer exit %d", code)
+	}
+	admitted := 0
+	ops := f.ollamaOps(minePort, &admitted)
+	for _, name := range []string{"setPort", "configure", "start", "restart", "restore", "installStart", "restartAfterAction"} {
+		t.Run(name, func(t *testing.T) {
+			snap, file, intent, seen := f.settingsSnapshot("ollama"), f.overrideContent("ollama"), f.saved(), f.effects()
+			err := ops[name]()
+			if err == nil || !strings.HasSuffix(err.Error(), changedElsewhere) || admitted != 0 {
+				t.Fatalf("%s: not refused admits=%d", name, admitted)
+			}
+			if f.settingsSnapshot("ollama") != snap || f.overrideContent("ollama") != file || f.saved() != intent ||
+				f.effects() != seen || !f.portOpen("ollama", oldPort) {
+				t.Fatalf("%s had an effect", name)
+			}
+			f.assertLocksFree("ollama")
+		})
+	}
+	if err := f.e.stopOp("ollama"); err != nil {
+		t.Fatalf("stop must not use the check: %s", plain(err))
+	}
+}
+
+func TestSettingsOpOverrideLMSModelAction(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installLMSActions(true)
+	oldPort, peerPort := f.ports["lmstudio"], fixturePort(t)
+	t.Cleanup(func() { f.stopEnginesOnPorts("lmstudio", oldPort, peerPort) })
+	modelDir := f.setLMSDeleteRemovePath(filepath.Join(f.home, ".lmstudio", "models"), true)
+	profileFile, profileBytes := f.seedValidLoadProfile(t, "demo/m")
+	f.mustStartLMS()
+	if code := f.settingsPeer("port", "lmstudio", peerPort); code != 0 {
+		t.Fatalf("peer exit %d", code)
+	}
+	st := f.state("lmstudio")
+	_, err := f.e.lmsModelActionOp(context.Background(), st, "delete_model", st.manifest.Actions["delete_model"], json.RawMessage(`{"model":"demo/m"}`))
+	if err == nil || !strings.HasSuffix(err.Error(), changedElsewhere) {
+		t.Fatalf("delete: not refused err=%t", err != nil)
+	}
+	if !exists(modelDir) || string(readBytesIfExists(profileFile)) != string(profileBytes) || !f.portOpen("lmstudio", oldPort) {
+		t.Fatal("delete had an effect")
+	}
+}
+
+func TestSettingsOpOverridePerCallPort(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installOllamaWrapper()
+	f.addGenericRestartAction("ollama")
+	other, next := fixturePort(t), fixturePort(t)
+	t.Cleanup(func() { f.stopEnginesOnPorts("ollama", f.ports["ollama"], other, next) })
+	if err := f.e.startOp(context.Background(), "ollama", startOpts{Port: other}); err != nil {
+		t.Fatalf("start: %s", plain(err))
+	}
+	waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", other) })
+	ops := f.ollamaOps(next, nil)
+	for _, name := range []string{"start", "restore", "installStart", "restartAfterAction", "configure", "setPort"} {
+		if err := ops[name](); err != nil {
+			t.Fatalf("%s on a per-call port: %s", name, plain(err))
+		}
+	}
+}
+
+func TestSettingsOpOverrideFiles(t *testing.T) {
+	host := runtime.GOOS + "/" + runtime.GOARCH
+	t.Run("refused", func(t *testing.T) {
+		f := newSettingsFix(t)
+		f.installOllamaWrapper()
+		f.addGenericRestartAction("ollama")
+		t.Cleanup(func() { f.stopEnginesOnPorts("ollama", f.ports["ollama"]) })
+		for how, data := range map[string]string{
+			"malformed":  "damaged",
+			"wrongName":  `{"engine":"lmstudio"}`,
+			"invalid":    `{"engine":"ollama","runtime":{"mode":"other"}}`,
+			"unreadable": "",
+		} {
+			_ = os.Remove(f.overridePath("ollama"))
+			if how == "unreadable" {
+				if err := os.Mkdir(f.overridePath("ollama"), 0o700); err != nil {
+					t.Fatal("make folder")
+				}
+			} else {
+				writeFileChecked(t, f.overridePath("ollama"), []byte(data), 0o600)
+			}
+			admitted := 0
+			ops := f.ollamaOps(fixturePort(t), &admitted)
+			for _, name := range []string{"setPort", "configure", "start", "restart", "restore", "installStart"} {
+				snap, intent, seen := f.settingsSnapshot("ollama"), f.saved(), f.effects()
+				if err := ops[name](); err == nil || admitted != 0 {
+					t.Fatalf("%s %s: not refused admits=%d", how, name, admitted)
+				}
+				if f.settingsSnapshot("ollama") != snap || f.saved() != intent || f.effects() != seen || f.serving("ollama") {
+					t.Fatalf("%s %s had an effect", how, name)
+				}
+			}
+		}
+	})
+	t.Run("missing", func(t *testing.T) {
+		f := newSettingsFix(t)
+		f.installOllamaWrapper()
+		moved := fixturePort(t)
+		t.Cleanup(func() { f.stopEnginesOnPorts("ollama", f.ports["ollama"], moved) })
+		if _, err := f.e.setPortOp(context.Background(), "ollama", moved, allowAdmit, allowCommit); err != nil {
+			t.Fatalf("move: %s", plain(err))
+		}
+		if err := os.Remove(f.overridePath("ollama")); err != nil {
+			t.Fatal("remove override")
+		}
+		f.mustStartOllama()
+		if f.portOpen("ollama", moved) {
+			t.Fatal("missing file kept the old override")
+		}
+	})
+	t.Run("platform", func(t *testing.T) {
+		f := newSettingsFix(t)
+		f.installOllamaWrapper()
+		shared, mine := fixturePort(t), fixturePort(t)
+		t.Cleanup(func() { f.stopEnginesOnPorts("ollama", f.ports["ollama"], shared, mine) })
+		writeFileChecked(t, f.overridePath("ollama"), []byte(fmt.Sprintf(
+			`{"engine":"ollama","runtime":{"port":%d},"platforms":{%q:{"runtime":{"port":%d,"launch_args":["%d","--plat"]}}}}`,
+			shared, host, mine, mine)), 0o600)
+		if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil {
+			t.Fatalf("start: %s", plain(err))
+		}
+		waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", mine) })
+		if !strings.Contains(f.seen(), "--plat") {
+			t.Fatal("platform launch arguments not used")
+		}
+	})
+}
+
+// fakeBroker answers the manager's settings requests on the calling goroutine.
+type fakeBroker struct {
+	m        *Manager
+	requests []settings.Relay
+	cancels  int
+	answer   func(settings.Relay) (reply bool, failure string)
+}
+
+func newFakeBroker(f *opFix) *fakeBroker {
+	b := &fakeBroker{m: &Manager{exec: f.e}, answer: func(settings.Relay) (bool, string) { return true, "" }}
+	b.m.settingsRelay.send = func(method string, params any) error {
+		if method == "engine:settings-cancel" {
+			b.cancels++
+			return nil
+		}
+		request, ok := params.(settings.Relay)
+		if !ok {
+			return errors.New("unexpected message")
+		}
+		b.requests = append(b.requests, request)
+		if reply, failure := b.answer(request); reply {
+			b.reply(request.ID, failure)
+		}
+		return nil
+	}
+	return b
+}
+
+func (b *fakeBroker) reply(id, failure string) {
+	raw, _ := json.Marshal(settingsReply{ID: id, Result: json.RawMessage(`{}`), Error: failure})
+	b.m.settingsRelay.reply(raw)
+}
+
+func (b *fakeBroker) methods() string {
+	var names []string
+	for _, r := range b.requests {
+		names = append(names, r.Method)
+	}
+	return strings.Join(names, " ")
+}
+
+func (b *fakeBroker) carried(engine, id string) bool {
+	for _, r := range b.requests {
+		if r.Request.Engine != engine || r.Request.RequestID != id || r.ID == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func TestSettingsOpRelayCallbacks(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installOllamaWrapper()
+	ports := []int{f.ports["ollama"]}
+	t.Cleanup(func() { f.stopEnginesOnPorts("ollama", ports...) })
+	port := func() int {
+		p := fixturePort(t)
+		ports = append(ports, p)
+		return p
+	}
+	bg := context.Background()
+	b := newFakeBroker(f)
+
+	p := port()
+	if _, err := b.m.configureLaunchSettings(bg, launchRequest(p, "--relay")); err != nil {
+		t.Fatalf("configure: %s", plain(err))
+	}
+	if b.methods() != "admit-attempt rebind settle-attempt" || !b.carried("ollama", "op-arb") || b.requests[2].Failure != "" {
+		t.Fatalf("configure sent %s", b.methods())
+	}
+
+	b = newFakeBroker(f)
+	b.answer = func(r settings.Relay) (bool, string) {
+		if r.Method == "rebind" {
+			return true, "no proxy"
+		}
+		return true, ""
+	}
+	_, err := b.m.configureLaunchSettings(bg, launchRequest(port(), "--relay2"))
+	if err == nil || b.methods() != "admit-attempt rebind rollback settle-attempt" || b.requests[3].Failure != err.Error() {
+		t.Fatalf("failed configure sent %s", b.methods())
+	}
+
+	b = newFakeBroker(f)
+	p = port()
+	if _, err := b.m.setPortSettings(bg, "ollama", p, "op-port"); err != nil {
+		t.Fatalf("set port: %s", plain(err))
+	}
+	if b.methods() != "admit-port commit-port" || !b.carried("ollama", "op-port") || b.requests[1].Request.Settings.ServerPort != p {
+		t.Fatalf("set port sent %s", b.methods())
+	}
+
+	run := func(method string) error {
+		if method == "admit-port" || method == "commit-port" {
+			_, err := b.m.setPortSettings(bg, "ollama", port(), "op-port")
+			return err
+		}
+		_, err := b.m.configureLaunchSettings(bg, launchRequest(port(), "--relay3"))
+		return err
+	}
+	for _, method := range []string{"admit-attempt", "settle-attempt", "admit-port", "commit-port"} {
+		for _, how := range []string{"error", "lost", "silent"} {
+			b = newFakeBroker(f)
+			released := false
+			var silent string
+			release := make(chan struct{})
+			var watchdog *time.Timer
+			if how == "silent" {
+				b.m.callbackLimit = 100 * time.Millisecond
+			}
+			send := b.m.settingsRelay.send
+			b.m.settingsRelay.send = func(m string, params any) error {
+				if r, ok := params.(settings.Relay); ok && r.Method == method && how == "lost" {
+					return errors.New("broker gone")
+				}
+				return send(m, params)
+			}
+			b.answer = func(r settings.Relay) (bool, string) {
+				if r.Method != method {
+					return true, ""
+				}
+				if how == "error" {
+					return true, "not admitted"
+				}
+				silent = r.ID
+				// Releases a call that ignores its limit, so the test fails instead of hanging.
+				watchdog = time.AfterFunc(3*time.Second, func() { b.reply(r.ID, ""); close(release) })
+				return false, ""
+			}
+			before := f.overrideContent("ollama")
+			err := run(method)
+			if watchdog != nil && !watchdog.Stop() {
+				<-release
+				released = true
+			}
+			if err == nil || released {
+				t.Fatalf("%s %s: refused=%t limit ignored=%t", method, how, err != nil, released)
+			}
+			if strings.HasPrefix(method, "admit") && f.overrideContent("ollama") != before {
+				t.Fatalf("%s %s had an effect", method, how)
+			}
+			if how == "silent" {
+				if b.cancels != 1 {
+					t.Fatalf("%s: cancels=%d", method, b.cancels)
+				}
+				b.reply(silent, "")
+				if len(b.m.settingsRelay.pending) != 0 {
+					t.Fatalf("%s: late reply left a pending call", method)
+				}
+			}
+			f.assertLocksFree("ollama")
+		}
 	}
 }

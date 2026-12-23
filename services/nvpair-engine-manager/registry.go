@@ -446,19 +446,66 @@ func (r *Registry) LoadFS(fsys fs.FS, root string) error {
 }
 
 func (r *Registry) addManifest(src string, data []byte) (string, error) {
+	m, err := parseManifest(src, data)
+	if err != nil {
+		return "", err
+	}
+	r.engines[m.Engine] = m
+	return m.Engine, nil
+}
+
+func parseManifest(src string, data []byte) (*Manifest, error) {
 	merged, err := applyPlatformDefaults(data)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", src, err)
+		return nil, fmt.Errorf("%s: %w", src, err)
 	}
 	var m Manifest
 	if err := json.Unmarshal(merged, &m); err != nil {
-		return "", fmt.Errorf("%s: invalid JSON: %w", src, err)
+		return nil, fmt.Errorf("%s: invalid JSON: %w", src, err)
 	}
 	if err := m.Validate(); err != nil {
-		return "", fmt.Errorf("%s: %w", src, err)
+		return nil, fmt.Errorf("%s: %w", src, err)
 	}
-	r.engines[m.Engine] = &m
-	return m.Engine, nil
+	return &m, nil
+}
+
+// resolveOverride returns the host runtime that loading engine's override file
+// in dir would give now; a missing file means the bundled values. found is false
+// when neither a file nor a bundled manifest says anything about the engine.
+func (r *Registry) resolveOverride(dir, engine string) (rt Runtime, found bool, err error) {
+	data, ok := r.bundledRaw[engine]
+	path := filepath.Join(dir, engine+".json")
+	override, err := os.ReadFile(path)
+	switch {
+	case os.IsNotExist(err):
+		if !ok {
+			return Runtime{}, false, nil
+		}
+	case err != nil:
+		return Runtime{}, false, err
+	default:
+		var named struct {
+			Engine string `json:"engine"`
+		}
+		if err := json.Unmarshal(override, &named); err != nil {
+			return Runtime{}, false, err
+		}
+		if named.Engine != engine {
+			return Runtime{}, false, errors.New("override names another engine")
+		}
+		if data, err = r.mergeOntoBundled(override); err != nil {
+			return Runtime{}, false, err
+		}
+	}
+	m, err := parseManifest(path, data)
+	if err != nil {
+		return Runtime{}, false, err
+	}
+	platform, ok := m.HostPlatform()
+	if !ok {
+		return Runtime{}, false, errors.New("no platform for this host")
+	}
+	return platform.Runtime, true, nil
 }
 
 // LoadOverrideDir overlays per-user manifests from a config directory onto
