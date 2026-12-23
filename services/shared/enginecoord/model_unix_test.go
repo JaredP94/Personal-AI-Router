@@ -148,7 +148,8 @@ func decideLocked(root string, engine Resource, explicit bool) (string, error) {
 	case phaseFinished:
 		return decisionRetire, nil
 	case phaseEffects:
-		if explicit && RetryAfterRestart(engine, record.Boot) == nil {
+		current, currentErr := BootID()
+		if explicit && retryAfterRestart(engine, record.Boot, current, currentErr) == nil {
 			return decisionRetry, nil
 		}
 	}

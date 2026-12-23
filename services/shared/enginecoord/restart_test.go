@@ -20,7 +20,7 @@ func TestRetryAllowedAfterRestart(t *testing.T) {
 		recorded = sampleBootID
 	}
 	for _, engine := range []Resource{Ollama, LlamaCPP} {
-		if err := RetryAfterRestart(engine, recorded); err != nil {
+		if err := retryAfterRestart(engine, recorded, current, nil); err != nil {
 			t.Errorf("engine %d was refused after a restart: %v", engine, err)
 		}
 	}
