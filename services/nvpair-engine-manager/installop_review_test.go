@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -87,5 +88,28 @@ func TestInstallOpRetryRemovesMarkerTemporary(t *testing.T) {
 				t.Fatalf("R2 %t %s", exists(tmp), plain(err))
 			}
 		})
+	}
+}
+
+func TestInstallOpRefusesTargetInModels(t *testing.T) {
+	for name, target := range map[string]string{"is": "", "inside": "/sub"} {
+		for _, op := range []string{"install", "uninstall"} {
+			t.Run(name+"-"+op, func(t *testing.T) {
+				f := newOpFix(t)
+				if op == "uninstall" {
+					f.installed("ollama")
+				}
+				f.setUninstall("ollama", func(u *Uninstall) { u.Remove = []string{f.models + target} })
+				_ = f.lock("ollama").Close() // creates the control files
+				before := snapshot(f.base)
+				err := f.run(t.Context(), op, "ollama")
+				if err == nil || !strings.Contains(err.Error(), "model store") {
+					t.Fatalf("R3a %s", plain(err))
+				}
+				if snapshot(f.base) != before || strings.Contains(f.seen(), "cmd-ollama") {
+					t.Fatal("R3b something changed or ran")
+				}
+			})
+		}
 	}
 }

@@ -724,8 +724,25 @@ func removalTargets(st *engineState) ([]string, error) {
 	}
 	for i := range targets {
 		targets[i] = filepath.Clean(expandPath(targets[i]))
+		if holdsTarget(st.modelsDir, targets[i]) {
+			return nil, fmt.Errorf("removal target %s is in the preserved model store", targets[i])
+		}
 	}
 	return targets, nil
+}
+
+// holdsTarget reports that the model store is target or contains it.
+func holdsTarget(models, target string) bool {
+	if models == "" {
+		return false
+	}
+	models = filepath.Clean(expandPath(models))
+	if pathWithinRoot(models, target) {
+		return true
+	}
+	store := locateStore(models)
+	info, err := os.Lstat(target)
+	return err == nil && store.is(info) || store.contains(target)
 }
 
 // inBase keeps the targets inside PAIR's own directory.
