@@ -5,9 +5,13 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+
+	settings "nvpair-shared/enginesettings"
 )
 
 func journalOpBytes(t *testing.T, parent string) []byte {
@@ -77,5 +81,273 @@ func TestJournalOpAttemptField(t *testing.T) {
 			edit(`"explicit":false`, `"explicit":false,"attempt":"a","attempt":"b"`),
 			edit(`"explicit":false`, `"explicit":false,"attempt":7`),
 			edit(`"explicit":false`, `"explicit":false,"Attempt":"a"`))
+	})
+}
+
+// bystander is another engine's record that no transition may touch.
+func bystander() *engineSettingsRecord {
+	r := journalRecord("omlx", 11005, 11006)
+	r.Snapshot.Phase, r.Snapshot.RequestID = "succeeded", "other"
+	r.Receipts["other"] = settingsReceipt{Hash: "hb", Revision: 1, Phase: "succeeded"}
+	return r
+}
+
+func opStore(t *testing.T, records ...*engineSettingsRecord) (string, bool) {
+	t.Helper()
+	parent, supported := journalFixture(t)
+	if !supported {
+		return parent, false
+	}
+	for _, record := range append(records, bystander()) {
+		mustCommit(t, parent, record.Snapshot.Engine, readJournal(t, parent), record)
+	}
+	return parent, true
+}
+
+// requireWorld compares the whole document, including the bystander.
+func requireWorld(t *testing.T, parent string, records ...*engineSettingsRecord) {
+	t.Helper()
+	want := map[string]*engineSettingsRecord{"omlx": bystander()}
+	for _, record := range records {
+		want[record.Snapshot.Engine] = record
+	}
+	requireDocument(t, parent, want)
+}
+
+func requireResult(t *testing.T, got *engineSettingsRecord, err error, want *engineSettingsRecord) {
+	t.Helper()
+	if err != nil || got == nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("result: failed=%t present=%t", err != nil, got != nil)
+	}
+}
+
+func requireNoEffect(t *testing.T, parent string, kind error, op func() (*engineSettingsRecord, error)) {
+	t.Helper()
+	before := journalOpBytes(t, parent)
+	got, err := op()
+	if !errors.Is(err, kind) || got != nil {
+		t.Fatalf("refusal: matched=%t empty=%t", errors.Is(err, kind), got == nil)
+	}
+	requireUnchanged(t, parent, before)
+}
+
+var opConfig = settings.Config{ServerPort: 11001, ProxyPort: 11002, LaunchText: "one"}
+
+func seeded() *engineSettingsRecord {
+	r := journalRecord("ollama", 11001, 11002)
+	r.Snapshot.Settings = opConfig
+	return r
+}
+
+func TestJournalOpSeed(t *testing.T) {
+	t.Run("creates-when-absent", func(t *testing.T) {
+		parent, supported := opStore(t)
+		if !supported {
+			return
+		}
+		got, err := seedSettings(parent, "node", "ollama", opConfig)
+		requireResult(t, got, err, seeded())
+		requireWorld(t, parent, seeded())
+	})
+	t.Run("creates-on-first-absence-of-file", func(t *testing.T) {
+		parent, supported := journalFixture(t)
+		if !supported {
+			return
+		}
+		got, err := seedSettings(parent, "node", "ollama", opConfig)
+		requireResult(t, got, err, seeded())
+		requireDocument(t, parent, map[string]*engineSettingsRecord{"ollama": seeded()})
+	})
+	t.Run("present-is-returned-unchanged", func(t *testing.T) {
+		present := seeded()
+		present.Snapshot.Phase, present.Explicit = "failed", true
+		parent, supported := opStore(t, present)
+		if !supported {
+			return
+		}
+		before := journalOpBytes(t, parent)
+		got, err := seedSettings(parent, "other-node", "ollama", settings.Config{ServerPort: 12001, ProxyPort: 12002})
+		requireResult(t, got, err, present)
+		requireUnchanged(t, parent, before)
+	})
+	t.Run("unknown-engine-refused", func(t *testing.T) {
+		parent, supported := opStore(t)
+		if !supported {
+			return
+		}
+		requireNoEffect(t, parent, errInvalidSettingsCandidate, func() (*engineSettingsRecord, error) {
+			return seedSettings(parent, "node", "other", opConfig)
+		})
+	})
+}
+
+var opNext = settings.Config{ServerPort: 12001, ProxyPort: 12002, LaunchText: "two"}
+
+// recordIn builds a stored record in one phase, with a finished receipt.
+func recordIn(phase string) *engineSettingsRecord {
+	r := seeded()
+	r.Snapshot.Revision, r.Snapshot.AppliedRevision, r.Snapshot.Phase = 3, 3, phase
+	r.Previous = settings.Config{ServerPort: 10001, ProxyPort: 10002, LaunchText: "zero"}
+	r.Snapshot.RequestID, r.Explicit = "r0", true
+	r.Receipts["r0"] = settingsReceipt{Hash: "h0", Revision: 3, Phase: "succeeded"}
+	switch phase {
+	case "applying":
+		r.Snapshot.AppliedRevision, r.Attempt = 2, "a0"
+		r.Receipts["r0"] = settingsReceipt{Hash: "h0", Revision: 3, Phase: "applying"}
+	case "failed":
+		r.Snapshot.AppliedRevision, r.Snapshot.Error = 2, "old failure"
+		r.Snapshot.Settings = r.Previous
+		r.Receipts["r0"] = settingsReceipt{Hash: "h0", Revision: 3, Phase: "failed"}
+	}
+	return r
+}
+
+func acceptOn(parent, id, hash string, expected uint64, config settings.Config, resume bool, attempt string) func() (*engineSettingsRecord, error) {
+	return func() (*engineSettingsRecord, error) {
+		return acceptSettings(parent, "ollama", id, hash, expected, config, resume, attempt)
+	}
+}
+
+// acceptedFrom is the record expected after accepting opNext as request r1.
+func acceptedFrom(from *engineSettingsRecord, resume bool) *engineSettingsRecord {
+	r := recordIn("idle")
+	r.Previous, r.Resume, r.Explicit = from.Snapshot.Settings, resume, true
+	r.Snapshot.Settings, r.Snapshot.Revision, r.Snapshot.AppliedRevision = opNext, from.Snapshot.Revision+1, from.Snapshot.AppliedRevision
+	r.Snapshot.RequestID, r.Snapshot.Phase, r.Snapshot.Error = "r1", "applying", ""
+	r.Receipts = map[string]settingsReceipt{"r1": {Hash: "h1", Revision: from.Snapshot.Revision + 1, Phase: "applying"}}
+	for id, receipt := range from.Receipts {
+		r.Receipts[id] = receipt
+	}
+	r.Attempt = "a1"
+	return r
+}
+
+func TestJournalOpAccept(t *testing.T) {
+	for name, from := range map[string]func() *engineSettingsRecord{
+		"idle":      func() *engineSettingsRecord { return recordIn("idle") },
+		"succeeded": func() *engineSettingsRecord { return recordIn("succeeded") },
+		"failed":    func() *engineSettingsRecord { return recordIn("failed") },
+		"failed-under-recovery": func() *engineSettingsRecord {
+			r := recordIn("failed")
+			r.Attempt = "a0"
+			return r
+		},
+	} {
+		t.Run("new-settings-from-"+name, func(t *testing.T) {
+			parent, supported := opStore(t, from())
+			if !supported {
+				return
+			}
+			got, err := acceptOn(parent, "r1", "h1", 3, opNext, false, "a1")()
+			requireResult(t, got, err, acceptedFrom(from(), false))
+			requireWorld(t, parent, acceptedFrom(from(), false))
+		})
+	}
+	for name, resume := range map[string][2]bool{"resume-old": {true, false}, "resume-new": {false, true}, "resume-none": {false, false}} {
+		t.Run(name, func(t *testing.T) {
+			from := recordIn("idle")
+			from.Resume = resume[0]
+			parent, supported := opStore(t, from)
+			if !supported {
+				return
+			}
+			got, err := acceptOn(parent, "r1", "h1", 3, opNext, resume[1], "a1")()
+			requireResult(t, got, err, acceptedFrom(from, resume[0] || resume[1]))
+		})
+	}
+	t.Run("failed-with-equal-settings-applies-again", func(t *testing.T) {
+		from := recordIn("failed")
+		parent, supported := opStore(t, from)
+		if !supported {
+			return
+		}
+		want := acceptedFrom(from, false)
+		want.Snapshot.Settings = from.Snapshot.Settings
+		got, err := acceptOn(parent, "r1", "h1", 3, from.Snapshot.Settings, false, "a1")()
+		requireResult(t, got, err, want)
+		requireWorld(t, parent, want)
+	})
+	for _, phase := range []string{"idle", "succeeded"} {
+		t.Run("no-change-from-"+phase, func(t *testing.T) {
+			from := recordIn(phase)
+			from.Explicit, from.Attempt = false, "kept"
+			parent, supported := opStore(t, from)
+			if !supported {
+				return
+			}
+			want := recordIn(phase)
+			want.Explicit, want.Attempt = false, "kept"
+			want.Snapshot.Phase, want.Snapshot.RequestID = "succeeded", "r1"
+			want.Receipts["r1"] = settingsReceipt{Hash: "h1", Revision: 3, Phase: "succeeded"}
+			got, err := acceptOn(parent, "r1", "h1", 3, from.Snapshot.Settings, true, "a1")()
+			requireResult(t, got, err, want)
+			requireWorld(t, parent, want)
+		})
+	}
+	for _, phase := range []string{"idle", "succeeded", "applying", "failed"} {
+		t.Run("known-request-writes-nothing-from-"+phase, func(t *testing.T) {
+			from := recordIn(phase)
+			parent, supported := opStore(t, from)
+			if !supported {
+				return
+			}
+			before := journalOpBytes(t, parent)
+			got, err := acceptOn(parent, "r0", "h0", 99, opNext, true, "a1")()
+			requireResult(t, got, err, from)
+			requireUnchanged(t, parent, before)
+			requireNoEffect(t, parent, errInvalidSettingsCandidate, acceptOn(parent, "r0", "other", 3, opNext, false, "a1"))
+			_, err = acceptOn(parent, "r0", "other", 3, opNext, false, "a1")()
+			if err == nil || err.Error() != "request identifier was already used for different settings" {
+				t.Fatal("reuse did not keep the current text")
+			}
+		})
+	}
+	t.Run("refused", func(t *testing.T) {
+		for name, c := range map[string]struct {
+			from     *engineSettingsRecord
+			kind     error
+			id       string
+			expected uint64
+			config   settings.Config
+			attempt  string
+		}{
+			"no-record":          {nil, errSettingsConflict, "r1", 0, opNext, "a1"},
+			"older-revision":     {recordIn("idle"), errSettingsConflict, "r1", 2, opNext, "a1"},
+			"newer-revision":     {recordIn("idle"), errSettingsConflict, "r1", 4, opNext, "a1"},
+			"applying":           {recordIn("applying"), errSettingsConflict, "r1", 3, opNext, "a1"},
+			"applying-unchanged": {recordIn("applying"), errSettingsConflict, "r1", 3, opConfig, "a1"},
+			"empty-request":      {recordIn("idle"), errInvalidSettingsCandidate, "", 3, opNext, "a1"},
+			"empty-attempt":      {recordIn("idle"), errInvalidSettingsCandidate, "r1", 3, opNext, ""},
+			"reserved-port":      {recordIn("idle"), errSettingsConflict, "r1", 3, settings.Config{ServerPort: 12001, ProxyPort: 11006}, "a1"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				var records []*engineSettingsRecord
+				if c.from != nil {
+					records = append(records, c.from)
+				}
+				parent, supported := opStore(t, records...)
+				if !supported {
+					return
+				}
+				requireNoEffect(t, parent, c.kind, acceptOn(parent, c.id, "h1", c.expected, c.config, false, c.attempt))
+			})
+		}
+	})
+	t.Run("receipt-limit-keeps-the-running-request", func(t *testing.T) {
+		from := recordIn("idle")
+		for i := range 255 {
+			from.Receipts[receiptID(i)] = settingsReceipt{Hash: "h", Revision: 100, Phase: "succeeded"}
+		}
+		parent, supported := opStore(t, from)
+		if !supported {
+			return
+		}
+		got, err := acceptOn(parent, "r1", "h1", 3, opNext, false, "a1")()
+		if err != nil || got == nil || len(got.Receipts) != 256 || got.Receipts["r1"].Phase != "applying" {
+			t.Fatal("running receipt did not survive the limit")
+		}
+		if _, kept := got.Receipts["r0"]; kept {
+			t.Fatal("oldest receipt was not pruned")
+		}
 	})
 }

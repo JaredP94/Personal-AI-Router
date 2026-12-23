@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import settings "nvpair-shared/enginesettings"
+
+// The functions here are single journal transactions (or one read). They decide
+// only on the fresh record and take no broker lock, so a caller may hold any.
+
+type requestReusedError struct{}
+
+func (requestReusedError) Error() string {
+	return "request identifier was already used for different settings"
+}
+func (requestReusedError) Is(target error) bool { return target == errInvalidSettingsCandidate }
+
+// seedSettings creates the first record of an engine; an existing one wins.
+func seedSettings(parent, node, engine string, config settings.Config) (*engineSettingsRecord, error) {
+	return updateSettingsRecord(parent, engine, func(current *engineSettingsRecord) (*engineSettingsRecord, error) {
+		if current != nil {
+			return nil, nil
+		}
+		return &engineSettingsRecord{Snapshot: settings.Snapshot{NodeID: node, Engine: engine, Revision: 1, AppliedRevision: 1, Phase: "idle", Settings: config},
+			Receipts: map[string]settingsReceipt{}}, nil
+	})
+}
+
+// acceptSettings applies the rules of an apply after its preview. A known
+// request id returns the record with its receipt without writing.
+func acceptSettings(parent, engine, requestID, hash string, expected uint64, config settings.Config, resume bool, attempt string) (*engineSettingsRecord, error) {
+	if requestID == "" || attempt == "" {
+		return nil, errInvalidSettingsCandidate
+	}
+	return updateSettingsRecord(parent, engine, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+		if record != nil {
+			if receipt, exists := record.Receipts[requestID]; exists {
+				if receipt.Hash != hash {
+					return nil, requestReusedError{}
+				}
+				return nil, nil
+			}
+		}
+		if record == nil || record.Snapshot.Revision != expected || record.Snapshot.Phase == "applying" {
+			return nil, errSettingsConflict
+		}
+		unchanged := config == record.Snapshot.Settings && record.Snapshot.Phase != "failed"
+		record.Snapshot.RequestID = requestID
+		if unchanged {
+			record.Snapshot.Phase = "succeeded"
+		} else {
+			record.Previous = record.Snapshot.Settings
+			record.Resume = record.Resume || resume
+			record.Explicit = true
+			record.Snapshot.Settings = config
+			record.Snapshot.Revision++
+			record.Snapshot.Phase = "applying"
+			record.Snapshot.Error = ""
+			record.Attempt = attempt
+		}
+		record.Receipts[requestID] = settingsReceipt{Hash: hash, Revision: record.Snapshot.Revision, Phase: record.Snapshot.Phase}
+		return record, nil
+	})
+}
