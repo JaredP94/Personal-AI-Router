@@ -55,6 +55,11 @@ type installRun struct {
 	inst    *Install
 	archive bool
 
+	// Resolved once, before anything changes.
+	targets   []string // the manifest's removal targets
+	leftovers []string // retry: what an earlier attempt may have left
+	argv      []string // the script or run command
+
 	download  string
 	exists    bool // archive: an earlier install is being replaced
 	oldID     string
@@ -117,6 +122,9 @@ func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, 
 			}
 		}
 	}
+	if err := r.resolve(fromOutside); err != nil {
+		return err
+	}
 	installOpPoint("downloaded")
 	if err := ctx.Err(); err != nil {
 		return err
@@ -127,10 +135,10 @@ func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, 
 	installOpPoint("effects")
 
 	if fromOutside {
-		if err := e.removeAll(e.leftovers(st), st.modelsDir); err != nil {
+		if err := e.removeAll(r.leftovers, st.modelsDir); err != nil {
 			return err
 		}
-		return e.finishInstall(st, engine, op, "already-installed")
+		return r.finish("already-installed")
 	}
 	if err := r.apply(ctx); err != nil {
 		// LM Studio and oMLX stay blocked: a vendor script can leave a
@@ -141,7 +149,47 @@ func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, 
 		}
 		return r.undo(err)
 	}
-	return e.finishInstall(st, engine, op, "done")
+	return r.finish("done")
+}
+
+// resolve turns the manifest's paths and command into what the operation uses.
+func (r *installRun) resolve(fromOutside bool) (err error) {
+	if r.targets, err = removalTargets(r.st); err != nil {
+		return err
+	}
+	if r.op.Retry() {
+		if r.leftovers, err = r.e.leftovers(r.st, r.targets); err != nil {
+			return err
+		}
+	}
+	if fromOutside || r.archive {
+		return nil
+	}
+	inst := r.inst
+	if inst == nil {
+		return fmt.Errorf("engine %q has no install block for this platform", r.engine)
+	}
+	declared := inst.Run
+	if len(inst.Script) > 0 {
+		declared = inst.Script
+	}
+	vars := map[string]string{"install_dir": r.st.installDir}
+	if r.download != "" {
+		vars["download"] = r.download
+	}
+	r.argv, err = resolveCommand(declared, vars)
+	return err
+}
+
+func resolveCommand(declared []string, vars map[string]string) ([]string, error) {
+	argv, err := resolveArgs(declared, vars)
+	if err != nil {
+		return nil, err
+	}
+	for i := range argv {
+		argv[i] = expandPath(argv[i])
+	}
+	return argv, nil
 }
 
 // precheck refuses or completes a first attempt before anything is downloaded.
@@ -221,7 +269,7 @@ func (r *installRun) fetch(ctx context.Context) error {
 // apply makes the changes, after effects are on record.
 func (r *installRun) apply(ctx context.Context) error {
 	if r.op.Retry() {
-		if err := r.e.removeAll(r.e.leftovers(r.st), r.st.modelsDir); err != nil {
+		if err := r.e.removeAll(r.leftovers, r.st.modelsDir); err != nil {
 			return err
 		}
 	}
@@ -275,24 +323,10 @@ func (r *installRun) applyCommand(ctx context.Context) error {
 			claims = false
 		}
 	}
-	vars := map[string]string{"install_dir": st.installDir}
-	if r.download != "" {
-		vars["download"] = r.download
-	}
-	runArgv := func(declared []string) error {
-		argv, err := resolveArgs(declared, vars)
-		if err != nil {
-			return err
-		}
-		for i := range argv {
-			argv[i] = expandPath(argv[i])
-		}
-		return e.runCommand(ctx, argv)
-	}
 	e.emitInstallProgress(engine, "installing", 0)
 	if len(inst.Script) > 0 {
 		slog.Warn("running UNPINNED script install (no checksum verification)", "engine", engine)
-		if err := runArgv(inst.Script); err != nil {
+		if err := e.runCommand(ctx, r.argv); err != nil {
 			return fmt.Errorf("script install failed: %w", err)
 		}
 	} else {
@@ -303,10 +337,8 @@ func (r *installRun) applyCommand(ctx context.Context) error {
 			}
 			createdID = id
 		}
-		if len(inst.Run) > 0 {
-			if err := runArgv(inst.Run); err != nil {
-				return fmt.Errorf("install command failed: %w", err)
-			}
+		if err := e.runCommand(ctx, r.argv); err != nil {
+			return fmt.Errorf("install command failed: %w", err)
 		}
 	}
 	installOpPoint("child")
@@ -349,10 +381,9 @@ func (r *installRun) undo(cause error) error {
 			targets = []string{r.stage}
 		}
 	} else {
-		for _, t := range removalTargets(st) {
-			if t != e.baseDir && pathWithinRoot(e.baseDir, t) {
-				targets = append(targets, t)
-			}
+		targets = e.inBase(r.targets)
+		if len(targets) == 0 {
+			return fmt.Errorf("%w; what it left is unknown, the engine stays blocked", cause)
 		}
 		targets = append(targets, installMarkerPath(st.installDir))
 	}
@@ -377,13 +408,14 @@ func (r *installRun) undo(cause error) error {
 	return cause
 }
 
-func (e *Executor) finishInstall(st *engineState, engine string, op *enginecoord.Operation, stage string) error {
-	paths := []string{st.installDir}
+func (r *installRun) finish(stage string) error {
+	e, st, engine := r.e, r.st, r.engine
+	paths := append([]string{st.installDir}, r.leftovers...)
 	if engine == "lmstudio" || engine == "omlx" {
 		if creates := installCreates(st.plat); creates != "" {
 			paths = append(paths, expandPath(creates))
 		}
-		paths = append(paths, removalTargets(st)...)
+		paths = append(paths, r.targets...)
 		st.mu.Lock()
 		if st.binPath != "" {
 			paths = append(paths, filepath.Dir(st.binPath))
@@ -394,7 +426,7 @@ func (e *Executor) finishInstall(st *engineState, engine string, op *enginecoord
 		return fmt.Errorf("save the installed files: %w", err)
 	}
 	installOpPoint("flushed")
-	if err := op.Finish(); err != nil {
+	if err := r.op.Finish(); err != nil {
 		return err
 	}
 	installOpPoint("finished")
@@ -422,10 +454,20 @@ func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock
 	if err != nil {
 		return err
 	}
-	un := st.plat.Uninstall
-	targets := removalTargets(st)
-
+	targets, err := removalTargets(st)
+	if err != nil {
+		return err
+	}
+	var argv, leftovers []string
+	if un := st.plat.Uninstall; un != nil {
+		if argv, err = resolveCommand(un.Run, st.pathVars()); err != nil {
+			return err
+		}
+	}
 	if op.Retry() {
+		if leftovers, err = e.leftovers(st, targets); err != nil {
+			return err
+		}
 		if e.portInUse(ctx, st) {
 			return fmt.Errorf("cannot uninstall engine %q: stop it first; its server port must be available", engine)
 		}
@@ -472,20 +514,9 @@ func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock
 	ctx = context.WithoutCancel(ctx)
 
 	var runErr error
-	var extra []string
 	if op.Retry() {
-		extra = e.leftovers(st)
-		runErr = e.removeAll(extra, st.modelsDir)
+		runErr = e.removeAll(leftovers, st.modelsDir)
 	} else {
-		var argv []string
-		if un != nil {
-			if argv, err = resolveArgs(un.Run, st.pathVars()); err != nil {
-				return err
-			}
-			for i := range argv {
-				argv[i] = expandPath(argv[i])
-			}
-		}
 		attempt := func() error {
 			if len(argv) > 0 {
 				bounded, cancel := context.WithTimeout(ctx, installOpCommandBound)
@@ -523,7 +554,7 @@ func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock
 		return fmt.Errorf("could not clear the record that PAIR installed %s", engine)
 	}
 	written := append([]string{st.installDir}, targets...)
-	if err := flushWritten(e.baseDir, st.modelsDir, append(written, extra...)); err != nil {
+	if err := flushWritten(e.baseDir, st.modelsDir, append(written, leftovers...)); err != nil {
 		return fmt.Errorf("save the removal: %w", err)
 	}
 	installOpPoint("flushed")
@@ -637,34 +668,43 @@ func (e *Executor) copyOutside(st *engineState) bool {
 	return false
 }
 
-func removalTargets(st *engineState) []string {
+func removalTargets(st *engineState) ([]string, error) {
 	un := st.plat.Uninstall
 	if un == nil {
-		return nil
+		return nil, nil
 	}
 	targets, err := resolveArgs(un.Remove, st.pathVars())
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	for i := range targets {
 		targets[i] = filepath.Clean(expandPath(targets[i]))
 	}
-	return targets
+	return targets, nil
 }
 
-// leftovers is what an earlier attempt may have left in PAIR's own directory.
-func (e *Executor) leftovers(st *engineState) []string {
+// inBase keeps the targets inside PAIR's own directory.
+func (e *Executor) inBase(targets []string) []string {
 	var out []string
-	for _, t := range removalTargets(st) {
+	for _, t := range targets {
 		if t != e.baseDir && pathWithinRoot(e.baseDir, t) {
 			out = append(out, t)
 		}
+	}
+	return out
+}
+
+// leftovers is what an earlier attempt may have left in PAIR's own directory.
+func (e *Executor) leftovers(st *engineState, targets []string) ([]string, error) {
+	out := e.inBase(targets)
+	if len(out) == 0 {
+		return nil, fmt.Errorf("engine %q has no removal target in the engines folder, so what an earlier attempt left is unknown", st.manifest.Engine)
 	}
 	out = append(out, installMarkerPath(st.installDir))
 	if st.plat.Install != nil && st.plat.Install.Archive != nil {
 		entries, err := os.ReadDir(e.baseDir)
 		if err != nil {
-			slog.Warn("could not list the engines directory", "err", err)
+			return nil, fmt.Errorf("list the engines folder: %w", err)
 		}
 		for _, entry := range entries {
 			if strings.HasPrefix(entry.Name(), archiveStagePrefix) {
@@ -672,7 +712,7 @@ func (e *Executor) leftovers(st *engineState) []string {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (e *Executor) removeAll(paths []string, models string) error {
