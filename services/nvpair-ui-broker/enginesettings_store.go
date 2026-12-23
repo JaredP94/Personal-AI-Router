@@ -78,7 +78,7 @@ func strictRecords(current []byte) error {
 	}
 	configFields := []string{"serverPort", "proxyPort", "launchText"}
 	for _, data := range document {
-		record, err := strictObject(data, []string{"snapshot", "previous", "resume", "explicit"}, "receipts")
+		record, err := strictObject(data, []string{"snapshot", "previous", "resume", "explicit"}, "receipts", "attempt")
 		if err != nil {
 			return err
 		}

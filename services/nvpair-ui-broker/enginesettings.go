@@ -34,6 +34,7 @@ type engineSettingsRecord struct {
 	Resume   bool                       `json:"resume"`
 	Explicit bool                       `json:"explicit"`
 	Receipts map[string]settingsReceipt `json:"receipts"`
+	Attempt  string                     `json:"attempt,omitempty"`
 }
 type activeSettingsOperation struct {
 	Engine       string
