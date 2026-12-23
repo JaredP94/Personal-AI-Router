@@ -161,6 +161,37 @@ func reservedPorts(r *engineSettingsRecord) map[int]bool {
 	return ports
 }
 
+// admissionConflict guards only new reservations; other phases report existing facts.
+func admissionConflict(engine string, baseline, fresh map[string]*engineSettingsRecord, next *engineSettingsRecord) bool {
+	taken := reservedPorts(next)
+	delete(taken, 0)
+	if own := fresh[engine]; own != nil {
+		for port := range reservedPorts(own) {
+			delete(taken, port)
+		}
+	}
+	for other, record := range fresh {
+		if other == engine {
+			continue
+		}
+		s := record.Snapshot
+		if taken[s.Settings.ProxyPort] {
+			return true
+		}
+		if s.Phase == "applying" || s.Phase == "failed" {
+			for port := range reservedPorts(record) {
+				if taken[port] {
+					return true
+				}
+			}
+		} else if seen := baseline[other]; taken[s.Settings.ServerPort] && (seen == nil || seen.Snapshot.Settings.ServerPort != s.Settings.ServerPort) {
+			// An unchanged one is left to preview, which knows what is installed.
+			return true
+		}
+	}
+	return false
+}
+
 func commitSettingsRecord(parent, engine string, baseline map[string]*engineSettingsRecord, next *engineSettingsRecord) error {
 	if baseline == nil {
 		return errSettingsConflict
@@ -190,21 +221,8 @@ func commitSettingsRecord(parent, engine string, baseline map[string]*engineSett
 				}
 			}
 		}
-		taken := reservedPorts(next)
-		if after != nil {
-			for port := range reservedPorts(after) {
-				delete(taken, port)
-			}
-		}
-		for other, record := range fresh {
-			if other == engine {
-				continue
-			}
-			for port := range reservedPorts(record) {
-				if port != 0 && taken[port] {
-					return nil, errSettingsConflict
-				}
-			}
+		if next.Snapshot.Phase == "applying" && admissionConflict(engine, baseline, fresh, next) {
+			return nil, errSettingsConflict
 		}
 		published := *next
 		published.Snapshot.Epoch, published.Snapshot.Sequence = "", 0
@@ -226,7 +244,9 @@ func commitSettingsRecord(parent, engine string, baseline map[string]*engineSett
 		if err != nil {
 			return nil, err
 		}
-		if _, err := decodeSettingsJournal(data); err != nil {
+		// Encoding can alter strings (invalid UTF-8) without failing.
+		stored, err := decodeSettingsJournal(data)
+		if err != nil || !reflect.DeepEqual(durableRecord(&published), durableRecord(stored[engine])) {
 			return nil, errInvalidSettingsCandidate
 		}
 		return data, nil

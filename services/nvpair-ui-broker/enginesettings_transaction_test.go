@@ -623,6 +623,34 @@ func TestJournalProjectionIsolation(t *testing.T) {
 		requireRefused(t, parent, "ollama", view, added, errInvalidSettingsCandidate)
 		requireRefused(t, parent, "other", view, journalRecord("other", 11007, 11008), errInvalidSettingsCandidate)
 	})
+	t.Run("candidate-that-would-be-stored-differently", func(t *testing.T) {
+		for _, change := range []func(*engineSettingsRecord){
+			func(r *engineSettingsRecord) { r.Snapshot.Settings.LaunchText = "--name=\xff" },
+			func(r *engineSettingsRecord) {
+				r.Receipts["\xff"] = settingsReceipt{Hash: "h", Revision: 1, Phase: "succeeded"}
+			},
+		} {
+			parent, supported := journalFixture(t)
+			if !supported {
+				return
+			}
+			view := seedJournal(t, parent, journalRecord("ollama", 11001, 11002))
+			next := readJournal(t, parent)["ollama"]
+			change(next)
+			path := filepath.Join(parent, journalFileName)
+			before, beforeErr := os.ReadFile(path)
+			err := commitSettingsRecord(parent, "ollama", view, next)
+			after, afterErr := os.ReadFile(path)
+			preserved := beforeErr == nil && afterErr == nil && bytes.Equal(before, after)
+			if !errors.Is(err, errInvalidSettingsCandidate) || !preserved {
+				t.Errorf("altered candidate: refused=%t preserved=%t", errors.Is(err, errInvalidSettingsCandidate), preserved)
+				continue
+			}
+			valid := readJournal(t, parent)["ollama"]
+			valid.Snapshot.Settings.LaunchText = "--name=ok"
+			mustCommit(t, parent, "ollama", view, valid)
+		}
+	})
 	t.Run("reads-share-nothing", func(t *testing.T) {
 		parent, supported := journalFixture(t)
 		if !supported {
@@ -795,6 +823,12 @@ func TestJournalReceiptLimit(t *testing.T) {
 	})
 }
 
+func applyingRecord(engine string, server, proxy int) *engineSettingsRecord {
+	record := journalRecord(engine, server, proxy)
+	record.Snapshot.Phase = "applying"
+	return record
+}
+
 func TestJournalStalePorts(t *testing.T) {
 	t.Run("other-engine-took-port", func(t *testing.T) {
 		parent, supported := journalFixture(t)
@@ -804,7 +838,7 @@ func TestJournalStalePorts(t *testing.T) {
 		stale := seedJournal(t, parent, journalRecord("ollama", 11001, 11002))
 		seedJournal(t, parent, journalRecord("lmstudio", 11003, 11004))
 		next := readJournal(t, parent)["ollama"]
-		next.Snapshot.Settings.ProxyPort, next.Snapshot.Revision = 11003, 2
+		next.Snapshot.Settings.ProxyPort, next.Snapshot.Revision, next.Snapshot.Phase = 11003, 2, "applying"
 		requireRefused(t, parent, "ollama", stale, next, errSettingsConflict)
 		// The fresh control takes a port nobody holds.
 		next.Snapshot.Settings.ProxyPort = 11009
@@ -819,8 +853,9 @@ func TestJournalStalePorts(t *testing.T) {
 		held.Snapshot.Phase, held.Previous = "applying", settings.Config{ServerPort: 11013, ProxyPort: 11014}
 		seedJournal(t, parent, held)
 		view := readJournal(t, parent)
-		requireRefused(t, parent, "ollama", view, journalRecord("ollama", 11001, 11014), errSettingsConflict)
-		mustCommit(t, parent, "ollama", view, journalRecord("ollama", 11001, 11002))
+		requireRefused(t, parent, "ollama", view, applyingRecord("ollama", 11001, 11014), errSettingsConflict)
+		requireRefused(t, parent, "ollama", view, applyingRecord("ollama", 11003, 11002), errSettingsConflict)
+		mustCommit(t, parent, "ollama", view, applyingRecord("ollama", 11001, 11002))
 	})
 	t.Run("previous-held-while-failed", func(t *testing.T) {
 		parent, supported := journalFixture(t)
@@ -831,8 +866,9 @@ func TestJournalStalePorts(t *testing.T) {
 		held.Snapshot.Phase, held.Previous = "failed", settings.Config{ServerPort: 11013, ProxyPort: 11014}
 		seedJournal(t, parent, held)
 		view := readJournal(t, parent)
-		requireRefused(t, parent, "ollama", view, journalRecord("ollama", 11001, 11014), errSettingsConflict)
-		mustCommit(t, parent, "ollama", view, journalRecord("ollama", 11001, 11002))
+		requireRefused(t, parent, "ollama", view, applyingRecord("ollama", 11001, 11014), errSettingsConflict)
+		requireRefused(t, parent, "ollama", view, applyingRecord("ollama", 11003, 11002), errSettingsConflict)
+		mustCommit(t, parent, "ollama", view, applyingRecord("ollama", 11001, 11002))
 	})
 	t.Run("zero-is-not-a-port", func(t *testing.T) {
 		parent, supported := journalFixture(t)
@@ -840,7 +876,7 @@ func TestJournalStalePorts(t *testing.T) {
 			return
 		}
 		seedJournal(t, parent, journalRecord("lmstudio", 11003, 0))
-		mustCommit(t, parent, "ollama", readJournal(t, parent), journalRecord("ollama", 11001, 0))
+		mustCommit(t, parent, "ollama", readJournal(t, parent), applyingRecord("ollama", 11001, 0))
 	})
 	t.Run("outcome-beside-existing-overlap", func(t *testing.T) {
 		parent, supported := journalFixture(t)
@@ -863,6 +899,95 @@ func TestJournalStalePorts(t *testing.T) {
 		next.Snapshot.Phase = "succeeded"
 		mustCommit(t, parent, "ollama", view, next)
 	})
+	t.Run("seeds-sharing-a-default-server-port", func(t *testing.T) {
+		parent, supported := journalFixture(t)
+		if !supported {
+			return
+		}
+		// LM Studio and oMLX both ship with server port 1235.
+		mustCommit(t, parent, "lmstudio", readJournal(t, parent), journalRecord("lmstudio", 1235, 11004))
+		mustCommit(t, parent, "omlx", readJournal(t, parent), journalRecord("omlx", 1235, 11006))
+		requireDocument(t, parent, map[string]*engineSettingsRecord{"lmstudio": journalRecord("lmstudio", 1235, 11004), "omlx": journalRecord("omlx", 1235, 11006)})
+	})
+	t.Run("adopted-port-change-is-recorded", func(t *testing.T) {
+		parent, supported := journalFixture(t)
+		if !supported {
+			return
+		}
+		seedJournal(t, parent, journalRecord("lmstudio", 11003, 11004))
+		record := journalRecord("ollama", 11001, 11002)
+		record.Snapshot.Phase = "succeeded"
+		view := seedJournal(t, parent, record)
+		next := readJournal(t, parent)["ollama"]
+		next.Snapshot.Settings.ServerPort = 11003
+		next.Snapshot.Revision, next.Snapshot.AppliedRevision = 2, 2
+		mustCommit(t, parent, "ollama", view, next)
+		if readJournal(t, parent)["ollama"].Snapshot.Settings.ServerPort != 11003 {
+			t.Fatal("adopted port change was not recorded")
+		}
+	})
+	t.Run("applying-takes-a-settled-server-port-the-baseline-showed", func(t *testing.T) {
+		for _, phase := range []string{"idle", "succeeded"} {
+			parent, supported := journalFixture(t)
+			if !supported {
+				return
+			}
+			other := journalRecord("lmstudio", 11003, 11004)
+			other.Snapshot.Phase = phase
+			view := seedJournal(t, parent, other)
+			mustCommit(t, parent, "ollama", view, applyingRecord("ollama", 11003, 11002))
+		}
+	})
+	t.Run("proxy-port-is-held-even-when-the-baseline-showed-it", func(t *testing.T) {
+		for _, phase := range []string{"idle", "succeeded", "applying", "failed"} {
+			parent, supported := journalFixture(t)
+			if !supported {
+				return
+			}
+			other := journalRecord("lmstudio", 11003, 11004)
+			other.Snapshot.Phase = phase
+			view := seedJournal(t, parent, other)
+			requireRefused(t, parent, "ollama", view, applyingRecord("ollama", 11004, 11002), errSettingsConflict)
+			requireRefused(t, parent, "ollama", view, applyingRecord("ollama", 11001, 11004), errSettingsConflict)
+			mustCommit(t, parent, "ollama", view, applyingRecord("ollama", 11001, 11002))
+		}
+	})
+	t.Run("server-port-moved-after-the-baseline", func(t *testing.T) {
+		parent, supported := journalFixture(t)
+		if !supported {
+			return
+		}
+		view := seedJournal(t, parent, journalRecord("lmstudio", 11003, 11004))
+		moved := readJournal(t, parent)["lmstudio"]
+		moved.Snapshot.Settings.ServerPort, moved.Snapshot.Revision = 11013, 2
+		mustCommit(t, parent, "lmstudio", view, moved)
+		requireRefused(t, parent, "ollama", view, applyingRecord("ollama", 11013, 11002), errSettingsConflict)
+		mustCommit(t, parent, "ollama", readJournal(t, parent), applyingRecord("ollama", 11013, 11002))
+	})
+	t.Run("settled-previous-ports-are-free", func(t *testing.T) {
+		for _, phase := range []string{"idle", "succeeded"} {
+			parent, supported := journalFixture(t)
+			if !supported {
+				return
+			}
+			other := journalRecord("lmstudio", 11003, 11004)
+			other.Snapshot.Phase, other.Previous = phase, settings.Config{ServerPort: 11013, ProxyPort: 11014}
+			view := seedJournal(t, parent, other)
+			mustCommit(t, parent, "ollama", view, applyingRecord("ollama", 11013, 11014))
+		}
+	})
+	t.Run("facts-are-recordable-over-another-proxy-port", func(t *testing.T) {
+		for _, phase := range []string{"idle", "succeeded", "failed"} {
+			parent, supported := journalFixture(t)
+			if !supported {
+				return
+			}
+			seedJournal(t, parent, journalRecord("lmstudio", 11003, 11004))
+			next := journalRecord("ollama", 11001, 11004)
+			next.Snapshot.Phase = phase
+			mustCommit(t, parent, "ollama", readJournal(t, parent), next)
+		}
+	})
 	t.Run("unrelated-port-change", func(t *testing.T) {
 		parent, supported := journalFixture(t)
 		if !supported {
@@ -874,7 +999,7 @@ func TestJournalStalePorts(t *testing.T) {
 		moved.Snapshot.Settings.ProxyPort = 11009
 		mustCommit(t, parent, "lmstudio", view, moved)
 		next := readJournal(t, parent)["ollama"]
-		next.Snapshot.Settings.ProxyPort, next.Snapshot.Revision = 11010, 2
+		next.Snapshot.Settings.ProxyPort, next.Snapshot.Revision, next.Snapshot.Phase = 11010, 2, "applying"
 		mustCommit(t, parent, "ollama", view, next)
 	})
 	t.Run("own-previous-is-reserved", func(t *testing.T) {
@@ -884,7 +1009,7 @@ func TestJournalStalePorts(t *testing.T) {
 		}
 		view := seedJournal(t, parent, journalRecord("lmstudio", 11003, 11004))
 		next := journalRecord("ollama", 11001, 11002)
-		next.Snapshot.Phase, next.Previous = "applying", settings.Config{ServerPort: 11003}
+		next.Snapshot.Phase, next.Previous = "applying", settings.Config{ServerPort: 11004}
 		requireRefused(t, parent, "ollama", view, next, errSettingsConflict)
 		next.Previous.ServerPort = 11011
 		mustCommit(t, parent, "ollama", readJournal(t, parent), next)
