@@ -481,6 +481,8 @@ func testParent(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// TempDir mode follows the umask; TryLock requires a private parent.
+	must(t, os.Chmod(p, 0o700))
 	return p
 }
 
