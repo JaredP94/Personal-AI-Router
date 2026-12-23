@@ -77,3 +77,20 @@ func admitAttempt(parent, engine, attempt string) (*engineSettingsRecord, error)
 	}
 	return record, nil
 }
+
+// reclaimAttempt hands an interrupted or failed operation to a new attempt.
+func reclaimAttempt(parent, engine string, baseline *engineSettingsRecord, attempt string) (*engineSettingsRecord, error) {
+	if baseline == nil {
+		return nil, errSettingsConflict
+	}
+	if attempt == "" || attempt == baseline.Attempt {
+		return nil, errInvalidSettingsCandidate
+	}
+	return updateSettingsRecord(parent, engine, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+		if record == nil || !sameDurableRecord(baseline, record) || record.Snapshot.Phase != "applying" && record.Snapshot.Phase != "failed" {
+			return nil, errSettingsConflict
+		}
+		record.Attempt, record.Resume = attempt, false
+		return record, nil
+	})
+}

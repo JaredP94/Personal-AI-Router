@@ -392,3 +392,98 @@ func TestJournalOpAdmit(t *testing.T) {
 		})
 	}
 }
+
+func reclaimOn(parent string, baseline *engineSettingsRecord, attempt string) func() (*engineSettingsRecord, error) {
+	return func() (*engineSettingsRecord, error) { return reclaimAttempt(parent, "ollama", baseline, attempt) }
+}
+
+func TestJournalOpReclaim(t *testing.T) {
+	for _, phase := range []string{"applying", "failed"} {
+		t.Run("writes-only-attempt-and-resume-from-"+phase, func(t *testing.T) {
+			from := recordIn(phase)
+			from.Resume = true
+			parent, supported := opStore(t, from)
+			if !supported {
+				return
+			}
+			want := recordIn(phase)
+			want.Attempt = "a2"
+			got, err := reclaimOn(parent, readJournal(t, parent)["ollama"], "a2")()
+			requireResult(t, got, err, want)
+			requireWorld(t, parent, want)
+		})
+	}
+	for _, phase := range []string{"idle", "succeeded"} {
+		t.Run("refused-from-"+phase, func(t *testing.T) {
+			parent, supported := opStore(t, recordIn(phase))
+			if !supported {
+				return
+			}
+			requireNoEffect(t, parent, errSettingsConflict, reclaimOn(parent, recordIn(phase), "a2"))
+		})
+	}
+	for name, change := range map[string]func(r *engineSettingsRecord){
+		"attempt":  func(r *engineSettingsRecord) { r.Attempt = "a9" },
+		"revision": func(r *engineSettingsRecord) { r.Snapshot.Revision = 2 },
+		"settings": func(r *engineSettingsRecord) { r.Snapshot.Settings.LaunchText = "three" },
+		"receipts": func(r *engineSettingsRecord) { r.Receipts = map[string]settingsReceipt{} },
+	} {
+		t.Run("stale-baseline-"+name, func(t *testing.T) {
+			parent, supported := opStore(t, recordIn("applying"))
+			if !supported {
+				return
+			}
+			stale := recordIn("applying")
+			change(stale)
+			requireNoEffect(t, parent, errSettingsConflict, reclaimOn(parent, stale, "a2"))
+		})
+	}
+	t.Run("observed-facts-do-not-make-it-stale", func(t *testing.T) {
+		parent, supported := opStore(t, recordIn("applying"))
+		if !supported {
+			return
+		}
+		stale := recordIn("applying")
+		observe(stale)
+		want := recordIn("applying")
+		want.Attempt = "a2"
+		got, err := reclaimOn(parent, stale, "a2")()
+		requireResult(t, got, err, want)
+	})
+	for name, c := range map[string]struct {
+		baseline *engineSettingsRecord
+		present  bool
+		kind     error
+		attempt  string
+	}{
+		"no-record":     {recordIn("applying"), false, errSettingsConflict, "a2"},
+		"no-baseline":   {nil, true, errSettingsConflict, "a2"},
+		"empty-attempt": {recordIn("applying"), true, errInvalidSettingsCandidate, ""},
+		"same-attempt":  {recordIn("applying"), true, errInvalidSettingsCandidate, "a0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var records []*engineSettingsRecord
+			if c.present {
+				records = append(records, recordIn("applying"))
+			}
+			parent, supported := opStore(t, records...)
+			if !supported {
+				return
+			}
+			requireNoEffect(t, parent, c.kind, reclaimOn(parent, c.baseline, c.attempt))
+		})
+	}
+	t.Run("two-from-one-baseline-exactly-one-wins", func(t *testing.T) {
+		parent, supported := opStore(t, recordIn("applying"))
+		if !supported {
+			return
+		}
+		first, second := readJournal(t, parent)["ollama"], readJournal(t, parent)["ollama"]
+		want := recordIn("applying")
+		want.Attempt = "a2"
+		got, err := reclaimOn(parent, first, "a2")()
+		requireResult(t, got, err, want)
+		requireNoEffect(t, parent, errSettingsConflict, reclaimOn(parent, second, "a3"))
+		requireWorld(t, parent, want)
+	})
+}
