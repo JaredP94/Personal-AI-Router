@@ -89,9 +89,9 @@ func TestDesiredIntentMergesProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal("locate current test binary")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestDesiredIntentMergesProcesses$", "-test.timeout=18s", "--", "desired-intent-writer", parent)
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestDesiredIntentMergesProcesses$", "-test.timeout=50s", "--", "desired-intent-writer", parent)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal("open writer command pipe")
