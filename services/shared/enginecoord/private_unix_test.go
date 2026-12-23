@@ -209,6 +209,7 @@ func TestMakePrivateProtectsUserDirectories(t *testing.T) {
 			t.Setenv("HOME", "relative/home")
 			return makeDir(t, filepath.Join(u.root, "plain"), 0o755)
 		}},
+		// Refused by the owner check, not by the ancestor rule.
 		{"filesystem root", func(_ *testing.T, _ fakeUser) string { return "/" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

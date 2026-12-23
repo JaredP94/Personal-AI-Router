@@ -12,7 +12,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The macOS test environment silently drops set-ID bits on a directory.
+// Set-ID bits did not stick on a directory in the macOS test runs, so they are
+// not covered here.
 var setIDModes []modeCase
 
 const unsupportedVolumeLog = "verified unsupported macOS filesystem without mutation"

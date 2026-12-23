@@ -8,11 +8,13 @@ import (
 	"strings"
 )
 
-// BootID identifies the current OS boot as a lowercase UUID. Equal values mean
-// the same boot, and processes recorded under another value are gone.
-// Containers on one host share the value, so it does not tell them apart. There
-// is no fallback: an unreadable or invalid value is an error, and unsupported
-// platforms return ErrUnsupported.
+// BootID identifies the current OS boot as a lowercase UUID. Equal values
+// normally mean the same boot. A different value means the processes of the
+// recorded boot are gone only if both were read in the same OS instance: a
+// container can be given its own value, and a restored process checkpoint can
+// outlive its recorded one. Containers on one host usually share the value.
+// There is no fallback: an unreadable or invalid value is an error, and
+// unsupported platforms return ErrUnsupported.
 func BootID() (string, error) {
 	raw, err := readBootID()
 	if err != nil {

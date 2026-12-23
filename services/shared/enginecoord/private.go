@@ -11,8 +11,10 @@ package enginecoord
 // dir follows the path and volume rules of TryLock. MakePrivate returns
 // ErrUnsafe without a change for a missing or non-directory path, a symlink,
 // another owner, the user's home or configuration directory, or any ancestor of
-// either, and ErrUnsupported on unsupported platforms and volumes. Access
-// control lists are not checked.
+// either, and ErrUnsupported on unsupported platforms and volumes. It also
+// returns ErrUnsafe when the home or configuration directory cannot be
+// determined, or the owner cannot read dir. An error from the sync or the final
+// check can come after the mode changed. Access control lists are not checked.
 func MakePrivate(dir string) error {
 	return makePrivate(dir, nil)
 }
