@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -381,7 +382,13 @@ func TestInstallOpStageNotOurs(t *testing.T) {
 				var err error
 				switch how {
 				case "swapped":
-					err = swapArchiveDirectories(stage, dir)
+					if runtime.GOOS == "darwin" {
+						err = swapArchiveDirectories(stage, dir)
+					} else {
+						// No atomic swap here; renames leave the same state.
+						aside := f.root + "/aside"
+						err = errors.Join(os.Rename(dir, aside), os.Rename(stage, dir), os.Rename(aside, stage))
+					}
 				case "renamed":
 					err = renameArchiveNew(stage, dir)
 				case "replaced":
