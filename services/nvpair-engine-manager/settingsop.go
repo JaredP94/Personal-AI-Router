@@ -97,27 +97,28 @@ func (e *Executor) configureLaunchOp(ctx context.Context, p settings.Configure, 
 		if err != nil {
 			return err
 		}
-		allowLaunch := func(checkResume bool) error {
-			if checkResume {
-				if !(first.known && first.enabled) {
-					return errNoResume
-				}
-				return nil
+		allowLaunch := func(resume bool) bool {
+			if resume {
+				return first.known && first.enabled
 			}
-			return allow()
+			if err := allow(); err != nil {
+				slog.Warn("launch skipped", "engine", p.Engine, "err", err)
+				return false
+			}
+			return true
 		}
 		result, err = e.configureLaunchLocked(ctx, st, p, rebind, allowLaunch)
 		return err
 	})
-	if err != nil {
-		return result, err
-	}
-	return result, nil
+	return result, err
 }
 
 // restartUnderLock stops then starts a running engine while the caller holds
 // both the operation lock and the engine lock, without writing desired intent.
 func (e *Executor) restartUnderLock(ctx context.Context, st *engineState, engine string, allowStart func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := e.doStop(st, engine); err != nil {
 		return err
 	}
@@ -196,16 +197,14 @@ func (e *Executor) lmsModelActionOp(ctx context.Context, st *engineState, action
 			result, err = e.runLMSLoad(ctx, st, p.Model)
 			return err
 		}
+		st.mu.Lock()
+		running := st.running
+		st.mu.Unlock()
 		var allowStart func() error
-		if act.RestartAfter {
-			st.mu.Lock()
-			running := st.running
-			st.mu.Unlock()
-			if running {
-				_, allowStart, err = e.readIntentGate("lmstudio")
-				if err != nil {
-					return err
-				}
+		if act.RestartAfter && running {
+			_, allowStart, err = e.readIntentGate("lmstudio")
+			if err != nil {
+				return err
 			}
 		}
 		result, err = e.dispatchAction(ctx, st, "lmstudio", action, act, params)
@@ -215,7 +214,6 @@ func (e *Executor) lmsModelActionOp(ctx context.Context, st *engineState, action
 		st.mu.Lock()
 		delete(st.loadModels, p.Model)
 		delete(st.restoreModels, p.Model)
-		running := st.running
 		st.mu.Unlock()
 		if action == "delete_model" {
 			if err := e.deleteLoadProfile(ctx, p.Model); err != nil {
@@ -223,12 +221,6 @@ func (e *Executor) lmsModelActionOp(ctx context.Context, st *engineState, action
 			}
 		}
 		if act.RestartAfter && running {
-			if allowStart == nil {
-				_, allowStart, err = e.readIntentGate("lmstudio")
-				if err != nil {
-					return fmt.Errorf("action %q: engine failed to restart: %w", action, err)
-				}
-			}
 			if err := e.restartUnderLock(ctx, st, "lmstudio", allowStart); err != nil {
 				return fmt.Errorf("action %q: engine failed to restart: %w", action, err)
 			}

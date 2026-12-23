@@ -132,6 +132,9 @@ func (e *Executor) restartOp(ctx context.Context, engine string) error {
 		if err := blocked(held, err); err != nil {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := e.doStop(st, engine); err != nil {
 			return err
 		}

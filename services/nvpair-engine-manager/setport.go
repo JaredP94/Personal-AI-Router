@@ -115,7 +115,8 @@ func (e *Executor) setPortLocked(ctx context.Context, st *engineState, engine st
 	if wasRunning {
 		// doStart re-reads st.port and emits engine:state-changed itself.
 		if err := allowStart(); err != nil {
-			return EngineStatus{}, err
+			e.emitState(engine)
+			return EngineStatus{}, fmt.Errorf("port %d was saved, but the engine was left stopped: %w", port, err)
 		}
 		if err := e.doStart(ctx, st, engine, startOpts{}); err != nil {
 			return EngineStatus{}, err
