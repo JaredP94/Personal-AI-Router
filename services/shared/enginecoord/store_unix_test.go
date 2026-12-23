@@ -373,6 +373,68 @@ func TestPublicationFailures(t *testing.T) {
 			t.Error("failed first publication became first absence")
 		}
 	})
+	// The parent stays private at 0500, so every check passes and the real
+	// rename call is what fails.
+	t.Run("rename call failure", func(t *testing.T) {
+		p := testParent(t)
+		if !supportedStoreFixture(t, p) {
+			return
+		}
+		must(t, os.WriteFile(filepath.Join(p, desiredFile), []byte("old"), 0o600))
+		t.Cleanup(func() { must(t, os.Chmod(p, 0o700)) })
+		_, err := transactStoreWithProbe(p, DesiredState, writeNew, func(stage storeStage) error {
+			if stage == renameTemp {
+				must(t, os.Chmod(p, 0o500))
+			}
+			return nil
+		})
+		must(t, os.Chmod(p, 0o700))
+		if !errors.Is(err, unix.EACCES) {
+			t.Fatalf("rename call did not fail as arranged: %v", err)
+		}
+		if !errors.Is(err, ErrUncertain) {
+			t.Error("failed rename call was reported as rejected")
+		}
+		assertStore(t, p, DesiredState, "old")
+	})
+	// The marker is created under a umask that strips owner write, so the
+	// check right after creation refuses it.
+	t.Run("first publication marker refused", func(t *testing.T) {
+		p := testParent(t)
+		if !supportedStoreFixture(t, p) {
+			return
+		}
+		prior := -1
+		restore := func() {
+			if prior >= 0 {
+				unix.Umask(prior)
+				prior = -1
+			}
+		}
+		defer restore()
+		_, err := transactStoreWithProbe(p, DesiredState, writeNew, func(stage storeStage) error {
+			if stage == closeTemp {
+				prior = unix.Umask(0o200)
+			}
+			return nil
+		})
+		restore()
+		if !errors.Is(err, ErrUnsafe) {
+			t.Fatalf("marker was not refused as arranged: %v", err)
+		}
+		if !errors.Is(err, ErrUncertain) {
+			t.Error("blocked first publication was reported as rejected")
+		}
+		mustBeAbsent(t, filepath.Join(p, desiredFile))
+		info, err := os.Lstat(filepath.Join(p, ".pair-control", "engine-state.json.initialized"))
+		must(t, err)
+		if info.Mode().Perm() != 0o400 {
+			t.Error("marker did not keep the refused mode")
+		}
+		if got, err := Read(p, DesiredState); got != nil || !errors.Is(err, ErrUnsafe) {
+			t.Errorf("read accepted the refused marker: %v", err)
+		}
+	})
 	t.Run("release after publication", func(t *testing.T) {
 		p := testParent(t)
 		if !supportedStoreFixture(t, p) {

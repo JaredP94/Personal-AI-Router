@@ -300,18 +300,18 @@ func (tx *storeTxn) publish(old *os.File, next []byte) (err error) {
 	if err := tx.verifyData(old); err != nil {
 		return err
 	}
+	if old == nil {
+		// Once created, the marker blocks the store until the data is published.
+		defer func() {
+			if err != nil && tx.marker != nil && !renamed {
+				err = fmt.Errorf("%w: incomplete first publication: %w", ErrUncertain, err)
+			}
+		}()
+	}
 	if tx.marker == nil {
 		if err := tx.recordInitialization(); err != nil {
 			return err
 		}
-	}
-	if old == nil {
-		// The marker now blocks the store until the data is published.
-		defer func() {
-			if err != nil && !renamed {
-				err = fmt.Errorf("%w: incomplete first publication: %w", ErrUncertain, err)
-			}
-		}()
 	}
 	if err := tx.before(renameTemp); err != nil {
 		return fmt.Errorf("rename store temp: %w", err)
@@ -323,7 +323,8 @@ func (tx *storeTxn) publish(old *os.File, next []byte) (err error) {
 		return err
 	}
 	if err := unix.Renameat(tx.parentFD, temp, tx.parentFD, tx.data); err != nil {
-		return fmt.Errorf("rename store temp: %w", err)
+		// A failed rename can still have taken effect, for example with EIO.
+		return fmt.Errorf("%w: rename store temp: %w", ErrUncertain, err)
 	}
 	renamed = true
 	if err := tx.sync(syncPublication, tx.parentFD); err != nil {
