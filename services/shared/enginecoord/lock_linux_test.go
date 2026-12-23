@@ -161,6 +161,44 @@ func TestDistinctResources(t *testing.T) {
 	}
 }
 
+func TestSameResourceFirstCreate(t *testing.T) {
+	parent := testParent(t)
+	if !supportedFixture(t, parent, Ollama) {
+		return
+	}
+	control := filepath.Join(parent, ".pair-control")
+	must(t, os.Mkdir(control, 0o700))
+	dir, err := unix.Open(control, dirFlags, 0)
+	must(t, err)
+	defer unix.Close(dir)
+
+	// Pause the contender just after its real lookup of a missing entry.
+	const name = "ollama.lock"
+	var entry unix.Stat_t
+	statErr := unix.Fstatat(dir, name, &entry, unix.AT_SYMLINK_NOFOLLOW)
+	if !errors.Is(statErr, unix.ENOENT) {
+		t.Fatalf("expected missing lock entry before creation, got %v", statErr)
+	}
+	winner := acquire(t, parent, Ollama)
+
+	// The independent winner has created and locked the entry, so the
+	// contender's exclusive create must lose before it opens that inode.
+	fd, err := openLockFileAfterStat(dir, name, entry, statErr)
+	if err != nil {
+		t.Fatalf("open after competing first create: %v", err)
+	}
+	defer unix.Close(fd)
+	var held, opened unix.Stat_t
+	must(t, unix.Fstat(winner.state.lockFD, &held))
+	must(t, unix.Fstat(fd, &opened))
+	if held.Dev != opened.Dev || held.Ino != opened.Ino {
+		t.Fatal("contender did not open the winner's inode")
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Fatalf("expected real flock contention on the existing inode, got %v", err)
+	}
+}
+
 func TestLockProcess(t *testing.T) {
 	mode := os.Getenv(helperEnv)
 	if mode == "" {

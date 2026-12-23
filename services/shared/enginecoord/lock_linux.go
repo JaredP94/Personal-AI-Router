@@ -148,13 +148,17 @@ func verifyParent(path string, fd int) error {
 func openLockFile(dir int, name string) (int, error) {
 	var entry unix.Stat_t
 	err := unix.Fstatat(dir, name, &entry, unix.AT_SYMLINK_NOFOLLOW)
+	return openLockFileAfterStat(dir, name, entry, err)
+}
+
+func openLockFileAfterStat(dir int, name string, entry unix.Stat_t, err error) (int, error) {
 	if errors.Is(err, unix.ENOENT) {
-		fd, err := unix.Openat(dir, name, fileFlags|unix.O_CREAT|unix.O_EXCL, 0o600)
-		if err == nil {
+		fd, createErr := unix.Openat(dir, name, fileFlags|unix.O_CREAT|unix.O_EXCL, 0o600)
+		if createErr == nil {
 			return fd, nil
 		}
-		if !errors.Is(err, unix.EEXIST) {
-			return -1, namespaceError("create lock file", err)
+		if !errors.Is(createErr, unix.EEXIST) {
+			return -1, namespaceError("create lock file", createErr)
 		}
 		// A cooperating initializer won the create; validate its entry before
 		// opening it. Do not retry if the entry then disappears.
