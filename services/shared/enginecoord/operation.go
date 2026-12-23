@@ -119,7 +119,13 @@ func (o *Operation) open() bool { return !o.held.closed && !o.held.failed && o.h
 // Begin allows an operation and saves nothing. Call it only for an explicit
 // user Install or Uninstall.
 func (l *EngineLock) Begin(kind Kind) (*Operation, error) {
-	if l.closed || l.op != nil {
+	if l.closed {
+		return nil, errCallOrder
+	}
+	if l.failed {
+		return nil, l.Unfinished()
+	}
+	if l.op != nil {
 		return nil, errCallOrder
 	}
 	if !kind.valid() {
@@ -128,9 +134,6 @@ func (l *EngineLock) Begin(kind Kind) (*Operation, error) {
 	current, err := bootID(l.readBoot)
 	if err != nil {
 		return nil, err
-	}
-	if l.failed {
-		return nil, l.Unfinished()
 	}
 	if err := l.checkEngineFolder(); err != nil {
 		return nil, err

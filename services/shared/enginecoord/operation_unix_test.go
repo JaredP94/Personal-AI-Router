@@ -599,13 +599,16 @@ func wantSpent(t *testing.T, held *EngineLock, op *Operation) {
 	if err := held.Unfinished(); !errors.Is(err, ErrUnfinished) {
 		t.Errorf("a failed save does not count as unfinished: %v", err)
 	}
-	for name, call := range map[string]func() error{
-		"effects": op.Effects,
-		"finish":  op.Finish,
-		"begin":   func() error { _, err := held.Begin(Install); return err },
+	for name, tc := range map[string]struct {
+		call func() error
+		want error
+	}{
+		"effects": {op.Effects, errCallOrder},
+		"finish":  {op.Finish, errCallOrder},
+		"begin":   {func() error { _, err := held.Begin(Install); return err }, ErrUnfinished},
 	} {
-		if call() == nil {
-			t.Errorf("%s was accepted after a failed save", name)
+		if err := tc.call(); !errors.Is(err, tc.want) {
+			t.Errorf("%s after a failed save: %v, want %v", name, err, tc.want)
 		}
 	}
 }
@@ -677,6 +680,9 @@ func TestFailedFinishSave(t *testing.T) {
 			}
 			wantSpent(t, held, op)
 			must(t, held.Close())
+			if _, err := held.Begin(Install); !errors.Is(err, errCallOrder) {
+				t.Errorf("begin after close: %v", err)
+			}
 			want := ErrUnfinished
 			if stage == syncPublication || stage == releaseLock {
 				want = nil
