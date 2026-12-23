@@ -733,6 +733,7 @@ func TestJournalOpLegacyPort(t *testing.T) {
 		"port-zero":   {recordIn("idle"), recordIn("idle"), errInvalidSettingsCandidate, 0},
 		"port-low":    {recordIn("idle"), recordIn("idle"), errInvalidSettingsCandidate, -1},
 		"port-high":   {recordIn("idle"), recordIn("idle"), errInvalidSettingsCandidate, 65536},
+		"own-proxy":   {recordIn("idle"), recordIn("idle"), errInvalidSettingsCandidate, 11002},
 	} {
 		t.Run("refused-"+name, func(t *testing.T) {
 			var records []*engineSettingsRecord

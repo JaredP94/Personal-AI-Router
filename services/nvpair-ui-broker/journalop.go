@@ -142,6 +142,9 @@ func commitLegacyPort(parent, engine string, baseline *engineSettingsRecord, ser
 		if record.Snapshot.Settings.ServerPort == serverPort {
 			return nil, nil
 		}
+		if record.Snapshot.Settings.ProxyPort == serverPort {
+			return nil, errInvalidSettingsCandidate
+		}
 		record.Snapshot.Settings.ServerPort = serverPort
 		record.Snapshot.Revision++
 		if record.Snapshot.Phase == "failed" {
