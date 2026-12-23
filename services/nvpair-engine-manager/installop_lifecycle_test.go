@@ -790,7 +790,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 		f := newLifeFix(t)
 		f.set("refuse-authorize-start")
 		err := f.e.installStartOp(context.Background(), "ollama", true, startOpts{})
-		if err == nil || !strings.Contains(err.Error(), "installed") || f.phase("ollama") != "finished" || f.intent("ollama") != "unknown" || strings.Contains(f.seen(), "serve-") {
+		if err == nil || !strings.Contains(err.Error(), "was installed, but its start did not complete") || f.phase("ollama") != "finished" || f.intent("ollama") != "unknown" || strings.Contains(f.seen(), "serve-") {
 			t.Fatalf("I8 %s %s", f.phase("ollama"), plain(err))
 		}
 		f.free("ollama")

@@ -214,7 +214,7 @@ func (e *Executor) installStartOp(ctx context.Context, engine string, start bool
 			err = e.doStart(ctx, st, engine, opts)
 		}
 		if err != nil {
-			return fmt.Errorf("engine %q was installed but did not start: %w", engine, err)
+			return fmt.Errorf("engine %q was installed, but its start did not complete: %w", engine, err)
 		}
 		return e.saveIntent(engine, true)
 	})
