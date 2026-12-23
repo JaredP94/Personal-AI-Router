@@ -190,17 +190,46 @@ func commitSettingsRecord(parent, engine string, baseline map[string]*engineSett
 	if next == nil || next.Snapshot.Engine != engine {
 		return errInvalidSettingsCandidate
 	}
-	return enginecoord.Update(parent, enginecoord.SettingsJournal, func(current []byte) ([]byte, error) {
+	_, err := updateSettingsRecord(parent, engine, func(current *engineSettingsRecord) (*engineSettingsRecord, error) {
+		if !sameDurableRecord(baseline[engine], current) {
+			return nil, errSettingsConflict
+		}
+		return next, nil
+	})
+	return err
+}
+
+func sameDurableRecord(a, b *engineSettingsRecord) bool {
+	return (a == nil) == (b == nil) && (a == nil || reflect.DeepEqual(durableRecord(a), durableRecord(b)))
+}
+
+// updateSettingsRecord runs one store transaction for one engine. change gets a
+// private copy of the fresh record, nil when absent, and returns the record to
+// publish or nil to write nothing. It returns the record as stored.
+func updateSettingsRecord(parent, engine string, change func(current *engineSettingsRecord) (*engineSettingsRecord, error)) (*engineSettingsRecord, error) {
+	var result *engineSettingsRecord
+	err := enginecoord.Update(parent, enginecoord.SettingsJournal, func(current []byte) ([]byte, error) {
 		fresh, err := decodeSettingsJournal(current)
 		if err != nil {
 			return nil, err
 		}
-		before, after := baseline[engine], fresh[engine]
-		if (before == nil) != (after == nil) || before != nil && !reflect.DeepEqual(durableRecord(before), durableRecord(after)) {
-			return nil, errSettingsConflict
+		before := fresh[engine]
+		var private *engineSettingsRecord
+		if before != nil {
+			copied := *before
+			copied.Receipts = maps.Clone(before.Receipts)
+			private = &copied
 		}
-		if after != nil && reflect.DeepEqual(durableRecord(after), durableRecord(next)) {
+		next, err := change(private)
+		if err != nil {
+			return nil, err
+		}
+		if next == nil || before != nil && sameDurableRecord(before, next) {
+			result = before
 			return nil, nil
+		}
+		if next.Snapshot.Engine != engine {
+			return nil, errInvalidSettingsCandidate
 		}
 		if before != nil && next.Snapshot.Revision < before.Snapshot.Revision {
 			return nil, errInvalidSettingsCandidate
@@ -240,6 +269,11 @@ func commitSettingsRecord(parent, engine string, baseline map[string]*engineSett
 		if err != nil || !reflect.DeepEqual(durableRecord(&published), durableRecord(stored[engine])) {
 			return nil, errInvalidSettingsCandidate
 		}
+		result = stored[engine]
 		return data, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
