@@ -1,0 +1,44 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package enginecoord
+
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrUncertain means durability could not be established or required data is
+// missing. Do not act on a failed transaction; inspect or reconcile first.
+var ErrUncertain = errors.New("store durability uncertain")
+
+func (r Resource) storeName() (string, error) {
+	switch r {
+	case DesiredState:
+		return "engine-state.json", nil
+	case SettingsJournal:
+		return "engine-settings-operations.json", nil
+	default:
+		return "", fmt.Errorf("%w: resource has no store", ErrUnsafe)
+	}
+}
+
+// Read returns the current bytes under exclusive store coordination. A nil
+// result with no error means first absence, not an existing empty file. Read
+// can create or sync control metadata but does not rewrite the data file.
+// The parent and control namespace must remain in place as for TryLock.
+func Read(parent string, resource Resource) ([]byte, error) {
+	return transactStore(parent, resource, nil)
+}
+
+// Update reloads the store and calls change once under exclusive coordination.
+// The transform must be short, pure, and synchronous: no I/O or nested locks.
+// Nil current means first absence. Nil output leaves data unchanged; a nonnil
+// empty slice publishes an empty file. The callback's error rejects the change.
+func Update(parent string, resource Resource, change func(current []byte) ([]byte, error)) error {
+	if change == nil {
+		return fmt.Errorf("%w: missing store transform", ErrUnsafe)
+	}
+	_, err := transactStore(parent, resource, change)
+	return err
+}
