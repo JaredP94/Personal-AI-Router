@@ -18,7 +18,9 @@ import (
 func hdiutil(args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, "/usr/bin/hdiutil", args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, "/usr/bin/hdiutil", args...)
+	cmd.WaitDelay = 5 * time.Second
+	return cmd.CombinedOutput()
 }
 
 func diskImage(t *testing.T, args ...string) {
@@ -43,8 +45,16 @@ func TestEngineFolderOnAnotherDisk(t *testing.T) {
 	// A failed or timed out attach can still leave the image mounted.
 	attached := false
 	t.Cleanup(func() {
-		if out, err := hdiutil("detach", "-quiet", "-force", folder); err != nil && attached {
-			t.Errorf("hdiutil detach: %v %s", err, out)
+		var st, parent unix.Stat_t
+		if unix.Lstat(folder, &st) != nil || unix.Lstat(root, &parent) != nil || st.Dev == parent.Dev {
+			return
+		}
+		if out, err := hdiutil("detach", "-quiet", "-force", folder); err != nil {
+			if attached {
+				t.Errorf("hdiutil detach: %v %s", err, out)
+			} else {
+				t.Logf("hdiutil detach: %v %s", err, out)
+			}
 		}
 	})
 	diskImage(t, "attach", "-quiet", "-nobrowse", "-owners", "on", "-mountpoint", folder, image)

@@ -62,7 +62,8 @@ type EngineLock struct {
 
 // OpenEngine takes the lock of engine without waiting and reads its record,
 // which can wait for the record store (2 s now) and create or sync control
-// files. It succeeds when the record is unfinished. On error no lock stays held.
+// files. It succeeds when the record is unfinished. On error no lock stays held,
+// and any error blocks the engine, whether or not it matches ErrUncertain.
 func OpenEngine(parent string, engine Resource) (*EngineLock, error) {
 	names, err := namespaceOf(engine)
 	if err != nil {
@@ -183,7 +184,8 @@ func (o *Operation) Effects() error {
 // Finish records that no writer remains and the result is on disk; first join
 // the children, check the result and flush it. It does not say that the engine
 // is installed, since a fully cleaned up failed install is finished too, so do
-// not infer that from kind or phase. After any error the engine is unfinished.
+// not infer that from kind or phase. After any error the caller treats the engine
+// as unfinished, although a later holder may still read finished.
 func (o *Operation) Finish() error {
 	if !o.open() || !o.saved {
 		return errCallOrder
