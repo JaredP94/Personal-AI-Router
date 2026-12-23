@@ -100,6 +100,9 @@ func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, 
 	fromOutside := false
 	if op.Retry() {
 		// An earlier attempt stopped part way, so nothing on disk is trusted.
+		if err := r.allowed(); err != nil {
+			return err
+		}
 		if e.portInUse(ctx, st) {
 			return fmt.Errorf("stop %s before installing it again; its server port must be available", st.manifest.DisplayName)
 		}
@@ -243,13 +246,18 @@ func (r *installRun) precheck(ctx context.Context) (done bool, err error) {
 			return false, fmt.Errorf("cannot install engine %q for port %d: the port is occupied by a service that did not identify as %s; use the existing service or choose another port", engine, port, st.manifest.DisplayName)
 		}
 	}
-	if inst == nil {
-		return false, fmt.Errorf("engine %q has no install block for this platform", engine)
+	return false, r.allowed()
+}
+
+// allowed refuses a manifest that must not be installed, first attempt or retry.
+func (r *installRun) allowed() error {
+	if r.inst == nil {
+		return fmt.Errorf("engine %q has no install block for this platform", r.engine)
 	}
-	if inst.ModeOrDefault() == "admin" {
-		return false, fmt.Errorf("engine %q declares an admin install, which is refused (engine-manager is user-mode only)", engine)
+	if r.inst.ModeOrDefault() == "admin" {
+		return fmt.Errorf("engine %q declares an admin install, which is refused (engine-manager is user-mode only)", r.engine)
 	}
-	return false, nil
+	return nil
 }
 
 func (r *installRun) fetch(ctx context.Context) error {

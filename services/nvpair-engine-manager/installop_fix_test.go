@@ -416,3 +416,38 @@ func TestInstallOpStageNotOurs(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallOpRetryRefusedManifest(t *testing.T) {
+	for _, how := range []string{"admin", "no-block"} {
+		t.Run(how, func(t *testing.T) {
+			f := newOpFix(t)
+			f.half("ollama")
+			f.earlierBoot("ollama")
+			if how == "admin" {
+				f.setInstall("ollama", func(i *Install) { i.Mode = "admin" })
+			} else {
+				// A copy outside needs no installer, so only the check refuses.
+				if err := fixtureWrite(f.home+"/Applications/ollama", "users"); err != nil {
+					t.Fatal("fixture")
+				}
+				st, err := f.e.state("ollama")
+				if err != nil {
+					t.Fatal("state")
+				}
+				st.plat.Install = nil
+			}
+			_ = f.lock("ollama").Close()
+			_ = os.Remove(f.ctl + "/seen")
+			before, intent := snapshot(f.base), f.intent("ollama")
+			if err := f.install("ollama"); err == nil {
+				t.Fatal("G1 the retry was accepted")
+			}
+			if f.phase("ollama") != "effects" || snapshot(f.base) != before || f.intent("ollama") != intent {
+				t.Fatal("G2 something changed")
+			}
+			if strings.Contains(content(f.ctl+"/seen"), "download") {
+				t.Fatal("G3 it downloaded")
+			}
+		})
+	}
+}
