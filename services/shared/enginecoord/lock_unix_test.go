@@ -146,7 +146,8 @@ func TestDistinctResources(t *testing.T) {
 	if !supportedFixture(t, parent, DesiredState) {
 		return
 	}
-	resources := []Resource{DesiredState, SettingsJournal, Ollama, LlamaCPP, LMStudio, OMLX}
+	resources := []Resource{DesiredState, SettingsJournal, Ollama, LlamaCPP, LMStudio, OMLX,
+		ollamaRecord, llamaCPPRecord, lmStudioRecord, omlxRecord}
 	start := make(chan struct{})
 	type result struct {
 		r   Resource

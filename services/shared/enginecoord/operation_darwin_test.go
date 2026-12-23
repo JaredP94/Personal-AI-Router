@@ -15,11 +15,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func diskImage(t *testing.T, args ...string) {
-	t.Helper()
+func hdiutil(args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", args...).CombinedOutput(); err != nil {
+	return exec.CommandContext(ctx, "/usr/bin/hdiutil", args...).CombinedOutput()
+}
+
+func diskImage(t *testing.T, args ...string) {
+	t.Helper()
+	if out, err := hdiutil(args...); err != nil {
 		t.Fatalf("hdiutil %s: %v %s", args[0], err, out)
 	}
 }
@@ -36,8 +40,15 @@ func TestEngineFolderOnAnotherDisk(t *testing.T) {
 	op := begin(t, held)
 	image := filepath.Join(testParent(t), "other.dmg")
 	diskImage(t, "create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "other", image)
+	// A failed or timed out attach can still leave the image mounted.
+	attached := false
+	t.Cleanup(func() {
+		if out, err := hdiutil("detach", "-quiet", "-force", folder); err != nil && attached {
+			t.Errorf("hdiutil detach: %v %s", err, out)
+		}
+	})
 	diskImage(t, "attach", "-quiet", "-nobrowse", "-owners", "on", "-mountpoint", folder, image)
-	t.Cleanup(func() { diskImage(t, "detach", "-quiet", "-force", folder) })
+	attached = true
 	var st, parent unix.Stat_t
 	must(t, unix.Lstat(folder, &st))
 	must(t, unix.Lstat(root, &parent))

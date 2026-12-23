@@ -311,6 +311,38 @@ func TestBeginNeedsTheBootIdentity(t *testing.T) {
 	}
 }
 
+// The boot value can become unreadable between Begin and Effects.
+func TestEffectsNeedsTheBootIdentity(t *testing.T) {
+	if _, ok := engineRoot(t); !ok {
+		return
+	}
+	failure := errors.New("synthetic read failure")
+	boot := currentBoot(t)
+	for _, data := range []string{"",
+		recordBytes(Ollama, kindInstall, boot, phaseFinished),
+		recordBytes(Ollama, kindInstall, earlierBootID, phaseEffects),
+	} {
+		root, held := openWith(t, Ollama, data)
+		op := begin(t, held)
+		read := held.readBoot
+		held.readBoot = func() (string, error) { return "", failure }
+		held.update = func(string, Resource, func([]byte) ([]byte, error)) error {
+			t.Error("a save ran without a boot identity")
+			return nil
+		}
+		err := op.Effects()
+		if !errors.Is(err, ErrNoBootID) || !errors.Is(err, failure) || errors.Is(err, ErrUnfinished) {
+			t.Errorf("effects without a boot identity: %v", err)
+		}
+		assertRecord(t, root, Ollama, data)
+		// Nothing was saved, so a second call with a readable value is allowed.
+		held.readBoot, held.update = read, Update
+		if err := op.Effects(); err != nil {
+			t.Errorf("effects with a readable value again: %v", err)
+		}
+	}
+}
+
 // Only Ollama and LlamaCPP may be retried after a restart, and only by Begin.
 func TestEarlierBoot(t *testing.T) {
 	if _, ok := engineRoot(t); !ok {
@@ -647,10 +679,51 @@ func TestFailedEffectsSave(t *testing.T) {
 				if !*reached {
 					t.Fatal("the fault was not reached")
 				}
-				if stage != syncPublication && stage != releaseLock {
+				published := stage == syncPublication || stage == releaseLock
+				if published {
+					record, err := decodeRecord([]byte(readRecord(t, root, Ollama)), engineNames[Ollama])
+					must(t, err)
+					if record == nil || record.Phase != phaseEffects || record.Boot != boot {
+						t.Errorf("published record is %+v", record)
+					}
+				} else {
 					assertRecord(t, root, Ollama, data)
 				}
 				wantSpent(t, held, op)
+				must(t, held.Close())
+
+				// What the next holder reads, by the order of the store's steps.
+				var want error
+				switch {
+				case published:
+					want = ErrUnfinished // the new record is in place
+				case prior == "retry":
+					want = ErrUnfinished // the old record is in place
+				case prior == "finished":
+					want = nil
+				case stage == writeTemp || stage == syncTemp || stage == closeTemp || stage == createMarker:
+					want = nil // a first save that failed before the marker existed
+				case stage == syncMarker || stage == syncControl || stage == syncDataDirectory || stage == renameTemp:
+					want = ErrUncertain // the marker exists and the data does not
+				default:
+					t.Fatalf("no expectation for stage %s", stage)
+				}
+				next, err := OpenEngine(root, Ollama)
+				if next != nil {
+					defer func() { must(t, next.Close()) }()
+				}
+				switch {
+				case want == ErrUncertain:
+					if next != nil || !errors.Is(err, ErrUncertain) {
+						t.Errorf("next holder opened with %v, want %v", err, want)
+					}
+				case err != nil:
+					t.Errorf("next holder cannot open: %v", err)
+				default:
+					if got := next.Unfinished(); !errors.Is(got, want) {
+						t.Errorf("next holder reads %v, want %v", got, want)
+					}
+				}
 			})
 		}
 	}
