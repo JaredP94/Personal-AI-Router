@@ -64,6 +64,7 @@ type installRun struct {
 	exists    bool // archive: an earlier install is being replaced
 	oldID     string
 	stage     string
+	made      os.FileInfo // the folder created at stage
 	published bool
 }
 
@@ -298,6 +299,9 @@ func (r *installRun) applyArchive(ctx context.Context) error {
 		return err
 	}
 	r.stage = stage
+	if r.made, err = os.Lstat(stage); err != nil {
+		return err
+	}
 	if stage, err = filepath.EvalSymlinks(stage); err != nil {
 		return err
 	}
@@ -386,6 +390,13 @@ func (r *installRun) applyCommand(ctx context.Context) error {
 // no context: a cancelled install is undone too.
 func (r *installRun) undo(cause error) error {
 	e, st := r.e, r.st
+	// A rename or swap may have taken effect although it reported an error, and
+	// the stage path may then hold the user's old installation.
+	if r.stage != "" {
+		if now, err := os.Lstat(r.stage); err != nil || !os.SameFile(r.made, now) {
+			return fmt.Errorf("%w; the stage folder is not the one made for this install, the engine stays blocked", cause)
+		}
+	}
 	// A retry answers for the earlier attempt's leftovers as well as its own.
 	targets := append([]string(nil), r.leftovers...)
 	if r.archive {

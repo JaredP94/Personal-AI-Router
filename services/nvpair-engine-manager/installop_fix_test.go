@@ -5,7 +5,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -354,5 +356,63 @@ func TestInstallOpWrongLock(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A rename or swap may take effect and still report an error.
+func TestInstallOpStageNotOurs(t *testing.T) {
+	for _, how := range []string{"swapped", "renamed", "replaced"} {
+		t.Run(how, func(t *testing.T) {
+			f := newOpFix(t)
+			dir := f.dir("llamacpp")
+			if how != "renamed" {
+				f.installed("llamacpp")
+				f.archive = fixtureArchive(map[string]string{"llama-server": "newer server"})
+				f.setInstall("llamacpp", func(i *Install) {
+					fetch := *i.Fetch
+					fetch.SHA256 = fmt.Sprintf("%x", sha256.Sum256(f.archive))
+					i.Fetch = &fetch
+				})
+			}
+			before, intent := snapshot(dir), f.intent("llamacpp")
+			var stagePath string
+			installOpVerify = func(_ context.Context, stage string, _ *ArchiveInstall) error {
+				stagePath = stage
+				var err error
+				switch how {
+				case "swapped":
+					err = swapArchiveDirectories(stage, dir)
+				case "renamed":
+					err = renameArchiveNew(stage, dir)
+				case "replaced":
+					err = errors.Join(os.Rename(stage, f.root+"/aside"), fixtureWrite(stage+"/other", "other"))
+				}
+				if err != nil {
+					t.Error("fixture")
+				}
+				return errors.New("reported failure")
+			}
+			if err := f.install("llamacpp"); err == nil {
+				t.Fatal("F1 a failed install succeeded")
+			}
+			switch how {
+			case "swapped":
+				if snapshot(stagePath) != before || content(dir+"/llama-server") != "newer server" {
+					t.Fatal("F2 the old installation changed")
+				}
+			case "renamed":
+				if content(dir+"/llama-server") != "new server" {
+					t.Fatal("F3 the renamed stage changed")
+				}
+			case "replaced":
+				if snapshot(dir) != before || content(stagePath+"/other") != "other" {
+					t.Fatal("F4 something was removed")
+				}
+			}
+			f.stays("llamacpp")
+			if f.intent("llamacpp") != intent {
+				t.Fatal("F5 intent changed")
+			}
+		})
 	}
 }
