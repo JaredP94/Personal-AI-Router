@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"reflect"
@@ -336,6 +337,21 @@ func (e *Executor) ConfigureLaunch(ctx context.Context, p settings.Configure, re
 	// just like Start/Stop/SetPort; a stale probe cannot adopt a vacated port.
 	st.lockOperation()
 	defer st.unlockOperation()
+	return e.configureLaunchLocked(ctx, st, p, rebind, func(checkResume bool) error {
+		if checkResume {
+			if enabled, known, err := e.desired.get(p.Engine); err == nil && known && !enabled {
+				return errNoResume
+			}
+		}
+		return nil
+	})
+}
+
+var errNoResume = errors.New("resume not allowed")
+
+// configureLaunchLocked applies launch settings and compensation while the
+// caller holds st.opMu.
+func (e *Executor) configureLaunchLocked(ctx context.Context, st *engineState, p settings.Configure, rebind func(context.Context, bool) error, allowLaunch func(checkResume bool) error) (settings.LaunchState, error) {
 	if err := ctx.Err(); err != nil {
 		return settings.LaunchState{}, err
 	}
@@ -398,7 +414,7 @@ func (e *Executor) ConfigureLaunch(ctx context.Context, p settings.Configure, re
 		}
 		failed := stopErr != nil || fileErr != nil || proxyErr != nil
 		if !failed && stopped {
-			failed = e.doStart(restoreCtx, st, p.Engine, startOpts{RequireOwned: true, Bind: previousBind}) != nil
+			failed = allowLaunch(false) != nil || e.doStart(restoreCtx, st, p.Engine, startOpts{RequireOwned: true, Bind: previousBind}) != nil
 		}
 		if failed && p.Engine != "omlx" {
 			if err := stopAttempt(); err != nil {
@@ -449,10 +465,13 @@ func (e *Executor) ConfigureLaunch(ctx context.Context, p settings.Configure, re
 		return rollback()
 	}
 	resume := p.Resume
-	if enabled, known, err := e.desired.get(p.Engine); err == nil && known && !enabled && !old.Running {
+	if resume && !old.Running && errors.Is(allowLaunch(true), errNoResume) {
 		resume = false
 	}
 	if p.Engine != "omlx" && ((changed && old.Running) || resume) {
+		if allowLaunch(false) != nil {
+			return rollback()
+		}
 		startAttempted = true
 		opts := startOpts{RequireOwned: true}
 		if old.Running {
