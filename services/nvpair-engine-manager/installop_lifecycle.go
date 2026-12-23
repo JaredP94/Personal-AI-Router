@@ -247,9 +247,9 @@ func (e *Executor) shutdownStop(st *engineState, engine string) error {
 		return e.doStop(st, engine) // signals nothing
 	}
 	return e.underEngineLock(engine, func(held *enginecoord.EngineLock, err error) error {
+		// The caller logs the reason and may try again.
 		if why := blocked(held, err); why != nil {
-			slog.Warn("engine left running at shutdown", "engine", engine, "err", why)
-			return nil
+			return fmt.Errorf("engine left running: %w", why)
 		}
 		return e.doStop(st, engine)
 	})

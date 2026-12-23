@@ -860,6 +860,34 @@ func TestLifecycleShutdown(t *testing.T) {
 		f.free("ollama")
 		f.free("lmstudio")
 	})
+	t.Run("retried-after-release", func(t *testing.T) {
+		f := newLifeFix(t)
+		f.external("lmstudio")
+		holder := f.peer("hold", "lmstudio")
+		waitFor(t, "the holder", func() bool { return f.flag("held") })
+		f.swept()
+		if !f.serving("lmstudio") || strings.Contains(f.seen(), "stopcmd-") {
+			t.Fatalf("H7 %s", f.seen())
+		}
+		f.set("release")
+		_ = holder.Wait()
+		f.swept()
+		if f.serving("lmstudio") {
+			t.Fatalf("H8 the second caller did not stop it %s", f.seen())
+		}
+		f.free("lmstudio")
+	})
+	t.Run("blocked-for-good", func(t *testing.T) {
+		f := newLifeFix(t)
+		f.external("lmstudio")
+		f.unfinished("lmstudio")
+		f.swept()
+		f.swept()
+		if !f.serving("lmstudio") || f.ran() {
+			t.Fatalf("H9 %s", f.seen())
+		}
+		f.free("lmstudio")
+	})
 	t.Run("adopted-clear", func(t *testing.T) {
 		f := newLifeFix(t)
 		f.external("lmstudio")
