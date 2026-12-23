@@ -19,9 +19,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -96,10 +98,24 @@ func newOpFix(t *testing.T) *opFix {
 		"INSTALLOP_APPS": env.apps, "INSTALLOP_MODELS": env.models, "INSTALLOP_ROOT": env.root} {
 		t.Setenv(k, v)
 	}
+	// A re-executed race binary otherwise sleeps a second on exit.
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	t.Cleanup(func() {
+		installOpPoint = func(string) {}
+		writable(d)
+	})
 	f := &opFix{opEnv: env, t: t, ports: map[string]int{}, archive: fixtureArchive(map[string]string{"llama-server": "new server"})}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		engine := strings.TrimPrefix(r.URL.Path, "/")
 		f.observe("download-" + engine)
+		if f.flag("hang-download") {
+			// A flag, not f.serve: the request comes from another process.
+			f.set("at")
+			for deadline := time.Now().Add(10 * time.Second); !f.flag("release") && time.Now().Before(deadline); {
+				time.Sleep(2 * time.Millisecond)
+			}
+			return
+		}
 		if f.serve != nil && f.serve(w, engine) {
 			return
 		}
@@ -306,7 +322,11 @@ func (f *opFix) run(ctx context.Context, op, engine string) error {
 	held := f.lock(engine)
 	defer held.Close()
 	if op == "install" {
-		return f.e.installOp(ctx, held, engine)
+		err := f.e.installOp(ctx, held, engine)
+		if err == nil {
+			f.holdClaim(engine)
+		}
+		return err
 	}
 	return f.e.uninstallOp(ctx, held, engine)
 }
@@ -340,7 +360,17 @@ func TestInstallOpChild(t *testing.T) {
 	kind, engine, dir := args[1], args[2], args[3]
 	env := opEnv{base: os.Getenv("INSTALLOP_BASE"), ctl: os.Getenv("INSTALLOP_CTL"), apps: os.Getenv("INSTALLOP_APPS"), home: os.Getenv("HOME")}
 	env.observe(kind + "cmd-" + engine)
+	hung := false
+	defer func() {
+		if hung {
+			env.set("ended")
+		}
+	}()
 	hang := func() {
+		hung = true
+		if err := os.WriteFile(env.ctl+"/pid", []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			os.Exit(3)
+		}
 		env.set("started")
 		deadline := time.Now().Add(30 * time.Second)
 		for !env.flag("release") && time.Now().Before(deadline) {
@@ -351,6 +381,11 @@ func TestInstallOpChild(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
+	}
+	if kind == "grand" {
+		hang()
+		env.observe("released-" + engine)
+		return
 	}
 	if kind == "uninstall" {
 		_ = os.Remove(dir + "/Ollama.app/lib")
@@ -369,8 +404,11 @@ func TestInstallOpChild(t *testing.T) {
 	if env.flag("hang-" + engine) {
 		hang()
 	}
-	if env.flag("fail-" + engine) {
-		os.Exit(1)
+	if env.flag("holdpipe-" + engine) {
+		// A grandchild that keeps the command's output open after the command is killed.
+		cmd := exec.Command(os.Args[0], "-test.run=^TestInstallOpChild$", "--", "child", "grand", engine, dir)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		_ = cmd.Run()
 	}
 	if engine == "ollama" {
 		_ = fixtureWrite(dir+"/Ollama.app/lib", "library")
@@ -382,12 +420,35 @@ func TestInstallOpChild(t *testing.T) {
 			_ = os.Chmod(dir+"/Ollama.app/locked", 0o500)
 		}
 	}
+	if env.flag("fail-" + engine) {
+		os.Exit(1)
+	}
 	_ = fixtureWrite(bin, "whole "+engine)
 }
 
-// unstick lets the temporary folder be removed.
-func unstick(t *testing.T, path string) {
-	t.Cleanup(func() { _ = os.Chmod(path, 0o700) })
+// writable lets the temporary folder be removed after a test locked part of it.
+func writable(root string) {
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, _ error) error {
+		if d != nil && d.Type()&fs.ModeSymlink == 0 {
+			_ = os.Chmod(p, 0o700)
+		}
+		return nil
+	})
 }
 
-var _ = flag.Args
+// holdClaim keeps the llama.cpp claim valid on Linux, where a folder's identity
+// is its change time and writing the marker moves it. The shipped manifest
+// installs this archive on macOS only.
+func (f *opFix) holdClaim(engine string) {
+	dir := f.dir(engine)
+	data, err := os.ReadFile(installMarkerPath(dir))
+	var marker installMarker
+	if runtime.GOOS != "linux" || engine != "llamacpp" || err != nil || json.Unmarshal(data, &marker) != nil {
+		return
+	}
+	marker.Identity = fileIdentity(dir)
+	// Rewriting the file in place leaves the folder unchanged.
+	if data, err = json.Marshal(marker); err != nil || os.WriteFile(installMarkerPath(dir), data, 0o600) != nil {
+		f.t.Fatal("claim fixture")
+	}
+}
