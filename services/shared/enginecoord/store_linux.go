@@ -33,6 +33,7 @@ const (
 	syncMarker        storeStage = "sync marker"
 	syncControl       storeStage = "sync control"
 	syncDataDirectory storeStage = "sync data directory"
+	releaseLock       storeStage = "release lock"
 )
 
 func (tx *storeTxn) before(stage storeStage) error {
@@ -64,9 +65,17 @@ func transactStoreWithProbe(parent string, resource Resource, change func([]byte
 	if err != nil {
 		return nil, err
 	}
+	published := false
 	defer func() {
-		if closeErr := lock.Close(); closeErr != nil {
+		var releaseFault error
+		if probe != nil {
+			releaseFault = probe(releaseLock)
+		}
+		if closeErr := errors.Join(releaseFault, lock.Close()); closeErr != nil {
 			result = nil
+			if published {
+				closeErr = fmt.Errorf("%w: release store lock: %w", ErrUncertain, closeErr)
+			}
 			err = errors.Join(err, closeErr)
 		}
 	}()
@@ -124,7 +133,9 @@ func transactStoreWithProbe(parent string, resource Resource, change func([]byte
 	if next == nil {
 		return nil, tx.verifyData(file)
 	}
-	return nil, tx.publish(file, next)
+	err = tx.publish(file, next)
+	published = err == nil
+	return nil, err
 }
 
 // Stat before opening to reject special objects, then check that the pinned
@@ -291,6 +302,14 @@ func (tx *storeTxn) publish(old *os.File, next []byte) (err error) {
 		if err := tx.recordInitialization(); err != nil {
 			return err
 		}
+	}
+	if old == nil {
+		// The marker now blocks the store until the data is published.
+		defer func() {
+			if err != nil && !renamed {
+				err = fmt.Errorf("%w: incomplete first publication: %w", ErrUncertain, err)
+			}
+		}()
 	}
 	if err := tx.before(renameTemp); err != nil {
 		return fmt.Errorf("rename store temp: %w", err)

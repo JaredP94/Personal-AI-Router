@@ -349,6 +349,69 @@ func TestPublicationFailures(t *testing.T) {
 		}
 		assertStore(t, p, DesiredState, "new")
 	})
+	t.Run("first publication rename", func(t *testing.T) {
+		p := testParent(t)
+		if !supportedStoreFixture(t, p) {
+			return
+		}
+		_, err := transactStoreWithProbe(p, DesiredState, writeNew, failStoreStage("rename", fault))
+		if !errors.Is(err, fault) {
+			t.Error("first publication failure lost its cause")
+		}
+		if !errors.Is(err, ErrUncertain) {
+			t.Error("blocked first publication was reported as rejected")
+		}
+		mustBeAbsent(t, filepath.Join(p, desiredFile))
+		entries, err := filepath.Glob(filepath.Join(p, ".engine-state.json.tmp-*"))
+		must(t, err)
+		if len(entries) != 0 {
+			t.Error("failed first publication left its temp")
+		}
+		if got, err := Read(p, DesiredState); got != nil || !errors.Is(err, ErrUncertain) {
+			t.Error("failed first publication became first absence")
+		}
+	})
+	t.Run("release after publication", func(t *testing.T) {
+		p := testParent(t)
+		if !supportedStoreFixture(t, p) {
+			return
+		}
+		must(t, os.WriteFile(filepath.Join(p, desiredFile), []byte("old"), 0o600))
+		_, err := transactStoreWithProbe(p, DesiredState, writeNew, failStoreStage("release lock", fault))
+		if !errors.Is(err, fault) {
+			t.Error("release failure lost its cause")
+		}
+		if !errors.Is(err, ErrUncertain) {
+			t.Error("durable publication was reported as rejected")
+		}
+		assertStore(t, p, DesiredState, "new")
+	})
+	t.Run("release without publication", func(t *testing.T) {
+		p := testParent(t)
+		if !supportedStoreFixture(t, p) {
+			return
+		}
+		must(t, os.WriteFile(filepath.Join(p, desiredFile), []byte("old"), 0o600))
+		reject := errors.New("synthetic transform rejection")
+		for _, tc := range []struct {
+			name   string
+			change func([]byte) ([]byte, error)
+			cause  error
+		}{
+			{"read", nil, nil},
+			{"no-op", func([]byte) ([]byte, error) { return nil, nil }, nil},
+			{"rejected", func([]byte) ([]byte, error) { return nil, reject }, reject},
+		} {
+			got, err := transactStoreWithProbe(p, DesiredState, tc.change, failStoreStage("release lock", fault))
+			if got != nil || !errors.Is(err, fault) || (tc.cause != nil && !errors.Is(err, tc.cause)) {
+				t.Errorf("release failure lost its cause on %s", tc.name)
+			}
+			if errors.Is(err, ErrUncertain) {
+				t.Errorf("release failure without publication was uncertain on %s", tc.name)
+			}
+		}
+		assertStore(t, p, DesiredState, "old")
+	})
 	t.Run("initial marker barrier", func(t *testing.T) {
 		p := testParent(t)
 		if !supportedStoreFixture(t, p) {
