@@ -1,0 +1,106 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Issue 73 Linux standalone llmster experiment
+
+# Fork-only, one explicitly marked push, and no workflow reruns or PR trigger.
+# This is evidence collection, not a required check or a distribution job.
+on:
+    push:
+        branches: [ci/issue-73-linux-llmster]
+        paths:
+            - '.github/workflows/issue73-linux-llmster.yml'
+            - '.github/experiments/issue73_linux_*.py'
+
+permissions: {}
+
+jobs:
+    standalone:
+        if: >-
+            github.repository == 'JaredP94/Personal-AI-Router' &&
+            github.run_attempt == 1 &&
+            contains(github.event.head_commit.message, '[run-issue73-once]')
+        runs-on: ubuntu-22.04
+        timeout-minutes: 18
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - name: Verify native guest and build engine-manager from exact published source
+              run: |
+                  set -euo pipefail
+                  umask 077
+                  test "$(id -u)" -ne 0
+                  test "$(uname -sm)" = 'Linux x86_64'
+                  . /etc/os-release
+                  test "$ID" = ubuntu
+                  test "$VERSION_ID" = 22.04
+                  grep -m1 '^flags[[:space:]]*:' /proc/cpuinfo | grep -qw avx
+                  grep -m1 '^flags[[:space:]]*:' /proc/cpuinfo | grep -qw avx2
+                  ldconfig -p | awk '$1=="libatomic.so.1"{a=1} $1=="libgomp.so.1"{b=1} END{exit !(a && b)}'
+                  test "$(df --output=avail -k /var/lib | tail -1)" -gt 11534336
+                  /usr/bin/python3 -Bc 'import sys, tarfile; assert sys.version_info >= (3, 10) and hasattr(tarfile, "data_filter")'
+                  printf 'guest=Ubuntu_%s_%s kernel=%s CPU_flags=avx,avx2 libatomic=present libgomp=present glibc=%s\n' \
+                    "$VERSION_ID" 'x86_64' "$(uname -r)" "$(getconf GNU_LIBC_VERSION)"
+                  go version
+                  repo=https://github.com/JaredP94/Personal-AI-Router.git
+                  script_dir="$RUNNER_TEMP/issue73-ci"
+                  source_dir="$RUNNER_TEMP/issue73-src"
+                  commit=3a0d67892ffe0f4890c1701767c6b3f788d3c179
+                  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+                  git init -q "$script_dir"
+                  git -C "$script_dir" -c credential.helper= fetch -q --depth=1 "$repo" "$GITHUB_SHA"
+                  git -C "$script_dir" checkout -q --detach FETCH_HEAD
+                  test "$(git -C "$script_dir" rev-parse HEAD)" = "$GITHUB_SHA"
+                  git init -q "$source_dir"
+                  git -C "$source_dir" -c credential.helper= fetch -q --depth=1 "$repo" refs/tags/v0.10.0
+                  git -C "$source_dir" checkout -q --detach FETCH_HEAD
+                  test "$(git -C "$source_dir" rev-parse HEAD)" = "$commit"
+                  test -z "$(git -C "$source_dir" status --porcelain)"
+                  version=$(jq -er '.components["nvpair-engine-manager"]' "$source_dir/services/versions.json")
+                  test "$version" = '1.5.0'
+                  export GOCACHE="$RUNNER_TEMP/issue73-gocache" GOMODCACHE="$RUNNER_TEMP/issue73-modcache"
+                  export GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1
+                  export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+                  manager="$RUNNER_TEMP/nvpair-engine-manager"
+                  (cd "$source_dir/services/nvpair-engine-manager" &&
+                    go build -mod=readonly -trimpath -buildvcs=true -ldflags "-X main.Version=$version" -o "$manager" .)
+                  test -z "$(git -C "$source_dir" status --porcelain)"
+                  go version -m "$manager" > "$RUNNER_TEMP/issue73-build-info.txt"
+                  grep -F "vcs.revision=$commit" "$RUNNER_TEMP/issue73-build-info.txt"
+                  grep -F 'vcs.modified=false' "$RUNNER_TEMP/issue73-build-info.txt"
+                  file "$manager" | grep -F 'ELF 64-bit LSB executable, x86-64'
+                  printf 'manager_scope=clean_Linux_source_build_not_published_asset sha256=%s\n' \
+                    "$(sha256sum "$manager" | cut -d' ' -f1)"
+            - name: Verify vendor archive, bootstrap offline and measure one cancellation
+              run: |
+                  set -euo pipefail
+                  umask 077
+                  fixture=$(sudo -n mktemp -d /var/lib/pair-issue73.XXXXXXXX)
+                  # sudo only provisions a fresh nologin account and transient units;
+                  # neither vendor code, go output nor the probe runs privileged.
+                  work="$fixture/work"
+                  sudo -n useradd --system --user-group --no-create-home --home-dir "$work/home" --shell /usr/sbin/nologin pairlms73
+                  chmod go-rwx "$HOME"
+                  sudo -n chmod 0755 "$fixture"
+                  sudo -n install -d -m 0700 -o pairlms73 -g pairlms73 "$work" "$work/home"
+                  sudo -n install -m 0555 "$RUNNER_TEMP/nvpair-engine-manager" "$fixture/nvpair-engine-manager"
+                  sudo -n install -m 0444 "$RUNNER_TEMP"/issue73-ci/.github/experiments/issue73_linux_*.py "$fixture/"
+                  unit() {
+                    local phase=$1 offline=$2 limit=$3
+                    shift 3
+                    sudo -n systemd-run --unit="pair-issue73-$phase" --wait --pipe --collect --quiet \
+                      --property=User=pairlms73 --property=Group=pairlms73 --property=NoNewPrivileges=yes \
+                      --property=CapabilityBoundingSet= --property=PrivateTmp=yes --property=ProtectHome=yes \
+                      --property=ProtectSystem=strict --property="ReadWritePaths=$work" \
+                      --property="WorkingDirectory=$work" --property="PrivateNetwork=$offline" \
+                      --property="RuntimeMaxSec=$limit" --property=TimeoutStopSec=65 \
+                      --property=LimitFSIZE=2147483648 \
+                      /usr/bin/env -i "HOME=$work/home" USER=pairlms73 LOGNAME=pairlms73 \
+                      PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C.UTF-8 TZ=UTC \
+                      /usr/bin/python3 -IB "$@" </dev/null
+                  }
+                  unit stage no 540 "$fixture/issue73_linux_stage.py" stage
+                  unit bootstrap yes 170 "$fixture/issue73_linux_stage.py" bootstrap
+                  unit probe no 225 "$fixture/issue73_linux_probe.py" "$fixture/nvpair-engine-manager"
+                  # Hosted VM disposal cleans the fixture; no model/cache/artifact upload.
