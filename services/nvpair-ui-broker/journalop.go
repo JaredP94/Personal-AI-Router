@@ -62,3 +62,18 @@ func acceptSettings(parent, engine, requestID, hash string, expected uint64, con
 		return record, nil
 	})
 }
+
+// admitAttempt says whether an attempt may still cause effects. A read is
+// enough: the caller holds the engine lock, and only a holder of that lock may
+// reclaim, so the answer cannot change before the caller releases it.
+func admitAttempt(parent, engine, attempt string) (*engineSettingsRecord, error) {
+	records, err := readSettingsJournal(parent)
+	if err != nil {
+		return nil, err
+	}
+	record := records[engine]
+	if record == nil || attempt == "" || record.Attempt != attempt || record.Snapshot.Phase != "applying" {
+		return nil, errSettingsConflict
+	}
+	return record, nil
+}

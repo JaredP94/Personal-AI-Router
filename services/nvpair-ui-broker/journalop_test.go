@@ -351,3 +351,44 @@ func TestJournalOpAccept(t *testing.T) {
 		}
 	})
 }
+
+func TestJournalOpAdmit(t *testing.T) {
+	admitOn := func(parent, attempt string) func() (*engineSettingsRecord, error) {
+		return func() (*engineSettingsRecord, error) { return admitAttempt(parent, "ollama", attempt) }
+	}
+	t.Run("current-attempt", func(t *testing.T) {
+		parent, supported := opStore(t, recordIn("applying"))
+		if !supported {
+			return
+		}
+		before := journalOpBytes(t, parent)
+		got, err := admitOn(parent, "a0")()
+		requireResult(t, got, err, recordIn("applying"))
+		requireUnchanged(t, parent, before)
+	})
+	for name, c := range map[string]struct {
+		phase, attempt, given string
+	}{
+		"no-record":       {"", "", "a0"},
+		"other-attempt":   {"applying", "a0", "a1"},
+		"empty-attempt":   {"applying", "a0", ""},
+		"record-has-none": {"applying", "", ""},
+		"idle":            {"idle", "a0", "a0"},
+		"succeeded":       {"succeeded", "a0", "a0"},
+		"failed":          {"failed", "a0", "a0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var records []*engineSettingsRecord
+			if c.phase != "" {
+				r := recordIn(c.phase)
+				r.Attempt = c.attempt
+				records = append(records, r)
+			}
+			parent, supported := opStore(t, records...)
+			if !supported {
+				return
+			}
+			requireNoEffect(t, parent, errSettingsConflict, admitOn(parent, c.given))
+		})
+	}
+}
