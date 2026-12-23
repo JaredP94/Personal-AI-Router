@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build linux || darwin
+
 package enginecoord
 
 import (
@@ -358,22 +360,7 @@ func TestLockNamespace(t *testing.T) {
 			mustBeAbsent(t, filepath.Join(sentinelDir, "ollama.lock"))
 		})
 	}
-	t.Run("unsupported_filesystem", func(t *testing.T) {
-		// The classification assertion also runs when this path is absent or
-		// not writable. When tmpfs is available, test the real mutation boundary.
-		if err := checkFilesystemType(0x01021994); !errors.Is(err, ErrUnsupported) {
-			t.Errorf("tmpfs classification: %v", err)
-		}
-		var st unix.Statfs_t
-		if unix.Statfs("/dev/shm", &st) == nil && st.Type == 0x01021994 {
-			p, err := os.MkdirTemp("/dev/shm", "pair-lock-test-")
-			if err == nil {
-				t.Cleanup(func() { must(t, os.RemoveAll(p)) })
-				wantLockError(t, p, Ollama, ErrUnsupported)
-				mustBeAbsent(t, filepath.Join(p, ".pair-control"))
-			}
-		}
-	})
+	t.Run("unsupported_filesystem", testUnsupportedFilesystem)
 	t.Run("replaced_entry", func(t *testing.T) {
 		p := testParent(t)
 		n := filepath.Join(p, "entry")
@@ -391,34 +378,6 @@ func TestLockNamespace(t *testing.T) {
 			t.Errorf("identity check accepted a replacement: %v", err)
 		}
 	})
-}
-
-// checkInheritedFDs inspects only the re-executed synthetic process's
-// descriptors and compares them with the three expected fixture objects.
-func checkInheritedFDs(t *testing.T, parent string) {
-	t.Helper()
-	control := filepath.Join(parent, ".pair-control")
-	paths := []string{parent, control, filepath.Join(control, "ollama.lock")}
-	var held []os.FileInfo
-	for _, path := range paths {
-		info, err := os.Stat(path)
-		must(t, err)
-		held = append(held, info)
-	}
-	entries, err := os.ReadDir("/proc/self/fd")
-	must(t, err)
-	for _, entry := range entries {
-		info, err := os.Stat(filepath.Join("/proc/self/fd", entry.Name()))
-		if os.IsNotExist(err) { // The enumeration descriptor is already closed.
-			continue
-		}
-		must(t, err)
-		for _, expected := range held {
-			if os.SameFile(info, expected) {
-				t.Errorf("exec inherited descriptor for %s", expected.Name())
-			}
-		}
-	}
 }
 
 // waitingHelper returns only after the helper signals readiness. Until
@@ -502,16 +461,12 @@ func helper(t *testing.T, mode, parent string) *exec.Cmd {
 
 func supportedFixture(t *testing.T, parent string, r Resource) bool {
 	t.Helper()
-	var st unix.Statfs_t
-	if err := unix.Statfs(parent, &st); err != nil {
-		t.Fatal(err)
-	}
-	if st.Type != 0xef53 {
+	if !supportedVolume(t, parent) {
 		wantLockError(t, parent, r, ErrUnsupported)
 		if _, err := os.Lstat(filepath.Join(parent, ".pair-control")); !os.IsNotExist(err) {
 			t.Fatal("unsupported filesystem mutated control namespace")
 		}
-		t.Log("verified unsupported Linux filesystem without mutation")
+		t.Log(unsupportedVolumeLog)
 		return false
 	}
 	return true

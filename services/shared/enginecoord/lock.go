@@ -69,7 +69,9 @@ type lockState struct {
 // path. Engine resources refer to the canonical direct children of that parent.
 // The caller must establish the correct parent, slot and writer authority;
 // this function does not inspect or resolve installation paths. Only Linux
-// with an EXT-family filesystem is currently supported.
+// with an EXT-family filesystem, and macOS with a local APFS volume that does
+// not ignore ownership, are currently supported. Access control lists,
+// including inherited ones, are not checked.
 //
 // All cooperating writers must keep the parent and the .pair-control namespace
 // (including lock files) in place. Acquisition checks for substitutions but
