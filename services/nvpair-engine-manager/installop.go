@@ -891,34 +891,25 @@ func flushWritten(base, models string, paths []string) error {
 		}
 		return nil
 	}
-	// An entry below root may vanish while another process tidies up; the
-	// folder that lost it is synced again after the walk.
+	// An entry that vanishes below root may live on under a new name that is
+	// not synced yet, so the tree is walked again until nothing vanishes.
 	tree := func(root string) error {
-		var lost []string
-		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			err = visit(p, d, err)
-			if p != root && errors.Is(err, fs.ErrNotExist) {
-				lost = append(lost, filepath.Dir(p))
-				return nil
-			}
-			return err
-		})
-		if err != nil {
-			return err
-		}
-		for _, dir := range lost {
-			delete(done, dir)
-			err := sync(dir)
-			for errors.Is(err, fs.ErrNotExist) && dir != root {
-				dir = filepath.Dir(dir)
-				delete(done, dir)
-				err = sync(dir)
-			}
-			if err != nil {
+		for range 5 {
+			lost := false
+			err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+				err = visit(p, d, err)
+				if p != root && errors.Is(err, fs.ErrNotExist) {
+					lost = true
+					return nil
+				}
+				return err
+			})
+			if err != nil || !lost {
 				return err
 			}
+			clear(done)
 		}
-		return nil
+		return fmt.Errorf("%s kept changing while it was saved", root)
 	}
 	for _, p := range paths {
 		info, err := os.Lstat(p)

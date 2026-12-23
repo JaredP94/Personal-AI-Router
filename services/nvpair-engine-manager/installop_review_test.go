@@ -70,6 +70,61 @@ func TestFlushAcceptsVanishedEntry(t *testing.T) {
 	}
 }
 
+// onOpen builds a small tree and runs do after each open below it.
+func onOpen(t *testing.T, do func(p string)) (dir string) {
+	t.Helper()
+	dir = t.TempDir() + "/tree"
+	for _, p := range []string{"a", "b"} {
+		if fixtureWrite(dir+"/"+p, "x") != nil {
+			t.Fatal("fixture")
+		}
+	}
+	old := installOpOpen
+	t.Cleanup(func() { installOpOpen = old })
+	installOpOpen = func(p string) (*os.File, error) {
+		file, err := old(p)
+		do(p)
+		return file, err
+	}
+	return dir
+}
+
+// An entry renamed during the walk is synced under its new name.
+func TestFlushSyncsRenamedEntry(t *testing.T) {
+	var dir string
+	renamed := false
+	dir = onOpen(t, func(p string) {
+		if p == dir+"/z" {
+			renamed = true
+		} else if p == dir+"/a" && exists(dir+"/b") && os.Rename(dir+"/b", dir+"/z") != nil {
+			t.Error("fixture")
+		}
+	})
+	if err := flushWritten(filepath.Dir(dir), "", []string{dir}); err != nil || !renamed {
+		t.Fatalf("F1 synced=%t %s", renamed, plain(err))
+	}
+}
+
+// A tree that loses an entry on every walk is not reported as flushed.
+func TestFlushRefusesUnsettledTree(t *testing.T) {
+	var dir string
+	walks := 0
+	dir = onOpen(t, func(p string) {
+		if p != dir+"/a" {
+			return
+		}
+		walks++
+		// The walk has listed the old name already, so it always loses one.
+		names, err := filepath.Glob(dir + "/b*")
+		if err != nil || len(names) != 1 || os.Rename(names[0], names[0]+"b") != nil {
+			t.Error("fixture")
+		}
+	})
+	if err := flushWritten(filepath.Dir(dir), "", []string{dir}); err == nil || walks != 5 {
+		t.Fatalf("F2 walks=%d %s", walks, plain(err))
+	}
+}
+
 // A manager killed while writing the marker leaves its temporary file in install_dir.
 func TestInstallOpRetryRemovesMarkerTemporary(t *testing.T) {
 	for _, op := range []string{"install", "uninstall"} {
