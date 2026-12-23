@@ -463,7 +463,22 @@ func TestLifecycleStop(t *testing.T) {
 		if !errors.Is(err, enginecoord.ErrUnfinished) || !f.serving("lmstudio") || f.ran() || f.intent("lmstudio") != "off" {
 			t.Fatalf("P5 %s %s %s", f.intent("lmstudio"), f.seen(), plain(err))
 		}
+		if status, err := f.e.Status("lmstudio"); err != nil || !status.Running {
+			t.Fatalf("P10 an adopted service was forgotten %s", plain(err))
+		}
 		f.free("lmstudio")
+	})
+	t.Run("blocked-not-running", func(t *testing.T) {
+		f := newLifeFix(t)
+		f.ready("ollama")
+		f.unfinished("ollama")
+		f.listen("ollama", 200)
+		err := f.e.stopOp("ollama")
+		status, statusErr := f.e.Status("ollama")
+		if !errors.Is(err, enginecoord.ErrUnfinished) || statusErr != nil || status.Running {
+			t.Fatalf("P9 running=%t %s", status.Running, plain(err))
+		}
+		f.free("ollama")
 	})
 	t.Run("blocked-command", func(t *testing.T) {
 		f := newLifeFix(t)

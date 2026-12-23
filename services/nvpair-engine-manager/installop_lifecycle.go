@@ -99,11 +99,12 @@ func (e *Executor) stopOp(engine string) error {
 }
 
 // stopOwned signals only the process this manager started and still holds.
-// The caller holds the operation lock.
+// With nothing running it only keeps a passive status from adopting after Stop,
+// as doStop does. The caller holds the operation lock.
 func (e *Executor) stopOwned(st *engineState, engine string) {
 	st.mu.Lock()
 	proc := st.proc
-	if proc != nil {
+	if proc != nil || !st.running {
 		st.stopping = true
 		if st.healthStop != nil {
 			st.healthStop()
