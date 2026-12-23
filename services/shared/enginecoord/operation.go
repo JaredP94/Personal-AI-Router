@@ -87,6 +87,9 @@ func OpenEngine(parent string, engine Resource) (*EngineLock, error) {
 		readBoot: readBootID, update: Update}, nil
 }
 
+// Resource is the engine whose lock this is.
+func (l *EngineLock) Resource() Resource { return l.engine }
+
 // Unfinished returns ErrUnfinished while the record blocks the engine. Start,
 // restore, set-port and launch changes must obey it; a restart never clears it.
 func (l *EngineLock) Unfinished() error {

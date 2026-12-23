@@ -58,6 +58,9 @@ func TestOpenEngineHoldsTheEngineLock(t *testing.T) {
 	}
 	for _, engine := range engines {
 		held := openEngine(t, root, engine)
+		if got := held.Resource(); got != engine {
+			t.Errorf("engine %d reports resource %d", engine, got)
+		}
 		wantLockError(t, root, engine, ErrBusy)
 		if again, err := OpenEngine(root, engine); again != nil || !errors.Is(err, ErrBusy) {
 			t.Errorf("engine %d was opened twice: %v", engine, err)

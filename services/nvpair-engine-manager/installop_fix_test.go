@@ -319,3 +319,40 @@ func TestUninstallOpCommandFailsAfterRemoving(t *testing.T) {
 		t.Fatal("W7 wrong files or intent")
 	}
 }
+
+func TestInstallOpWrongLock(t *testing.T) {
+	for _, op := range []string{"install", "uninstall"} {
+		for _, unfinished := range []bool{false, true} {
+			t.Run(op+"-"+map[bool]string{false: "clear", true: "unfinished"}[unfinished], func(t *testing.T) {
+				f := newOpFix(t)
+				if unfinished {
+					f.half("llamacpp")
+				} else {
+					f.attempt(op, false, "llamacpp")
+				}
+				held := f.lock("ollama")
+				defer held.Close()
+				before, intent := snapshot(f.base), f.intent("llamacpp")
+				var err error
+				if op == "install" {
+					err = f.e.installOp(t.Context(), held, "llamacpp")
+				} else {
+					err = f.e.uninstallOp(t.Context(), held, "llamacpp")
+				}
+				if err == nil {
+					t.Fatal("E1 the wrong lock was accepted")
+				}
+				if snapshot(f.base) != before || f.intent("llamacpp") != intent {
+					t.Fatal("E2 something changed")
+				}
+				if _, err := held.Begin(enginecoord.Install); err != nil {
+					t.Fatalf("E3 the lock was used up: %s", plain(err))
+				}
+				_ = held.Close()
+				if unfinished {
+					f.stays("llamacpp")
+				}
+			})
+		}
+	}
+}

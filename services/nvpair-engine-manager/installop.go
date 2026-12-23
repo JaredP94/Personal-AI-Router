@@ -72,6 +72,9 @@ func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, 
 	if err != nil {
 		return err
 	}
+	if held.Resource() != resource {
+		return fmt.Errorf("the held engine lock is not the one for %q", engine)
+	}
 	st, err := e.state(engine)
 	if err != nil {
 		return err
@@ -444,8 +447,12 @@ func (r *installRun) finish(stage string) error {
 }
 
 func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock, engine string) (err error) {
-	if _, err := engineResource(engine); err != nil {
+	resource, err := engineResource(engine)
+	if err != nil {
 		return err
+	}
+	if held.Resource() != resource {
+		return fmt.Errorf("the held engine lock is not the one for %q", engine)
 	}
 	st, err := e.state(engine)
 	if err != nil {
