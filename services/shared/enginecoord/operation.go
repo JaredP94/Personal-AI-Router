@@ -43,7 +43,8 @@ func namespaceOf(engine Resource) (engineNamespace, error) {
 	}
 }
 
-// EngineLock holds one engine lock.
+// EngineLock holds one engine lock. Neither it nor its Operation is safe for
+// concurrent use; in particular Close must not run during Effects or Finish.
 type EngineLock struct {
 	parent string
 	engine Resource
@@ -59,8 +60,9 @@ type EngineLock struct {
 	update   func(string, Resource, func([]byte) ([]byte, error)) error // a test seam
 }
 
-// OpenEngine takes the lock of engine without waiting and reads its record. It
-// succeeds when the record is unfinished. On error no lock stays held.
+// OpenEngine takes the lock of engine without waiting and reads its record,
+// which can wait for the record store (2 s now) and create or sync control
+// files. It succeeds when the record is unfinished. On error no lock stays held.
 func OpenEngine(parent string, engine Resource) (*EngineLock, error) {
 	names, err := namespaceOf(engine)
 	if err != nil {
@@ -148,8 +150,9 @@ func (l *EngineLock) Begin(kind Kind) (*Operation, error) {
 	return l.op, nil
 }
 
-// Retry reports that an earlier attempt left files, which must be removed and
-// never trusted.
+// Retry reports that an earlier attempt left files, which must never be trusted.
+// Remove them only after Effects has returned nil: under the old record, a
+// manager killed during the removal can leave a child that the next Begin misses.
 func (o *Operation) Retry() bool { return o.retry }
 
 // Effects saves the record that blocks the engine. Call it after the download
@@ -177,8 +180,10 @@ func (o *Operation) Effects() error {
 	return nil
 }
 
-// Finish records that no writer remains. The caller has joined its children,
-// checked the result and flushed it. After any error the engine is unfinished.
+// Finish records that no writer remains and the result is on disk; first join
+// the children, check the result and flush it. It does not say that the engine
+// is installed, since a fully cleaned up failed install is finished too, so do
+// not infer that from kind or phase. After any error the engine is unfinished.
 func (o *Operation) Finish() error {
 	if !o.open() || !o.saved {
 		return errCallOrder

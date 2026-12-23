@@ -15,9 +15,10 @@ import (
 
 // checkEngineFolder accepts an absent engine folder, or a real directory of the
 // current user on the device of parent. A boot value says nothing about writers
-// on another disk. Its mode is neither checked nor changed. This does not see a
-// bind mount of the same disk, mounts or links deeper inside, or the folders
-// LM Studio and oMLX keep outside parent.
+// on another disk. Its mode is neither checked nor changed. This sees one moment
+// only. It does not see sibling folders such as llamacpp-models or
+// .engine-stage-*, a bind mount of the same disk, mounts or links deeper inside,
+// or the folders LM Studio and oMLX keep outside parent.
 func (l *EngineLock) checkEngineFolder() error {
 	held := l.lock.state.parentFD
 	var folder, parent unix.Stat_t

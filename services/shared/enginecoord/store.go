@@ -10,8 +10,9 @@ import (
 
 // ErrUncertain means durability could not be established, required data is
 // missing, the outcome of a publication is unknown, or data was published but
-// the lock could not be released. Do not act on a failed transaction; inspect or
-// reconcile first.
+// the lock could not be released. It also marks an engine operation record that
+// is not exactly what this version writes, and so cannot be read. Do not act on a
+// failed transaction; inspect or reconcile first.
 var ErrUncertain = errors.New("store durability uncertain")
 
 func (r Resource) storeName() (string, error) {

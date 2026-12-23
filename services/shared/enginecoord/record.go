@@ -21,7 +21,7 @@ const (
 const (
 	recordVersion = 1
 	effectsPhase  = "effects"  // effects may have begun, a writer may remain
-	finishedPhase = "finished" // no writer remains and the result is on disk
+	finishedPhase = "finished" // no writer remains and the checked result, installed or not, is on disk
 
 	operationIDSize = 16
 )
