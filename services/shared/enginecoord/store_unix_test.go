@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,6 +93,7 @@ func TestUpdateExcludesStaleRead(t *testing.T) {
 	if !supportedStoreFixture(t, p) {
 		return
 	}
+	setStoreWait(t, 50*time.Millisecond)
 	must(t, os.WriteFile(filepath.Join(p, desiredFile), []byte("baseline"), 0o600))
 	finish := startStoreHelper(t, p, "transform")
 	called := false
@@ -564,6 +566,7 @@ func TestStoreWriterProcessDeath(t *testing.T) {
 				if !supportedStoreFixture(t, p) {
 					return
 				}
+				setStoreWait(t, 50*time.Millisecond)
 				path := filepath.Join(p, desiredFile)
 				if !initial {
 					must(t, os.WriteFile(path, []byte("old"), 0o600))
@@ -592,6 +595,118 @@ func TestStoreWriterProcessDeath(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func setStoreWait(t *testing.T, limit time.Duration) {
+	t.Helper()
+	prior := storeLockWait
+	storeLockWait = limit
+	t.Cleanup(func() { storeLockWait = prior })
+}
+
+func storeSaves() map[string]func(string, func()) error {
+	return map[string]func(string, func()) error{
+		"read": func(p string, _ func()) error {
+			_, err := Read(p, DesiredState)
+			return err
+		},
+		"update": func(p string, entered func()) error {
+			return Update(p, DesiredState, func([]byte) ([]byte, error) {
+				entered()
+				return []byte("new"), nil
+			})
+		},
+	}
+}
+
+// Without the retry a save fails as soon as another writer is mid-save.
+func TestStoreWaitsForHolder(t *testing.T) {
+	for name, save := range storeSaves() {
+		t.Run(name, func(t *testing.T) {
+			p := testParent(t)
+			if !supportedStoreFixture(t, p) {
+				return
+			}
+			setStoreWait(t, 5*time.Second)
+			held := acquire(t, p, DesiredState)
+			var released atomic.Bool
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				time.Sleep(100 * time.Millisecond)
+				released.Store(true)
+				closeLock(t, held)
+			}()
+			defer func() { <-done }()
+			calls := 0
+			err := save(p, func() {
+				calls++
+				if !released.Load() {
+					t.Error("transform ran while the lock was held elsewhere")
+				}
+			})
+			if err != nil {
+				t.Fatalf("save did not wait for the holder: %v", err)
+			}
+			want := 0
+			if name == "update" {
+				want = 1
+			}
+			if calls != want {
+				t.Errorf("transform calls = %d", calls)
+			}
+		})
+	}
+}
+
+func TestStoreWaitIsBounded(t *testing.T) {
+	const limit = 200 * time.Millisecond
+	for name, save := range storeSaves() {
+		t.Run(name, func(t *testing.T) {
+			p := testParent(t)
+			if !supportedStoreFixture(t, p) {
+				return
+			}
+			setStoreWait(t, limit)
+			acquire(t, p, DesiredState)
+			start := time.Now()
+			err := save(p, func() { t.Error("transform ran without the lock") })
+			elapsed := time.Since(start)
+			if !errors.Is(err, ErrBusy) {
+				t.Fatalf("held store did not report busy: %v", err)
+			}
+			if elapsed < limit || elapsed > limit+2*time.Second {
+				t.Errorf("busy was reported after %d ms", elapsed.Milliseconds())
+			}
+		})
+	}
+}
+
+// TryLock reports a busy engine to the user, and no other store error is
+// worth retrying.
+func TestStoreWaitOnlyForBusy(t *testing.T) {
+	p := testParent(t)
+	if !supportedStoreFixture(t, p) {
+		return
+	}
+	if storeLockWait != 2*time.Second {
+		t.Error("default store wait changed")
+	}
+	setStoreWait(t, 5*time.Second)
+	acquire(t, p, DesiredState)
+	start := time.Now()
+	wantLockError(t, p, DesiredState, ErrBusy)
+	if time.Since(start) > time.Second {
+		t.Error("TryLock waited for the holder")
+	}
+	must(t, os.Chmod(p, 0o750))
+	start = time.Now()
+	if _, err := Read(p, DesiredState); !errors.Is(err, ErrUnsafe) {
+		t.Errorf("unsafe parent: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Error("an unsafe parent was retried")
 	}
 }
 

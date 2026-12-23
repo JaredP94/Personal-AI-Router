@@ -65,7 +65,7 @@ type lockState struct {
 }
 
 // TryLock attempts to acquire the resource at parent without waiting for
-// another holder. Callers must provide an existing, absolute, clean, private
+// another holder, so a busy engine can be reported to the user at once. Callers must provide an existing, absolute, clean, private
 // physical directory with access to its control entries, not an installation
 // path. Engine resources refer to the canonical direct children of that parent.
 // The caller must establish the correct parent, slot and writer authority;

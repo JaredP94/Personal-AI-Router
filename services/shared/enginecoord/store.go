@@ -25,15 +25,18 @@ func (r Resource) storeName() (string, error) {
 	}
 }
 
-// Read returns the current bytes under exclusive store coordination. A nil
-// result with no error means first absence, not an existing empty file. Read
-// can create or sync control metadata but does not rewrite the data file.
-// The parent and control namespace must remain in place as for TryLock.
+// Read returns the current bytes under exclusive store coordination. While
+// another holder has the store it retries for up to two seconds, then returns
+// ErrBusy; other errors return at once. A nil result with no error means first
+// absence, not an existing empty file. Read can create or sync control metadata
+// but does not rewrite the data file. The parent and control namespace must
+// remain in place as for TryLock.
 func Read(parent string, resource Resource) ([]byte, error) {
 	return transactStore(parent, resource, nil)
 }
 
-// Update reloads the store and calls change once under exclusive coordination.
+// Update reloads the store and calls change once under exclusive coordination,
+// waiting for another holder as Read does. change never runs without the lock.
 // The transform must be short, pure, and synchronous: no I/O or nested locks.
 // Nil current means first absence. Nil output leaves data unchanged; a nonnil
 // empty slice publishes an empty file. The callback's error rejects the change.

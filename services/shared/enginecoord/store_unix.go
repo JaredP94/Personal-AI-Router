@@ -11,9 +11,31 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// Read and Update wait this long for another holder. Tests shorten it.
+var storeLockWait = 2 * time.Second
+
+const storeLockPause = 20 * time.Millisecond
+
+// lockStore retries TryLock while the store is busy, up to storeLockWait.
+func lockStore(parent string, resource Resource) (*Lock, error) {
+	deadline := time.Now().Add(storeLockWait)
+	for {
+		lock, err := TryLock(parent, resource)
+		if !errors.Is(err, ErrBusy) {
+			return lock, err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, err
+		}
+		time.Sleep(min(storeLockPause, remaining))
+	}
+}
 
 type storeTxn struct {
 	*lockState
@@ -63,7 +85,7 @@ func transactStoreWithProbe(parent string, resource Resource, change func([]byte
 	if err != nil {
 		return nil, err
 	}
-	lock, err := TryLock(parent, resource)
+	lock, err := lockStore(parent, resource)
 	if err != nil {
 		return nil, err
 	}
