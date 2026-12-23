@@ -926,7 +926,7 @@ func TestJournalStalePorts(t *testing.T) {
 			t.Fatal("adopted port change was not recorded")
 		}
 	})
-	t.Run("applying-takes-a-settled-server-port-the-baseline-showed", func(t *testing.T) {
+	t.Run("applying-is-refused-a-settled-server-port-the-baseline-showed", func(t *testing.T) {
 		for _, phase := range []string{"idle", "succeeded"} {
 			parent, supported := journalFixture(t)
 			if !supported {
@@ -935,7 +935,8 @@ func TestJournalStalePorts(t *testing.T) {
 			other := journalRecord("lmstudio", 11003, 11004)
 			other.Snapshot.Phase = phase
 			view := seedJournal(t, parent, other)
-			mustCommit(t, parent, "ollama", view, applyingRecord("ollama", 11003, 11002))
+			requireRefused(t, parent, "ollama", view, applyingRecord("ollama", 11003, 11002), errSettingsConflict)
+			mustCommit(t, parent, "ollama", view, applyingRecord("ollama", 11001, 11002))
 		}
 	})
 	t.Run("proxy-port-is-held-even-when-the-baseline-showed-it", func(t *testing.T) {
@@ -962,7 +963,8 @@ func TestJournalStalePorts(t *testing.T) {
 		moved.Snapshot.Settings.ServerPort, moved.Snapshot.Revision = 11013, 2
 		mustCommit(t, parent, "lmstudio", view, moved)
 		requireRefused(t, parent, "ollama", view, applyingRecord("ollama", 11013, 11002), errSettingsConflict)
-		mustCommit(t, parent, "ollama", readJournal(t, parent), applyingRecord("ollama", 11013, 11002))
+		requireRefused(t, parent, "ollama", readJournal(t, parent), applyingRecord("ollama", 11013, 11002), errSettingsConflict)
+		mustCommit(t, parent, "ollama", readJournal(t, parent), applyingRecord("ollama", 11001, 11002))
 	})
 	t.Run("settled-previous-ports-are-free", func(t *testing.T) {
 		for _, phase := range []string{"idle", "succeeded"} {
@@ -1013,6 +1015,32 @@ func TestJournalStalePorts(t *testing.T) {
 		requireRefused(t, parent, "ollama", view, next, errSettingsConflict)
 		next.Previous.ServerPort = 11011
 		mustCommit(t, parent, "ollama", readJournal(t, parent), next)
+	})
+	t.Run("own-settled-previous-is-a-new-reservation", func(t *testing.T) {
+		parent, supported := journalFixture(t)
+		if !supported {
+			return
+		}
+		own := journalRecord("ollama", 11001, 11002)
+		own.Snapshot.Phase, own.Previous = "succeeded", settings.Config{ServerPort: 11013}
+		seedJournal(t, parent, own)
+		view := seedJournal(t, parent, journalRecord("lmstudio", 11013, 11004))
+		next := readJournal(t, parent)["ollama"]
+		next.Snapshot.Phase, next.Snapshot.Revision = "applying", 2
+		requireRefused(t, parent, "ollama", view, next, errSettingsConflict)
+		next.Previous.ServerPort = 11011
+		mustCommit(t, parent, "ollama", view, next)
+	})
+	t.Run("applying-keeps-its-own-shared-server-port", func(t *testing.T) {
+		parent, supported := journalFixture(t)
+		if !supported {
+			return
+		}
+		seedJournal(t, parent, journalRecord("lmstudio", 1235, 11004))
+		view := seedJournal(t, parent, journalRecord("omlx", 1235, 11006))
+		next := readJournal(t, parent)["omlx"]
+		next.Snapshot.Phase, next.Snapshot.Revision = "applying", 2
+		mustCommit(t, parent, "omlx", view, next)
 	})
 }
 
