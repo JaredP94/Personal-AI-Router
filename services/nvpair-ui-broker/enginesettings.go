@@ -350,7 +350,8 @@ func (b *Broker) validateSettingsPortsLocked(ctx context.Context, engine string,
 		return err
 	}
 	for _, other := range installed.Engines {
-		if other.Engine != engine && other.Port > 0 && (other.Port == config.ServerPort || other.Port == config.ProxyPort) {
+		serverPortConflict := other.Port == config.ServerPort && config.ServerPort != current.Settings.ServerPort
+		if other.Engine != engine && other.Port > 0 && (serverPortConflict || other.Port == config.ProxyPort) {
 			return fmt.Errorf("a selected port is reserved by another configured engine")
 		}
 	}

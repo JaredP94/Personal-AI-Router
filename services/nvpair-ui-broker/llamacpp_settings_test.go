@@ -69,7 +69,9 @@ func TestLlamaSettingsPortReservations(t *testing.T) {
 		}
 	}
 	request.Settings.ProxyPort = s.Settings.ProxyPort
-	h.otherEnginePort.Store(int32(request.Settings.ServerPort))
+	otherPort := reserveLoopbackPort(t)
+	h.otherEnginePort.Store(int32(otherPort))
+	request.Settings.ServerPort = otherPort
 	p, err := h.b.previewEngineSettings(ctx, request, "")
 	if err == nil && !strings.Contains(p.Errors["ports"], "configured engine") {
 		t.Fatalf("reservation not enforced: %+v %v", p, err)

@@ -70,6 +70,7 @@ type settingsHarness struct {
 	failBeforeStop  atomic.Bool
 	loseProxyOnStop atomic.Bool
 	failResultSave  atomic.Bool
+	otherEngineName string
 	otherEnginePort atomic.Int32
 	// rejectSetPort makes the proxy fixtures refuse a set-port to this port
 	// (as a proxy that cannot bind it would), leaving their listener unchanged.
@@ -259,7 +260,11 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 					Port    int  `json:"port"`
 				}{Running: running, Port: port})
 			case "engine:configured-ports":
-				_ = codec.Respond(msg.ID, map[string]any{"engines": []any{map[string]any{"engine": "lmstudio", "port": h.otherEnginePort.Load()}}})
+				other := h.otherEngineName
+				if other == "" {
+					other = "lmstudio"
+				}
+				_ = codec.Respond(msg.ID, map[string]any{"engines": []any{map[string]any{"engine": other, "port": h.otherEnginePort.Load()}}})
 			case "engine:preview-launch":
 				var p settings.Request
 				_ = json.Unmarshal(msg.Params, &p)
@@ -591,7 +596,9 @@ func TestSettingsPortValidationIncludesStoppedEnginesAndAliases(t *testing.T) {
 		t.Fatal("preview did not reject the reserved control port")
 	}
 	p = h.request(t)
-	h.otherEnginePort.Store(int32(p.Settings.ServerPort))
+	otherPort := reserveLoopbackPort(t)
+	h.otherEnginePort.Store(int32(otherPort))
+	p.Settings.ServerPort = otherPort
 	preview, err = h.b.previewEngineSettings(context.Background(), p, "")
 	if err != nil || len(preview.Errors) == 0 {
 		t.Fatal("preview did not reject a stopped engine reservation")
@@ -701,5 +708,145 @@ func TestSettingsProxyMoveOntoReportedRunningListener(t *testing.T) {
 	}
 	if snapshot.Settings != before || snapshot.EffectiveServerPort != effectivePort || snapshot.EffectiveProxyPort != before.ProxyPort {
 		t.Fatal("persisted settings or listeners changed after the reported-listener rejection")
+	}
+}
+
+func TestSettingsSharedSavedServerPort(t *testing.T) {
+	for _, pair := range [][2]string{{"omlx", "lmstudio"}, {"lmstudio", "omlx"}} {
+		engine, other := pair[0], pair[1]
+		t.Run(engine+"/proxy change accepted", func(t *testing.T) {
+			h := newSettingsHarness(t)
+			h.launchMu.Lock()
+			h.launch.Running = false
+			h.launchMu.Unlock()
+			h.otherEngineName = other
+			ctx := context.Background()
+			s, err := h.b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.otherEnginePort.Store(int32(s.Settings.ServerPort))
+			req := settings.Request{Engine: engine, ExpectedRevision: s.Revision, RequestID: settingsID(), Settings: s.Settings}
+			req.Settings.ProxyPort = reserveLoopbackPort(t)
+			preview, err := h.b.previewEngineSettings(ctx, req, "")
+			if err != nil {
+				t.Fatalf("preview error: %v", err)
+			}
+			if len(preview.Errors) != 0 {
+				t.Fatalf("expected proxy change with shared saved server port to be accepted, got errors: %+v", preview.Errors)
+			}
+			receipt, err := h.b.applyEngineSettings(ctx, req, "")
+			if err != nil || receipt.Phase != "succeeded" {
+				t.Fatalf("expected apply to succeed, got receipt=%+v err=%v", receipt, err)
+			}
+		})
+		t.Run(engine+"/unchanged request accepted", func(t *testing.T) {
+			h := newSettingsHarness(t)
+			h.launchMu.Lock()
+			h.launch.Running = false
+			h.launchMu.Unlock()
+			h.otherEngineName = other
+			ctx := context.Background()
+			s, err := h.b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.otherEnginePort.Store(int32(s.Settings.ServerPort))
+			req := settings.Request{Engine: engine, ExpectedRevision: s.Revision, RequestID: settingsID(), Settings: s.Settings}
+			preview, err := h.b.previewEngineSettings(ctx, req, "")
+			if err != nil {
+				t.Fatalf("preview error: %v", err)
+			}
+			if len(preview.Errors) != 0 {
+				t.Fatalf("expected unchanged request with shared saved server port to be accepted, got errors: %+v", preview.Errors)
+			}
+			receipt, err := h.b.applyEngineSettings(ctx, req, "")
+			if err != nil || receipt.Phase != "succeeded" {
+				t.Fatalf("expected apply to succeed, got receipt=%+v err=%v", receipt, err)
+			}
+		})
+		t.Run(engine+"/changed server port matching other engine refused", func(t *testing.T) {
+			h := newSettingsHarness(t)
+			h.launchMu.Lock()
+			h.launch.Running = false
+			h.launchMu.Unlock()
+			h.otherEngineName = other
+			ctx := context.Background()
+			s, err := h.b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherPort := reserveLoopbackPort(t)
+			h.otherEnginePort.Store(int32(otherPort))
+			req := settings.Request{Engine: engine, ExpectedRevision: s.Revision, RequestID: settingsID(), Settings: s.Settings}
+			req.Settings.ServerPort = otherPort
+			preview, err := h.b.previewEngineSettings(ctx, req, "")
+			if err != nil {
+				t.Fatalf("preview error: %v", err)
+			}
+			if msg := preview.Errors["ports"]; !strings.Contains(msg, "another configured engine") {
+				t.Fatalf("expected changed server port conflict, got %+v", preview.Errors)
+			}
+			if _, err := h.b.applyEngineSettings(ctx, req, ""); err == nil || !strings.Contains(err.Error(), "another configured engine") {
+				t.Fatalf("expected apply refusal for changed server port conflict, got %v", err)
+			}
+		})
+		t.Run(engine+"/proxy port matching other engine refused", func(t *testing.T) {
+			h := newSettingsHarness(t)
+			h.launchMu.Lock()
+			h.launch.Running = false
+			h.launchMu.Unlock()
+			h.otherEngineName = other
+			ctx := context.Background()
+			s, err := h.b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherPort := reserveLoopbackPort(t)
+			h.otherEnginePort.Store(int32(otherPort))
+			req := settings.Request{Engine: engine, ExpectedRevision: s.Revision, RequestID: settingsID(), Settings: s.Settings}
+			req.Settings.ProxyPort = otherPort
+			preview, err := h.b.previewEngineSettings(ctx, req, "")
+			if err != nil {
+				t.Fatalf("preview error: %v", err)
+			}
+			if msg := preview.Errors["ports"]; !strings.Contains(msg, "another configured engine") {
+				t.Fatalf("expected proxy port conflict, got %+v", preview.Errors)
+			}
+			if _, err := h.b.applyEngineSettings(ctx, req, ""); err == nil || !strings.Contains(err.Error(), "another configured engine") {
+				t.Fatalf("expected apply refusal for proxy port conflict, got %v", err)
+			}
+		})
+		t.Run(engine+"/kept server port occupied while stopped refused", func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal("could not open occupied port listener")
+			}
+			defer ln.Close()
+			occupiedPort := ln.Addr().(*net.TCPAddr).Port
+			h := newSettingsHarness(t)
+			h.launchMu.Lock()
+			h.launch.Running = false
+			h.launch.ServerPort = occupiedPort
+			h.launchMu.Unlock()
+			h.otherEngineName = other
+			h.otherEnginePort.Store(0)
+			ctx := context.Background()
+			s, err := h.b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := settings.Request{Engine: engine, ExpectedRevision: s.Revision, RequestID: settingsID(), Settings: s.Settings}
+			preview, err := h.b.previewEngineSettings(ctx, req, "")
+			if err != nil {
+				t.Fatalf("preview error: %v", err)
+			}
+			if msg := preview.Errors["ports"]; !strings.Contains(msg, "already in use") {
+				t.Fatalf("expected occupied port conflict, got %+v", preview.Errors)
+			}
+			if _, err := h.b.applyEngineSettings(ctx, req, ""); err == nil || !strings.Contains(err.Error(), "already in use") {
+				t.Fatalf("expected apply refusal for occupied port, got %v", err)
+			}
+		})
 	}
 }
