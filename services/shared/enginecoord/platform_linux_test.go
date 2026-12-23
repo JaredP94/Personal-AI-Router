@@ -42,7 +42,7 @@ func testUnsupportedFilesystem(t *testing.T) {
 }
 
 // With the configuration directory in another tree, only the home rule can
-// refuse these.
+// refuse the first two; the last is refused because no home can be found.
 func TestMakePrivateProtectsHomeApartFromConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -66,6 +66,16 @@ func TestMakePrivateProtectsHomeApartFromConfig(t *testing.T) {
 			wantRefused(t, tc.make(t, u), ErrUnsafe)
 		})
 	}
+}
+
+// Only Linux takes the configuration directory from a variable of its own.
+func TestMakePrivateRefusesParentComponentInConfig(t *testing.T) {
+	u, ok := privateFixture(t)
+	if !ok {
+		return
+	}
+	t.Setenv("XDG_CONFIG_HOME", u.root+"/xdg/absent/../conf")
+	wantRefused(t, makeDir(t, filepath.Join(u.root, "plain"), 0o755), ErrUnsafe)
 }
 
 // checkInheritedFDs inspects only the re-executed synthetic process's

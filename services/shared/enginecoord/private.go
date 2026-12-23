@@ -13,7 +13,8 @@ package enginecoord
 // another owner, the user's home or configuration directory, or any ancestor of
 // either, and ErrUnsupported on unsupported platforms and volumes. It also
 // returns ErrUnsafe when the home or configuration directory cannot be
-// determined, or the owner cannot read dir. An error from the sync or the final
+// determined, has a ".." component or goes through a dangling link, or when the
+// owner cannot read dir. An error from the sync or the final
 // check can come after the mode changed. Access control lists are not checked.
 func MakePrivate(dir string) error {
 	return makePrivate(dir, nil)

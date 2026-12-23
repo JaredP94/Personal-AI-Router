@@ -11,6 +11,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -71,6 +73,10 @@ func refuseUserDirectories(target *unix.Stat_t) error {
 	for _, protected := range []string{home, config} {
 		if !filepath.IsAbs(protected) {
 			return fmt.Errorf("%w: user directory is not absolute", ErrUnsafe)
+		}
+		// Cleaning would drop ".." even where the system resolves it elsewhere.
+		if slices.Contains(strings.Split(protected, "/"), "..") {
+			return fmt.Errorf("%w: user directory has a parent component", ErrUnsafe)
 		}
 		// The named ancestors and, behind any symlink, the physical ones.
 		chains := []string{filepath.Clean(protected)}

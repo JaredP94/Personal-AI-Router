@@ -205,6 +205,12 @@ func TestMakePrivateProtectsUserDirectories(t *testing.T) {
 			t.Setenv("HOME", "")
 			return makeDir(t, filepath.Join(u.root, "plain"), 0o755)
 		}},
+		// Cleaning such a name can leave the directory the system would use.
+		{"home with a parent component", func(t *testing.T, u fakeUser) string {
+			t.Setenv("HOME", u.root+"/users/absent/../me")
+			t.Setenv("XDG_CONFIG_HOME", makeDir(t, filepath.Join(u.root, "xdg"), 0o700))
+			return makeDir(t, filepath.Join(u.root, "plain"), 0o755)
+		}},
 		{"relative home", func(t *testing.T, u fakeUser) string {
 			t.Setenv("HOME", "relative/home")
 			return makeDir(t, filepath.Join(u.root, "plain"), 0o755)
