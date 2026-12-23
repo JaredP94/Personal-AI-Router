@@ -54,6 +54,7 @@ const (
 	renameTemp        storeStage = "rename"
 	syncPublication   storeStage = "sync publication"
 	syncCurrent       storeStage = "sync current"
+	createMarker      storeStage = "create marker"
 	syncMarker        storeStage = "sync marker"
 	syncControl       storeStage = "sync control"
 	syncDataDirectory storeStage = "sync data directory"
@@ -223,6 +224,9 @@ func (tx *storeTxn) verifyMarker() error {
 
 func (tx *storeTxn) recordInitialization() error {
 	if tx.marker == nil {
+		if err := tx.before(createMarker); err != nil {
+			return fmt.Errorf("create initialization marker: %w", err)
+		}
 		fd, err := unix.Openat(tx.controlFD, tx.markerName(), fileFlags|unix.O_CREAT|unix.O_EXCL, 0o600)
 		if err != nil {
 			return namespaceError("create initialization marker", err)
@@ -323,9 +327,10 @@ func (tx *storeTxn) publish(old *os.File, next []byte) (err error) {
 		return err
 	}
 	if old == nil {
-		// Once created, the marker blocks the store until the data is published.
+		// From here the marker may exist even if creating it failed, and it
+		// blocks the store until the data is published.
 		defer func() {
-			if err != nil && tx.marker != nil && !renamed {
+			if err != nil && !renamed {
 				err = fmt.Errorf("%w: incomplete first publication: %w", ErrUncertain, err)
 			}
 		}()

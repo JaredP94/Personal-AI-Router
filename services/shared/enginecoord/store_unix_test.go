@@ -399,6 +399,31 @@ func TestPublicationFailures(t *testing.T) {
 		}
 		assertStore(t, p, DesiredState, "old")
 	})
+	// A failed create can still leave the entry, so even a clean refusal is
+	// uncertain. The control directory turns 0500 after the last check.
+	t.Run("first publication marker not created", func(t *testing.T) {
+		p := testParent(t)
+		if !supportedStoreFixture(t, p) {
+			return
+		}
+		control := filepath.Join(p, ".pair-control")
+		t.Cleanup(func() { must(t, os.Chmod(control, 0o700)) })
+		_, err := transactStoreWithProbe(p, DesiredState, writeNew, func(stage storeStage) error {
+			if stage == createMarker {
+				must(t, os.Chmod(control, 0o500))
+			}
+			return nil
+		})
+		must(t, os.Chmod(control, 0o700))
+		if !errors.Is(err, unix.EACCES) {
+			t.Fatalf("marker create did not fail as arranged: %v", err)
+		}
+		if !errors.Is(err, ErrUncertain) {
+			t.Error("failed marker create was reported as rejected")
+		}
+		mustBeAbsent(t, filepath.Join(p, desiredFile))
+		mustBeAbsent(t, filepath.Join(control, "engine-state.json.initialized"))
+	})
 	// The marker is created under a umask that strips owner write, so the
 	// check right after creation refuses it.
 	t.Run("first publication marker refused", func(t *testing.T) {
