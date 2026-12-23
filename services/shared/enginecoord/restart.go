@@ -16,6 +16,11 @@ var ErrUnfinished = errors.New("unfinished engine operation")
 // processes remain. Only Ollama and LlamaCPP qualify. Any other case, including
 // a boot value that is missing, invalid or unreadable, is ErrUnfinished.
 //
+// A different boot proves that only if one running kernel at a time can write
+// the folder, which is why the locks accept only EXT and local APFS. A disk
+// attached to two running systems, or a VM memory snapshot resumed against a
+// newer disk, breaks it.
+//
 // Call it only for an explicit user Install or Uninstall while holding the
 // engine lock. It is not permission for start, restore or automatic work.
 func RetryAfterRestart(engine Resource, recordedBoot string) error {
