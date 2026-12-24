@@ -8,3 +8,7 @@ package enginecoord
 func transactStore(_ string, _ Resource, _ func([]byte) ([]byte, error)) ([]byte, error) {
 	return nil, ErrUnsupported
 }
+
+func repairUpdate(_ string, _ Resource, _ func([]byte) ([]byte, error)) error {
+	return ErrUnsupported
+}

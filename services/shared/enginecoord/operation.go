@@ -58,6 +58,7 @@ type EngineLock struct {
 
 	readBoot func() (string, error)                                     // a test seam
 	update   func(string, Resource, func([]byte) ([]byte, error)) error // a test seam
+	read     func(string, Resource) ([]byte, error)                     // a test seam, used by Repair
 }
 
 // OpenEngine takes the lock of engine without waiting and reads its record,
@@ -91,13 +92,18 @@ func OpenEngine(parent string, engine Resource) (*EngineLock, error) {
 func (l *EngineLock) Resource() Resource { return l.engine }
 
 // Unfinished returns ErrUnfinished while the record blocks the engine. Start,
-// restore, set-port and launch changes must obey it; a restart never clears it.
+// restore, set-port and launch changes must obey it. A restart alone never
+// clears it: after one, Begin retries Ollama and LlamaCPP, and Repair or
+// CompleteRepair finishes a repair.
 func (l *EngineLock) Unfinished() error {
 	if l.closed {
 		return errCallOrder
 	}
 	if l.failed {
 		return fmt.Errorf("%w: a save failed", ErrUnfinished)
+	}
+	if l.record != nil && l.record.Phase == repairPhase {
+		return fmt.Errorf("%w: restart the computer to finish the repair", ErrUnfinished)
 	}
 	if l.record != nil && l.record.Phase == effectsPhase {
 		return ErrUnfinished
@@ -137,6 +143,10 @@ func (l *EngineLock) Begin(kind Kind) (*Operation, error) {
 	if !kind.valid() {
 		return nil, fmt.Errorf("%w: unknown kind", errCallOrder)
 	}
+	// Only Repair and CompleteRepair end a repair, in every boot.
+	if l.record != nil && l.record.Phase == repairPhase {
+		return nil, l.Unfinished()
+	}
 	current, err := bootID(l.readBoot)
 	if err != nil {
 		return nil, err
@@ -173,10 +183,8 @@ func (o *Operation) Effects() error {
 	if err := o.held.checkEngineFolder(); err != nil {
 		return err
 	}
-	var id [operationIDSize]byte
-	_, _ = rand.Read(id[:]) // never fails
 	o.record = operationRecord{Version: recordVersion, Engine: o.held.names.name,
-		Operation: hex.EncodeToString(id[:]), Kind: o.kind, Boot: boot, Phase: effectsPhase}
+		Operation: newOperationID(), Kind: o.kind, Boot: boot, Phase: effectsPhase}
 	if err := o.held.save(o.record); err != nil {
 		return err
 	}
@@ -200,6 +208,12 @@ func (o *Operation) Finish() error {
 	}
 	o.held.op = nil
 	return nil
+}
+
+func newOperationID() string {
+	var id [operationIDSize]byte
+	_, _ = rand.Read(id[:]) // never fails
+	return hex.EncodeToString(id[:])
 }
 
 func (l *EngineLock) save(record operationRecord) error {

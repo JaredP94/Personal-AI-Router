@@ -36,6 +36,16 @@ func TestOperationProcess(t *testing.T) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		os.Exit(3)
 	}
+	if stage, ok := strings.CutPrefix(point, pointRepair); ok {
+		repairUntil(t, root, engine, storeStage(stage), pause)
+		t.Fatal("point was not reached")
+	}
+	if point == pointHold {
+		lock, err := TryLock(root, engine)
+		must(t, err)
+		defer func() { _ = lock.Close() }()
+		pause()
+	}
 	held := openEngine(t, root, engine)
 	op, err := held.Begin(Kind(os.Getenv(modelKindEnv)))
 	must(t, err)

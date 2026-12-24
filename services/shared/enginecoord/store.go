@@ -15,6 +15,9 @@ import (
 // failed transaction; inspect or reconcile first.
 var ErrUncertain = errors.New("store durability uncertain")
 
+// errStoreMissing is an initialized store without data.
+var errStoreMissing = fmt.Errorf("%w: initialized store is missing", ErrUncertain)
+
 func (r Resource) storeName() (string, error) {
 	switch r {
 	case DesiredState:

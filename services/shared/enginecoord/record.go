@@ -22,6 +22,7 @@ const (
 	recordVersion = 1
 	effectsPhase  = "effects"  // effects may have begun, a writer may remain
 	finishedPhase = "finished" // no writer remains and the checked result, installed or not, is on disk
+	repairPhase   = "repair"   // a confirmed repair waits for a restart of the computer
 
 	operationIDSize = 16
 )
@@ -56,8 +57,9 @@ func decodeRecord(data []byte, engine string) (*operationRecord, error) {
 func (r *operationRecord) valid(engine string) bool {
 	boot, err := parseBootID(r.Boot)
 	id, idErr := hex.DecodeString(r.Operation)
-	return r.Version == recordVersion && r.Engine == engine && r.Kind.valid() &&
-		(r.Phase == effectsPhase || r.Phase == finishedPhase) &&
+	kind := r.Kind.valid() && (r.Phase == effectsPhase || r.Phase == finishedPhase || r.Phase == repairPhase) ||
+		r.Kind == repairKind && (r.Phase == repairPhase || r.Phase == finishedPhase)
+	return r.Version == recordVersion && r.Engine == engine && kind &&
 		err == nil && boot == r.Boot &&
 		idErr == nil && len(id) == operationIDSize && r.Operation == hex.EncodeToString(id)
 }

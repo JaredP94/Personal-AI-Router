@@ -98,6 +98,9 @@ func TestRestartProof(t *testing.T) {
 		for _, c := range restartCases() {
 			prepareRestartCase(t, data, c)
 		}
+		for _, c := range repairCases {
+			prepareRepairCase(t, data, c)
+		}
 		unix.Sync()
 		return
 	}
@@ -120,8 +123,21 @@ func TestRestartProof(t *testing.T) {
 			assertGone(t, root, c.engine, c.kind)
 		}
 	}
+	for _, c := range repairCases {
+		if c.damage == "" {
+			root := c.dir(data)
+			if phase == "same" {
+				assertStillWriting(t, root, c.engine, kindUninstall)
+			} else {
+				assertGone(t, root, c.engine, kindUninstall)
+			}
+		}
+	}
 	for _, c := range restartCases() {
 		checkDecision(t, data, c, phase)
+	}
+	for _, c := range repairCases {
+		checkRepairCase(t, data, c, phase)
 	}
 	if phase == "check" && !t.Failed() {
 		retryAllowedCases(t, data, current)
@@ -204,4 +220,71 @@ func retryAllowedCases(t *testing.T, data, current string) {
 		finishAllowedRetry(t, root, c.engine, c.kind, current)
 		t.Logf("B1B %s retry: finished", c.label())
 	}
+}
+
+// repairCase is a block on the production record store that Repair takes on.
+type repairCase struct {
+	engine Resource
+	damage string // "" is an unfinished operation with a living writer
+}
+
+var repairCases = []repairCase{
+	{engine: LMStudio},
+	{engine: OMLX},
+	{engine: Ollama, damage: pointFirstSave},
+	{engine: LlamaCPP, damage: "unreadable"},
+}
+
+func (c repairCase) dir(data string) string {
+	return filepath.Join(data, "repair-"+engineNames[c.engine])
+}
+
+func prepareRepairCase(t *testing.T, data string, c repairCase) {
+	t.Helper()
+	root := c.dir(data)
+	must(t, os.Mkdir(root, 0o700))
+	switch c.damage {
+	case pointFirstSave:
+		killOperationAt(t, root, c.engine, Install, pointFirstSave)
+	case "unreadable":
+		putRecord(t, root, c.engine, "cut")
+	default:
+		held := openEngine(t, root, c.engine)
+		op, err := held.Begin(Uninstall)
+		must(t, err)
+		must(t, op.Effects())
+		work := installDir(root, c.engine)
+		must(t, os.MkdirAll(work, 0o700))
+		_, err = startWriter(root, c.engine, kindUninstall, work, preparedLifetime)
+		must(t, err)
+		must(t, held.Close())
+	}
+	wantRepair(t, root, c.engine, restartNeeded)
+}
+
+func checkRepairCase(t *testing.T, data string, c repairCase, phase string) {
+	t.Helper()
+	root := c.dir(data)
+	before := storeFile(t, root, c.engine)
+	if phase == "same" {
+		wantRepair(t, root, c.engine, restartNeeded)
+	}
+	held := openEngine(t, root, c.engine)
+	defer func() { must(t, held.Close()) }()
+	if err := held.Unfinished(); !errors.Is(err, ErrUnfinished) {
+		t.Errorf("repair of %s does not block: %v", engineNames[c.engine], err)
+	}
+	wantRefusedBegin(t, held, Install, ErrUnfinished)
+	cleared, err := held.CompleteRepair()
+	if err != nil || cleared != (phase == "check") {
+		t.Errorf("complete repair of %s answered %t %v", engineNames[c.engine], cleared, err)
+	}
+	if phase == "same" {
+		if storeFile(t, root, c.engine) != before {
+			t.Errorf("repair record of %s was changed in the same boot", engineNames[c.engine])
+		}
+	} else if op, err := held.Begin(Install); err != nil || op.Retry() {
+		t.Errorf("no fresh operation of %s after the restart: %v", engineNames[c.engine], err)
+	}
+	t.Logf("B1B repair %s %s: cleared %t", engineNames[c.engine], c.damage, cleared)
 }

@@ -81,7 +81,11 @@ func transactStore(parent string, resource Resource, change func([]byte) ([]byte
 	return transactStoreWithProbe(parent, resource, change, nil)
 }
 
-func transactStoreWithProbe(parent string, resource Resource, change func([]byte) ([]byte, error), probe func(storeStage) error) (result []byte, err error) {
+func transactStoreWithProbe(parent string, resource Resource, change func([]byte) ([]byte, error), probe func(storeStage) error) ([]byte, error) {
+	return runStore(parent, resource, change, probe, false)
+}
+
+func runStore(parent string, resource Resource, change func([]byte) ([]byte, error), probe func(storeStage) error, replaceMissing bool) (result []byte, err error) {
 	data, err := resource.storeName()
 	if err != nil {
 		return nil, err
@@ -124,7 +128,13 @@ func transactStoreWithProbe(parent string, resource Resource, change func([]byte
 		if err := tx.verifyData(nil); err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: initialized store is missing", ErrUncertain)
+		if !replaceMissing {
+			return nil, errStoreMissing
+		}
+		// The marker is what blocks until the publication, so flush it first.
+		if err := tx.recordInitialization(); err != nil {
+			return nil, err
+		}
 	}
 	if file != nil {
 		defer file.Close()
@@ -395,4 +405,15 @@ func verifyStoreSnapshot(dir int, name string, owned *unix.Stat_t) error {
 		return err
 	}
 	return lockFile.validate(&entry)
+}
+
+func repairUpdate(parent string, resource Resource, change func([]byte) ([]byte, error)) error {
+	return transactRepair(parent, resource, change, nil)
+}
+
+// transactRepair is Update for Repair: an initialized store without data is
+// handed to change as nil, like first absence, and then published.
+func transactRepair(parent string, resource Resource, change func([]byte) ([]byte, error), probe func(storeStage) error) error {
+	_, err := runStore(parent, resource, change, probe, true)
+	return err
 }
