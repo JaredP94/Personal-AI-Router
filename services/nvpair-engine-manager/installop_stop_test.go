@@ -15,7 +15,7 @@ import (
 func TestInstallOpStopDamagedIntent(t *testing.T) {
 	const file = "engine-state.json"
 	for _, how := range []string{"unreadable", "marker"} {
-		stop := func(t *testing.T, f *opFix, engine string) {
+		stop := func(t *testing.T, f *opFix, engine string) error {
 			t.Helper()
 			f.want(engine, "on")
 			f.damageSave(file, how)
@@ -29,6 +29,7 @@ func TestInstallOpStopDamagedIntent(t *testing.T) {
 				t.Fatalf("S1 %s", plain(err))
 			}
 			f.free(engine)
+			return err
 		}
 		t.Run(how+"-own", func(t *testing.T) {
 			f := newLifeFix(t)
@@ -52,12 +53,21 @@ func TestInstallOpStopDamagedIntent(t *testing.T) {
 				if !f.serving(engine) || strings.Contains(f.seen(), "signal-") || strings.Contains(f.seen(), "stopcmd-") {
 					t.Fatalf("S3 %s", f.seen())
 				}
+				// Blocked too: both faults are answered.
+				f.block(engine, "this-boot")
+				err := f.e.stopOp(engine)
+				damaged := errors.Is(err, errInvalidDesiredIntent) || errors.Is(err, enginecoord.ErrUncertain)
+				if !errors.Is(err, enginecoord.ErrUnfinished) || !damaged || !f.serving(engine) {
+					t.Fatalf("S9 %s", plain(err))
+				}
 			})
 			t.Run(how+"-blocked-"+engine, func(t *testing.T) {
 				f := newLifeFix(t)
 				f.started(engine)
 				f.block(engine, "this-boot")
-				stop(t, f, engine)
+				if err := stop(t, f, engine); !errors.Is(err, enginecoord.ErrUnfinished) {
+					t.Fatalf("S10 the block reason was lost: %s", plain(err))
+				}
 				if engine == "ollama" {
 					waitFor(t, "the engine to end", func() bool { return !f.serving(engine) })
 				} else if !f.serving(engine) {

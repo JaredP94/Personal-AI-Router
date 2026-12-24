@@ -82,10 +82,10 @@ func transactStore(parent string, resource Resource, change func([]byte) ([]byte
 }
 
 func transactStoreWithProbe(parent string, resource Resource, change func([]byte) ([]byte, error), probe func(storeStage) error) ([]byte, error) {
-	return runStore(parent, resource, change, probe, false)
+	return runStore(parent, resource, change, probe, nil)
 }
 
-func runStore(parent string, resource Resource, change func([]byte) ([]byte, error), probe func(storeStage) error, replaceMissing bool) (result []byte, err error) {
+func runStore(parent string, resource Resource, change func([]byte) ([]byte, error), probe func(storeStage) error, onMissing func()) (result []byte, err error) {
 	data, err := resource.storeName()
 	if err != nil {
 		return nil, err
@@ -128,9 +128,10 @@ func runStore(parent string, resource Resource, change func([]byte) ([]byte, err
 		if err := tx.verifyData(nil); err != nil {
 			return nil, err
 		}
-		if !replaceMissing {
+		if onMissing == nil {
 			return nil, errStoreMissing
 		}
+		onMissing()
 		// The marker is what blocks until the publication, so flush it first.
 		if err := tx.recordInitialization(); err != nil {
 			return nil, err
@@ -414,6 +415,22 @@ func repairUpdate(parent string, resource Resource, change func([]byte) ([]byte,
 // transactRepair is Update for Repair: an initialized store without data is
 // handed to change as nil, like first absence, and then published.
 func transactRepair(parent string, resource Resource, change func([]byte) ([]byte, error), probe func(storeStage) error) error {
-	_, err := runStore(parent, resource, change, probe, true)
+	_, err := runStore(parent, resource, change, probe, func() {})
 	return err
+}
+
+func resetStore(parent string, resource Resource, next []byte, rejects func([]byte) bool, probe func(storeStage) error) (bool, error) {
+	missing, replaced := false, false
+	_, err := runStore(parent, resource, func(current []byte) ([]byte, error) {
+		// A nil current without missing data is first absence.
+		if !missing && (current == nil || !rejects(current)) {
+			return nil, nil
+		}
+		replaced = true
+		return next, nil
+	}, probe, func() { missing = true })
+	if err != nil {
+		return false, err
+	}
+	return replaced, nil
 }

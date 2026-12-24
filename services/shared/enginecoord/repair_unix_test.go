@@ -31,11 +31,13 @@ var (
 	reinstallLate = RepairResult{Outcome: RepairReinstall, RestartFirst: true}
 )
 
+func noHook() error { return nil }
+
 func retries(engine Resource) bool { return engine == Ollama || engine == LlamaCPP }
 
 func wantRepair(t *testing.T, root string, engine Resource, want RepairResult) {
 	t.Helper()
-	got, err := Repair(root, engine)
+	got, err := Repair(root, engine, noHook)
 	if err != nil || got != want {
 		t.Errorf("repair of engine %d is %v %v with error %v, want %v %v",
 			engine, got.Outcome, got.RestartFirst, err, want.Outcome, want.RestartFirst)
@@ -85,7 +87,7 @@ func TestRepairOutcomes(t *testing.T) {
 	if _, ok := engineRoot(t); !ok {
 		root := testParent(t)
 		for _, engine := range engines {
-			if _, err := Repair(root, engine); !errors.Is(err, ErrUnsupported) {
+			if _, err := Repair(root, engine, noHook); !errors.Is(err, ErrUnsupported) {
 				t.Errorf("engine %d was not refused on an unsupported volume: %v", engine, err)
 			}
 		}
@@ -123,7 +125,24 @@ func TestRepairOutcomes(t *testing.T) {
 					before = recordBytes(engine, c.kind, c.boot, c.phase)
 					putRecord(t, root, engine, before)
 				}
-				wantRepair(t, root, engine, c.want.result)
+				calls := 0
+				got, err := Repair(root, engine, func() error {
+					calls++
+					if storeFile(t, root, engine) != before {
+						t.Error("record was saved before the hook")
+					}
+					return nil
+				})
+				if err != nil || got != c.want.result {
+					t.Errorf("repair answered %v %v %v", got.Outcome, got.RestartFirst, err)
+				}
+				want := 0
+				if c.want.phase == finishedPhase {
+					want = 1
+				}
+				if calls != want {
+					t.Errorf("hook was called %d times, want %d", calls, want)
+				}
 				switch c.want.phase {
 				case "":
 					if got := storeFile(t, root, engine); got != before {
@@ -195,7 +214,10 @@ func TestRepairDamagedRecord(t *testing.T) {
 				if held, err := OpenEngine(root, engine); held != nil || !errors.Is(err, ErrUncertain) {
 					t.Errorf("damaged record did not block: %v", err)
 				}
-				wantRepair(t, root, engine, restartNeeded)
+				got2, err := Repair(root, engine, func() error { t.Error("hook for a damaged record"); return nil })
+				if err != nil || got2 != restartNeeded {
+					t.Errorf("repair of a damaged record answered %v %v", got2.Outcome, err)
+				}
 				wantRecord(t, root, engine, repairKind, now, repairPhase)
 				after := storeFile(t, root, engine)
 				if after != "(absent)" && strings.Contains(after, sampleOperationID) {
@@ -299,7 +321,7 @@ func TestRepairLeavesOtherFaultsAlone(t *testing.T) {
 				must(t, lock.Close())
 				fault(t, root, LMStudio)
 				before := snapshot(t, root)
-				got, err := Repair(root, LMStudio)
+				got, err := Repair(root, LMStudio, noHook)
 				if err == nil || got != (RepairResult{}) {
 					t.Errorf("fault was repaired: %v %v", got.Outcome, err)
 				}
@@ -310,7 +332,7 @@ func TestRepairLeavesOtherFaultsAlone(t *testing.T) {
 		})
 	}
 	t.Run("not an engine", func(t *testing.T) {
-		if _, err := Repair(testParent(t), DesiredState); !errors.Is(err, ErrUnsafe) {
+		if _, err := Repair(testParent(t), DesiredState, noHook); !errors.Is(err, ErrUnsafe) {
 			t.Errorf("a resource that is no engine: %v", err)
 		}
 	})
@@ -320,7 +342,7 @@ func TestRepairLeavesOtherFaultsAlone(t *testing.T) {
 			root := testParent(t)
 			putDamaged(t, root, LMStudio, data)
 			before := storeFile(t, root, LMStudio)
-			got, err := repairWith(root, LMStudio, func(held *EngineLock) {
+			got, err := repairWith(root, LMStudio, noHook, func(held *EngineLock) {
 				held.readBoot = func() (string, error) { return "", errors.New("unreadable") }
 			})
 			if !errors.Is(err, ErrNoBootID) || got != (RepairResult{}) || storeFile(t, root, LMStudio) != before {
@@ -338,7 +360,7 @@ func TestRepairLeavesOtherFaultsAlone(t *testing.T) {
 				putDamaged(t, root, LMStudio, data)
 				before := storeFile(t, root, LMStudio)
 				reached := false
-				got, err := repairWith(root, LMStudio, func(held *EngineLock) {
+				got, err := repairWith(root, LMStudio, noHook, func(held *EngineLock) {
 					held.read = func(parent string, r Resource) ([]byte, error) {
 						return transactStoreWithProbe(parent, r, nil, func(at storeStage) error {
 							if at != stage {
@@ -372,7 +394,7 @@ func TestRepairNeedsTheEngineLock(t *testing.T) {
 		cmd.Args[1] = "-test.run=^TestOperationProcess$"
 		release := holdAt(t, cmd, pointHold)
 		before := snapshot(t, root)
-		got, err := Repair(root, engine)
+		got, err := Repair(root, engine, noHook)
 		if !errors.Is(err, ErrBusy) || got != (RepairResult{}) {
 			t.Errorf("repair under a held engine lock: %v %v", got.Outcome, err)
 		}
@@ -453,7 +475,7 @@ func TestKilledRepairStaysBlocked(t *testing.T) {
 
 func repairUntil(t *testing.T, root string, engine Resource, stage storeStage, pause func()) {
 	t.Helper()
-	_, err := repairWith(root, engine, func(held *EngineLock) {
+	_, err := repairWith(root, engine, noHook, func(held *EngineLock) {
 		held.update = func(parent string, r Resource, change func([]byte) ([]byte, error)) error {
 			return transactRepair(parent, r, change, func(at storeStage) error {
 				if at == stage {
@@ -523,7 +545,17 @@ func TestCompleteRepair(t *testing.T) {
 					before = data
 				}
 				root, held := openWith(t, engine, data)
-				cleared, err := held.CompleteRepair()
+				calls := 0
+				cleared, err := held.CompleteRepair(func() error {
+					calls++
+					if storeFile(t, root, engine) != before {
+						t.Error("record was saved before the hook")
+					}
+					return nil
+				})
+				if calls != 0 != c.cleared || calls > 1 {
+					t.Errorf("hook was called %d times", calls)
+				}
 				if err != nil || cleared != c.cleared {
 					t.Errorf("complete repair answered %t %v", cleared, err)
 				}
@@ -547,7 +579,7 @@ func TestCompleteRepair(t *testing.T) {
 		data := recordBytes(LMStudio, kindInstall, earlierBootID, repairPhase)
 		root, held := openWith(t, LMStudio, data)
 		must(t, os.WriteFile(filepath.Join(root, "lmstudio"), nil, 0o600))
-		if cleared, err := held.CompleteRepair(); cleared || !errors.Is(err, ErrUnsafe) || storeFile(t, root, LMStudio) != data {
+		if cleared, err := held.CompleteRepair(noHook); cleared || !errors.Is(err, ErrUnsafe) || storeFile(t, root, LMStudio) != data {
 			t.Errorf("complete repair over a bad folder: %t %v", cleared, err)
 		}
 	})

@@ -79,8 +79,10 @@ func (e *Executor) startOp(ctx context.Context, engine string, opts startOpts) e
 }
 
 // stopOp saves OFF before any stop signal, so a manager that dies part way
-// leaves an engine that restore does not start. A damaged intent store cannot
-// be restored from, so then what this manager started is stopped anyway.
+// leaves an engine that restore does not start. If the save fails and the store
+// cannot be read either, for any lasting or passing fault other than a busy
+// store, what this manager started is stopped anyway. After a passing fault a
+// saved ON may survive, and the next launch may then start the engine again.
 func (e *Executor) stopOp(engine string) error {
 	st, err := e.state(engine)
 	if err != nil {
@@ -91,7 +93,8 @@ func (e *Executor) stopOp(engine string) error {
 			return err
 		}
 		saveErr := e.saveIntent(engine, false)
-		if saveErr != nil && !e.intentDamaged(engine) {
+		// A busy store is not read again: that would only wait a second time.
+		if saveErr != nil && (errors.Is(saveErr, enginecoord.ErrBusy) || !e.intentUnreadable(engine)) {
 			return saveErr
 		}
 		installOpPoint("stopping")
@@ -102,16 +105,13 @@ func (e *Executor) stopOp(engine string) error {
 		// An adopted engine is not ours to stop unless the user's OFF is saved.
 		if why != nil || saveErr != nil && adopted {
 			e.stopOwned(st, engine)
-			if saveErr != nil {
-				return saveErr
-			}
-			return why
+			return errors.Join(saveErr, why)
 		}
 		return errors.Join(saveErr, e.doStop(st, engine))
 	})
 }
 
-func (e *Executor) intentDamaged(engine string) bool {
+func (e *Executor) intentUnreadable(engine string) bool {
 	_, _, err := readDesiredIntent(e.baseDir, engine)
 	return err != nil && !errors.Is(err, enginecoord.ErrBusy)
 }

@@ -31,11 +31,13 @@ type RepairResult struct {
 // restart leaves a record that CompleteRepair finishes in a later boot. It takes
 // the engine lock without waiting. An error other than a damaged record changes
 // nothing, unless saving the repair itself failed; the engine then stays blocked.
-func Repair(parent string, engine Resource) (RepairResult, error) {
-	return repairWith(parent, engine, nil)
+// beforeFinished runs before the save that ends the block, and only then; its
+// error leaves the record as it is.
+func Repair(parent string, engine Resource, beforeFinished func() error) (RepairResult, error) {
+	return repairWith(parent, engine, beforeFinished, nil)
 }
 
-func repairWith(parent string, engine Resource, configure func(*EngineLock)) (result RepairResult, err error) {
+func repairWith(parent string, engine Resource, beforeFinished func() error, configure func(*EngineLock)) (result RepairResult, err error) {
 	names, err := namespaceOf(engine)
 	if err != nil {
 		return RepairResult{}, err
@@ -54,10 +56,10 @@ func repairWith(parent string, engine Resource, configure func(*EngineLock)) (re
 	if configure != nil {
 		configure(l)
 	}
-	return l.repair()
+	return l.repair(beforeFinished)
 }
 
-func (l *EngineLock) repair() (RepairResult, error) {
+func (l *EngineLock) repair(beforeFinished func() error) (RepairResult, error) {
 	if err := l.checkEngineFolder(); err != nil {
 		return RepairResult{}, err
 	}
@@ -91,8 +93,7 @@ func (l *EngineLock) repair() (RepairResult, error) {
 	case next.Phase == effectsPhase && (l.engine == Ollama || l.engine == LlamaCPP):
 		return RepairResult{Outcome: RepairReinstall, RestartFirst: next.Boot == current}, nil
 	case next.Boot != current:
-		next.Phase = finishedPhase
-		return RepairResult{Outcome: RepairDone}, l.save(next)
+		return RepairResult{Outcome: RepairDone}, l.finishRepair(next, beforeFinished)
 	case next.Phase == repairPhase:
 		return restart, nil
 	default:
@@ -102,8 +103,9 @@ func (l *EngineLock) repair() (RepairResult, error) {
 }
 
 // CompleteRepair finishes a repair recorded in an earlier boot, without a user,
-// and reports whether it did. It changes no other record.
-func (l *EngineLock) CompleteRepair() (bool, error) {
+// and reports whether it did. It changes no other record. beforeFinished is as
+// for Repair.
+func (l *EngineLock) CompleteRepair(beforeFinished func() error) (bool, error) {
 	if l.closed {
 		return false, errCallOrder
 	}
@@ -123,10 +125,16 @@ func (l *EngineLock) CompleteRepair() (bool, error) {
 	if err := l.checkEngineFolder(); err != nil {
 		return false, err
 	}
-	finished := *l.record
-	finished.Phase = finishedPhase
-	if err := l.save(finished); err != nil {
+	if err := l.finishRepair(*l.record, beforeFinished); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func (l *EngineLock) finishRepair(record operationRecord, beforeFinished func() error) error {
+	if err := beforeFinished(); err != nil {
+		return err
+	}
+	record.Phase = finishedPhase
+	return l.save(record)
 }

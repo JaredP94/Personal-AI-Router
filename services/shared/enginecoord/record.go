@@ -20,9 +20,12 @@ const (
 
 const (
 	recordVersion = 1
-	effectsPhase  = "effects"  // effects may have begun, a writer may remain
-	finishedPhase = "finished" // no writer remains and the checked result, installed or not, is on disk
-	repairPhase   = "repair"   // a confirmed repair waits for a restart of the computer
+	effectsPhase  = "effects" // effects may have begun, a writer may remain
+	// No writer remains. After an operation the checked result, installed or
+	// not, is on disk. After a repair the files may be partial, so the manager
+	// saves the intent OFF first.
+	finishedPhase = "finished"
+	repairPhase   = "repair" // a confirmed repair waits for a restart of the computer
 
 	operationIDSize = 16
 )

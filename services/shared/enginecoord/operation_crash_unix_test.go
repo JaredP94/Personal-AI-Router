@@ -40,6 +40,18 @@ func TestOperationProcess(t *testing.T) {
 		repairUntil(t, root, engine, storeStage(stage), pause)
 		t.Fatal("point was not reached")
 	}
+	if stage, ok := strings.CutPrefix(point, pointReset); ok {
+		resetUntil(t, root, storeStage(stage), pause)
+		t.Fatal("point was not reached")
+	}
+	if stage, ok := strings.CutPrefix(point, pointFinishRepair); ok {
+		finishByRepairUntil(t, root, engine, storeStage(stage), pause)
+		t.Fatal("point was not reached")
+	}
+	if stage, ok := strings.CutPrefix(point, pointFinishComplete); ok {
+		finishByCompleteUntil(t, root, engine, storeStage(stage), pause)
+		t.Fatal("point was not reached")
+	}
 	if point == pointHold {
 		lock, err := TryLock(root, engine)
 		must(t, err)

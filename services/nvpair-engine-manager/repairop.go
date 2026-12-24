@@ -10,7 +10,8 @@ import (
 )
 
 // repairOp is only for an explicit, confirmed user action. It neither stops,
-// starts nor removes anything, and never writes the intent.
+// starts nor removes anything. Before it ends a block it saves the intent OFF,
+// because the files may be partial and must not be started unasked.
 func (e *Executor) repairOp(engine string) (enginecoord.RepairResult, error) {
 	var result enginecoord.RepairResult
 	resource, err := engineResource(engine)
@@ -23,15 +24,17 @@ func (e *Executor) repairOp(engine string) (enginecoord.RepairResult, error) {
 	}
 	st.lockOperation()
 	defer st.unlockOperation()
-	result, err = enginecoord.Repair(e.baseDir, resource)
+	result, err = enginecoord.Repair(e.baseDir, resource, e.savesOff(engine))
 	if err == nil && result.Outcome == enginecoord.RepairDone {
 		e.refreshRepaired(engine)
 	}
 	return result, err
 }
 
-// completeRepairsOp ends the repairs that a restart of the computer has made safe.
-func (e *Executor) completeRepairsOp() error {
+// completeRepairsOp ends the repairs that a restart of the computer has made
+// safe, saving each intent OFF first, and returns the engines it cleared.
+func (e *Executor) completeRepairsOp() ([]string, error) {
+	var cleared []string
 	var failures []error
 	for _, engine := range e.reg.Names() {
 		if _, err := engineResource(engine); err != nil {
@@ -45,14 +48,60 @@ func (e *Executor) completeRepairsOp() error {
 			if err != nil {
 				return err
 			}
-			cleared, err := held.CompleteRepair()
-			if cleared {
+			done, err := held.CompleteRepair(e.savesOff(engine))
+			if done {
+				cleared = append(cleared, engine)
 				e.refreshRepaired(engine)
 			}
 			return err
 		}))
 	}
-	return errors.Join(failures...)
+	return cleared, errors.Join(failures...)
+}
+
+// savesOff saves the intent OFF for a repair. A store proven damaged can turn
+// nothing on, so it does not hold the repair.
+func (e *Executor) savesOff(engine string) func() error {
+	return func() error {
+		err := e.saveIntent(engine, false)
+		if err != nil && !errors.Is(err, enginecoord.ErrBusy) {
+			if damaged, _ := e.intentProvenDamaged(); damaged {
+				return nil
+			}
+		}
+		return err
+	}
+}
+
+// intentProof judges one read of the intent store. Only missing data and data
+// that does not decode are proof of damage; other errors are returned.
+func intentProof(data []byte, err error) (bool, error) {
+	if enginecoord.IsStoreMissing(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return rejectsIntent(data), nil
+}
+
+func rejectsIntent(data []byte) bool {
+	_, err := decodeDesiredIntent(data)
+	return err != nil
+}
+
+func (e *Executor) intentProvenDamaged() (bool, error) {
+	return intentProof(enginecoord.Read(e.baseDir, enginecoord.DesiredState))
+}
+
+// resetIntentOp replaces an intent store proven damaged with an empty one, and
+// reports whether it did. It is only for an explicit, confirmed user action.
+func (e *Executor) resetIntentOp() (bool, error) {
+	if damaged, err := e.intentProvenDamaged(); !damaged {
+		return false, err
+	}
+	installOpPoint("resetting")
+	return enginecoord.ResetDamaged(e.baseDir, enginecoord.DesiredState, []byte(`{"engines":{}}`), rejectsIntent)
 }
 
 // refreshRepaired reports an engine that is no longer blocked. The caller holds

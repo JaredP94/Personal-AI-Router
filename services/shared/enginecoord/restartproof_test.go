@@ -275,7 +275,7 @@ func checkRepairCase(t *testing.T, data string, c repairCase, phase string) {
 		t.Errorf("repair of %s does not block: %v", engineNames[c.engine], err)
 	}
 	wantRefusedBegin(t, held, Install, ErrUnfinished)
-	cleared, err := held.CompleteRepair()
+	cleared, err := held.CompleteRepair(noHook)
 	if err != nil || cleared != (phase == "check") {
 		t.Errorf("complete repair of %s answered %t %v", engineNames[c.engine], cleared, err)
 	}

@@ -59,3 +59,20 @@ func Update(parent string, resource Resource, change func(current []byte) ([]byt
 	_, err := transactStore(parent, resource, change)
 	return err
 }
+
+// IsStoreMissing reports that err is exactly an initialized store without data.
+// A sync or release fault, alone or joined to it, is not proof of that.
+func IsStoreMissing(err error) bool { return err == errStoreMissing }
+
+// ResetDamaged replaces the data of the desired state store with next when it is
+// missing from an initialized store or rejects says so, and reports whether it
+// did. Both are decided under the store lock. Any other resource is refused: the
+// settings journal keeps work that must not be discarded, and engine records
+// have Repair. rejects must be as short and pure as an Update transform. After an
+// error, read the store again before acting.
+func ResetDamaged(parent string, resource Resource, next []byte, rejects func([]byte) bool) (bool, error) {
+	if resource != DesiredState || next == nil || rejects == nil {
+		return false, fmt.Errorf("%w: only the desired state can be reset", ErrUnsafe)
+	}
+	return resetStore(parent, resource, next, rejects, nil)
+}
