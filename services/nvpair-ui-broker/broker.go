@@ -200,7 +200,9 @@ type Broker struct {
 	engineSettingsError       error
 	engineSettingsEpoch       string
 	engineSettings            map[string]*engineSettingsRecord
-	settingsRecoveryBlocked   map[string]bool // guarded by engineConfigMu
+	engineSettingsGen         map[string]uint64 // per-engine cache change counter, guarded by engineConfigMu
+	settingsRecoveryBlocked   map[string]bool   // guarded by engineConfigMu
+	settingsJournalHook       settingsJournalHook
 	settingsRelayMu           sync.Mutex
 	settingsCancels           map[string]context.CancelFunc
 	activeSettings            map[string]activeSettingsOperation

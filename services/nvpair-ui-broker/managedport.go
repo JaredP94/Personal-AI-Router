@@ -85,9 +85,10 @@ func cancelManagedPortWrite(worker *rpcWorker, id string) bool {
 }
 
 type managedPortAuthorization struct {
-	Engine string
-	Worker *rpcWorker
-	State  ollamaPortReconcileState
+	Engine   string
+	Worker   *rpcWorker
+	State    ollamaPortReconcileState
+	UserPort bool
 }
 
 func (b *Broker) managedPortAuthorizedLocked(engine, id string) bool {
