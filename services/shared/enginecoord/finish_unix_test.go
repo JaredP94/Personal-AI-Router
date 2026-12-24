@@ -236,6 +236,9 @@ func TestResetDamaged(t *testing.T) {
 				if !published && desired(t, root) != before {
 					t.Errorf("fault at %s changed the store", stage)
 				}
+				if published && !errors.Is(err, ErrUncertain) {
+					t.Errorf("fault at %s is not uncertain: %v", stage, err)
+				}
 			}
 		}
 	})

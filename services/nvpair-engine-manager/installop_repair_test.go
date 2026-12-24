@@ -303,8 +303,14 @@ func TestInstallOpRepairSavesOff(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(f.base, 0o700) })
 		got, err := f.e.repairOp("lmstudio")
 		cleared, completeErr := f.e.completeRepairsOp()
+		saveErr := f.e.savesOff("lmstudio")()
 		if os.Chmod(f.base, 0o700) != nil {
 			t.Fatal("fixture")
+		}
+		// The chmod also stops the record save, so only this shows that the
+		// failed intent save is reported.
+		if saveErr == nil || errors.Is(saveErr, enginecoord.ErrBusy) {
+			t.Fatalf("N0 %s", plain(saveErr))
 		}
 		if err == nil || got != (enginecoord.RepairResult{}) || f.phase("lmstudio") != "effects" {
 			t.Fatalf("N1 %d %s %s", got.Outcome, f.phase("lmstudio"), plain(err))

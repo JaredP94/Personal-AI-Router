@@ -32,7 +32,9 @@ func (e *Executor) repairOp(engine string) (enginecoord.RepairResult, error) {
 }
 
 // completeRepairsOp ends the repairs that a restart of the computer has made
-// safe, saving each intent OFF first, and returns the engines it cleared.
+// safe, saving each intent OFF first, and returns the engines it cleared. An
+// engine whose finished save failed after publication is not returned, though
+// it may already be OFF and unblocked.
 func (e *Executor) completeRepairsOp() ([]string, error) {
 	var cleared []string
 	var failures []error
@@ -96,6 +98,7 @@ func (e *Executor) intentProvenDamaged() (bool, error) {
 
 // resetIntentOp replaces an intent store proven damaged with an empty one, and
 // reports whether it did. It is only for an explicit, confirmed user action.
+// False with an error can still mean the store was replaced, so read it again.
 func (e *Executor) resetIntentOp() (bool, error) {
 	if damaged, err := e.intentProvenDamaged(); !damaged {
 		return false, err
