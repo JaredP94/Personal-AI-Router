@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -459,7 +458,7 @@ func TestJournalOpPausedAfterAdmit(t *testing.T) {
 	close(release)
 	res := <-applyDone
 	if res.err != nil || res.r.Phase != "succeeded" {
-		t.Fatalf("A apply failed: receipt=%+v err=%v", res.r, res.err)
+		t.Fatalf("A apply failed: phase=%q err=%v", res.r.Phase, res.err)
 	}
 
 	// Next prepare-start on B sees succeeded and grants.
@@ -674,7 +673,7 @@ func TestJournalOpManagerCrashAndGiveUp(t *testing.T) {
 			t.Fatalf("expected settled failed receipt, got err: %v", err)
 		}
 		if r.Phase != "failed" {
-			t.Fatalf("expected failed receipt, got %+v", r)
+			t.Fatalf("expected failed receipt, got phase=%q", r.Phase)
 		}
 		after := readJournal(t, parent)["ollama"]
 		if after.Snapshot.Phase != "failed" || after.Attempt != "" || after.Snapshot.Error == "" {
@@ -741,7 +740,7 @@ func TestJournalOpManagerCrashAndGiveUp(t *testing.T) {
 			t.Fatalf("journal succeeded should win over RPC error: %v", err)
 		}
 		if r.Phase != "succeeded" {
-			t.Fatalf("expected succeeded receipt from journal, got %+v", r)
+			t.Fatalf("expected succeeded receipt from journal, got phase=%q", r.Phase)
 		}
 	})
 }
@@ -896,7 +895,7 @@ func TestJournalOpSettleErrorsAndUncertain(t *testing.T) {
 			Settings:         settings.Config{ServerPort: 18433, ProxyPort: 18432, LaunchText: "new"},
 		}, "")
 		if err != nil || r.Phase != "failed" {
-			t.Fatalf("expected failed receipt, got r=%+v err=%v", r, err)
+			t.Fatalf("expected failed receipt, got phase=%q err=%v", r.Phase, err)
 		}
 		after := readJournal(t, parent)["ollama"]
 		if after.Snapshot.Error == "" || !utf8.ValidString(after.Snapshot.Error) {
@@ -1083,7 +1082,7 @@ func TestJournalOpViewAndTwoBrokersTwoEngines(t *testing.T) {
 			t.Fatalf("getEngineSettingsOp failed: %v", err)
 		}
 		if snap.Settings.ServerPort != 18801 || snap.EffectiveServerPort != 18888 {
-			t.Fatalf("observed port leaked into saved settings: %+v", snap)
+			t.Fatalf("observed port leaked into saved settings: serverPort=%d proxyPort=%d", snap.Settings.ServerPort, snap.Settings.ProxyPort)
 		}
 		requireUnchanged(t, parent, before)
 		fm.broker.ollamaPortReady = make(chan struct{})
@@ -1172,7 +1171,7 @@ func TestJournalOpViewAndTwoBrokersTwoEngines(t *testing.T) {
 		}
 		view := readJournal(t, parent)
 		if view["ollama"].Snapshot.Settings.ServerPort != 18903 || view["lmstudio"].Snapshot.Settings.ServerPort != 18913 {
-			t.Fatalf("lost record across two brokers: ol=%+v lm=%+v", view["ollama"], view["lmstudio"])
+			t.Fatalf("lost record across two brokers: olPresent=%v lmPresent=%v", view["ollama"] != nil, view["lmstudio"] != nil)
 		}
 	})
 }
@@ -1243,26 +1242,108 @@ func TestJournalOpOldOperationsRefused(t *testing.T) {
 func TestJournalOpTwoProcessCrash(t *testing.T) {
 	if os.Getenv("PAIR_JOURNALOP_CHILD") == "1" {
 		parent := os.Getenv("PAIR_JOURNALOP_DIR")
-		b := &Broker{nodeID: "child", clusterDir: filepath.Join(parent, "cluster")}
-		excluded := b.recoverEngineSettingsOp()
-		if !containsString(excluded, "ollama") {
-			fmt.Fprintln(os.Stderr, "expected ollama excluded in child")
-			os.Exit(2)
-		}
-		os.Exit(0)
+		signalPath := os.Getenv("PAIR_JOURNALOP_SIGNAL")
+		fm := newFakeBrokerManager(t, parent, 20902)
+		standardApplyHandler(fm, fm.defaultLaunch("ollama", 20901, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
+			// Signal the parent immediately after admit-attempt was answered.
+			if err := os.WriteFile(signalPath, []byte("admitted"), 0o600); err != nil {
+				return settings.LaunchState{}, "", &RPCError{Code: -32000, Message: err.Error()}
+			}
+			// Wait forever until parent kills this child process.
+			select {}
+		})
+		_, _ = fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+			Engine:           "ollama",
+			ExpectedRevision: 1,
+			RequestID:        "req-child-crash",
+			Settings:         settings.Config{ServerPort: 20903, ProxyPort: 20902, LaunchText: "new"},
+		}, "")
+		os.Exit(2)
 	}
-	parent, supported := opStore(t)
+	rec := seeded()
+	rec.Snapshot.Settings = settings.Config{ServerPort: 20901, ProxyPort: 20902, LaunchText: "old"}
+	rec.Previous = rec.Snapshot.Settings
+	parent, supported := opStore(t, rec)
 	if !supported {
 		return
 	}
-	rec := recordIn("applying")
-	rec.Attempt = "live-parent"
-	writeRecordForTest(t, parent, rec)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestJournalOpTwoProcessCrash$")
-	cmd.Env = append(os.Environ(), "PAIR_JOURNALOP_CHILD=1", "PAIR_JOURNALOP_DIR="+parent)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("child failed: %v %s", err, out)
+	signalPath := filepath.Join(parent, "child-admitted")
+	cmdCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^TestJournalOpTwoProcessCrash$")
+	cmd.Env = append(os.Environ(),
+		"PAIR_JOURNALOP_CHILD=1",
+		"PAIR_JOURNALOP_DIR="+parent,
+		"PAIR_JOURNALOP_SIGNAL="+signalPath,
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start child process: %v", err)
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	reaped := false
+	defer func() {
+		if !reaped {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			<-waitCh
+		}
+	}()
+
+	// Wait until the child signals that admit-attempt was answered.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(signalPath); err == nil {
+			break
+		}
+		select {
+		case err := <-waitCh:
+			reaped = true
+			t.Fatalf("child exited before signaling admit: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timeout waiting for child to signal admit")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Kill the child immediately after admit.
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("failed to kill child: %v", err)
+	}
+	<-waitCh
+	reaped = true
+
+	// Parent sees applying with the child's attempt.
+	afterKill := readJournal(t, parent)["ollama"]
+	if afterKill == nil || afterKill.Snapshot.Phase != "applying" || afterKill.Attempt == "" {
+		t.Fatal("expected applying record with child attempt after kill")
+	}
+	childAttempt := afterKill.Attempt
+
+	// Prepare-start without recovery gives no grant.
+	fm := newFakeBrokerManager(t, parent, 20902)
+	if grant, err := fm.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err == nil || grant != "" {
+		t.Fatalf("expected no grant before recovery, got grant=%q err=%v", grant, err)
+	}
+
+	// Recovery through a fake manager reclaims and settles the child's attempt.
+	standardApplyHandler(fm, fm.defaultLaunch("ollama", 20901, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
+		return fm.defaultLaunch("ollama", 20903, "new", true), "", nil
+	})
+	if !fm.broker.recoverEngineSettingsForEngineOp("ollama") {
+		t.Fatal("recovery failed to reclaim and settle child attempt")
+	}
+	afterRec := readJournal(t, parent)["ollama"]
+	if afterRec == nil || afterRec.Snapshot.Phase != "succeeded" || afterRec.Attempt != "" || afterRec.Attempt == childAttempt {
+		t.Fatal("expected succeeded record with cleared attempt after recovery")
+	}
+
+	// Next prepare-start is granted.
+	if grant, err := fm.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err != nil || grant == "" {
+		t.Fatalf("expected grant after recovery, got grant=%q err=%v", grant, err)
 	}
 }
 

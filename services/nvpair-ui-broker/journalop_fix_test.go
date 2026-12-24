@@ -195,7 +195,7 @@ func TestJournalOpJ4ViewDoesNotRollBackCache(t *testing.T) {
 		case snaps := <-projCh:
 			for _, s := range snaps {
 				if s.Engine == "ollama" && s.Phase == "applying" {
-					t.Fatalf("published stale applying snapshot: %+v", s)
+					t.Fatalf("published stale applying snapshot: phase=%q rev=%d", s.Phase, s.Revision)
 				}
 			}
 		default:
@@ -309,11 +309,11 @@ func TestJournalOpJ5PublishedFactsNotInJournal(t *testing.T) {
 			return s.Phase == "succeeded" && s.RequestID == "j5-ok"
 		}, "succeeded projection")
 		if !snap.Running || !snap.Adopted || snap.EffectiveServerPort != 19599 || snap.EffectiveProxyPort != 19502 || !snap.Editable {
-			t.Fatalf("succeeded projection missing observed facts: %+v", snap)
+			t.Fatalf("succeeded projection missing observed facts: running=%v effServer=%d effProxy=%d editable=%v", snap.Running, snap.EffectiveServerPort, snap.EffectiveProxyPort, snap.Editable)
 		}
 		disk := readJournal(t, parent)["ollama"]
 		if disk.Snapshot.Running || disk.Snapshot.Adopted || disk.Snapshot.EffectiveServerPort != 0 || disk.Snapshot.EffectiveProxyPort != 0 {
-			t.Fatalf("observed facts leaked to journal: %+v", disk.Snapshot)
+			t.Fatalf("observed facts leaked to journal: running=%v effServer=%d effProxy=%d", disk.Snapshot.Running, disk.Snapshot.EffectiveServerPort, disk.Snapshot.EffectiveProxyPort)
 		}
 
 		// Failure with engine still running.
@@ -330,7 +330,7 @@ func TestJournalOpJ5PublishedFactsNotInJournal(t *testing.T) {
 			return s.Phase == "failed" && s.RequestID == "j5-fail"
 		}, "failed projection")
 		if !failSnap.Running || !failSnap.Adopted || failSnap.EffectiveServerPort != 19599 || failSnap.EffectiveProxyPort != 19502 || !failSnap.Editable {
-			t.Fatalf("failed projection missing observed facts: %+v", failSnap)
+			t.Fatalf("failed projection missing observed facts: running=%v effServer=%d effProxy=%d editable=%v", failSnap.Running, failSnap.EffectiveServerPort, failSnap.EffectiveProxyPort, failSnap.Editable)
 		}
 	})
 
@@ -374,11 +374,11 @@ func TestJournalOpJ5PublishedFactsNotInJournal(t *testing.T) {
 			return s.Phase == "succeeded"
 		}, "recovery projection")
 		if !snap.Running || !snap.Adopted || snap.EffectiveServerPort != 19588 || snap.EffectiveProxyPort != 19512 || !snap.Editable {
-			t.Fatalf("recovery projection missing observed facts: %+v", snap)
+			t.Fatalf("recovery projection missing observed facts: running=%v effServer=%d effProxy=%d editable=%v", snap.Running, snap.EffectiveServerPort, snap.EffectiveProxyPort, snap.Editable)
 		}
 		disk := readJournal(t, parent)["ollama"]
 		if disk.Snapshot.Running || disk.Snapshot.EffectiveServerPort != 0 {
-			t.Fatalf("observed facts leaked to journal during recovery: %+v", disk.Snapshot)
+			t.Fatalf("observed facts leaked to journal during recovery: running=%v effServer=%d effProxy=%d", disk.Snapshot.Running, disk.Snapshot.EffectiveServerPort, disk.Snapshot.EffectiveProxyPort)
 		}
 	})
 }
@@ -576,7 +576,7 @@ func TestJournalOpJ7RetiredProxyAndNewerRequest(t *testing.T) {
 			Settings: settings.Config{ServerPort: 19711, ProxyPort: 19712, LaunchText: "next"},
 		}, "")
 		if err == nil || !strings.Contains(err.Error(), settingsUnresolvedError) {
-			t.Fatalf("expected unresolved error for missing own receipt, got receipt=%+v err=%v", receipt, err)
+			t.Fatalf("expected unresolved error for missing own receipt, got phase=%q err=%v", receipt.Phase, err)
 		}
 		fm.broker.engineConfigMu.Lock()
 		blocked := fm.broker.settingsRecoveryBlocked["ollama"]
