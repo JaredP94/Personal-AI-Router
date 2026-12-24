@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -502,45 +501,36 @@ func TestJournalOpL6RecoveryAndBlocks(t *testing.T) {
 		fm.broker.finishSettingsRecoveryLocked("ollama", false)
 		fm.broker.engineConfigMu.Unlock()
 
-		stopPoll := make(chan struct{})
-		sawUnblocked := make(chan struct{}, 1)
-		var wg sync.WaitGroup
-		wg.Add(1)
+		// Hold settingsApplyMu so recoverEngineSettingsOp pauses right after
+		// its initial lock section and before recoverEngineSettingsInOperationOp.
+		fm.broker.settingsApplyMu.Lock()
+		excludedCh := make(chan []string, 1)
 		go func() {
-			defer wg.Done()
-			for {
-				select {
-				case <-stopPoll:
-					return
-				default:
-					fm.broker.engineConfigMu.Lock()
-					blocked := fm.broker.settingsRecoveryBlocked["ollama"]
-					fm.broker.engineConfigMu.Unlock()
-					if !blocked {
-						select {
-						case sawUnblocked <- struct{}{}:
-						default:
-						}
-						return
-					}
-				}
-			}
+			excludedCh <- fm.broker.recoverEngineSettingsOp()
 		}()
 
-		for i := 0; i < 10; i++ {
-			excluded := fm.broker.recoverEngineSettingsOp()
-			if !containsString(excluded, "ollama") {
-				close(stopPoll)
-				wg.Wait()
-				t.Fatalf("expected retired ollama to remain excluded, got %v", excluded)
+		op := fm.broker.portOperation("ollama")
+		deadline := time.Now().Add(5 * time.Second)
+		for !op.active.Load() {
+			if time.Now().After(deadline) {
+				fm.broker.settingsApplyMu.Unlock()
+				<-excludedCh
+				t.Fatal("timeout waiting for recoverEngineSettingsOp to enter ollama recovery")
 			}
+			time.Sleep(1 * time.Millisecond)
 		}
-		close(stopPoll)
-		wg.Wait()
-		select {
-		case <-sawUnblocked:
+
+		fm.broker.engineConfigMu.Lock()
+		blocked := fm.broker.settingsRecoveryBlocked["ollama"]
+		fm.broker.engineConfigMu.Unlock()
+		fm.broker.settingsApplyMu.Unlock()
+
+		excluded := <-excludedCh
+		if !blocked {
 			t.Fatal("retired ollama was observed unblocked during recoverEngineSettingsOp")
-		default:
+		}
+		if !containsString(excluded, "ollama") {
+			t.Fatalf("expected retired ollama to remain excluded, got %v", excluded)
 		}
 	})
 
