@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -298,8 +299,10 @@ func (fm *fakeBrokerManager) relay(method string, req settings.Request, failure 
 	case got := <-ch:
 		return got.result, got.errMsg
 	case <-time.After(5 * time.Second):
-		fm.t.Fatalf("timeout waiting for relay reply to %s", method)
-		return nil, ""
+		// relay runs in handlers, so it must not stop the test goroutine.
+		msg := "timeout waiting for relay reply to " + method
+		fm.t.Error(msg)
+		return nil, msg
 	}
 }
 
@@ -350,6 +353,39 @@ func standardApplyHandler(fm *fakeBrokerManager, launch settings.LaunchState, af
 			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
 		}
 	})
+}
+
+// awaitOffTest is waitBarrier for any goroutine but the test's own.
+func awaitOffTest(t *testing.T, ch <-chan struct{}, label string) error {
+	select {
+	case <-ch:
+		return nil
+	case <-time.After(5 * time.Second):
+		t.Errorf("timeout waiting for %s", label)
+		return fmt.Errorf("timeout waiting for %s", label)
+	}
+}
+
+func recordOffTest(t *testing.T, parent, engine string) (*engineSettingsRecord, error) {
+	view, err := readSettingsJournal(parent)
+	if err == nil && view[engine] == nil {
+		err = fmt.Errorf("no journal record for %s", engine)
+	}
+	if err != nil {
+		t.Errorf("journal read: %v", err)
+		return nil, err
+	}
+	return view[engine], nil
+}
+
+func writeOffTest(t *testing.T, parent string, rec *engineSettingsRecord) error {
+	_, err := updateSettingsRecord(parent, rec.Snapshot.Engine, false, func(_ *engineSettingsRecord) (*engineSettingsRecord, error) {
+		return rec, nil
+	})
+	if err != nil {
+		t.Errorf("journal write: %v", err)
+	}
+	return err
 }
 
 func waitBarrier(t *testing.T, ch <-chan struct{}, label string) {
@@ -416,7 +452,9 @@ func TestJournalOpPausedAfterAdmit(t *testing.T) {
 	standardApplyHandler(fmA, fmA.defaultLaunch("ollama", 18081, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 		aHoldsLock.Store(true)
 		close(admitted)
-		waitBarrier(t, release, "release A")
+		if err := awaitOffTest(t, release, "release A"); err != nil {
+			return settings.LaunchState{}, "", &RPCError{Code: -32000, Message: err.Error()}
+		}
 		aHoldsLock.Store(false)
 		return fmA.defaultLaunch("ollama", 18083, "new", true), "", nil
 	})
@@ -499,7 +537,9 @@ func TestJournalOpOvertakenBeforeAdmission(t *testing.T) {
 			var cfg settings.Configure
 			_ = json.Unmarshal(params, &cfg)
 			close(beforeAdmit)
-			waitBarrier(t, proceedAdmit, "proceed A admit")
+			if err := awaitOffTest(t, proceedAdmit, "proceed A admit"); err != nil {
+				return nil, &RPCError{Code: -32000, Message: err.Error()}
+			}
 			req := settings.Request{Engine: cfg.Engine, RequestID: cfg.OperationID}
 			if _, errMsg := fmA.relay("admit-attempt", req, ""); errMsg == "" {
 				effectsRan.Store(true)
@@ -564,7 +604,9 @@ func TestJournalOpLateReclaim(t *testing.T) {
 	reclaimed := make(chan struct{})
 	standardApplyHandler(fmB, fmB.defaultLaunch("ollama", 18201, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 		close(admitted)
-		waitBarrier(t, reclaimed, "A late reclaim")
+		if err := awaitOffTest(t, reclaimed, "A late reclaim"); err != nil {
+			return settings.LaunchState{}, "", &RPCError{Code: -32000, Message: err.Error()}
+		}
 		return fmB.defaultLaunch("ollama", 18203, "new", true), "", nil
 	})
 
@@ -917,8 +959,8 @@ func TestJournalOpApplyIdempotentAndNoChange(t *testing.T) {
 
 	fm := newFakeBrokerManager(t, parent, 18502)
 	standardApplyHandler(fm, fm.defaultLaunch("ollama", 18501, "same", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
-		t.Fatal("manager configure must not be called for idempotent/no-change apply")
-		return settings.LaunchState{}, "", nil
+		t.Error("manager configure must not be called for idempotent/no-change apply")
+		return settings.LaunchState{}, "", &RPCError{Code: -32000, Message: "unexpected configure"}
 	})
 	req := settings.Request{
 		Engine:           "ollama",
@@ -1036,11 +1078,16 @@ func TestJournalOpFailedReplayedByTwoBrokersPrepareStart(t *testing.T) {
 				}
 				_, _ = fm.relay("settle-attempt", req, "")
 				// Immediately start another applying record before the second fresh read.
-				next := readJournal(t, p2)["ollama"]
+				next, err := recordOffTest(t, p2, "ollama")
+				if err != nil {
+					return nil, &RPCError{Code: -32000, Message: err.Error()}
+				}
 				next.Snapshot.Revision++
 				next.Snapshot.Phase = "applying"
 				next.Attempt = "new-live"
-				writeRecordForTest(t, p2, next)
+				if err := writeOffTest(t, p2, next); err != nil {
+					return nil, &RPCError{Code: -32000, Message: err.Error()}
+				}
 				return fm.defaultLaunch("ollama", 18621, "ok", true), nil
 			}
 			return fm.defaultLaunch("ollama", 18621, "ok", true), nil
@@ -1144,7 +1191,9 @@ func TestJournalOpViewAndTwoBrokersTwoEngines(t *testing.T) {
 		lmDone := make(chan struct{})
 		standardApplyHandler(fm1, fm1.defaultLaunch("ollama", 18901, "o", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 			close(olAdmitted)
-			waitBarrier(t, lmDone, "lmstudio done")
+			if err := awaitOffTest(t, lmDone, "lmstudio done"); err != nil {
+				return settings.LaunchState{}, "", &RPCError{Code: -32000, Message: err.Error()}
+			}
 			return fm1.defaultLaunch("ollama", 18903, "o2", true), "", nil
 		})
 		standardApplyHandler(fm2, fm2.defaultLaunch("lmstudio", 18911, "l", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {

@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -151,7 +153,9 @@ func TestJournalOpJ4ViewDoesNotRollBackCache(t *testing.T) {
 		fm.setHandler(func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError) {
 			if method == "engine:get-launch" {
 				close(inGetLaunch)
-				waitBarrier(t, releaseGetLaunch, "releaseGetLaunch")
+				if err := awaitOffTest(t, releaseGetLaunch, "releaseGetLaunch"); err != nil {
+					return nil, &RPCError{Code: -32000, Message: err.Error()}
+				}
 				return fm.defaultLaunch("ollama", 11001, "base", true), nil
 			}
 			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
@@ -220,7 +224,9 @@ func TestJournalOpJ4ViewDoesNotRollBackCache(t *testing.T) {
 		fm.setHandler(func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError) {
 			if method == "engine:get-launch" {
 				close(inGetLaunch)
-				waitBarrier(t, releaseGetLaunch, "releaseGetLaunch")
+				if err := awaitOffTest(t, releaseGetLaunch, "releaseGetLaunch"); err != nil {
+					return nil, &RPCError{Code: -32000, Message: err.Error()}
+				}
 				return fm.defaultLaunch("ollama", 11001, "base", true), nil
 			}
 			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
@@ -556,7 +562,12 @@ func TestJournalOpJ7RetiredProxyAndNewerRequest(t *testing.T) {
 			if errMsg != "" {
 				return
 			}
-			cur := readJournal(t, parent)["ollama"]
+			view, err := readSettingsJournal(parent)
+			if err != nil {
+				t.Errorf("journal read: %v", err)
+				return
+			}
+			cur := view["ollama"]
 			if cur != nil && cur.Snapshot.RequestID == "j7-mine" && cur.Snapshot.Phase == "succeeded" {
 				// Overwrite journal with a newer request from another broker (evicting our receipt).
 				newer := seeded()
@@ -568,7 +579,9 @@ func TestJournalOpJ7RetiredProxyAndNewerRequest(t *testing.T) {
 					"j7-other": {Hash: "h", Revision: newer.Snapshot.Revision, Phase: "applying"},
 				}
 				doc, _ := json.Marshal(map[string]*engineSettingsRecord{"ollama": newer})
-				writeJournalDocument(t, parent, string(doc))
+				if err := os.WriteFile(filepath.Join(parent, journalFileName), doc, 0o600); err != nil {
+					t.Errorf("seed synthetic journal: %v", err)
+				}
 			}
 		})
 		receipt, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{

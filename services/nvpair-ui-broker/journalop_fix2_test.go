@@ -166,75 +166,18 @@ func TestJournalOpL3CacheKeepsObservedFacts(t *testing.T) {
 			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
 		})
 
-		var pubs atomic.Int32
-		fm.mu.Lock()
-		prev := fm.onNotify
-		fm.onNotify = func(method string, params json.RawMessage) {
-			if prev != nil {
-				prev(method, params)
-			}
-			if method == "engine:settings-projection" {
-				pubs.Add(1)
-			}
+		capture := capturePublications(t, fm)
+		// Initial refresh populates the cache and publishes.
+		refreshOnce(t, fm)
+		if _, projections := capture.drain(); len(projections) == 0 {
+			t.Fatal("initial refresh published nothing")
 		}
-		fm.mu.Unlock()
-
-		// Helper running one refresh pass identically to refreshEngineSettingsOp's loop body.
-		oneRefresh := func() {
-			t.Helper()
-			fm.broker.engineConfigMu.Lock()
-			readGens := make(map[string]uint64, len(managedSettingsEngines))
-			for _, engine := range managedSettingsEngines {
-				readGens[engine] = fm.broker.engineSettingsGenLocked(engine)
-			}
-			fm.broker.engineConfigMu.Unlock()
-			fresh, err := readSettingsJournal(parent)
-			if err != nil {
-				t.Fatalf("readSettingsJournal failed: %v", err)
-			}
-			changed := false
-			for _, engine := range managedSettingsEngines {
-				if _, engineChanged, err := fm.broker.settingsSnapshotOp(context.Background(), parent, engine, fresh, readGens[engine]); err == nil && engineChanged {
-					changed = true
-				}
-			}
-			if changed {
-				fm.broker.publishSettingsSnapshot(true)
-			}
-		}
-
-		// Initial refresh populates the cache and publishes once.
-		oneRefresh()
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			fm.broker.engineConfigMu.Lock()
-			has := fm.broker.engineSettings["ollama"] != nil
-			publishing := fm.broker.settingsPublishing
-			queued := fm.broker.settingsPublication != nil
-			fm.broker.engineConfigMu.Unlock()
-			if has && !publishing && !queued && pubs.Load() >= 1 {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		pubsAfterFirst := pubs.Load()
 		fm.broker.engineConfigMu.Lock()
 		genAfterFirst := fm.broker.engineSettingsGenLocked("ollama")
 		fm.broker.engineConfigMu.Unlock()
 
 		for i := 0; i < 3; i++ {
-			oneRefresh()
-			// Wait for any queued publication to drain.
-			d := time.Now().Add(1 * time.Second)
-			for time.Now().Before(d) {
-				fm.broker.engineConfigMu.Lock()
-				busy := fm.broker.settingsPublishing || fm.broker.settingsPublication != nil
-				fm.broker.engineConfigMu.Unlock()
-				if !busy {
-					break
-				}
-				time.Sleep(5 * time.Millisecond)
-			}
+			refreshOnce(t, fm)
 			fm.broker.engineConfigMu.Lock()
 			cached := fm.broker.engineSettings["ollama"]
 			var running, editable bool
@@ -254,9 +197,7 @@ func TestJournalOpL3CacheKeepsObservedFacts(t *testing.T) {
 				t.Fatalf("refresh %d raised change counter without change: got %d want %d", i+1, gen, genAfterFirst)
 			}
 		}
-		if got := pubs.Load(); got != pubsAfterFirst {
-			t.Fatalf("three no-change refreshes published again: before=%d after=%d", pubsAfterFirst, got)
-		}
+		capture.requireNone("three no-change refreshes")
 	})
 
 	t.Run("get-during-refresh-keeps-facts", func(t *testing.T) {
@@ -268,17 +209,25 @@ func TestJournalOpL3CacheKeepsObservedFacts(t *testing.T) {
 			return
 		}
 		fm := newFakeBrokerManager(t, parent, 20222)
+		// The first launch query is the refresh's: it observes the engine before
+		// it started and is answered only after get has stored newer facts.
+		inGetLaunch := make(chan struct{})
+		releaseGetLaunch := make(chan struct{})
+		var queries atomic.Int32
 		fm.setHandler(func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError) {
-			if method == "engine:get-launch" {
-				var p struct {
-					Engine string `json:"engine"`
-				}
-				_ = json.Unmarshal(params, &p)
-				ls := fm.defaultLaunch(p.Engine, 20221, "observed", true)
-				ls.Running = true
-				return ls, nil
+			if method != "engine:get-launch" {
+				return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
 			}
-			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
+			if queries.Add(1) == 1 {
+				close(inGetLaunch)
+				if err := awaitOffTest(t, releaseGetLaunch, "releaseGetLaunch"); err != nil {
+					return nil, &RPCError{Code: -32000, Message: err.Error()}
+				}
+				return fm.defaultLaunch("ollama", 20229, "observed", true), nil
+			}
+			ls := fm.defaultLaunch("ollama", 20221, "observed", true)
+			ls.Running = true
+			return ls, nil
 		})
 
 		// Capture refresh's readGen and fresh record before get runs.
@@ -290,6 +239,13 @@ func TestJournalOpL3CacheKeepsObservedFacts(t *testing.T) {
 			t.Fatalf("readSettingsJournal failed: %v", err)
 		}
 
+		refreshed := make(chan error, 1)
+		go func() {
+			_, _, err := fm.broker.settingsSnapshotOp(context.Background(), parent, "ollama", fresh, refreshReadGen)
+			refreshed <- err
+		}()
+		waitBarrier(t, inGetLaunch, "refresh in get-launch")
+
 		// get completes while refresh is in flight.
 		snap, err := fm.broker.getEngineSettingsOp(context.Background(), settings.Request{Engine: "ollama"}, "")
 		if err != nil {
@@ -299,9 +255,15 @@ func TestJournalOpL3CacheKeepsObservedFacts(t *testing.T) {
 			t.Fatalf("get lost observed facts: running=%v editable=%v effServer=%d effProxy=%d", snap.Running, snap.Editable, snap.EffectiveServerPort, snap.EffectiveProxyPort)
 		}
 
-		// Now refresh finishes with its earlier readGen and must not wipe observed facts.
-		if _, _, err := fm.broker.settingsSnapshotOp(context.Background(), parent, "ollama", fresh, refreshReadGen); err != nil {
-			t.Fatalf("refresh settingsSnapshotOp failed: %v", err)
+		// Now refresh finishes and must not store its older observation.
+		close(releaseGetLaunch)
+		select {
+		case err := <-refreshed:
+			if err != nil {
+				t.Fatalf("refresh settingsSnapshotOp failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("refresh did not finish")
 		}
 		fm.broker.engineConfigMu.Lock()
 		cached := fm.broker.engineSettings["ollama"]
@@ -572,7 +534,10 @@ func TestJournalOpL7SettleConfirmed(t *testing.T) {
 		setSettingsJournalHook(fm.broker, func(op, engine string, run func() (*engineSettingsRecord, error)) (*engineSettingsRecord, error) {
 			if op == "settle" {
 				// Simulate another broker's newer request having already succeeded.
-				newer := readJournal(t, parent)["ollama"]
+				newer, err := recordOffTest(t, parent, "ollama")
+				if err != nil {
+					return nil, err
+				}
 				newer.Attempt = ""
 				newer.Snapshot.RequestID = "req-newer"
 				newer.Snapshot.Revision++
@@ -580,7 +545,9 @@ func TestJournalOpL7SettleConfirmed(t *testing.T) {
 				newer.Snapshot.Phase = "succeeded"
 				newer.Snapshot.Error = ""
 				newer.Receipts["req-newer"] = settingsReceipt{Hash: "h-newer", Revision: newer.Snapshot.Revision, Phase: "succeeded"}
-				writeRecordForTest(t, parent, newer)
+				if err := writeOffTest(t, parent, newer); err != nil {
+					return nil, err
+				}
 				return nil, enginecoord.ErrUncertain
 			}
 			return run()
@@ -625,7 +592,10 @@ func TestJournalOpL7SettleConfirmed(t *testing.T) {
 						if written {
 							_, _ = run()
 						} else {
-							newer := readJournal(t, parent)["ollama"]
+							newer, err := recordOffTest(t, parent, "ollama")
+							if err != nil {
+								return nil, err
+							}
 							newer.Attempt = ""
 							newer.Snapshot.RequestID = "req-newer"
 							newer.Snapshot.Revision++
@@ -633,7 +603,9 @@ func TestJournalOpL7SettleConfirmed(t *testing.T) {
 							newer.Snapshot.Phase = "succeeded"
 							newer.Snapshot.Error = ""
 							newer.Receipts["req-newer"] = settingsReceipt{Hash: "h-new", Revision: newer.Snapshot.Revision, Phase: "succeeded"}
-							writeRecordForTest(t, parent, newer)
+							if err := writeOffTest(t, parent, newer); err != nil {
+								return nil, err
+							}
 						}
 						return nil, enginecoord.ErrUncertain
 					}
@@ -677,13 +649,18 @@ func TestJournalOpL7SettleConfirmed(t *testing.T) {
 						if written {
 							_, _ = run()
 						} else {
-							newer := readJournal(t, parent)["ollama"]
+							newer, err := recordOffTest(t, parent, "ollama")
+							if err != nil {
+								return nil, err
+							}
 							newer.Attempt = ""
 							newer.Snapshot.RequestID = "req-newer"
 							newer.Snapshot.Revision++
 							newer.Snapshot.Phase = "failed"
 							newer.Snapshot.Error = settingsRestoredError
-							writeRecordForTest(t, parent, newer)
+							if err := writeOffTest(t, parent, newer); err != nil {
+								return nil, err
+							}
 						}
 						return nil, enginecoord.ErrUncertain
 					}
@@ -880,7 +857,11 @@ func TestJournalOpApplyOverFailedWhileOtherBrokerRecoversBusy(t *testing.T) {
 		t.Fatal("subsequent recovery failed to clean up")
 	}
 	after := readJournal(t, parent)["ollama"]
-	if after == nil || after.Attempt != "" || after.Snapshot.Phase != "failed" {
+	if after == nil {
+		t.Fatal("record missing after recovery")
+		return
+	}
+	if after.Attempt != "" || after.Snapshot.Phase != "failed" {
 		t.Fatalf("expected cleaned failed record after recovery, got phase=%q attemptSet=%v", after.Snapshot.Phase, after.Attempt != "")
 	}
 }
