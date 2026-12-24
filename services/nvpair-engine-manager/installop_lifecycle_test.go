@@ -180,7 +180,7 @@ func newLifeFix(t *testing.T) *opFix {
 	t.Cleanup(func() {
 		f.set("quit")
 		for _, engine := range allEngines {
-			waitFor(t, engine+" to end", func() bool { return !f.serving(engine) })
+			awaitOp(t, engine+" to end", func() bool { return !f.serving(engine) })
 		}
 	})
 	return f
@@ -436,7 +436,7 @@ func (f *opFix) orphan(engine string) <-chan struct{} {
 	ended := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(ended) }()
 	f.t.Cleanup(func() { _ = cmd.Process.Kill(); <-ended })
-	waitFor(f.t, "the orphan", func() bool { return f.serving(engine) })
+	awaitOp(f.t, "the orphan", func() bool { return f.serving(engine) })
 	if err := f.e.startOp(context.Background(), engine, startOpts{}); err != nil {
 		f.t.Fatalf("adopt: %s", plain(err))
 	}
@@ -463,7 +463,7 @@ func (f *opFix) external(engine string) {
 		f.t.Fatal("start external")
 	}
 	f.t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
-	waitFor(f.t, "the external engine", func() bool { return f.serving(engine) })
+	awaitOp(f.t, "the external engine", func() bool { return f.serving(engine) })
 	if err := f.e.Start(context.Background(), engine); err != nil {
 		f.t.Fatalf("adopt: %s", plain(err))
 	}
@@ -481,7 +481,7 @@ func TestLifecycleStop(t *testing.T) {
 			f := newLifeFix(t)
 			f.started(engine)
 			err := f.e.stopOp(engine)
-			waitFor(t, "the engine to end", func() bool { return !f.serving(engine) })
+			awaitOp(t, "the engine to end", func() bool { return !f.serving(engine) })
 			step := map[string]string{"ollama": "signal-", "lmstudio": "stopcmd-"}[engine]
 			if err != nil || f.intent(engine) != "off" || !strings.Contains(f.seen(), step+engine+" record=finished intent=off") {
 				t.Fatalf("P1 %s %s", f.seen(), plain(err))
@@ -496,7 +496,7 @@ func TestLifecycleStop(t *testing.T) {
 			t.Fatal("fixture")
 		}
 		err := f.e.stopOp("ollama")
-		waitFor(t, "the engine to end", func() bool { return !f.serving("ollama") })
+		awaitOp(t, "the engine to end", func() bool { return !f.serving("ollama") })
 		if err == nil || !strings.Contains(f.seen(), "signal-ollama") || f.saved() != "damaged" {
 			t.Fatalf("P2 %s %s", f.seen(), plain(err))
 		}
@@ -617,14 +617,14 @@ func TestLifecycleStop(t *testing.T) {
 		f := newLifeFix(t)
 		f.ready("ollama")
 		cmd := f.peer("start-stop", "ollama")
-		waitFor(t, "the peer at the saved OFF", func() bool { return f.flag("at") })
+		awaitOp(t, "the peer at the saved OFF", func() bool { return f.flag("at") })
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		if f.intent("ollama") != "off" || !f.serving("ollama") || strings.Contains(f.seen(), "signal-") {
 			t.Fatalf("P7 %s %s", f.intent("ollama"), f.seen())
 		}
 		f.set("stopped-ollama")
-		waitFor(t, "the orphan to end", func() bool { return !f.serving("ollama") })
+		awaitOp(t, "the orphan to end", func() bool { return !f.serving("ollama") })
 		f.forget()
 		if err := f.e.restoreAllOp(context.Background()); err != nil || f.ran() || f.serving("ollama") {
 			t.Fatalf("P8 %s %s", f.seen(), plain(err))
@@ -773,7 +773,7 @@ func TestLifecycleTwoProcesses(t *testing.T) {
 		t.Fatal("start manager")
 	}
 	t.Cleanup(func() { f.set("release"); _, _ = cmd.Process.Wait() })
-	waitFor(t, "the installer", func() bool { return f.flag("started") })
+	awaitOp(t, "the installer", func() bool { return f.flag("started") })
 	f.forget()
 	state := func() string {
 		return snapshot(f.dir("ollama")) + f.saved() + content(f.base+"/engine-operation-ollama.json")
@@ -885,7 +885,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() { done <- f.e.installStartOp(ctx, "ollama", true, startOpts{}) }()
-		waitFor(t, "the installer", func() bool { return f.flag("started") || len(done) == 1 })
+		awaitOp(t, "the installer", func() bool { return f.flag("started") || len(done) == 1 })
 		during := f.phase("ollama")
 		cancel()
 		var err error
@@ -912,7 +912,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 			go func() { done <- f.e.installStartOp(ctx, "ollama", true, startOpts{}) }()
 			var err error
 			if how == "unready-ollama" {
-				waitFor(t, "the engine", func() bool { return strings.Contains(f.seen(), "serve-ollama") || len(done) == 1 })
+				awaitOp(t, "the engine", func() bool { return strings.Contains(f.seen(), "serve-ollama") || len(done) == 1 })
 				cancel()
 			}
 			select {
@@ -961,7 +961,7 @@ func (f *opFix) swept() {
 
 func (f *opFix) down(engine, step string) {
 	f.t.Helper()
-	waitFor(f.t, step+": the engine to end", func() bool { return !f.serving(engine) })
+	awaitOp(f.t, step+": the engine to end", func() bool { return !f.serving(engine) })
 }
 
 func TestLifecycleShutdown(t *testing.T) {
@@ -985,7 +985,7 @@ func TestLifecycleShutdown(t *testing.T) {
 		before := f.saved()
 		done := make(chan error, 1)
 		go func() { done <- f.e.startOp(context.Background(), "ollama", startOpts{}) }()
-		waitFor(t, "the engine", func() bool { return f.serving("ollama") || len(done) == 1 })
+		awaitOp(t, "the engine", func() bool { return f.serving("ollama") || len(done) == 1 })
 		f.swept()
 		if err := <-done; !errors.Is(err, context.Canceled) || f.serving("ollama") || f.saved() != before {
 			t.Fatalf("H2 %s", plain(err))
@@ -998,10 +998,10 @@ func TestLifecycleShutdown(t *testing.T) {
 		f.external("lmstudio")
 		before := f.saved()
 		ollama, lms := f.peer("hold", "ollama"), (*exec.Cmd)(nil)
-		waitFor(t, "the first holder", func() bool { return f.flag("held") })
+		awaitOp(t, "the first holder", func() bool { return f.flag("held") })
 		_ = os.Remove(f.ctl + "/held")
 		lms = f.peer("hold", "lmstudio")
-		waitFor(t, "the second holder", func() bool { return f.flag("held") })
+		awaitOp(t, "the second holder", func() bool { return f.flag("held") })
 		f.swept()
 		if f.serving("ollama") || !f.serving("lmstudio") || f.ran() && strings.Contains(f.seen(), "stopcmd-") || f.saved() != before {
 			t.Fatalf("H3 %t %t %s", f.serving("ollama"), f.serving("lmstudio"), f.seen())
@@ -1030,7 +1030,7 @@ func TestLifecycleShutdown(t *testing.T) {
 		f := newLifeFix(t)
 		f.external("lmstudio")
 		holder := f.peer("hold", "lmstudio")
-		waitFor(t, "the holder", func() bool { return f.flag("held") })
+		awaitOp(t, "the holder", func() bool { return f.flag("held") })
 		f.swept()
 		if !f.serving("lmstudio") || strings.Contains(f.seen(), "stopcmd-") {
 			t.Fatalf("H7 %s", f.seen())
@@ -1051,7 +1051,7 @@ func TestLifecycleShutdown(t *testing.T) {
 		f := newLifeFix(t)
 		ended := f.orphan("ollama")
 		holder := f.peer("hold", "ollama")
-		waitFor(t, "the holder", func() bool { return f.flag("held") })
+		awaitOp(t, "the holder", func() bool { return f.flag("held") })
 		f.swept()
 		if !f.serving("ollama") || strings.Contains(f.seen(), "signal-ollama") {
 			t.Fatalf("S1 first sweep %s", f.seen())
@@ -1097,7 +1097,7 @@ func TestLifecycleShutdown(t *testing.T) {
 		f.set("slow-stop")
 		done := make(chan struct{})
 		go func() { f.e.shutdownOp(); close(done) }()
-		waitFor(t, "the signal", func() bool { return strings.Contains(f.seen(), "signal-ollama") })
+		awaitOp(t, "the signal", func() bool { return strings.Contains(f.seen(), "signal-ollama") })
 		f.set("unready-ollama")
 		reported := func() bool {
 			return slices.ContainsFunc(f.e.reporter.snapshot(), func(e serviceError) bool { return e.ID == unhealthyID("ollama") })
@@ -1136,7 +1136,7 @@ func TestLifecycleShutdown(t *testing.T) {
 		before := f.saved()
 		done := make(chan error, 1)
 		go func() { done <- f.e.startOp(context.Background(), "lmstudio", startOpts{}) }()
-		waitFor(t, "the engine", func() bool { return f.serving("lmstudio") || len(done) == 1 })
+		awaitOp(t, "the engine", func() bool { return f.serving("lmstudio") || len(done) == 1 })
 		f.swept()
 		if err := <-done; !errors.Is(err, context.Canceled) || f.serving("lmstudio") || f.saved() != before {
 			t.Fatalf("H13 %t %s", f.serving("lmstudio"), plain(err))
@@ -1158,7 +1158,7 @@ func TestLifecycleShutdown(t *testing.T) {
 		f.set("slow-stop")
 		first, second := make(chan struct{}), make(chan bool, 1)
 		go func() { f.e.shutdownOp(); close(first) }()
-		waitFor(t, "the signal", func() bool {
+		awaitOp(t, "the signal", func() bool {
 			select {
 			case <-first:
 				return true
@@ -1194,7 +1194,7 @@ func TestLifecycleRestartCancelBeforeStop(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		f.set("quit")
-		waitFor(t, "ollama down", func() bool { return !f.serving("ollama") })
+		awaitOp(t, "ollama down", func() bool { return !f.serving("ollama") })
 	})
 	st := f.state("ollama")
 	st.lockOperation()

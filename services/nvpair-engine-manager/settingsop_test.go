@@ -196,7 +196,7 @@ func (f *opFix) mustStartOllama() {
 	if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil {
 		f.t.Fatalf("start ollama: %s", plain(err))
 	}
-	waitFor(f.t, "ollama serving", func() bool { return f.serving("ollama") })
+	awaitOp(f.t, "ollama serving", func() bool { return f.serving("ollama") })
 }
 
 func (f *opFix) mustStartLMS() {
@@ -204,7 +204,7 @@ func (f *opFix) mustStartLMS() {
 	if err := f.e.startOp(context.Background(), "lmstudio", startOpts{}); err != nil {
 		f.t.Fatalf("start lmstudio: %s", plain(err))
 	}
-	waitFor(f.t, "lmstudio serving", func() bool { return f.serving("lmstudio") })
+	awaitOp(f.t, "lmstudio serving", func() bool { return f.serving("lmstudio") })
 }
 
 func (f *opFix) addGenericRestartAction(engine string) Action {
@@ -232,7 +232,7 @@ func (f *opFix) stopEnginesOnPorts(engine string, ports ...int) {
 	f.t.Helper()
 	f.set("quit")
 	for _, p := range ports {
-		waitFor(f.t, fmt.Sprintf("%s port %d down", engine, p), func() bool { return !f.portOpen(engine, p) })
+		awaitOp(f.t, fmt.Sprintf("%s port %d down", engine, p), func() bool { return !f.portOpen(engine, p) })
 	}
 }
 
@@ -280,10 +280,10 @@ func (f *opFix) startRealInstallPeer(engine string) func() {
 			_ = cmd.Wait()
 		}()
 		f.set("release")
-		waitFor(f.t, "child ended for "+engine, func() bool { return f.flag("ended") })
+		awaitOp(f.t, "child ended for "+engine, func() bool { return f.flag("ended") })
 	}
 	f.t.Cleanup(cleanup)
-	waitFor(f.t, "child started for "+engine, func() bool { return f.flag("started") })
+	awaitOp(f.t, "child started for "+engine, func() bool { return f.flag("started") })
 	return cleanup
 }
 
@@ -1765,7 +1765,7 @@ func TestSettingsOpCancel(t *testing.T) {
 			case <-time.After(10 * time.Second):
 			}
 		})
-		waitFor(t, "lms action entered under lock", func() bool { return exists(inAction) })
+		awaitOp(t, "lms action entered under lock", func() bool { return exists(inAction) })
 		cancel()
 		writeFileChecked(t, goAction, []byte("1"), 0o600)
 		select {
@@ -2175,7 +2175,7 @@ func (f *opFix) mustStartOllamaOn(port int) {
 	if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil {
 		f.t.Fatalf("start ollama: %s", plain(err))
 	}
-	waitFor(f.t, "ollama serving", func() bool { return f.portOpen("ollama", port) })
+	awaitOp(f.t, "ollama serving", func() bool { return f.portOpen("ollama", port) })
 }
 
 func TestSettingsOpCommit(t *testing.T) {
@@ -2318,7 +2318,7 @@ func TestSettingsOpOverrideStopped(t *testing.T) {
 			t.Cleanup(func() {
 				_ = f.e.stopOp("ollama")
 				for _, p := range []int{f.ports["ollama"], peerPort, minePort} {
-					waitFor(t, "ollama down", func() bool { return !f.portOpen("ollama", p) })
+					awaitOp(t, "ollama down", func() bool { return !f.portOpen("ollama", p) })
 				}
 			})
 			if code := f.settingsPeer("launch", "ollama", peerPort); code != 0 {
@@ -2337,7 +2337,7 @@ func TestSettingsOpOverrideStopped(t *testing.T) {
 				want, wantText = minePort, "--mine"
 				f.mustStartOllamaOn(want)
 			default:
-				waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", want) })
+				awaitOp(t, "ollama serving", func() bool { return f.portOpen("ollama", want) })
 			}
 			launched := "ollama-args:" + wantText
 			if !strings.Contains(f.seen(), launched) || f.portOpen("ollama", f.ports["ollama"]) {
@@ -2409,11 +2409,11 @@ func TestSettingsOpOverridePerCallPort(t *testing.T) {
 		if err := f.e.stopOp("ollama"); err != nil {
 			t.Fatalf("stop: %s", plain(err))
 		}
-		waitFor(t, "ollama down", func() bool { return !f.portOpen("ollama", other) && !f.portOpen("ollama", next) })
+		awaitOp(t, "ollama down", func() bool { return !f.portOpen("ollama", other) && !f.portOpen("ollama", next) })
 		if err := f.e.startOp(context.Background(), "ollama", startOpts{Port: other}); err != nil {
 			t.Fatalf("start: %s", plain(err))
 		}
-		waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", other) })
+		awaitOp(t, "ollama serving", func() bool { return f.portOpen("ollama", other) })
 	}
 	meets := func(name string) {
 		st := f.state("ollama")
@@ -2447,7 +2447,7 @@ func TestSettingsOpOverridePerCallPort(t *testing.T) {
 	st.mu.Lock()
 	listener, saved := st.port, st.plat.Runtime.Port
 	st.mu.Unlock()
-	waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", other) })
+	awaitOp(t, "ollama serving", func() bool { return f.portOpen("ollama", other) })
 	if listener != other || saved != configured {
 		t.Fatalf("failed save: listener kept=%t configured kept=%t", listener == other, saved == configured)
 	}
@@ -2528,7 +2528,7 @@ func TestSettingsOpOverrideFiles(t *testing.T) {
 		if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil {
 			t.Fatalf("start: %s", plain(err))
 		}
-		waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", mine) })
+		awaitOp(t, "ollama serving", func() bool { return f.portOpen("ollama", mine) })
 		if !strings.Contains(f.seen(), "--plat") {
 			t.Fatal("platform launch arguments not used")
 		}
@@ -2572,7 +2572,7 @@ func (f *opFix) ownCopy(t *testing.T, ports ...int) *opFix {
 	t.Cleanup(func() {
 		_ = sub.e.stopOp("ollama")
 		for _, p := range append(ports, sub.ports["ollama"]) {
-			waitFor(t, "ollama down", func() bool { return !sub.portOpen("ollama", p) })
+			awaitOp(t, "ollama down", func() bool { return !sub.portOpen("ollama", p) })
 		}
 	})
 	return &sub
@@ -2595,7 +2595,7 @@ func TestSettingsOpOverrideOtherNames(t *testing.T) {
 						if err := f.e.Start(context.Background(), "ollama"); err != nil {
 							t.Fatalf("start: %s", plain(err))
 						}
-						waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", theirs) })
+						awaitOp(t, "ollama serving", func() bool { return f.portOpen("ollama", theirs) })
 					}
 					if withOwn {
 						if _, err := f.e.SetPort(context.Background(), "ollama", moved); err != nil {
@@ -2616,7 +2616,7 @@ func TestSettingsOpOverrideOtherNames(t *testing.T) {
 					if err != nil {
 						t.Fatalf("%s: %s", op, plain(err))
 					}
-					waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", want) })
+					awaitOp(t, "ollama serving", func() bool { return f.portOpen("ollama", want) })
 					args := f.state("ollama").plat.Runtime.LaunchArgs
 					if args == nil || !slices.Equal(*args, []string{"--extra"}) || !strings.Contains(f.seen(), marker) {
 						t.Fatalf("%s lost the other file's launch arguments", op)
@@ -2733,7 +2733,7 @@ func TestSettingsOpOverrideEnvironment(t *testing.T) {
 			if err != nil || !has(f) {
 				t.Fatalf("environment not reloaded: %s", plain(err))
 			}
-			waitFor(t, "ollama serving", func() bool { return f.serving("ollama") })
+			awaitOp(t, "ollama serving", func() bool { return f.serving("ollama") })
 		})
 	}
 }
@@ -3017,7 +3017,7 @@ func TestSettingsOpOverrideCaseVariant(t *testing.T) {
 			if err := f.e.Start(context.Background(), "ollama"); err != nil {
 				t.Fatalf("start: %s", plain(err))
 			}
-			waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", initial) })
+			awaitOp(t, "ollama serving", func() bool { return f.portOpen("ollama", initial) })
 			f.writeOverride("Ollama.json", fmt.Sprintf(`"port":%d`, fixturePort(t)))
 			_, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t), refuseAdmit, allowCommit)
 			if !errors.Is(err, refused) {

@@ -35,7 +35,7 @@ func TestInstallOpStopDamagedIntent(t *testing.T) {
 			f := newLifeFix(t)
 			f.started("ollama")
 			stop(t, f, "ollama")
-			waitFor(t, "the engine to end", func() bool { return !f.serving("ollama") })
+			awaitOp(t, "the engine to end", func() bool { return !f.serving("ollama") })
 		})
 		t.Run(how+"-command", func(t *testing.T) {
 			f := newLifeFix(t)
@@ -69,7 +69,7 @@ func TestInstallOpStopDamagedIntent(t *testing.T) {
 					t.Fatalf("S10 the block reason was lost: %s", plain(err))
 				}
 				if engine == "ollama" {
-					waitFor(t, "the engine to end", func() bool { return !f.serving(engine) })
+					awaitOp(t, "the engine to end", func() bool { return !f.serving(engine) })
 				} else if !f.serving(engine) {
 					t.Fatal("S4 a blocked command engine was stopped")
 				}

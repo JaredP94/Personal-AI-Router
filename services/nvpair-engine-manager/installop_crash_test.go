@@ -71,7 +71,7 @@ func (f *opFix) killAt(op, engine, point string) {
 		f.t.Fatal("start manager")
 	}
 	f.t.Cleanup(func() { _ = cmd.Process.Kill() })
-	waitFor(f.t, "the manager at "+point, func() bool { return f.flag(reached) })
+	awaitOp(f.t, "the manager at "+point, func() bool { return f.flag(reached) })
 	if err := cmd.Process.Kill(); err != nil {
 		f.t.Fatal("kill manager")
 	}
@@ -86,7 +86,7 @@ func (f *opFix) killAt(op, engine, point string) {
 func (f *opFix) releaseChild() {
 	f.t.Helper()
 	f.set("release")
-	waitFor(f.t, "the child to end", func() bool { return f.flag("ended") })
+	awaitOp(f.t, "the child to end", func() bool { return f.flag("ended") })
 	for _, name := range []string{"hang-ollama", "hang-lmstudio", "hang-omlx", "hang-uninstall"} {
 		_ = os.Remove(f.ctl + "/" + name)
 	}
@@ -158,7 +158,7 @@ func TestInstallOpManagerKilled(t *testing.T) {
 						t.Fatalf("V2 %s", plain(err))
 					}
 				}
-				waitFor(t, "the child still writing", func() bool { return len(content(f.ctl+"/ticks")) > seen })
+				awaitOp(t, "the child still writing", func() bool { return len(content(f.ctl+"/ticks")) > seen })
 				f.releaseChild()
 			}
 			if !c.blocked {

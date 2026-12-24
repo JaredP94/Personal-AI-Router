@@ -348,8 +348,8 @@ func (f *opFix) uninstall(engine string) error {
 	return f.run(context.Background(), "uninstall", engine)
 }
 
-// waitFor is a bounded barrier on a condition another process or goroutine sets.
-func waitFor(t testing.TB, what string, ok func() bool) {
+// awaitOp is a bounded barrier on a condition another process or goroutine sets.
+func awaitOp(t testing.TB, what string, ok func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for !ok() {

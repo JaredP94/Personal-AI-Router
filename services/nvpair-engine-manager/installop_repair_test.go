@@ -166,7 +166,7 @@ func TestInstallOpRepair(t *testing.T) {
 		f.unfinished("lmstudio")
 		before := content(f.recordPath("lmstudio"))
 		holder := f.peer("hold", "lmstudio")
-		waitFor(t, "the holder", func() bool { return f.flag("held") })
+		awaitOp(t, "the holder", func() bool { return f.flag("held") })
 		got, err := f.e.repairOp("lmstudio")
 		if !errors.Is(err, enginecoord.ErrBusy) || got != (enginecoord.RepairResult{}) || content(f.recordPath("lmstudio")) != before {
 			t.Fatalf("R4 %d %s", got.Outcome, plain(err))
@@ -257,7 +257,7 @@ func TestInstallOpCompleteRepairs(t *testing.T) {
 			t.Fatal("fixture")
 		}
 		holder := f.peer("hold", busy)
-		waitFor(t, "the holder", func() bool { return f.flag("held") })
+		awaitOp(t, "the holder", func() bool { return f.flag("held") })
 		emitted := f.states()
 		cleared, err := f.e.completeRepairsOp()
 		if !slices.Equal(cleared, names[1:len(names)-1]) {

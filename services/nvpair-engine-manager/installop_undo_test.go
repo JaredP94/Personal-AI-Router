@@ -100,7 +100,7 @@ func TestInstallOpUndoWaitsForTheChild(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() { result <- f.run(ctx, "install", "ollama") }()
-	waitFor(t, "the child", func() bool { return f.flag("started") })
+	awaitOp(t, "the child", func() bool { return f.flag("started") })
 	cancel()
 	f.set("release")
 	var err error
