@@ -2933,3 +2933,199 @@ func TestSettingsOpRelayCallbacks(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsOpOverrideCaseVariant(t *testing.T) {
+	shared := newSettingsFix(t)
+	shared.installOllamaWrapper()
+	refused := errors.New("refused")
+	refuseAdmit := func(context.Context) error { return refused }
+	isSameAsLower := func(t *testing.T, dir string) bool {
+		t.Helper()
+		upper, err := os.Stat(filepath.Join(dir, "Ollama.json"))
+		if err != nil {
+			t.Fatalf("stat Ollama.json: %v", err)
+		}
+		lower, err := os.Stat(filepath.Join(dir, "ollama.json"))
+		same := err == nil && os.SameFile(upper, lower)
+		if runtime.GOOS == "darwin" && !same {
+			t.Fatal("expected case-insensitive volume on macOS")
+		}
+		if runtime.GOOS == "linux" && same {
+			t.Fatal("expected case-sensitive volume on Linux")
+		}
+		return same
+	}
+	t.Run("stopped and after port change", func(t *testing.T) {
+		f := shared.ownCopy(t)
+		f.reloadedManager()
+		peers := fixturePort(t)
+		f.writeOverride("Ollama.json", fmt.Sprintf(`"port":%d`, peers))
+		same := isSameAsLower(t, f.e.overrideDir)
+		if !same {
+			// Load Ollama.json so memory holds a non-default port, then change it.
+			f.reloadedManager()
+			initial := peers
+			later := fixturePort(t)
+			f.writeOverride("Ollama.json", fmt.Sprintf(`"port":%d`, later))
+			_, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t), refuseAdmit, allowCommit)
+			if !errors.Is(err, refused) {
+				t.Fatalf("stopped separate file: got %s, want admit refused", plain(err))
+			}
+			if got := f.state("ollama").plat.Runtime.Port; got != initial {
+				t.Fatalf("stopped separate file: port=%d, want %d", got, initial)
+			}
+			return
+		}
+		_, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t), refuseAdmit, allowCommit)
+		if !errors.Is(err, refused) {
+			t.Fatalf("stopped check: got %s, want admit refused", plain(err))
+		}
+		if got := f.state("ollama").plat.Runtime.Port; got != peers {
+			t.Fatalf("stopped same file: port=%d, want %d", got, peers)
+		}
+		moved := fixturePort(t)
+		if _, err := f.e.SetPort(context.Background(), "ollama", moved); err != nil {
+			t.Fatalf("set port: %s", plain(err))
+		}
+		later := fixturePort(t)
+		f.writeOverride("Ollama.json", fmt.Sprintf(`"port":%d`, later))
+		_, err = f.e.setPortOp(context.Background(), "ollama", fixturePort(t), refuseAdmit, allowCommit)
+		if !errors.Is(err, refused) {
+			t.Fatalf("after setPort check: got %s, want admit refused", plain(err))
+		}
+		if got := f.state("ollama").plat.Runtime.Port; got != later {
+			t.Fatalf("after setPort: port=%d, want %d", got, later)
+		}
+	})
+	t.Run("running", func(t *testing.T) {
+		peers := fixturePort(t)
+		f := shared.ownCopy(t, peers)
+		f.reloadedManager()
+		f.writeOverride("Ollama.json", fmt.Sprintf(`"port":%d`, peers))
+		same := isSameAsLower(t, f.e.overrideDir)
+		if same {
+			_ = os.Remove(filepath.Join(f.e.overrideDir, "Ollama.json"))
+			f.mustStartOllama()
+			f.writeOverride("Ollama.json", fmt.Sprintf(`"port":%d`, peers))
+			err := f.e.startOp(context.Background(), "ollama", startOpts{})
+			if err == nil || !strings.HasSuffix(err.Error(), changedElsewhere) {
+				t.Fatalf("running same file: got %s, want %s", plain(err), changedElsewhere)
+			}
+		} else {
+			f.reloadedManager()
+			initial := peers
+			if err := f.e.Start(context.Background(), "ollama"); err != nil {
+				t.Fatalf("start: %s", plain(err))
+			}
+			waitFor(t, "ollama serving", func() bool { return f.portOpen("ollama", initial) })
+			f.writeOverride("Ollama.json", fmt.Sprintf(`"port":%d`, fixturePort(t)))
+			_, err := f.e.setPortOp(context.Background(), "ollama", fixturePort(t), refuseAdmit, allowCommit)
+			if !errors.Is(err, refused) {
+				t.Fatalf("running separate file: got %s, want admit refused", plain(err))
+			}
+			if got := f.state("ollama").plat.Runtime.Port; got != initial {
+				t.Fatalf("running separate file: port=%d, want %d", got, initial)
+			}
+		}
+	})
+	t.Run("differently named link stays another file", func(t *testing.T) {
+		f := shared.ownCopy(t)
+		f.reloadedManager()
+		peers := fixturePort(t)
+		f.writeOverride("ollama.json", fmt.Sprintf(`"port":%d`, peers))
+		link := filepath.Join(f.e.overrideDir, "alias.json")
+		if err := os.Symlink("ollama.json", link); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		_, found, err := f.e.reg.resolveOverride(f.e.overrideDir, "ollama")
+		if err != nil || found {
+			t.Fatalf("link: found=%t err=%v, want false nil", found, err)
+		}
+	})
+}
+
+func TestSettingsOpOverrideInvalidOthers(t *testing.T) {
+	shared := newSettingsFix(t)
+	shared.installOllamaWrapper()
+	plat := runtime.GOOS + "/" + runtime.GOARCH
+	cases := []struct {
+		name      string
+		file      string
+		data      string
+		wantLoad  bool
+		wantFound bool
+	}{
+		{
+			name:      "bad runtime mode",
+			file:      "bad-mode.json",
+			data:      fmt.Sprintf(`{"engine":"ollama","platforms":{%q:{"runtime":{"mode":"bogus","port":%%d}}}}`, plat),
+			wantLoad:  false,
+			wantFound: true,
+		},
+		{
+			name:      "capitalized Engine key with only a port",
+			file:      "cap-engine.json",
+			data:      fmt.Sprintf(`{"Engine":"ollama","platforms":{%q:{"runtime":{"port":%%d}}}}`, plat),
+			wantLoad:  false,
+			wantFound: true,
+		},
+		{
+			name:      "valid partial override",
+			file:      "valid-other.json",
+			data:      fmt.Sprintf(`{"engine":"ollama","platforms":{%q:{"runtime":{"port":%%d}}}}`, plat),
+			wantLoad:  true,
+			wantFound: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := shared.ownCopy(t)
+			f.reloadedManager()
+			otherPort := fixturePort(t)
+			ownPort := fixturePort(t)
+			writeFileChecked(t, filepath.Join(f.e.overrideDir, tc.file), []byte(fmt.Sprintf(tc.data, otherPort)), 0o600)
+			// Verify what LoadOverrideDir does with the file on a fresh registry.
+			loader := NewRegistry()
+			if err := loader.LoadFS(bundledManifests, "manifests"); err != nil {
+				t.Fatalf("load bundled: %v", err)
+			}
+			defaultPort, _ := loader.bundledDefaultPort("ollama")
+			if err := loader.LoadOverrideDir(f.e.overrideDir); err != nil {
+				t.Fatalf("LoadOverrideDir: %v", err)
+			}
+			loaded, _ := loader.Get("ollama")
+			lp, _ := loaded.HostPlatform()
+			if tc.wantLoad && lp.Runtime.Port != otherPort {
+				t.Fatalf("LoadOverrideDir port=%d, want %d (loaded)", lp.Runtime.Port, otherPort)
+			}
+			if !tc.wantLoad && lp.Runtime.Port != defaultPort {
+				t.Fatalf("LoadOverrideDir port=%d, want %d (skipped)", lp.Runtime.Port, defaultPort)
+			}
+			// Now check resolveOverride against a changed ollama.json.
+			f.writeOverride("ollama.json", fmt.Sprintf(`"port":%d`, ownPort))
+			rt, found, err := f.e.reg.resolveOverride(f.e.overrideDir, "ollama")
+			if err != nil {
+				t.Fatalf("resolveOverride: %v", err)
+			}
+			if found != tc.wantFound {
+				t.Fatalf("resolveOverride found=%t, want %t", found, tc.wantFound)
+			}
+			if tc.wantFound && rt.Port != ownPort {
+				t.Fatalf("resolveOverride port=%d, want %d", rt.Port, ownPort)
+			}
+		})
+	}
+	t.Run("running refuses peer change past invalid other", func(t *testing.T) {
+		peers := fixturePort(t)
+		f := shared.ownCopy(t, peers)
+		f.reloadedManager()
+		f.mustStartOllama()
+		writeFileChecked(t, filepath.Join(f.e.overrideDir, "bad-mode.json"),
+			[]byte(fmt.Sprintf(`{"engine":"ollama","platforms":{%q:{"runtime":{"mode":"bogus","port":%d}}}}`, plat, fixturePort(t))), 0o600)
+		f.writeOverride("ollama.json", fmt.Sprintf(`"port":%d`, peers))
+		err := f.e.startOp(context.Background(), "ollama", startOpts{})
+		if err == nil || !strings.HasSuffix(err.Error(), changedElsewhere) {
+			t.Fatalf("running with invalid other: got %s, want %s", plain(err), changedElsewhere)
+		}
+	})
+}

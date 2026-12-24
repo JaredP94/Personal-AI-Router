@@ -484,8 +484,11 @@ func namedEngine(data []byte) (string, error) {
 }
 
 // otherOverrideNames reports whether a file other than <engine>.json in dir
-// names engine. A file that cannot be read or parsed does not count.
-func otherOverrideNames(dir, engine string) (bool, error) {
+// would be loaded for engine by LoadOverrideDir. On a case-insensitive volume,
+// an entry whose name differs only in case and is the same file as
+// <engine>.json counts as the engine's own file. A file that cannot be read
+// or fails the loader's merge or manifest validation does not count.
+func (r *Registry) otherOverrideNames(dir, engine string) (bool, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -493,15 +496,42 @@ func otherOverrideNames(dir, engine string) (bool, error) {
 		}
 		return false, err
 	}
+	ownName := engine + ".json"
+	var ownInfo os.FileInfo
+	ownInfoTried := false
 	for _, e := range entries {
-		if !isManifestFile(e) || e.Name() == engine+".json" {
+		if !isManifestFile(e) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		name := e.Name()
+		if name == ownName {
+			continue
+		}
+		if strings.EqualFold(name, ownName) {
+			if !ownInfoTried {
+				ownInfoTried = true
+				ownInfo, _ = os.Stat(filepath.Join(dir, ownName))
+			}
+			if ownInfo != nil {
+				if info, err := os.Stat(filepath.Join(dir, name)); err == nil && os.SameFile(ownInfo, info) {
+					continue
+				}
+			}
+		}
+		p := filepath.Join(dir, name)
+		data, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
-		if name, err := namedEngine(data); err == nil && name == engine {
+		merged, err := r.mergeOntoBundled(data)
+		if err != nil {
+			continue
+		}
+		m, err := parseManifest(p, merged)
+		if err != nil {
+			continue
+		}
+		if m.Engine == engine {
 			return true, nil
 		}
 	}
@@ -510,11 +540,11 @@ func otherOverrideNames(dir, engine string) (bool, error) {
 
 // resolveOverride returns the host runtime that <engine>.json in dir gives over
 // the bundled manifest; a missing file means the bundled values. The loader
-// applies every file naming the engine, so when another one does, that file
-// alone says nothing about memory: found is false, as it is when neither a file
-// nor a bundled manifest says anything about the engine.
+// applies every valid file naming the engine, so when another one would be
+// loaded, that file alone says nothing about memory: found is false, as it is
+// when neither a file nor a bundled manifest says anything about the engine.
 func (r *Registry) resolveOverride(dir, engine string) (rt Runtime, found bool, err error) {
-	if other, err := otherOverrideNames(dir, engine); err != nil || other {
+	if other, err := r.otherOverrideNames(dir, engine); err != nil || other {
 		return Runtime{}, false, err
 	}
 	data, ok := r.bundledRaw[engine]
