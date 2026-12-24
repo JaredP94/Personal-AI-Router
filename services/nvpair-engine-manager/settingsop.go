@@ -59,11 +59,36 @@ func (e *Executor) syncOverride(st *engineState, engine string) error {
 	if !found {
 		return nil
 	}
+	e.dropMovedAdopted(st, engine, saved.Port)
 	reloaded, err := adoptSaved(st, saved)
 	if reloaded {
 		e.emitState(engine)
 	}
 	return err
+}
+
+// dropMovedAdopted forgets an adopted engine whose owner moved it: the saved
+// port differs and nothing listens on the old one any more. The caller holds
+// the engine lock.
+func (e *Executor) dropMovedAdopted(st *engineState, engine string, savedPort int) {
+	plat, installDir := st.platformSnapshot()
+	st.mu.Lock()
+	adopted := st.running && st.adopted && st.proc == nil
+	old, configured := st.port, st.plat.Runtime.Port
+	st.mu.Unlock()
+	if !adopted || savedPort == configured {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), presenceRefusalWindow)
+	defer cancel()
+	if probeListener(ctx, llamaRuntimeProbes(plat.Runtime, installDir).Ready, old) != listenerProbeRefused {
+		return
+	}
+	e.markStopped(st, engine)
+	// PAIR stopped nothing, so the engine stays open to adoption.
+	st.mu.Lock()
+	st.stopping = false
+	st.mu.Unlock()
 }
 
 // adoptSaved makes a stopped engine take the saved values that differ from
