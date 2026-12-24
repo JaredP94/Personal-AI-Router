@@ -192,9 +192,15 @@ func TestUninstallOpNotEverythingRemoved(t *testing.T) {
 		f := newOpFix(t)
 		f.installed("ollama")
 		f.set("hang-uninstall")
-		installOpCommandBound = 50 * time.Millisecond
+		bound := installOpCommandBound
+		t.Cleanup(func() { installOpCommandBound = bound })
+		// Long enough for the re-executed test binary to start.
+		installOpCommandBound = 2 * time.Second
 		if err := f.uninstall("ollama"); err == nil || f.phase("ollama") != "effects" {
 			t.Fatalf("T6 %s", plain(err))
+		}
+		if !f.flag("started") {
+			t.Fatal("T6b the command did not reach its hang")
 		}
 	})
 	t.Run("finish", func(t *testing.T) {

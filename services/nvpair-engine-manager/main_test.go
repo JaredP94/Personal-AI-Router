@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -24,6 +25,11 @@ var (
 func TestMain(m *testing.M) {
 	if handleDownloadProcess() {
 		os.Exit(0)
+	}
+	// A re-executed fixture command needs none of the builds, and a command
+	// bound must not be spent on them.
+	if slices.Contains(os.Args, "-test.run=^TestInstallOpChild$") && slices.Contains(os.Args, "child") {
+		os.Exit(m.Run())
 	}
 	tmp, err := os.MkdirTemp("", "nvpair-em-test-*")
 	if err != nil {
