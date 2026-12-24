@@ -1052,149 +1052,6 @@ func TestJournalOpFailedReplayedByTwoBrokersPrepareStart(t *testing.T) {
 	})
 }
 
-func TestJournalOpPortChange(t *testing.T) {
-	t.Run("seeds-and-commits", func(t *testing.T) {
-		parent, supported := opStore(t)
-		if !supported {
-			return
-		}
-		fm := newFakeBrokerManager(t, parent, 18702)
-		fm.setHandler(func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError) {
-			if method == "engine:get-launch" {
-				return fm.defaultLaunch("ollama", 18701, "base", true), nil
-			}
-			if method == "internal:set-port" {
-				var p struct {
-					Engine      string `json:"engine"`
-					Port        int    `json:"port"`
-					OperationID string `json:"operationId"`
-				}
-				_ = json.Unmarshal(params, &p)
-				req := settings.Request{Engine: p.Engine, RequestID: p.OperationID}
-				if _, err := fm.broker.prepareEngineStartOp(ctx, p.Engine, p.OperationID); err != nil {
-					return nil, &RPCError{Code: -32000, Message: err.Error()}
-				}
-				if _, errMsg := fm.relay("admit-port", req, ""); errMsg != "" {
-					return nil, &RPCError{Code: -32000, Message: errMsg}
-				}
-				req.Settings.ServerPort = p.Port
-				if _, errMsg := fm.relay("commit-port", req, ""); errMsg != "" {
-					return nil, &RPCError{Code: -32000, Message: errMsg}
-				}
-				return map[string]int{"port": p.Port}, nil
-			}
-			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
-		})
-		if _, err := fm.broker.setPortOp(context.Background(), "ollama", 18705, false); err != nil {
-			t.Fatalf("setPortOp failed: %v", err)
-		}
-		got := readJournal(t, parent)["ollama"]
-		if got == nil || got.Snapshot.Settings.ServerPort != 18705 {
-			t.Fatalf("port was not committed: %+v", got)
-		}
-	})
-
-	t.Run("refused-rules-and-wrong-port", func(t *testing.T) {
-		for _, tc := range []struct {
-			name   string
-			phase  string
-			att    string
-			target int
-			other  *engineSettingsRecord
-		}{
-			{"applying", "applying", "a1", 18715, nil},
-			{"attempt", "failed", "a1", 18715, nil},
-			{"own-proxy-port", "idle", "", 18712, nil},
-			{"reserved-other", "idle", "", 18799, func() *engineSettingsRecord {
-				o := seeded()
-				o.Snapshot.Engine = "lmstudio"
-				o.Snapshot.Settings = settings.Config{ServerPort: 18799, ProxyPort: 18798}
-				return o
-			}()},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				rec := seeded()
-				rec.Snapshot.Phase = tc.phase
-				rec.Attempt = tc.att
-				rec.Snapshot.Settings = settings.Config{ServerPort: 18711, ProxyPort: 18712}
-				records := []*engineSettingsRecord{rec}
-				if tc.other != nil {
-					records = append(records, tc.other)
-				}
-				parent, supported := opStore(t, records...)
-				if !supported {
-					return
-				}
-				fm := newFakeBrokerManager(t, parent, 18712)
-				fm.broker.settingsRelayMu.Lock()
-				fm.broker.activeSettings = map[string]activeSettingsOperation{
-					"op-port": {Engine: "ollama", Arbitrated: true, TargetPort: tc.target},
-				}
-				fm.broker.settingsRelayMu.Unlock()
-				if _, errMsg := fm.relay("admit-port", settings.Request{Engine: "ollama", RequestID: "op-port"}, ""); errMsg == "" {
-					t.Fatalf("expected admit-port refusal for %s", tc.name)
-				}
-			})
-		}
-
-		// Wrong port in commit-port must be refused.
-		parent, supported := opStore(t, seeded())
-		if !supported {
-			return
-		}
-		fm := newFakeBrokerManager(t, parent, 11002)
-		fm.broker.settingsRelayMu.Lock()
-		fm.broker.activeSettings = map[string]activeSettingsOperation{
-			"op-port": {Engine: "ollama", Arbitrated: true, TargetPort: 18725},
-		}
-		fm.broker.settingsRelayMu.Unlock()
-		if _, errMsg := fm.relay("admit-port", settings.Request{Engine: "ollama", RequestID: "op-port"}, ""); errMsg != "" {
-			t.Fatalf("admit-port unexpectedly failed: %s", errMsg)
-		}
-		if _, errMsg := fm.relay("commit-port", settings.Request{Engine: "ollama", RequestID: "op-port", Settings: settings.Config{ServerPort: 18726}}, ""); errMsg == "" {
-			t.Fatal("commit-port accepted a different port than target")
-		}
-	})
-
-	t.Run("managed-move-and-no-commit", func(t *testing.T) {
-		rec := seeded()
-		rec.Snapshot.Settings = settings.Config{ServerPort: 18731, ProxyPort: 18732}
-		parent, supported := opStore(t, rec)
-		if !supported {
-			return
-		}
-		before := journalOpBytes(t, parent)
-		fm := newFakeBrokerManager(t, parent, 18732)
-		fm.setHandler(func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError) {
-			if method == "internal:set-port" {
-				var p struct {
-					Engine      string `json:"engine"`
-					Port        int    `json:"port"`
-					OperationID string `json:"operationId"`
-				}
-				_ = json.Unmarshal(params, &p)
-				req := settings.Request{Engine: p.Engine, RequestID: p.OperationID}
-				if _, err := fm.broker.prepareEngineStartOp(ctx, p.Engine, p.OperationID); err != nil {
-					return nil, &RPCError{Code: -32000, Message: err.Error()}
-				}
-				if _, errMsg := fm.relay("admit-port", req, ""); errMsg != "" {
-					return nil, &RPCError{Code: -32000, Message: errMsg}
-				}
-				req.Settings.ServerPort = p.Port
-				if _, errMsg := fm.relay("commit-port", req, ""); errMsg != "" {
-					return nil, &RPCError{Code: -32000, Message: errMsg}
-				}
-				return map[string]int{"port": p.Port}, nil
-			}
-			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
-		})
-		if _, err := fm.broker.setPortOp(context.Background(), "ollama", 18735, true); err != nil {
-			t.Fatalf("managed move failed: %v", err)
-		}
-		requireUnchanged(t, parent, before)
-	})
-}
-
 func TestJournalOpViewAndTwoBrokersTwoEngines(t *testing.T) {
 	t.Run("observed-facts-never-written", func(t *testing.T) {
 		records := make([]*engineSettingsRecord, 0, len(managedSettingsEngines))
@@ -1332,9 +1189,15 @@ func TestJournalOpOldOperationsRefused(t *testing.T) {
 	}
 	fm.broker.settingsRelayMu.Unlock()
 
-	for _, method := range []string{"admit-attempt", "settle-attempt", "admit-port", "commit-port"} {
+	for _, method := range []string{"admit-attempt", "settle-attempt"} {
 		if _, errMsg := fm.relay(method, settings.Request{Engine: "ollama", RequestID: "old-op"}, ""); errMsg == "" {
 			t.Fatalf("old operation accepted %s", method)
+		}
+	}
+	for _, method := range []string{"admit-port", "commit-port"} {
+		_, errMsg := fm.relay(method, settings.Request{Engine: "ollama", RequestID: "old-op"}, "")
+		if errMsg != "unsupported settings method" {
+			t.Fatalf("%s was not refused as unknown method: %q", method, errMsg)
 		}
 	}
 	// Existing relay methods still work on the old operation.

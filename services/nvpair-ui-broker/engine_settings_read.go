@@ -60,7 +60,7 @@ func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
 			result, err = b.prepareEngineStart(ctx, relay.Request.Engine, relay.Request.RequestID)
 		} else if relay.Method == "authorize-start" {
 			err = b.authorizeEngineStart(relay.Request)
-		} else if relay.Method == "admit-attempt" || relay.Method == "settle-attempt" || relay.Method == "admit-port" || relay.Method == "commit-port" {
+		} else if relay.Method == "admit-attempt" || relay.Method == "settle-attempt" {
 			err = b.handleSettingsRelayOp(ctx, cancel, relay)
 		} else if relay.Method == "rebind" || relay.Method == "rollback" {
 			b.settingsRelayMu.Lock()

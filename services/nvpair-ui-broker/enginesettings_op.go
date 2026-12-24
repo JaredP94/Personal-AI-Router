@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -193,9 +192,9 @@ func settleConfirmed(rec *engineSettingsRecord, attempt, failure string, isRecov
 	return false
 }
 
-// handleSettingsRelayOp answers admit-attempt, settle-attempt, admit-port, and
-// commit-port. It never takes port-op, settingsApplyMu, or engineConfigMu, and
-// never holds settingsRelayMu during journal work.
+// handleSettingsRelayOp answers admit-attempt and settle-attempt. It never
+// takes port-op, settingsApplyMu, or engineConfigMu, and never holds
+// settingsRelayMu during journal work.
 func (b *Broker) handleSettingsRelayOp(ctx context.Context, cancel context.CancelFunc, relay settings.Relay) error {
 	reqID := relay.Request.RequestID
 	engine := relay.Request.Engine
@@ -213,8 +212,6 @@ func (b *Broker) handleSettingsRelayOp(ctx context.Context, cancel context.Cance
 	}
 	attempt := operation.Attempt
 	baseline := cloneSettingsRecord(operation.Baseline)
-	targetPort := operation.TargetPort
-	managedMove := operation.ManagedMove
 	admitted := operation.Admitted
 	settled := operation.Settled
 	opCtx := operation.Context
@@ -235,26 +232,12 @@ func (b *Broker) handleSettingsRelayOp(ctx context.Context, cancel context.Cance
 	// Validate method preconditions against the captured operation state.
 	switch relay.Method {
 	case "admit-attempt":
-		if attempt == "" || managedMove || admitted || settled {
+		if attempt == "" || admitted || settled {
 			return fmt.Errorf("settings operation cannot be admitted")
 		}
 	case "settle-attempt":
-		if attempt == "" || managedMove || !admitted || settled {
+		if attempt == "" || !admitted || settled {
 			return fmt.Errorf("settings operation cannot be settled")
-		}
-	case "admit-port":
-		if !managedMove && targetPort <= 0 {
-			return fmt.Errorf("settings operation has no target port")
-		}
-		if admitted || settled {
-			return fmt.Errorf("port operation already admitted")
-		}
-	case "commit-port":
-		if !managedMove && (targetPort <= 0 || relay.Request.Settings.ServerPort != targetPort) {
-			return fmt.Errorf("port commit does not match target port")
-		}
-		if !admitted || settled {
-			return fmt.Errorf("port operation cannot be committed")
 		}
 	default:
 		return fmt.Errorf("unsupported settings relay method")
@@ -272,24 +255,6 @@ func (b *Broker) handleSettingsRelayOp(ctx context.Context, cancel context.Cance
 		if !valid {
 			return fmt.Errorf("settings operation is no longer active")
 		}
-		return nil
-	}
-
-	// Managed moves allow both port callbacks and record nothing (D4).
-	if managedMove && (relay.Method == "admit-port" || relay.Method == "commit-port") {
-		if err := checkActive(); err != nil {
-			return err
-		}
-		b.settingsRelayMu.Lock()
-		if cur, active := b.activeSettings[reqID]; active && !cur.Sealed {
-			if relay.Method == "admit-port" {
-				cur.Admitted = true
-			} else {
-				cur.Settled = true
-			}
-			b.activeSettings[reqID] = cur
-		}
-		b.settingsRelayMu.Unlock()
 		return nil
 	}
 
@@ -345,48 +310,6 @@ func (b *Broker) handleSettingsRelayOp(ctx context.Context, cancel context.Cance
 		if errors.Is(txErr, enginecoord.ErrUncertain) {
 			fresh, readErr := readSettingsJournal(parent)
 			if readErr == nil && settleConfirmed(fresh[engine], attempt, failure, isRecovery) {
-				txErr = nil
-			}
-		}
-		if txErr != nil {
-			return txErr
-		}
-		// Mark settled before the reply goes out.
-		b.settingsRelayMu.Lock()
-		if cur, active := b.activeSettings[reqID]; active {
-			cur.Settled = true
-			b.activeSettings[reqID] = cur
-		}
-		b.settingsRelayMu.Unlock()
-		return nil
-
-	case "admit-port":
-		portBaseline, txErr := b.callSettingsJournal("admit-port", engine, func() (*engineSettingsRecord, error) {
-			return admitPort(parent, engine, targetPort)
-		})
-		if txErr != nil {
-			return txErr
-		}
-		// Store baseline and mark admitted before the reply goes out.
-		b.settingsRelayMu.Lock()
-		if cur, active := b.activeSettings[reqID]; active {
-			cur.Baseline = cloneSettingsRecord(portBaseline)
-			cur.Admitted = true
-			b.activeSettings[reqID] = cur
-		}
-		b.settingsRelayMu.Unlock()
-		return nil
-
-	case "commit-port":
-		_, txErr := b.callSettingsJournal("commit-port", engine, func() (*engineSettingsRecord, error) {
-			return commitLegacyPort(parent, engine, baseline, targetPort)
-		})
-		if errors.Is(txErr, enginecoord.ErrUncertain) {
-			fresh, readErr := readSettingsJournal(parent)
-			if readErr == nil && fresh[engine] != nil && baseline != nil &&
-				fresh[engine].Snapshot.Settings.ServerPort == targetPort &&
-				fresh[engine].Snapshot.Revision == baseline.Snapshot.Revision+1 &&
-				fresh[engine].Attempt == "" {
 				txErr = nil
 			}
 		}
@@ -1043,9 +966,7 @@ func (b *Broker) recoverEngineSettingsInOperationOp(engine string) (bool, bool) 
 
 // prepareEngineStartOp reads the journal fresh on every call, triggers recovery
 // as a separate operation when needed (never when an operation id is given), and
-// grants only after a second fresh read passes. A registered user port operation
-// is granted when the fresh record is clean or failed with settingsRestoredError
-// and no attempt, and the engine is not blocked. Managed moves keep today's rule.
+// grants only after a second fresh read passes. Managed moves keep today's rule.
 func (b *Broker) prepareEngineStartOp(ctx context.Context, engine, operationID string) (string, error) {
 	b.engineConfigMu.Lock()
 	if ctx.Err() != nil || !b.managedPortAuthorizedLocked(engine, operationID) {
@@ -1053,7 +974,6 @@ func (b *Broker) prepareEngineStartOp(ctx context.Context, engine, operationID s
 		return "", fmt.Errorf("%s", settingsRecoveryError)
 	}
 	blocked := b.settingsRecoveryBlocked[engine]
-	isUserPort := operationID != "" && b.managedPortOperations[operationID].UserPort
 	b.engineConfigMu.Unlock()
 
 	if isManagedSettingsEngine(engine) {
@@ -1063,14 +983,7 @@ func (b *Broker) prepareEngineStartOp(ctx context.Context, engine, operationID s
 			fresh, err = readSettingsJournal(parent)
 		}
 		record := fresh[engine]
-		var needsRecovery bool
-		if isUserPort {
-			if err != nil || blocked || (record != nil && (record.Snapshot.Phase == "applying" || (record.Snapshot.Phase == "failed" && !(record.Attempt == "" && record.Snapshot.Error == settingsRestoredError)))) {
-				return "", fmt.Errorf("%s", settingsRecoveryError)
-			}
-		} else {
-			needsRecovery = err != nil || blocked || (record != nil && (record.Snapshot.Phase == "failed" || record.Snapshot.Phase == "applying"))
-		}
+		needsRecovery := err != nil || blocked || (record != nil && (record.Snapshot.Phase == "failed" || record.Snapshot.Phase == "applying"))
 		var recovered bool
 		if needsRecovery {
 			if operationID != "" || b.portOperation(engine).active.Load() {
@@ -1099,7 +1012,7 @@ func (b *Broker) prepareEngineStartOp(ctx context.Context, engine, operationID s
 			if rec2.Snapshot.Phase == "applying" {
 				return "", fmt.Errorf("%s", settingsRecoveryError)
 			}
-			if rec2.Snapshot.Phase == "failed" && !((recovered || isUserPort) && rec2.Attempt == "" && rec2.Snapshot.Error == settingsRestoredError) {
+			if rec2.Snapshot.Phase == "failed" && !(recovered && rec2.Attempt == "" && rec2.Snapshot.Error == settingsRestoredError) {
 				return "", fmt.Errorf("%s", settingsRecoveryError)
 			}
 			if operationID == "" {
@@ -1129,190 +1042,6 @@ func (b *Broker) prepareEngineStartOp(ctx context.Context, engine, operationID s
 		b.settingsStartGrants[engine] = settingsID()
 	}
 	return b.settingsStartGrants[engine], nil
-}
-
-// setPortOp seeds a missing record from observed facts, registers the active
-// port operation with its target port, authorizes prepare-start via
-// managedPortOperations, calls internal:set-port, fences on failed/timed-out
-// calls before sealing, and joins callbacks.
-//
-// Ownership: a user port change (managedMove == false) acquires port-op and
-// then settingsApplyMu itself (waiting only as long as ctx allows), recovers
-// an applying/failed record or blocked engine first (while holding port-op,
-// before acquiring settingsApplyMu), and converges the proxy on exit per J6.
-// A managed move (managedMove == true) acquires neither lock because its caller
-// already owns port-op.
-func (b *Broker) setPortOp(ctx context.Context, engine string, port int, managedMove bool) (result json.RawMessage, retErr error) {
-	parent, err := b.engineSettingsJournalDir()
-	if err != nil {
-		return nil, err
-	}
-	if !managedMove {
-		op := b.portOperation(engine)
-		if err := lockSettingsWithin(ctx, &op.mu); err != nil {
-			return nil, err
-		}
-		op.active.Store(true)
-		defer func() {
-			defer op.mu.Unlock()
-			defer op.active.Store(false)
-			if err := b.finishPortOperationIfCleanOp(context.Background(), engine, portFenceTimeout); err != nil {
-				retErr = fmt.Errorf("settings convergence could not be confirmed")
-			}
-		}()
-
-		// Recover an applying/failed record or blocked engine before taking
-		// settingsApplyMu (recoverEngineSettingsInOperationOp takes it itself).
-		fresh, err := readSettingsJournal(parent)
-		if err != nil {
-			return nil, err
-		}
-		b.engineConfigMu.Lock()
-		blocked := b.settingsRecoveryBlocked[engine]
-		b.engineConfigMu.Unlock()
-		rec := fresh[engine]
-		if blocked || (rec != nil && (rec.Snapshot.Phase == "applying" || rec.Snapshot.Phase == "failed")) {
-			recovered, _ := b.recoverEngineSettingsInOperationOp(engine)
-			b.engineConfigMu.Lock()
-			blocked = b.settingsRecoveryBlocked[engine]
-			b.engineConfigMu.Unlock()
-			if !recovered || blocked {
-				return nil, fmt.Errorf("%s", settingsRecoveryError)
-			}
-			fresh, err = readSettingsJournal(parent)
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		if err := lockSettingsWithin(ctx, &b.settingsApplyMu); err != nil {
-			return nil, err
-		}
-		defer b.settingsApplyMu.Unlock()
-
-		if fresh[engine] == nil {
-			var launch settings.LaunchState
-			if err := b.settingsWorkerCall(ctx, "engine:get-launch", map[string]string{"engine": engine}, &launch); err != nil {
-				return nil, err
-			}
-			seededRec, err := seedSettings(parent, b.nodeID, engine, settings.Config{
-				ServerPort: launch.ServerPort,
-				ProxyPort:  configuredProxyPort(engine),
-				LaunchText: launch.LaunchText,
-			})
-			if err != nil {
-				return nil, err
-			}
-			b.engineConfigMu.Lock()
-			b.storeCachedSettingsLocked(engine, seededRec)
-			b.engineConfigMu.Unlock()
-		}
-	}
-
-	id := settingsID()
-	worker := b.getEngineMgr()
-	if worker == nil {
-		return nil, fmt.Errorf("engine manager unavailable")
-	}
-	b.engineConfigMu.Lock()
-	if b.managedPortOperations == nil {
-		b.managedPortOperations = make(map[string]managedPortAuthorization)
-	}
-	b.managedPortOperations[id] = managedPortAuthorization{
-		Engine:   engine,
-		Worker:   worker,
-		State:    b.ollamaPortReconcileStateLocked(),
-		UserPort: !managedMove,
-	}
-	b.engineConfigMu.Unlock()
-	defer func() {
-		b.engineConfigMu.Lock()
-		delete(b.managedPortOperations, id)
-		b.engineConfigMu.Unlock()
-	}()
-
-	callbackProxy := b.settingsProxy(engine)
-	callbacks := &sync.WaitGroup{}
-	// Callback context must outlive the caller's context so a commit sent
-	// during cancelManagedPortWrite can still land before the operation is sealed.
-	callbackCtx, cancelCallbacks := context.WithCancel(context.Background())
-	defer cancelCallbacks()
-	b.settingsRelayMu.Lock()
-	if b.activeSettings == nil {
-		b.activeSettings = make(map[string]activeSettingsOperation)
-	}
-	b.activeSettings[id] = activeSettingsOperation{
-		Engine:      engine,
-		TargetPort:  port,
-		ManagedMove: managedMove,
-		Arbitrated:  true,
-		Callbacks:   callbacks,
-		Context:     callbackCtx,
-		Proxy:       callbackProxy,
-	}
-	b.settingsRelayMu.Unlock()
-
-	callResult, rpcErr, callErr := worker.Call(ctx, "internal:set-port", settingsJSON(struct {
-		Engine      string `json:"engine"`
-		Port        int    `json:"port"`
-		OperationID string `json:"operationId"`
-	}{engine, port, id}))
-
-	fenceOK := true
-	if callErr != nil {
-		fenceOK = cancelManagedPortWrite(worker, id)
-	}
-
-	b.settingsRelayMu.Lock()
-	if cur, ok := b.activeSettings[id]; ok {
-		cur.Sealed = true
-		b.activeSettings[id] = cur
-	}
-	b.settingsRelayMu.Unlock()
-	cancelCallbacks()
-
-	joined := make(chan struct{})
-	go func() { callbacks.Wait(); close(joined) }()
-	joinTimer := time.NewTimer(proxyCallTimeout + portFenceTimeout)
-	joinOK := true
-	select {
-	case <-joined:
-	case <-joinTimer.C:
-		joinOK = false
-		if callbackProxy != nil {
-			callbackProxy.retirePortWrites()
-		}
-	}
-	joinTimer.Stop()
-
-	b.settingsRelayMu.Lock()
-	opState := b.activeSettings[id]
-	delete(b.activeSettings, id)
-	b.settingsRelayMu.Unlock()
-
-	if !fenceOK || !joinOK {
-		b.engineConfigMu.Lock()
-		b.finishSettingsRecoveryLocked(engine, false)
-		b.engineConfigMu.Unlock()
-		return nil, errors.New(settingsUnresolvedError)
-	}
-
-	if !managedMove && opState.Settled {
-		if fresh, readErr := readSettingsJournal(parent); readErr == nil && fresh[engine] != nil {
-			b.engineConfigMu.Lock()
-			b.storeCachedSettingsLocked(engine, fresh[engine])
-			b.queueSettingsPublicationLocked(true)
-			b.engineConfigMu.Unlock()
-		}
-	}
-	// E14: no commit after an admit is not a journal error; return the RPC result.
-	if callErr != nil {
-		return nil, callErr
-	}
-	if rpcErr != nil {
-		return nil, fmt.Errorf("%s", rpcErr.Message)
-	}
-	return callResult, nil
 }
 
 func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, fresh map[string]*engineSettingsRecord, readGen uint64) (settings.Snapshot, bool, error) {
