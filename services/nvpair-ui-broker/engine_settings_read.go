@@ -60,22 +60,24 @@ func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
 			result, err = b.prepareEngineStart(ctx, relay.Request.Engine, relay.Request.RequestID)
 		} else if relay.Method == "authorize-start" {
 			err = b.authorizeEngineStart(relay.Request)
+		} else if relay.Method == "admit-attempt" || relay.Method == "settle-attempt" || relay.Method == "admit-port" || relay.Method == "commit-port" {
+			err = b.handleSettingsRelayOp(ctx, cancel, relay)
 		} else if relay.Method == "rebind" || relay.Method == "rollback" {
 			b.settingsRelayMu.Lock()
 			operation, ok := b.activeSettings[relay.Request.RequestID]
-			if ok && operation.Callbacks != nil {
+			if ok && !operation.Sealed && operation.Callbacks != nil {
 				operation.Callbacks.Add(1)
 			}
 			b.settingsRelayMu.Unlock()
 			stopCancel := func() bool { return false }
-			if ok && operation.Context != nil {
+			if ok && !operation.Sealed && operation.Context != nil {
 				stopCancel = context.AfterFunc(operation.Context, cancel)
 				if operation.Context.Err() != nil {
 					cancel()
 				}
 			}
 			defer stopCancel()
-			if !ok || operation.Engine != relay.Request.Engine || operation.Port != relay.Request.Settings.ProxyPort {
+			if !ok || operation.Sealed || operation.Engine != relay.Request.Engine || operation.Port != relay.Request.Settings.ProxyPort {
 				err = fmt.Errorf("unknown settings operation")
 			} else {
 				port := operation.Port
@@ -89,7 +91,7 @@ func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
 					// A bounded parent join may have sealed this callback while
 					// it was descheduled. Never publish intent after that fence.
 					b.settingsRelayMu.Lock()
-					if _, active := b.activeSettings[relay.Request.RequestID]; active && ctx.Err() == nil {
+					if cur, active := b.activeSettings[relay.Request.RequestID]; active && !cur.Sealed && ctx.Err() == nil {
 						b.settingsStartupPort(operation.Engine, port)
 					} else {
 						err = fmt.Errorf("settings operation is no longer active")
@@ -97,7 +99,7 @@ func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
 					b.settingsRelayMu.Unlock()
 				}
 			}
-			if ok && operation.Callbacks != nil {
+			if ok && !operation.Sealed && operation.Callbacks != nil {
 				operation.Callbacks.Done()
 			}
 		} else {

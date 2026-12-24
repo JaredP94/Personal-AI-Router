@@ -63,9 +63,11 @@ func acceptSettings(parent, engine, requestID, hash string, expected uint64, con
 	})
 }
 
-// admitAttempt says whether an attempt may still cause effects. A read is
-// enough: the caller holds the engine lock, and only a holder of that lock may
-// reclaim, so the answer cannot change before the caller releases it.
+// admitAttempt says whether an attempt may still cause effects. A late reclaim
+// by another broker whose manager lost the lock (or died after sending the
+// request) is still possible; that is safe because the reclaim replaces the
+// stored attempt, so this caller's later settleAttempt conflicts, leaving the
+// operation unresolved and reclaimable.
 func admitAttempt(parent, engine, attempt string) (*engineSettingsRecord, error) {
 	records, err := readSettingsJournal(parent)
 	if err != nil {
@@ -79,6 +81,7 @@ func admitAttempt(parent, engine, attempt string) (*engineSettingsRecord, error)
 }
 
 // reclaimAttempt hands an interrupted or failed operation to a new attempt.
+// Call it only while holding the engine lock.
 func reclaimAttempt(parent, engine string, baseline *engineSettingsRecord, attempt string) (*engineSettingsRecord, error) {
 	if baseline == nil {
 		return nil, errSettingsConflict
@@ -126,6 +129,46 @@ func settleAttempt(parent, engine, attempt, failure string) (*engineSettingsReco
 	})
 }
 
+// checkLegacyPortRules checks the record-level rules shared by admit-port and
+// commitLegacyPort. Callers pass fresh when they also need the cross-engine
+// reservation check (updateSettingsRecord with reserves=true runs it itself).
+func checkLegacyPortRules(engine string, fresh map[string]*engineSettingsRecord, record *engineSettingsRecord, serverPort int) error {
+	if serverPort < 1 || serverPort > 65535 {
+		return errInvalidSettingsCandidate
+	}
+	if record == nil || record.Attempt != "" || record.Snapshot.Phase == "applying" {
+		return errSettingsConflict
+	}
+	if record.Snapshot.Settings.ServerPort == serverPort {
+		return nil
+	}
+	if record.Snapshot.Settings.ProxyPort == serverPort {
+		return errInvalidSettingsCandidate
+	}
+	if fresh != nil {
+		candidate := *record
+		candidate.Snapshot.Settings.ServerPort = serverPort
+		if admissionConflict(engine, fresh, &candidate) {
+			return errSettingsConflict
+		}
+	}
+	return nil
+}
+
+// admitPort reads a fresh record as baseline and checks whether serverPort may
+// be changed on engine using the same rules as commitLegacyPort.
+func admitPort(parent, engine string, serverPort int) (*engineSettingsRecord, error) {
+	fresh, err := readSettingsJournal(parent)
+	if err != nil {
+		return nil, err
+	}
+	record := fresh[engine]
+	if err := checkLegacyPortRules(engine, fresh, record, serverPort); err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
 // commitLegacyPort records a confirmed legacy change of the server port.
 func commitLegacyPort(parent, engine string, baseline *engineSettingsRecord, serverPort int) (*engineSettingsRecord, error) {
 	if baseline == nil {
@@ -136,14 +179,14 @@ func commitLegacyPort(parent, engine string, baseline *engineSettingsRecord, ser
 	}
 	// A moved port is a new reservation even though the phase is not applying.
 	return updateSettingsRecord(parent, engine, true, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
-		if record == nil || !sameDurableRecord(baseline, record) || record.Attempt != "" || record.Snapshot.Phase == "applying" {
+		if record == nil || !sameDurableRecord(baseline, record) {
 			return nil, errSettingsConflict
+		}
+		if err := checkLegacyPortRules(engine, nil, record, serverPort); err != nil {
+			return nil, err
 		}
 		if record.Snapshot.Settings.ServerPort == serverPort {
 			return nil, nil
-		}
-		if record.Snapshot.Settings.ProxyPort == serverPort {
-			return nil, errInvalidSettingsCandidate
 		}
 		record.Snapshot.Settings.ServerPort = serverPort
 		record.Snapshot.Revision++

@@ -69,7 +69,7 @@ func (b *Broker) authorizeEngineStart(p settings.Request) error {
 	b.settingsRelayMu.Lock()
 	defer b.settingsRelayMu.Unlock()
 	operation, active := b.activeSettings[p.RequestID]
-	if p.RequestID != "" && ((active && operation.Engine == p.Engine) || b.settingsStartGrants[p.Engine] == p.RequestID) {
+	if p.RequestID != "" && ((active && !operation.Sealed && operation.Engine == p.Engine) || b.settingsStartGrants[p.Engine] == p.RequestID) {
 		return nil
 	}
 	return fmt.Errorf("%s", settingsRecoveryError)

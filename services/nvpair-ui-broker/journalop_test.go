@@ -340,13 +340,14 @@ func TestJournalOpAccept(t *testing.T) {
 	})
 	t.Run("receipt-limit-keeps-the-running-request", func(t *testing.T) {
 		from := recordIn("idle")
-		for i := range 255 {
+		for i := 2; i <= 257; i++ {
 			from.Receipts[receiptID(i)] = settingsReceipt{Hash: "h", Revision: 100, Phase: "succeeded"}
 		}
 		parent, supported := opStore(t, from)
 		if !supported {
 			return
 		}
+		// Accepted r1 gets Revision 4 (lowest among remaining after r0 at 3 is pruned).
 		got, err := acceptOn(parent, "r1", "h1", 3, opNext, false, "a1")()
 		if err != nil || got == nil || len(got.Receipts) != 256 || got.Receipts["r1"].Phase != "applying" {
 			t.Fatal("running receipt did not survive the limit")
@@ -568,7 +569,8 @@ func TestJournalOpSettle(t *testing.T) {
 	}
 	t.Run("running-receipt-survives-the-limit", func(t *testing.T) {
 		from := underAttempt("applying")
-		for i := range 255 {
+		// r0 is the running receipt at revision 3 (lowest in the map); start above 256.
+		for i := 1; i <= 256; i++ {
 			from.Receipts[receiptID(i)] = settingsReceipt{Hash: "h", Revision: 100, Phase: "succeeded"}
 		}
 		parent, supported := opStore(t, from)

@@ -43,6 +43,16 @@ type activeSettingsOperation struct {
 	Callbacks    *sync.WaitGroup
 	Context      context.Context
 	Proxy        *proxyProcess
+	// Arbitration fields, populated only for arbitrated operations and guarded
+	// by settingsRelayMu. Legacy operations leave Arbitrated false.
+	Arbitrated  bool
+	Sealed      bool
+	Attempt     string
+	Baseline    *engineSettingsRecord
+	TargetPort  int
+	ManagedMove bool
+	Admitted    bool
+	Settled     bool
 }
 
 func settingsID() string                     { var id [16]byte; _, _ = rand.Read(id[:]); return hex.EncodeToString(id[:]) }
