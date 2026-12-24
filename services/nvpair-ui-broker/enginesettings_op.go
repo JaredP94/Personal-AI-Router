@@ -116,14 +116,29 @@ func canStoreCachedSettingsLocked(existing, record *engineSettingsRecord) bool {
 	return true
 }
 
+// keepLaunchFacts carries the cached launch observations over a projection made
+// without any launch state.
+func keepLaunchFacts(dst *settings.Snapshot, cached *engineSettingsRecord) {
+	if cached == nil {
+		return
+	}
+	dst.EffectiveServerPort = cached.Snapshot.EffectiveServerPort
+	dst.Running = cached.Snapshot.Running
+	dst.Adopted = cached.Snapshot.Adopted
+	dst.Format = cached.Snapshot.Format
+}
+
 func copyObservedFacts(dst *settings.Snapshot, src settings.Snapshot) {
 	dst.EffectiveServerPort = src.EffectiveServerPort
 	dst.EffectiveProxyPort = src.EffectiveProxyPort
 	dst.Running = src.Running
 	dst.Adopted = src.Adopted
 	dst.Format = src.Format
-	dst.Editable = src.Editable
-	dst.Reason = src.Reason
+	// An applying entry's editability does not describe a settled record.
+	if src.Phase != "applying" || dst.Phase == "applying" {
+		dst.Editable = src.Editable
+		dst.Reason = src.Reason
+	}
 	if dst.Phase == "applying" {
 		dst.Editable = false
 		dst.Reason = "Settings are being applied."
@@ -180,22 +195,32 @@ func (b *Broker) storeCachedSettingsLocked(engine string, record *engineSettings
 	return true
 }
 
-// storeCachedSettingsIfUnchangedLocked stores a fresh journal record only if
-// the engine's cache entry has not changed since readGen was captured, keeping
-// the observed facts already in the cache.
-func (b *Broker) storeCachedSettingsIfUnchangedLocked(engine string, record *engineSettingsRecord, readGen uint64) bool {
-	if b.engineSettingsGenLocked(engine) != readGen {
+// storeCachedSettingsIfUnchangedLocked stores a fresh journal record as
+// storeJournalRecordLocked does and publishes a visible change.
+func (b *Broker) storeCachedSettingsIfUnchangedLocked(engine string, record *engineSettingsRecord, readGen uint64) {
+	if b.storeJournalRecordLocked(engine, record, readGen) {
+		b.queueSettingsPublicationLocked(true)
+	}
+}
+
+// storeJournalRecordLocked stores a fresh journal record only if the engine's
+// cache entry has not changed since readGen was captured, keeping the observed
+// facts already in the cache. It reports whether the visible snapshot of an
+// existing entry changed, which the caller must publish. A first entry has no
+// observed facts and is left to the next refresh.
+func (b *Broker) storeJournalRecordLocked(engine string, record *engineSettingsRecord, readGen uint64) bool {
+	if b.engineSettingsGenLocked(engine) != readGen || record == nil {
 		return false
 	}
-	if record == nil {
+	existing := b.engineSettings[engine]
+	if existing == nil {
+		b.storeCachedSettingsLocked(engine, record)
 		return false
 	}
-	if existing := b.engineSettings[engine]; existing != nil {
-		copied := cloneSettingsRecord(record)
-		copyObservedFacts(&copied.Snapshot, existing.Snapshot)
-		return b.storeCachedSettingsLocked(engine, copied)
-	}
-	return b.storeCachedSettingsLocked(engine, record)
+	copied := cloneSettingsRecord(record)
+	copyObservedFacts(&copied.Snapshot, existing.Snapshot)
+	return b.storeCachedSettingsLocked(engine, copied) &&
+		!reflect.DeepEqual(existing.Snapshot, b.engineSettings[engine].Snapshot)
 }
 
 // finishPortOperationIfCleanOp converges the proxy port on exit from an *Op
@@ -828,6 +853,9 @@ func (b *Broker) runSettingsOp(ctx context.Context, parent, engine, requestID, a
 	projected := cloneSettingsRecord(finalRec)
 	projected.Snapshot = projectSettings(finalRec, launch, proxyReady, proxyPort)
 	b.engineConfigMu.Lock()
+	if launch.Engine == "" {
+		keepLaunchFacts(&projected.Snapshot, b.engineSettings[engine])
+	}
 	if isOwnRequest && finalRec.Snapshot.Phase == "failed" {
 		b.settingsStartupPort(engine, finalRec.Previous.ProxyPort)
 	}
@@ -874,6 +902,7 @@ func (b *Broker) recoverEngineSettingsOp() []string {
 	if b.settingsRecoveryBlocked == nil {
 		b.settingsRecoveryBlocked = make(map[string]bool)
 	}
+	changed := false
 	for _, engine := range managedSettingsEngines {
 		record := fresh[engine]
 		if err != nil {
@@ -882,8 +911,11 @@ func (b *Broker) recoverEngineSettingsOp() []string {
 			b.settingsRecoveryBlocked[engine] = true
 			b.settingsAvailabilityBlockedLocked(engine)
 		} else if record != nil {
-			b.storeCachedSettingsIfUnchangedLocked(engine, record, readGens[engine])
+			changed = b.storeJournalRecordLocked(engine, record, readGens[engine]) || changed
 		}
+	}
+	if changed {
+		b.queueSettingsPublicationLocked(true)
 	}
 	b.engineConfigMu.Unlock()
 	if err != nil {
@@ -1079,6 +1111,9 @@ func (b *Broker) recoverEngineSettingsInOperationOp(engine string) (bool, bool) 
 	projected := cloneSettingsRecord(finalRec)
 	projected.Snapshot = projectSettings(finalRec, launch, proxyReady, proxyPort)
 	b.engineConfigMu.Lock()
+	if launch.Engine == "" {
+		keepLaunchFacts(&projected.Snapshot, b.engineSettings[engine])
+	}
 	b.storeCachedSettingsLocked(engine, projected)
 	b.finishSettingsRecoveryLocked(engine, recovered)
 	b.queueSettingsPublicationLocked(true)
@@ -1231,7 +1266,8 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 	} else {
 		projected.Snapshot.Sequence = 0
 	}
-	changed := existing == nil || !reflect.DeepEqual(before, projected.Snapshot)
+	// Sequence zero was never published, even if the facts add nothing to it.
+	changed := existing == nil || before.Sequence == 0 || !reflect.DeepEqual(before, projected.Snapshot)
 	if changed {
 		projected.Snapshot.Sequence++
 	}
