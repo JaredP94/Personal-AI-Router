@@ -885,7 +885,7 @@ func (e *Executor) runHealth(ctx context.Context, st *engineState, engine string
 			st.mu.Lock()
 			// Bail if stopped or if a newer start superseded this loop —
 			// a stale loop must never write health for a later run.
-			if !st.running || st.gen != gen {
+			if ctx.Err() != nil || st.stopping || !st.running || st.gen != gen {
 				st.mu.Unlock()
 				return
 			}
