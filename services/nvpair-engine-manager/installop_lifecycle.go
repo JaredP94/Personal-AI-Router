@@ -79,7 +79,8 @@ func (e *Executor) startOp(ctx context.Context, engine string, opts startOpts) e
 }
 
 // stopOp saves OFF before any stop signal, so a manager that dies part way
-// leaves an engine that restore does not start.
+// leaves an engine that restore does not start. A damaged intent store cannot
+// be restored from, so then what this manager started is stopped anyway.
 func (e *Executor) stopOp(engine string) error {
 	st, err := e.state(engine)
 	if err != nil {
@@ -89,16 +90,30 @@ func (e *Executor) stopOp(engine string) error {
 		if errors.Is(err, enginecoord.ErrBusy) {
 			return err
 		}
-		if err := e.saveIntent(engine, false); err != nil {
-			return err
+		saveErr := e.saveIntent(engine, false)
+		if saveErr != nil && !e.intentDamaged(engine) {
+			return saveErr
 		}
 		installOpPoint("stopping")
-		if why := blocked(held, err); why != nil {
+		why := blocked(held, err)
+		st.mu.Lock()
+		adopted := st.adopted
+		st.mu.Unlock()
+		// An adopted engine is not ours to stop unless the user's OFF is saved.
+		if why != nil || saveErr != nil && adopted {
 			e.stopOwned(st, engine)
+			if saveErr != nil {
+				return saveErr
+			}
 			return why
 		}
-		return e.doStop(st, engine)
+		return errors.Join(saveErr, e.doStop(st, engine))
 	})
+}
+
+func (e *Executor) intentDamaged(engine string) bool {
+	_, _, err := readDesiredIntent(e.baseDir, engine)
+	return err != nil && !errors.Is(err, enginecoord.ErrBusy)
 }
 
 // stopOwned signals only the process this manager started and still holds.

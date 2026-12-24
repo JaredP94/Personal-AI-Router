@@ -173,6 +173,10 @@ func (f *opFix) writeManifests() {
 			omlxInstall["run"] = child("install", "omlx", "{install_dir}")
 		}
 	}
+	lmsStop := map[string]any{"cmd": []string{lms, "stop"}}
+	if f.flag("quick-stop") {
+		lmsStop["grace_s"] = 1
+	}
 	platforms := map[string]map[string]any{
 		"ollama": {
 			"detect":     []string{"~/Applications/ollama", "{install_dir}/Ollama.app/bin/ollama"},
@@ -195,7 +199,7 @@ func (f *opFix) writeManifests() {
 			"install":    map[string]any{"mode": "user", "fetch": fetch("lmstudio"), "run": child("install", "lmstudio", "{install_dir}")},
 			"uninstall": map[string]any{"cli_roots": []string{"~/.lmstudio/bin"}, "run": child("uninstall", "lmstudio", "{install_dir}"),
 				"remove": []string{"~/.lmstudio/bin"}},
-			"runtime": runtimeFor("lmstudio", map[string]any{"mode": "command", "cli": lms, "start": [][]string{{lms, "start", "{port}"}}, "stop": map[string]any{"cmd": []string{lms, "stop"}}}),
+			"runtime": runtimeFor("lmstudio", map[string]any{"mode": "command", "cli": lms, "start": [][]string{{lms, "start", "{port}"}}, "stop": lmsStop}),
 		},
 		"omlx": {
 			"detect":     []string{omlxBin},

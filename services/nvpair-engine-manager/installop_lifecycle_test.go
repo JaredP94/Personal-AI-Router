@@ -64,6 +64,9 @@ func TestInstallOpEngine(t *testing.T) {
 	switch args[2] {
 	case "stop":
 		env.observe("stopcmd-" + name)
+		if env.flag("stopfail") {
+			os.Exit(1)
+		}
 		env.set("stopped-" + name)
 		return
 	case "start":
@@ -493,7 +496,8 @@ func TestLifecycleStop(t *testing.T) {
 			t.Fatal("fixture")
 		}
 		err := f.e.stopOp("ollama")
-		if err == nil || !f.serving("ollama") || strings.Contains(f.seen(), "signal-") || f.saved() != "damaged" {
+		waitFor(t, "the engine to end", func() bool { return !f.serving("ollama") })
+		if err == nil || !strings.Contains(f.seen(), "signal-ollama") || f.saved() != "damaged" {
 			t.Fatalf("P2 %s %s", f.seen(), plain(err))
 		}
 		f.free("ollama")
