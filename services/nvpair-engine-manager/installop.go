@@ -43,7 +43,7 @@ func engineResource(engine string) (enginecoord.Resource, error) {
 	case "omlx":
 		return enginecoord.OMLX, nil
 	default:
-		return 0, fmt.Errorf("unknown engine %q", engine)
+		return 0, fmt.Errorf("unknown engine %q: PAIR manages only Ollama, LM Studio, oMLX and llama.cpp", engine)
 	}
 }
 
