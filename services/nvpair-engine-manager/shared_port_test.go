@@ -23,7 +23,7 @@ const (
 
 // sharedPortEngines returns an executor that knows two engines whose manifests
 // name the same backend port, as the bundled LM Studio and oMLX manifests do.
-// "holder" identifies itself at holderReady and "other" at otherReadyURL.
+// "lmstudio" identifies itself at holderReady and "omlx" at otherReadyURL.
 func sharedPortEngines(t *testing.T, port int, otherReadyURL string) *Executor {
 	t.Helper()
 	key := runtime.GOOS + "/" + runtime.GOARCH
@@ -41,9 +41,9 @@ func sharedPortEngines(t *testing.T, port int, otherReadyURL string) *Executor {
 		}
 	}
 	reg := NewRegistry()
-	reg.engines["holder"] = manifest("holder", holderReady)
-	reg.engines["other"] = manifest("other", otherReadyURL)
-	return reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, t.TempDir()))
+	reg.engines["lmstudio"] = manifest("lmstudio", holderReady)
+	reg.engines["omlx"] = manifest("omlx", otherReadyURL)
+	return reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, privateDir(t)))
 }
 
 // sharedListener is one server on the shared port. It answers the holder's
@@ -111,9 +111,9 @@ func TestStatusAsksARefusingSharedListenerOnce(t *testing.T) {
 	listener, port := startSharedListener(t, true, false)
 	ex := sharedPortEngines(t, port, otherReady)
 
-	mustBeHealthy(t, ex, "holder")
+	mustBeHealthy(t, ex, "lmstudio")
 	for range 3 {
-		mustNotBeRunning(t, ex, "other")
+		mustNotBeRunning(t, ex, "omlx")
 	}
 	ex.GetInstalled()
 	if got := listener.otherAsked.Load(); got != 1 {
@@ -128,10 +128,10 @@ func TestStatusAsksAgainWhenASharedListenerGaveNoAnswer(t *testing.T) {
 	listener.dropsOther.Store(true)
 	ex := sharedPortEngines(t, port, otherReady)
 
-	mustBeHealthy(t, ex, "holder")
-	mustNotBeRunning(t, ex, "other")
+	mustBeHealthy(t, ex, "lmstudio")
+	mustNotBeRunning(t, ex, "omlx")
 	first := listener.otherAsked.Load()
-	mustNotBeRunning(t, ex, "other")
+	mustNotBeRunning(t, ex, "omlx")
 	if first == 0 || listener.otherAsked.Load() == first {
 		t.Errorf("requests on the other engine's behalf: %d after the first read, %d after the second; want the second read to ask again",
 			first, listener.otherAsked.Load())
@@ -142,7 +142,7 @@ func TestStatusAsksAgainWhenASharedListenerGaveNoAnswer(t *testing.T) {
 // engine is asked first. Neither answer is proof of identity, so neither may
 // hide the other: the engine really running there must not go unreported.
 func TestStatusReportsEveryEngineASharedListenerAnswersFor(t *testing.T) {
-	for _, order := range [][]string{{"holder", "other"}, {"other", "holder"}} {
+	for _, order := range [][]string{{"lmstudio", "omlx"}, {"omlx", "lmstudio"}} {
 		t.Run(order[0]+" first", func(t *testing.T) {
 			listener, port := startSharedListener(t, true, true)
 			ex := sharedPortEngines(t, port, otherReady)
@@ -169,17 +169,17 @@ func TestStatusAsksARefusingSharedListenerAgainAfterTheRecheckInterval(t *testin
 	now := time.Unix(1_700_000_000, 0)
 	ex.clock = func() time.Time { return now }
 
-	mustBeHealthy(t, ex, "holder")
-	mustNotBeRunning(t, ex, "other")
+	mustBeHealthy(t, ex, "lmstudio")
+	mustNotBeRunning(t, ex, "omlx")
 	now = now.Add(declinedProbeRecheck - time.Second)
-	mustNotBeRunning(t, ex, "other")
+	mustNotBeRunning(t, ex, "omlx")
 	if got := listener.otherAsked.Load(); got != 1 {
 		t.Fatalf("asked %d times within the recheck interval, want 1", got)
 	}
 
 	listener.servesOther.Store(true)
 	now = now.Add(2 * time.Second)
-	mustBeHealthy(t, ex, "other")
+	mustBeHealthy(t, ex, "omlx")
 	if got := listener.otherAsked.Load(); got != 2 {
 		t.Errorf("asked %d times after the recheck interval, want 2", got)
 	}
@@ -192,15 +192,15 @@ func TestStatusRecognizesEngineThatTookOverSharedPort(t *testing.T) {
 	listener, port := startSharedListener(t, true, false)
 	ex := sharedPortEngines(t, port, otherReady)
 
-	mustBeHealthy(t, ex, "holder")
-	mustNotBeRunning(t, ex, "other")
+	mustBeHealthy(t, ex, "lmstudio")
+	mustNotBeRunning(t, ex, "omlx")
 
 	listener.servesHolder.Store(false)
 	listener.servesOther.Store(true)
-	if st, err := ex.Status("holder"); err != nil || st.Healthy {
+	if st, err := ex.Status("lmstudio"); err != nil || st.Healthy {
 		t.Fatalf("holder still reported healthy after its listener was replaced: status=%+v err=%v", st, err)
 	}
-	mustBeHealthy(t, ex, "other")
+	mustBeHealthy(t, ex, "omlx")
 }
 
 // An explicit check of a port is a question about that port now, so it is
@@ -209,9 +209,9 @@ func TestStatusAtPortAsksARefusingSharedListener(t *testing.T) {
 	listener, port := startSharedListener(t, true, false)
 	ex := sharedPortEngines(t, port, otherReady)
 
-	mustBeHealthy(t, ex, "holder")
-	mustNotBeRunning(t, ex, "other")
-	if _, err := ex.StatusAtPort("other", port); err != nil {
+	mustBeHealthy(t, ex, "lmstudio")
+	mustNotBeRunning(t, ex, "omlx")
+	if _, err := ex.StatusAtPort("omlx", port); err != nil {
 		t.Fatal(err)
 	}
 	if got := listener.otherAsked.Load(); got != 2 {
@@ -236,11 +236,11 @@ func TestStatusKeepsAskingAListenerOnAnotherAddress(t *testing.T) {
 	t.Cleanup(server.Close)
 	ex := sharedPortEngines(t, port, "http://[::1]:{port}/v1/models")
 
-	mustBeHealthy(t, ex, "holder")
-	mustNotBeRunning(t, ex, "other")
+	mustBeHealthy(t, ex, "lmstudio")
+	mustNotBeRunning(t, ex, "omlx")
 	second.servesOther.Store(true)
-	mustBeHealthy(t, ex, "other")
-	mustBeHealthy(t, ex, "holder")
+	mustBeHealthy(t, ex, "omlx")
+	mustBeHealthy(t, ex, "lmstudio")
 }
 
 // With no engine accounting for the port, every status refresh asks: this is
@@ -249,12 +249,12 @@ func TestStatusKeepsAskingAnUnclaimedListener(t *testing.T) {
 	listener, port := startSharedListener(t, false, false)
 	ex := sharedPortEngines(t, port, otherReady)
 
-	if st, err := ex.Status("holder"); err != nil || st.Running {
+	if st, err := ex.Status("lmstudio"); err != nil || st.Running {
 		t.Fatalf("holder adopted a listener that refused it: status=%+v err=%v", st, err)
 	}
-	mustNotBeRunning(t, ex, "other")
+	mustNotBeRunning(t, ex, "omlx")
 	listener.servesOther.Store(true)
-	mustBeHealthy(t, ex, "other")
+	mustBeHealthy(t, ex, "omlx")
 }
 
 // A lifecycle operation that identifies the engine settles the question. A
@@ -264,14 +264,14 @@ func TestStartSupersedesARememberedRefusal(t *testing.T) {
 	listener, port := startSharedListener(t, true, false)
 	ex := sharedPortEngines(t, port, otherReady)
 
-	mustBeHealthy(t, ex, "holder")
-	mustNotBeRunning(t, ex, "other")
+	mustBeHealthy(t, ex, "lmstudio")
+	mustNotBeRunning(t, ex, "omlx")
 	listener.servesOther.Store(true)
-	if err := ex.Start(context.Background(), "other"); err != nil {
+	if err := ex.Start(context.Background(), "omlx"); err != nil {
 		t.Fatal(err)
 	}
-	mustBeHealthy(t, ex, "other")
-	mustBeHealthy(t, ex, "other")
+	mustBeHealthy(t, ex, "omlx")
+	mustBeHealthy(t, ex, "omlx")
 }
 
 // A refusal belongs to the state it was observed in. Once the engine that
@@ -281,16 +281,16 @@ func TestStatusAsksAgainAfterTheHolderWasSeenToChange(t *testing.T) {
 	listener, port := startSharedListener(t, true, false)
 	ex := sharedPortEngines(t, port, otherReady)
 
-	mustBeHealthy(t, ex, "holder")
-	mustNotBeRunning(t, ex, "other")
+	mustBeHealthy(t, ex, "lmstudio")
+	mustNotBeRunning(t, ex, "omlx")
 	listener.servesHolder.Store(false)
-	if st, err := ex.Status("holder"); err != nil || st.Healthy {
+	if st, err := ex.Status("lmstudio"); err != nil || st.Healthy {
 		t.Fatalf("holder still reported healthy after its listener stopped answering for it: status=%+v err=%v", st, err)
 	}
 	listener.servesHolder.Store(true)
 	listener.servesOther.Store(true)
-	mustBeHealthy(t, ex, "holder")
-	mustBeHealthy(t, ex, "other")
+	mustBeHealthy(t, ex, "lmstudio")
+	mustBeHealthy(t, ex, "omlx")
 }
 
 // Refusals are remembered only for an engine that is not running. An engine
@@ -300,16 +300,16 @@ func TestStatusKeepsAskingForAnEngineItConsidersRunning(t *testing.T) {
 	listener, port := startSharedListener(t, true, true)
 	ex := sharedPortEngines(t, port, otherReady)
 
-	mustBeHealthy(t, ex, "holder")
-	mustBeHealthy(t, ex, "other")
+	mustBeHealthy(t, ex, "lmstudio")
+	mustBeHealthy(t, ex, "omlx")
 	listener.servesOther.Store(false)
 	for range 2 {
-		if st, err := ex.Status("other"); err != nil || st.Healthy {
+		if st, err := ex.Status("omlx"); err != nil || st.Healthy {
 			t.Fatalf("other still reported healthy on a listener that refuses it: status=%+v err=%v", st, err)
 		}
 	}
 	listener.servesOther.Store(true)
-	mustBeHealthy(t, ex, "other")
+	mustBeHealthy(t, ex, "omlx")
 }
 
 // Any lifecycle operation on the engine voids what was remembered about it,
@@ -318,17 +318,17 @@ func TestStatusAsksAgainAfterAnOperationOnTheEngine(t *testing.T) {
 	listener, port := startSharedListener(t, true, false)
 	ex := sharedPortEngines(t, port, otherReady)
 
-	mustBeHealthy(t, ex, "holder")
-	mustNotBeRunning(t, ex, "other")
-	mustNotBeRunning(t, ex, "other")
+	mustBeHealthy(t, ex, "lmstudio")
+	mustNotBeRunning(t, ex, "omlx")
+	mustNotBeRunning(t, ex, "omlx")
 	if got := listener.otherAsked.Load(); got != 1 {
 		t.Fatalf("asked %d times before the operation, want 1", got)
 	}
-	if err := ex.Stop("other"); err != nil {
+	if err := ex.Stop("omlx"); err != nil {
 		t.Fatal(err)
 	}
 	before := listener.otherAsked.Load()
-	mustNotBeRunning(t, ex, "other")
+	mustNotBeRunning(t, ex, "omlx")
 	if listener.otherAsked.Load() == before {
 		t.Error("the read after a lifecycle operation relied on a refusal from before it")
 	}

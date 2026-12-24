@@ -21,7 +21,7 @@ func TestWorkerHealth(t *testing.T) {
 		t.Run(rawID, func(t *testing.T) {
 			var out bytes.Buffer
 			ex := newTestExecutor(t, testEngineManifest(fakeEngineForTest(t)))
-			st, err := ex.state("fake")
+			st, err := ex.state("ollama")
 			if err != nil {
 				t.Fatal(err)
 			}

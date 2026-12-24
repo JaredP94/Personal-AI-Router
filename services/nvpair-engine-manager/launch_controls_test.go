@@ -82,11 +82,15 @@ func TestSavedControlsCannotBypassLaunchValidation(t *testing.T) {
 			env := []string{"OLLAMA_HOST=0.0.0.0:11434"}
 			rt.LaunchEnv = &env
 		}
+		// Saved, as the name says: a start takes the file's values over memory's.
+		if err := e.persistRuntimeConfig("ollama", rt.Port, rt.LaunchArgs, rt.LaunchEnv); err != nil {
+			t.Fatal(err)
+		}
 		settingsState(t, e).plat.Runtime = rt
-		if err := e.Start(context.Background(), "fake"); err == nil {
+		if err := e.Start(context.Background(), "ollama"); err == nil {
 			t.Fatal("unsafe saved overrides reached launch")
 		}
-		err = e.Start(context.Background(), "fake")
+		err = e.Start(context.Background(), "ollama")
 		if err == nil || !strings.Contains(err.Error(), "PAIR owns") {
 			t.Fatalf("Start did not reject the unsafe saved networking control: %v", err)
 		}

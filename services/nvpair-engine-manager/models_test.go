@@ -139,14 +139,14 @@ func TestModels(t *testing.T) {
 	}
 	ex := newTestExecutor(t, m)
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
 
 	// Stopped: nothing queryable.
 	if got := ex.Models(ctx); len(got) != 0 {
 		t.Fatalf("Models() on stopped engine = %v, want empty", got)
 	}
 
-	if err := ex.Start(ctx, "fake"); err != nil {
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	got := ex.Models(ctx)
@@ -155,7 +155,7 @@ func TestModels(t *testing.T) {
 		t.Fatalf("Models() on running engine = %v, want %v", got, want)
 	}
 
-	if err := ex.Stop("fake"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 	if got := ex.Models(ctx); len(got) != 0 {
@@ -175,7 +175,7 @@ func TestModelsResult(t *testing.T) {
 	m.Actions["delete_model"] = Action{HTTP: &ActionHTTP{Method: "DELETE", Path: "/api/delete"}}
 	ex := newTestExecutor(t, m)
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
 
 	// Stopped: empty union, no attribution map.
 	res := ex.ModelsResult(ctx)
@@ -186,7 +186,7 @@ func TestModelsResult(t *testing.T) {
 		t.Fatalf("ModelsResult().ByEngine on stopped engine = %v, want empty", res.ByEngine)
 	}
 
-	if err := ex.Start(ctx, "fake"); err != nil {
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	res = ex.ModelsResult(ctx)
@@ -194,21 +194,21 @@ func TestModelsResult(t *testing.T) {
 	if !reflect.DeepEqual(res.Models, wantModels) {
 		t.Fatalf("ModelsResult().Models = %v, want %v", res.Models, wantModels)
 	}
-	wantByEngine := map[string][]string{"fake": {"llama3.2:1b"}}
+	wantByEngine := map[string][]string{"ollama": {"llama3.2:1b"}}
 	if !reflect.DeepEqual(res.ByEngine, wantByEngine) {
 		t.Fatalf("ModelsResult().ByEngine = %v, want %v", res.ByEngine, wantByEngine)
 	}
 
 	// Deleting the last model is a successful empty inventory, not an unknown
 	// response: preserve the engine key so consumers can clear stale state.
-	if _, err := ex.Action(ctx, "fake", "delete_model", json.RawMessage(`{"name":"llama3.2:1b"}`)); err != nil {
+	if _, err := ex.Action(ctx, "ollama", "delete_model", json.RawMessage(`{"name":"llama3.2:1b"}`)); err != nil {
 		t.Fatalf("delete last model: %v", err)
 	}
 	res = ex.ModelsResult(ctx)
 	if len(res.Models) != 0 {
 		t.Fatalf("ModelsResult().Models after last delete = %v, want empty", res.Models)
 	}
-	if want := map[string][]string{"fake": {}}; !reflect.DeepEqual(res.ByEngine, want) {
+	if want := map[string][]string{"ollama": {}}; !reflect.DeepEqual(res.ByEngine, want) {
 		t.Fatalf("ModelsResult().ByEngine after last delete = %v, want %v", res.ByEngine, want)
 	}
 }
@@ -233,7 +233,7 @@ func loadedActionManifest(t *testing.T) *Manifest {
 // endpoint, standing in for an explicit load/unload or a TTL eviction.
 func setLoaded(t *testing.T, ex *Executor, names []string) {
 	t.Helper()
-	st, err := ex.Status("fake")
+	st, err := ex.Status("ollama")
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
@@ -253,13 +253,13 @@ func setLoaded(t *testing.T, ex *Executor, names []string) {
 func TestModelsResultLoaded(t *testing.T) {
 	ex := newTestExecutor(t, loadedActionManifest(t))
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
 
-	if err := ex.Start(ctx, "fake"); err != nil {
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	res := ex.ModelsResult(ctx)
-	if want := map[string][]string{"fake": {"llama3.2:1b"}}; !reflect.DeepEqual(res.LoadedByEngine, want) {
+	if want := map[string][]string{"ollama": {"llama3.2:1b"}}; !reflect.DeepEqual(res.LoadedByEngine, want) {
 		t.Fatalf("LoadedByEngine = %v, want %v", res.LoadedByEngine, want)
 	}
 
@@ -267,7 +267,7 @@ func TestModelsResultLoaded(t *testing.T) {
 	setLoaded(t, ex, nil)
 	ex.pokeLoaded()
 	res = ex.ModelsResult(ctx)
-	if want := map[string][]string{"fake": {}}; !reflect.DeepEqual(res.LoadedByEngine, want) {
+	if want := map[string][]string{"ollama": {}}; !reflect.DeepEqual(res.LoadedByEngine, want) {
 		t.Fatalf("LoadedByEngine after evict = %v, want %v", res.LoadedByEngine, want)
 	}
 	if want := []string{"llama3.2:1b"}; !reflect.DeepEqual(res.Models, want) {
@@ -280,15 +280,15 @@ func TestModelsResultLoaded(t *testing.T) {
 func TestModelInventoryCache(t *testing.T) {
 	ex := newTestExecutor(t, loadedActionManifest(t))
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(ctx, "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatal(err)
 	}
-	if got := ex.ModelsResult(ctx); len(got.LoadedByEngine["fake"]) != 1 {
+	if got := ex.ModelsResult(ctx); len(got.LoadedByEngine["ollama"]) != 1 {
 		t.Fatal(got)
 	}
 	setLoaded(t, ex, nil) // external change; no PAIR mutation event yet
-	if got := ex.ModelsResult(ctx); len(got.LoadedByEngine["fake"]) != 1 {
+	if got := ex.ModelsResult(ctx); len(got.LoadedByEngine["ollama"]) != 1 {
 		t.Fatal("repeated inventory swept the engine again")
 	}
 	canceled, cancel := context.WithCancel(ctx)
@@ -297,7 +297,7 @@ func TestModelInventoryCache(t *testing.T) {
 		t.Fatalf("cache hit ignored cancellation: %v", err)
 	}
 	ex.pokeLoaded()
-	if got := ex.ModelsResult(ctx); len(got.LoadedByEngine["fake"]) != 0 {
+	if got := ex.ModelsResult(ctx); len(got.LoadedByEngine["ollama"]) != 0 {
 		t.Fatal("mutation did not invalidate cached inventory")
 	}
 }
@@ -314,8 +314,8 @@ func TestModelsResultNoLoadedActionOmitsKey(t *testing.T) {
 	// No loaded_models action.
 	ex := newTestExecutor(t, m)
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(ctx, "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if res := ex.ModelsResult(ctx); res.LoadedByEngine != nil {
@@ -331,14 +331,14 @@ func TestModelsResultNoLoadedActionOmitsKey(t *testing.T) {
 func TestSweepLoadedSeedsThenEmitsOnChange(t *testing.T) {
 	ex := newTestExecutor(t, loadedActionManifest(t))
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(ctx, "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 
 	// Seed sweep: baseline is {fake:[llama3.2:1b]}.
 	_, prev, _ := ex.sweepLoaded(ctx, nil)
-	if want := map[string][]string{"fake": {"llama3.2:1b"}}; !reflect.DeepEqual(prev, want) {
+	if want := map[string][]string{"ollama": {"llama3.2:1b"}}; !reflect.DeepEqual(prev, want) {
 		t.Fatalf("seed baseline = %v, want %v", prev, want)
 	}
 
@@ -351,10 +351,10 @@ func TestSweepLoadedSeedsThenEmitsOnChange(t *testing.T) {
 	// Evict everything -> fake changes; payload carries the empty loaded set.
 	setLoaded(t, ex, nil)
 	changed, _, res := ex.sweepLoaded(ctx, prev)
-	if !reflect.DeepEqual(changed, []string{"fake"}) {
+	if !reflect.DeepEqual(changed, []string{"ollama"}) {
 		t.Fatalf("changed = %v, want [fake]", changed)
 	}
-	if want := map[string][]string{"fake": {}}; !reflect.DeepEqual(res.LoadedByEngine, want) {
+	if want := map[string][]string{"ollama": {}}; !reflect.DeepEqual(res.LoadedByEngine, want) {
 		t.Fatalf("pushed LoadedByEngine = %v, want %v", res.LoadedByEngine, want)
 	}
 }
@@ -365,14 +365,14 @@ func TestSweepLoadedSeedsThenEmitsOnChange(t *testing.T) {
 // single blip can't emit a spurious drop-then-re-add pair.
 func TestSweepLoadedRetainsLastGoodOnTransientMiss(t *testing.T) {
 	ex := newTestExecutor(t, loadedActionManifest(t))
-	prev := map[string][]string{"fake": {"llama3.2:1b"}}
+	prev := map[string][]string{"ollama": {"llama3.2:1b"}}
 	// The engine isn't started, so ModelsResult reports it neither running nor
-	// queryable: LoadedByEngine has no "fake" key this sweep.
+	// queryable: LoadedByEngine has no "ollama" key this sweep.
 	changed, next, _ := ex.sweepLoaded(context.Background(), prev)
 	if len(changed) != 0 {
 		t.Fatalf("a disappeared engine reported %v changed, want none", changed)
 	}
-	if want := map[string][]string{"fake": {"llama3.2:1b"}}; !reflect.DeepEqual(next, want) {
+	if want := map[string][]string{"ollama": {"llama3.2:1b"}}; !reflect.DeepEqual(next, want) {
 		t.Fatalf("baseline after miss = %v, want last-good %v", next, want)
 	}
 }

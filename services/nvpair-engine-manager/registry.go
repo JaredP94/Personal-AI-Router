@@ -565,6 +565,16 @@ func (r *Registry) resolveOverride(dir, engine string) (rt Runtime, found bool, 
 		if name != engine {
 			return Runtime{}, false, errors.New("override names another engine")
 		}
+		// A null block would erase the bundled values instead of keeping them.
+		var parts map[string]any
+		if err := json.Unmarshal(override, &parts); err != nil {
+			return Runtime{}, false, err
+		}
+		for _, key := range []string{"runtime", "platforms"} {
+			if _, err := overrideObject(parts, key); err != nil {
+				return Runtime{}, false, err
+			}
+		}
 		if data, err = r.mergeOntoBundled(override); err != nil {
 			return Runtime{}, false, err
 		}

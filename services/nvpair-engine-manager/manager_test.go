@@ -20,7 +20,7 @@ import (
 func TestManagerErrorResponses(t *testing.T) {
 	newM := func() (*Manager, *bytes.Buffer) {
 		var out bytes.Buffer
-		ex := reconciledTestExecutor(NewExecutor(NewRegistry(), NewReporter(nil), func(string, any) {}, t.TempDir()))
+		ex := reconciledTestExecutor(NewExecutor(NewRegistry(), NewReporter(nil), func(string, any) {}, privateDir(t)))
 		return NewManager(NewCodec(&out), ex, nil), &out
 	}
 	id := json.RawMessage("1")
@@ -49,34 +49,34 @@ func TestManagerErrorResponses(t *testing.T) {
 
 func TestRunOpRejectsBadPort(t *testing.T) {
 	var out bytes.Buffer
-	ex := reconciledTestExecutor(NewExecutor(NewRegistry(), NewReporter(nil), func(string, any) {}, t.TempDir()))
+	ex := reconciledTestExecutor(NewExecutor(NewRegistry(), NewReporter(nil), func(string, any) {}, privateDir(t)))
 	m := NewManager(NewCodec(&out), ex, nil)
 	id := json.RawMessage("1")
 	m.runOp(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "engine:start",
-		Params: json.RawMessage(`{"engine":"fake","port":70000}`)})
+		Params: json.RawMessage(`{"engine":"ollama","port":70000}`)})
 	mustContain(t, out.String(), "port must be between")
 }
 
 func TestRunOpRejectsBadBind(t *testing.T) {
 	var out bytes.Buffer
-	ex := reconciledTestExecutor(NewExecutor(NewRegistry(), NewReporter(nil), func(string, any) {}, t.TempDir()))
+	ex := reconciledTestExecutor(NewExecutor(NewRegistry(), NewReporter(nil), func(string, any) {}, privateDir(t)))
 	m := NewManager(NewCodec(&out), ex, nil)
 	id := json.RawMessage("1")
 	m.runOp(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "engine:start",
-		Params: json.RawMessage(`{"engine":"fake","bind":"not-an-ip"}`)})
+		Params: json.RawMessage(`{"engine":"ollama","bind":"not-an-ip"}`)})
 	mustContain(t, out.String(), "bind must be a valid IP")
 }
 
 func TestRunOpInstallAutostart(t *testing.T) {
 	var out bytes.Buffer
 	ex := newTestExecutor(t, testEngineManifest(fakeEngineForTest(t)))
-	t.Cleanup(func() { _ = ex.Stop("fake") })
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
 	m := NewManager(NewCodec(&out), ex, nil)
 	allowReconciledTestStarts(t, m)
 	id := json.RawMessage("1")
 	m.runOp(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "engine:install",
-		Params: json.RawMessage(`{"engine":"fake","start":true}`)})
-	st, _ := ex.Status("fake")
+		Params: json.RawMessage(`{"engine":"ollama","start":true}`)})
+	st, _ := ex.Status("ollama")
 	if !st.Running {
 		t.Fatalf("expected running after install+autostart, got %+v", st)
 	}
@@ -88,14 +88,14 @@ func TestStatusQueriesDoNotBlockMessageDispatchDuringEngineOperation(t *testing.
 		method string
 		params json.RawMessage
 	}{
-		{name: "status", method: "engine:status", params: json.RawMessage(`{"engine":"fake"}`)},
+		{name: "status", method: "engine:status", params: json.RawMessage(`{"engine":"ollama"}`)},
 		{name: "get installed", method: "engine:get-installed"},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ex := newTestExecutor(t, testEngineManifest(fakeEngineForTest(t)))
-			st, err := ex.state("fake")
+			st, err := ex.state("ollama")
 			if err != nil {
 				t.Fatal(err)
 			}

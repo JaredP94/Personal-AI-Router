@@ -117,11 +117,9 @@ func failureText(err error) string {
 	return text
 }
 
-// setPortOp persists and applies an engine's server port under both the
-// operation lock and the engine lock, without writing desired intent. admit
-// runs before the first effect; commit runs once the port is saved.
-func (e *Executor) setPortOp(ctx context.Context, engine string, port int,
-	admit func(context.Context) error, commit func(context.Context, int) error) (EngineStatus, error) {
+// SetPort persists and applies an engine's server port under both the
+// operation lock and the engine lock, without writing desired intent.
+func (e *Executor) SetPort(ctx context.Context, engine string, port int) (EngineStatus, error) {
 	if engine == "omlx" {
 		return EngineStatus{}, fmt.Errorf("oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed")
 	}
@@ -154,9 +152,7 @@ func (e *Executor) setPortOp(ctx context.Context, engine string, port int,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := admit(ctx); err != nil {
-			return err
-		}
+		installOpPoint("saving")
 		st.mu.Lock()
 		configured := st.plat.Runtime.Port
 		st.mu.Unlock()
@@ -168,12 +164,6 @@ func (e *Executor) setPortOp(ctx context.Context, engine string, port int,
 			st.mu.Lock()
 			st.plat.Runtime.Port = configured
 			st.mu.Unlock()
-			return err
-		}
-		commitCtx, cancel := settleContext(ctx)
-		defer cancel()
-		if cerr := commit(commitCtx, port); cerr != nil {
-			err = errors.Join(err, fmt.Errorf("port %d was saved, but PAIR's settings record was not updated: %w", port, cerr))
 		}
 		return err
 	})
@@ -249,12 +239,12 @@ func (e *Executor) restartUnderLock(ctx context.Context, st *engineState, engine
 	return e.doStart(ctx, st, engine, startOpts{})
 }
 
-// restartAfterActionOp restarts a running engine after a generic manifest
+// restartAfterAction restarts a running engine after a generic manifest
 // action with restart_after succeeded. The generic action itself still runs
 // before this call, unlocked, so a blocked restart is reported as the action's
 // failure although its effect happened. Desired intent is read before the stop
 // and rechecked before start, and never written.
-func (e *Executor) restartAfterActionOp(ctx context.Context, st *engineState, engine, action string) error {
+func (e *Executor) restartAfterAction(ctx context.Context, st *engineState, engine, action string) error {
 	ctx, err := e.prepareStart(ctx, engine)
 	if err != nil {
 		return err
@@ -284,10 +274,10 @@ func (e *Executor) restartAfterActionOp(ctx context.Context, st *engineState, en
 	})
 }
 
-// lmsModelActionOp runs LM Studio load, unload or delete (including its
+// lmsModelAction runs LM Studio load, unload or delete (including its
 // restart_after bounce) under one hold of both the operation lock and the
 // engine lock, keeping the wait for the operation lock cancellable.
-func (e *Executor) lmsModelActionOp(ctx context.Context, st *engineState, action string, act Action, params json.RawMessage) (json.RawMessage, error) {
+func (e *Executor) lmsModelAction(ctx context.Context, st *engineState, action string, act Action, params json.RawMessage) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, settings.LMStudioModelBudget)
 	defer cancel()
 	var p struct {

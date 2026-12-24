@@ -55,7 +55,7 @@ func (e *Executor) saveIntent(engine string, enabled bool) error {
 	return nil
 }
 
-func (e *Executor) startOp(ctx context.Context, engine string, opts startOpts) error {
+func (e *Executor) StartWith(ctx context.Context, engine string, opts startOpts) error {
 	st, err := e.state(engine)
 	if err != nil {
 		return err
@@ -78,12 +78,12 @@ func (e *Executor) startOp(ctx context.Context, engine string, opts startOpts) e
 	})
 }
 
-// stopOp saves OFF before any stop signal, so a manager that dies part way
+// Stop saves OFF before any stop signal, so a manager that dies part way
 // leaves an engine that restore does not start. If the save fails and the store
 // cannot be read either, for any lasting or passing fault other than a busy
 // store, what this manager started is stopped anyway. After a passing fault a
 // saved ON may survive, and the next launch may then start the engine again.
-func (e *Executor) stopOp(engine string) error {
+func (e *Executor) Stop(engine string) error {
 	st, err := e.state(engine)
 	if err != nil {
 		return err
@@ -136,8 +136,8 @@ func (e *Executor) stopOwned(st *engineState, engine string) {
 	}
 }
 
-// restartOp never saves OFF, so a failed start leaves the intent as it was.
-func (e *Executor) restartOp(ctx context.Context, engine string) error {
+// Restart never saves OFF, so a failed start leaves the intent as it was.
+func (e *Executor) Restart(ctx context.Context, engine string) error {
 	st, err := e.state(engine)
 	if err != nil {
 		return err
@@ -166,9 +166,9 @@ func (e *Executor) restartOp(ctx context.Context, engine string) error {
 	})
 }
 
-// restoreOp starts an engine only on an explicit ON read under the engine lock.
+// restoreEnabled starts an engine only on an explicit ON read under the engine lock.
 // It never writes the intent.
-func (e *Executor) restoreOp(ctx context.Context, engine string) error {
+func (e *Executor) restoreEnabled(ctx context.Context, engine string) error {
 	// This read only saves work: an engine that is not ON asks for no grant.
 	if enabled, _, err := readDesiredIntent(e.baseDir, engine); err != nil || !enabled {
 		return err
@@ -198,7 +198,7 @@ func (e *Executor) restoreOp(ctx context.Context, engine string) error {
 	})
 }
 
-func (e *Executor) restoreAllOp(ctx context.Context, excluded ...string) error {
+func (e *Executor) RestoreEnabled(ctx context.Context, excluded ...string) error {
 	names := e.reg.Names()
 	errs := make([]error, len(names))
 	var wg sync.WaitGroup
@@ -209,7 +209,7 @@ func (e *Executor) restoreAllOp(ctx context.Context, excluded ...string) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := e.restoreOp(ctx, engine); err != nil {
+			if err := e.restoreEnabled(ctx, engine); err != nil {
 				errs[i] = fmt.Errorf("restore %s: %w", engine, err)
 			}
 		}()
@@ -218,8 +218,8 @@ func (e *Executor) restoreAllOp(ctx context.Context, excluded ...string) error {
 	return errors.Join(errs...)
 }
 
-// installStartOp installs and, if asked, starts under one hold of both locks.
-func (e *Executor) installStartOp(ctx context.Context, engine string, start bool, opts startOpts) error {
+// Install installs and, if asked, starts under one hold of both locks.
+func (e *Executor) Install(ctx context.Context, engine string, start bool, opts startOpts) error {
 	st, err := e.state(engine)
 	if err != nil {
 		return err
@@ -233,7 +233,7 @@ func (e *Executor) installStartOp(ctx context.Context, engine string, start bool
 		if err != nil {
 			return err
 		}
-		if err := e.installOp(ctx, held, engine); err != nil || !start {
+		if err := e.installLocked(ctx, held, engine); err != nil || !start {
 			return err
 		}
 		err = held.Unfinished()
@@ -250,7 +250,7 @@ func (e *Executor) installStartOp(ctx context.Context, engine string, start bool
 	})
 }
 
-func (e *Executor) uninstallHeldOp(ctx context.Context, engine string) error {
+func (e *Executor) Uninstall(ctx context.Context, engine string) error {
 	st, err := e.state(engine)
 	if err != nil {
 		return err
@@ -259,12 +259,12 @@ func (e *Executor) uninstallHeldOp(ctx context.Context, engine string) error {
 		if err != nil {
 			return err
 		}
-		return e.uninstallOp(ctx, held, engine)
+		return e.uninstallLocked(ctx, held, engine)
 	})
 }
 
-// shutdownOp is StopAll under the engine lock.
-func (e *Executor) shutdownOp() { e.stopAll(e.shutdownStop) }
+// StopAll stops what runs, under the engine lock.
+func (e *Executor) StopAll() { e.stopAll(e.shutdownStop) }
 
 // shutdownStop always stops the process this manager started. Anything else
 // that runs is stopped only while the engine lock is held and clear.

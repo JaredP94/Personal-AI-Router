@@ -90,25 +90,6 @@ func (e *Executor) Start(ctx context.Context, engine string) error {
 	return e.StartWith(ctx, engine, startOpts{})
 }
 
-// StartWith is Start with per-call overrides. The overrides are not
-// persisted — a service restart reverts to the manifest.
-func (e *Executor) StartWith(ctx context.Context, engine string, opts startOpts) error {
-	st, err := e.state(engine)
-	if err != nil {
-		return err
-	}
-	ctx, err = e.prepareStart(ctx, engine)
-	if err != nil {
-		return err
-	}
-	st.lockOperation()
-	defer st.unlockOperation()
-	if err := e.doStart(ctx, st, engine, opts); err != nil {
-		return err
-	}
-	return e.setDesiredEnabled(engine, true)
-}
-
 // doStart performs the start. Callers must hold st.opMu.
 func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, opts startOpts) error {
 	if err := e.authorizeStart(ctx, engine); err != nil {
@@ -456,26 +437,6 @@ func (e *Executor) watch(st *engineState, engine string, proc *managedProc) {
 	}()
 }
 
-// Stop terminates a running engine. In process mode it signals the
-// owned process (graceful then forced); in command mode it runs the
-// manifest's stop command. No-op if not running.
-func (e *Executor) Stop(engine string) error {
-	st, err := e.state(engine)
-	if err != nil {
-		return err
-	}
-	st.lockOperation()
-	defer st.unlockOperation()
-	stopErr := e.doStop(st, engine)
-	// A user-initiated Stop is explicit OFF intent. Persist it even when
-	// doStop declines a genuinely-foreign listener we can't terminate, so the
-	// health loop and RestoreEnabled honor the OFF instead of flipping the
-	// engine back on. Restart and StopAll call doStop directly and never
-	// rewrite intent — shutdown must not erase the user's saved choice.
-	setErr := e.setDesiredEnabled(engine, false)
-	return errors.Join(stopErr, setErr)
-}
-
 // doStop performs the stop. Callers must hold st.opMu.
 func (e *Executor) doStop(st *engineState, engine string) error {
 	rt := llamaRuntimeProbes(st.plat.Runtime, st.installDir)
@@ -816,51 +777,6 @@ func (e *Executor) reconcileFailedCommandStop(st *engineState, engine string, ru
 	return stopErr
 }
 
-// Restart stops then starts the engine, holding the op lock across both
-// so nothing can interleave between the stop and the start.
-func (e *Executor) Restart(ctx context.Context, engine string) error {
-	st, err := e.state(engine)
-	if err != nil {
-		return err
-	}
-	ctx, err = e.prepareStart(ctx, engine)
-	if err != nil {
-		return err
-	}
-	st.lockOperation()
-	defer st.unlockOperation()
-	if err := e.doStop(st, engine); err != nil {
-		return err
-	}
-	if err := e.doStart(ctx, st, engine, startOpts{}); err != nil {
-		return err
-	}
-	return e.setDesiredEnabled(engine, true)
-}
-
-// StopAll rejects new starts and terminates every running engine during
-// shutdown without changing the user's saved ON/OFF intent.
-//
-// Two entry points ask for it on an ordinary quit — the
-// engine:prepare-shutdown handler, which the broker calls from its own
-// teardown, and the stdin-EOF path in Run, which follows when the broker then
-// closes stdin — because each is the right trigger for a different way of
-// being shut down: a broker ordering its teardown, and a parent that simply
-// severed the pipe.
-//
-// One sweep runs per process, and every caller returns only once it has
-// finished. A caller that returned while the sweep was still running would
-// report engines stopped before they were: the broker would close stdin,
-// engine-manager would exit, and the engines it launched would be orphaned.
-// Repeating the sweep would re-pay doStop's readiness probe for every adopted
-// engine whose stop it declines, each time.
-//
-// A later caller does retry the engines whose stop failed through a process
-// handle, a stop command (such as an `lms server stop` that errored), or a busy
-// engine lock, because another attempt can succeed where a declined or
-// unfinished stop cannot.
-func (e *Executor) StopAll() { e.stopAll(e.lockedStop) }
-
 // stopAll runs the one sweep, or retries it, stopping each engine with stop.
 func (e *Executor) stopAll(stop func(*engineState, string) error) {
 	swept := false
@@ -943,13 +859,6 @@ func (e *Executor) stopEngines(names []string, stop func(*engineState, string) e
 		}
 	}
 	return failed
-}
-
-// lockedStop is doStop under the operation lock.
-func (e *Executor) lockedStop(st *engineState, engine string) error {
-	st.lockOperation()
-	defer st.unlockOperation()
-	return e.doStop(st, engine)
 }
 
 func (e *Executor) runHealth(ctx context.Context, st *engineState, engine string, port int, gen int64) {

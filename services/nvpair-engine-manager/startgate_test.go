@@ -71,7 +71,7 @@ func TestRecoveryGateBlocksLocalAndRemoteStart(t *testing.T) {
 					}
 					return json.RawMessage(`"reconciled"`), nil
 				}
-				if method == "authorize-start" && p.Engine == "fake" && p.RequestID == "reconciled" {
+				if method == "authorize-start" && p.Engine == "ollama" && p.RequestID == "reconciled" {
 					return json.RawMessage(`null`), nil
 				}
 				return nil, fmt.Errorf("not authorized")
@@ -79,14 +79,14 @@ func TestRecoveryGateBlocksLocalAndRemoteStart(t *testing.T) {
 			start := func() string {
 				if remote {
 					rec := httptest.NewRecorder()
-					req := httptest.NewRequest(http.MethodPost, controlStartPath, strings.NewReader(`{"engine":"fake"}`))
+					req := httptest.NewRequest(http.MethodPost, controlStartPath, strings.NewReader(`{"engine":"ollama"}`))
 					(&controlServer{exec: e}).handleStart(rec, req)
 					if rec.Code == http.StatusOK {
 						return ""
 					}
 					return rec.Body.String()
 				}
-				if err := e.Start(context.Background(), "fake"); err != nil {
+				if err := e.Start(context.Background(), "ollama"); err != nil {
 					return err.Error()
 				}
 				return ""
@@ -98,7 +98,7 @@ func TestRecoveryGateBlocksLocalAndRemoteStart(t *testing.T) {
 			if !strings.Contains(message, "Engine settings could not be reconciled.") || strings.Contains(message, "private launch") {
 				t.Fatalf("unsafe start error: %s", message)
 			}
-			state, err := e.LaunchSettings("fake")
+			state, err := e.LaunchSettings("ollama")
 			if err != nil || state.Running || attempts != 1 {
 				t.Fatalf("failed recovery state: %+v, attempts=%d, err=%v", state, attempts, err)
 			}
@@ -106,7 +106,7 @@ func TestRecoveryGateBlocksLocalAndRemoteStart(t *testing.T) {
 			if message := start(); message != "" {
 				t.Fatal(message)
 			}
-			state, err = e.LaunchSettings("fake")
+			state, err = e.LaunchSettings("ollama")
 			if err != nil || !state.Running || attempts != 2 {
 				t.Fatalf("successful recovery state: %+v, attempts=%d, err=%v", state, attempts, err)
 			}
@@ -116,7 +116,7 @@ func TestRecoveryGateBlocksLocalAndRemoteStart(t *testing.T) {
 
 func TestRecoveryGateAllowsApplyRollbackRestart(t *testing.T) {
 	e := settingsExecutor(t, false)
-	if err := e.Start(context.Background(), "fake"); err != nil {
+	if err := e.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
 	request := settingsRequest(t, e)
@@ -124,7 +124,7 @@ func TestRecoveryGateAllowsApplyRollbackRestart(t *testing.T) {
 	authorizations := 0
 	e.settingsParent = func(_ context.Context, method string, p settings.Request, _ string) (json.RawMessage, error) {
 		// Recovery here would re-enter ConfigureLaunch while it owns opMu.
-		if method != "authorize-start" || p.Engine != "fake" || p.RequestID != "apply-operation" {
+		if method != "authorize-start" || p.Engine != "ollama" || p.RequestID != "apply-operation" {
 			return nil, fmt.Errorf("unexpected recovery during apply")
 		}
 		authorizations++
@@ -132,7 +132,7 @@ func TestRecoveryGateAllowsApplyRollbackRestart(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	result, err := e.ConfigureLaunch(ctx, settings.Configure{Engine: "fake", Settings: request.Settings, OperationID: "apply-operation"}, func(_ context.Context, rollback bool) error {
+	result, err := e.ConfigureLaunch(ctx, settings.Configure{Engine: "ollama", Settings: request.Settings, OperationID: "apply-operation"}, func(_ context.Context, rollback bool) error {
 		if rollback {
 			return nil
 		}
@@ -148,12 +148,12 @@ func TestRecoveryGateCoversLifecycleStarts(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			e := settingsExecutor(t, false)
 			if path == "set-port" || path == "action-restart" {
-				if err := e.Start(context.Background(), "fake"); err != nil {
+				if err := e.Start(context.Background(), "ollama"); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if path == "restore-enabled" {
-				if err := e.setDesiredEnabled("fake", true); err != nil {
+				if err := writeDesiredIntent(e.baseDir, "ollama", true); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -170,7 +170,7 @@ func TestRecoveryGateCoversLifecycleStarts(t *testing.T) {
 					return json.RawMessage(`"lifecycle-grant"`), nil
 				case "authorize-start":
 					authorizations++
-					if p.Engine != "fake" || p.RequestID != "lifecycle-grant" {
+					if p.Engine != "ollama" || p.RequestID != "lifecycle-grant" {
 						return nil, fmt.Errorf("wrong grant")
 					}
 					return json.RawMessage(`null`), nil
@@ -182,9 +182,9 @@ func TestRecoveryGateCoversLifecycleStarts(t *testing.T) {
 			var err error
 			switch path {
 			case "start-with":
-				err = e.StartWith(ctx, "fake", startOpts{})
+				err = e.StartWith(ctx, "ollama", startOpts{})
 			case "restart":
-				err = e.Restart(ctx, "fake")
+				err = e.Restart(ctx, "ollama")
 			case "restore-enabled":
 				err = e.RestoreEnabled(ctx)
 			case "set-port":
@@ -192,9 +192,9 @@ func TestRecoveryGateCoversLifecycleStarts(t *testing.T) {
 				if portErr != nil {
 					t.Fatal(portErr)
 				}
-				_, err = e.SetPort(ctx, "fake", port)
+				_, err = e.SetPort(ctx, "ollama", port)
 			case "action-restart":
-				err = e.restartAfterAction(ctx, st, "fake", "fixture")
+				err = e.restartAfterAction(ctx, st, "ollama", "fixture")
 			}
 			wantAuthorizations := 1
 			if path == "set-port" {
@@ -220,11 +220,11 @@ func TestRecoveryGateRejectsMissingBrokerAndRevokedGrant(t *testing.T) {
 					return nil, fmt.Errorf("private launch value")
 				}
 			}
-			err := e.Start(context.Background(), "fake")
+			err := e.Start(context.Background(), "ollama")
 			if err == nil || err.Error() != "Engine settings could not be reconciled. This engine is unavailable; restart it to retry." {
 				t.Fatalf("unsafe failure: %v", err)
 			}
-			state, stateErr := e.LaunchSettings("fake")
+			state, stateErr := e.LaunchSettings("ollama")
 			if stateErr != nil || state.Running {
 				t.Fatal("unauthorized engine started")
 			}
@@ -239,7 +239,7 @@ func TestStartChokepointRefusesMissingAuthorization(t *testing.T) {
 	}
 	st := settingsState(t, e)
 	st.lockOperation()
-	err := e.doStart(context.Background(), st, "fake", startOpts{})
+	err := e.doStart(context.Background(), st, "ollama", startOpts{})
 	st.unlockOperation()
 	if err == nil {
 		t.Fatal("direct start bypassed recovery authorization")

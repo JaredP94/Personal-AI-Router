@@ -13,6 +13,10 @@ import (
 	"nvpair-shared/enginecoord"
 )
 
+type desiredStateFile struct {
+	Engines map[string]bool `json:"engines"`
+}
+
 func readDesiredIntent(parent, engine string) (enabled, known bool, err error) {
 	current, err := enginecoord.Read(parent, enginecoord.DesiredState)
 	if err != nil {

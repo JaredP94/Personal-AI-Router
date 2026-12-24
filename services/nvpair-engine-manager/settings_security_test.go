@@ -27,7 +27,7 @@ func TestManagedSettingsRejectBeforeAnyRuntimeMutation(t *testing.T) {
 			p := settingsRequest(t, e)
 			p.Settings.LaunchText = input
 			called := false
-			_, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: p.Settings}, func(context.Context, bool) error { called = true; return nil })
+			_, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { called = true; return nil })
 			if err == nil || !strings.Contains(err.Error(), "PAIR owns") || called {
 				t.Fatal("managed override reached runtime")
 			}

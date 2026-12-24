@@ -23,13 +23,13 @@ import (
 // sequential loop where a slow first engine could leave later engines running.
 func TestStopAllStopsEveryEngine(t *testing.T) {
 	reg := NewRegistry()
-	names := []string{"fake-a", "fake-b"}
+	names := []string{"ollama", "lmstudio"}
 	for _, name := range names {
 		m := testEngineManifest(fakeEngineForTest(t))
 		m.Engine = name
 		reg.engines[name] = m
 	}
-	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, t.TempDir()))
+	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, privateDir(t)))
 	ctx := context.Background()
 
 	ports := make([]int, len(names))
@@ -73,7 +73,7 @@ func TestStopAllCancelsCommandStartWithoutError(t *testing.T) {
 	ex := newTestExecutor(t, manifest)
 
 	started := make(chan error, 1)
-	go func() { started <- ex.Start(context.Background(), "fake") }()
+	go func() { started <- ex.Start(context.Background(), "ollama") }()
 
 	var pid int
 	deadline := time.Now().Add(5 * time.Second)
@@ -100,7 +100,7 @@ func TestStopAllCancelsCommandStartWithoutError(t *testing.T) {
 	if pidAlive(pid) {
 		t.Fatalf("command-mode fake engine PID %d survived StopAll", pid)
 	}
-	if hasErr(ex.Errors(), startFailedID("fake")) {
+	if hasErr(ex.Errors(), startFailedID("ollama")) {
 		t.Fatalf("shutdown cancellation retained a command-mode start-failed error: %+v", ex.Errors())
 	}
 }
@@ -190,7 +190,7 @@ func testStopAllDetachedCommandDaemon(t *testing.T, command string) {
 	}()
 
 	started := make(chan error, 1)
-	go func() { started <- ex.Start(context.Background(), "fake") }()
+	go func() { started <- ex.Start(context.Background(), "ollama") }()
 	if err := <-daemonStarted; err != nil {
 		t.Fatalf("detached command daemon: %v", err)
 	}
@@ -218,7 +218,7 @@ func testStopAllDetachedCommandDaemon(t *testing.T, command string) {
 	if !waitPortClosed(port, 5*time.Second) {
 		t.Fatalf("detached command daemon remained on port %d after StopAll", port)
 	}
-	if hasErr(ex.Errors(), startFailedID("fake")) {
+	if hasErr(ex.Errors(), startFailedID("ollama")) {
 		t.Fatalf("shutdown cancellation retained a command-mode start-failed error: %+v", ex.Errors())
 	}
 }
@@ -234,7 +234,7 @@ func TestFailedCommandSpawnDoesNotRunStopCLI(t *testing.T) {
 	p.Runtime.Ready, p.Runtime.Health = nil, nil
 	manifest.Platforms[hostKey()] = p
 	ex := newTestExecutor(t, manifest)
-	if err := ex.Start(context.Background(), "fake"); err == nil {
+	if err := ex.Start(context.Background(), "ollama"); err == nil {
 		t.Fatal("expected spawn failure")
 	}
 	if fileExists(marker) {
@@ -248,8 +248,8 @@ func TestFailedCommandSpawnDoesNotRunStopCLI(t *testing.T) {
 // engine's port down — this is the backstop the broker relies on now that it no
 // longer force-kills engine-manager on a timeout.
 func TestE2EStdinCloseStopsEngine(t *testing.T) {
-	cfg := t.TempDir()
-	home := t.TempDir()
+	cfg := privateDir(t)
+	home := privateDir(t)
 	for _, dir := range []string{
 		filepath.Join(cfg, "Nvidia Corporation", "Personal AI Router", "engines"),
 		filepath.Join(home, "Library", "Application Support", "Nvidia Corporation", "Personal AI Router", "engines"),
@@ -258,7 +258,7 @@ func TestE2EStdinCloseStopsEngine(t *testing.T) {
 	}
 
 	m := startE2EManager(t, cfg, home)
-	send(t, m.stdin, 1, "engine:start", map[string]any{"engine": "fake"})
+	send(t, m.stdin, 1, "engine:start", map[string]any{"engine": "ollama"})
 	var started EngineStatus
 	if err := json.Unmarshal(waitResult(t, m.frames, "1", 20*time.Second), &started); err != nil || !started.Running {
 		t.Fatalf("start status=%+v err=%v", started, err)

@@ -18,40 +18,9 @@ func canMoveAdoptedEngine(rt Runtime) bool {
 	return rt.modeOrDefault() == "command" && rt.Stop != nil && len(rt.Stop.Cmd) > 0
 }
 
-// SetPort persists an engine's chosen server port as a manifest override and
-// applies it: the running session is bounced onto the new port (if running)
-// and the cached port is updated so a later start/adopt uses it. Persistence
-// is via the manifest (the single source of truth) — see persistPort — so
-// the port survives a restart with no separate override store. Held under the
-// engine's op lock so it can't interleave with another lifecycle op.
-//
-// A running, adopted process-mode engine is refused. An identified command-mode
-// engine may be moved only when its manifest provides an official stop command.
-func (e *Executor) SetPort(ctx context.Context, engine string, port int) (EngineStatus, error) {
-	if engine == "omlx" {
-		return EngineStatus{}, fmt.Errorf("oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed")
-	}
-	if port < 1 || port > 65535 {
-		return EngineStatus{}, fmt.Errorf("port must be between 1 and 65535")
-	}
-	if err := e.reservedPortError(port); err != nil {
-		return EngineStatus{}, err
-	}
-	ctx, err := e.prepareStart(ctx, engine)
-	if err != nil {
-		return EngineStatus{}, err
-	}
-	st, err := e.state(engine)
-	if err != nil {
-		return EngineStatus{}, err
-	}
-	st.lockOperation()
-	defer st.unlockOperation()
-	return e.setPortLocked(ctx, st, engine, port, func() error { return nil })
-}
-
 // setPortLocked persists and applies port while the caller holds st.opMu.
-func (e *Executor) setPortLocked(ctx context.Context, st *engineState, engine string, port int, allowStart func() error, onSaved ...func()) (EngineStatus, error) {
+// It calls onSaved once the port is on disk.
+func (e *Executor) setPortLocked(ctx context.Context, st *engineState, engine string, port int, allowStart func() error, onSaved func()) (EngineStatus, error) {
 	// Waiting for opMu can outlive the caller or a newer settings apply.
 	// Fence stopped-engine persistence too, not only the restart at doStart.
 	if err := ctx.Err(); err != nil {
@@ -104,9 +73,7 @@ func (e *Executor) setPortLocked(ctx context.Context, st *engineState, engine st
 		}
 		return EngineStatus{}, errors.Join(err, restartErr)
 	}
-	for _, saved := range onSaved {
-		saved()
-	}
+	onSaved()
 
 	st.mu.Lock()
 	st.port = port
@@ -273,14 +240,6 @@ func overrideObject(parent map[string]any, key string) (map[string]any, error) {
 		return nil, fmt.Errorf("override %s must be a JSON object", key)
 	}
 	return object, nil
-}
-
-func setOverrideObject(parent map[string]any, key string, object map[string]any) {
-	if len(object) == 0 {
-		delete(parent, key)
-	} else {
-		parent[key] = object
-	}
 }
 
 // writeJSONAtomic marshals v and writes it to path via a tmp file + rename so

@@ -58,7 +58,7 @@ func TestArchiveUninstallPreservesModelCacheAndRequiresClaim(t *testing.T) {
 		t.Run(map[bool]string{false: "unowned", true: "owned"}[owned], func(t *testing.T) {
 			ex, st := archiveExecutor(t)
 			p := archiveFixture(t, archiveEntry{name: "bundle/llama-server", body: "fixture"})
-			if err := installArchive(context.Background(), p, st.installDir, "archive-fixture", "digest", st.plat.Install.Archive, acceptArchive); err != nil {
+			if err := installArchive(context.Background(), p, st.installDir, "ollama", "digest", st.plat.Install.Archive, acceptArchive); err != nil {
 				t.Fatal(err)
 			}
 			if !owned {
@@ -72,7 +72,7 @@ func TestArchiveUninstallPreservesModelCacheAndRequiresClaim(t *testing.T) {
 			if err := os.WriteFile(sentinel, []byte("model"), 0644); err != nil {
 				t.Fatal(err)
 			}
-			err := ex.Uninstall(context.Background(), "archive-fixture")
+			err := ex.Uninstall(context.Background(), "ollama")
 			if owned && err != nil {
 				t.Fatal(err)
 			}

@@ -141,7 +141,7 @@ func TestInstallFlowReportsOnlyMeasurablePercents(t *testing.T) {
 	defer srv.Close()
 	bin := filepath.Join(t.TempDir(), "engine"+exeExt())
 	m := &Manifest{
-		Engine: "fake", DisplayName: "Fake", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Fake", ManifestVersion: 1,
 		Platforms: map[string]Platform{hostKey(): {
 			Detect: []string{bin},
 			Install: &Install{
@@ -165,10 +165,10 @@ func TestInstallFlowReportsOnlyMeasurablePercents(t *testing.T) {
 		mu.Lock()
 		frames = append(frames, p)
 		mu.Unlock()
-	}, t.TempDir()))
+	}, privateDir(t)))
 	ex.detectTimeout = 2 * time.Second
 
-	if err := ex.Install(context.Background(), m.Engine); err != nil {
+	if err := ex.Install(context.Background(), m.Engine, false, startOpts{}); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 

@@ -19,6 +19,9 @@ import (
 	"nvpair-shared/enginecoord"
 )
 
+// The released store's file name.
+const desiredStateFileName = "engine-state.json"
+
 func desiredIntentFixture(t *testing.T) (parent string, supported bool) {
 	t.Helper()
 	// Resolve harness aliases (for example macOS /var) before using the fixture.

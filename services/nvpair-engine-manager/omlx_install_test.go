@@ -114,7 +114,7 @@ func TestInstallClaimsOnlyWhatItCreates(t *testing.T) {
 			t.Skip("sh")
 		}
 		m := &Manifest{
-			Engine: "vendor", DisplayName: "Vendor", ManifestVersion: 1,
+			Engine: "ollama", DisplayName: "Vendor", ManifestVersion: 1,
 			Platforms: map[string]Platform{runtime.GOOS + "/" + runtime.GOARCH: {
 				Detect:  []string{cli},
 				Install: &Install{Script: script, Creates: app},
@@ -123,10 +123,10 @@ func TestInstallClaimsOnlyWhatItCreates(t *testing.T) {
 		}
 		ex := newTestExecutor(t, m)
 		ex.detectTimeout = time.Second
-		if err := ex.Install(context.Background(), "vendor"); err != nil {
+		if err := ex.Install(context.Background(), "ollama", false, startOpts{}); err != nil {
 			t.Fatalf("install (preexisting=%v): %v", preexisting, err)
 		}
-		st, _ := ex.state("vendor")
+		st, _ := ex.state("ollama")
 		if got := installedByPAIR(st.installDir, app); got == preexisting {
 			t.Errorf("preexisting=%v: installedByPAIR = %v", preexisting, got)
 		}
@@ -138,7 +138,7 @@ func TestInstallClaimsOnlyWhatItCreates(t *testing.T) {
 func TestInstallClaimFollowsTheCreatedFile(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		// No file identity there: a claim naming what it created is refused.
-		if err := writeInstallMarker(t.TempDir(), "vendor", t.TempDir(), ""); err == nil {
+		if err := writeInstallMarker(t.TempDir(), "ollama", t.TempDir(), ""); err == nil {
 			t.Fatal("a claim was recorded without a file identity")
 		}
 		return
@@ -149,7 +149,7 @@ func TestInstallClaimFollowsTheCreatedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	installDir := filepath.Join(dir, "install")
-	if err := writeInstallMarker(installDir, "vendor", app, fileIdentity(app)); err != nil {
+	if err := writeInstallMarker(installDir, "ollama", app, fileIdentity(app)); err != nil {
 		t.Fatal(err)
 	}
 	if !installedByPAIR(installDir, app) {
@@ -179,7 +179,7 @@ func TestInstallThatFindsACopyDropsAStaleClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := &Manifest{
-		Engine: "vendor", DisplayName: "Vendor", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Vendor", ManifestVersion: 1,
 		Platforms: map[string]Platform{runtime.GOOS + "/" + runtime.GOARCH: {
 			Detect:  []string{cli},
 			Install: &Install{Script: []string{"sh", "-c", "mkdir -p " + filepath.Dir(cli) + " && touch " + cli}, Creates: app},
@@ -188,11 +188,11 @@ func TestInstallThatFindsACopyDropsAStaleClaim(t *testing.T) {
 	}
 	ex := newTestExecutor(t, m)
 	ex.detectTimeout = time.Second
-	st, _ := ex.state("vendor")
-	if err := writeInstallMarker(st.installDir, "vendor", "", ""); err != nil {
+	st, _ := ex.state("ollama")
+	if err := writeInstallMarker(st.installDir, "ollama", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := ex.Install(context.Background(), "vendor"); err != nil {
+	if err := ex.Install(context.Background(), "ollama", false, startOpts{}); err != nil {
 		t.Fatal(err)
 	}
 	if installedByPAIR(st.installDir, app) || installedByPAIR(st.installDir, "") {
@@ -234,7 +234,7 @@ func TestClaimIsRefusedWhenTheCreatedAppWasReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 	installDir := filepath.Join(dir, "install")
-	if err := writeInstallMarker(installDir, "vendor", app, placed); err == nil {
+	if err := writeInstallMarker(installDir, "ollama", app, placed); err == nil {
 		t.Fatal("a claim was recorded for a replaced app")
 	}
 	if installedByPAIR(installDir, app) {

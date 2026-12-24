@@ -119,13 +119,13 @@ func TestLifecycleUsesResolvedLaunchBuilder(t *testing.T) {
 				manifest.Platforms[key] = platform
 			}
 			ex := newTestExecutor(t, manifest)
-			if err := ex.Start(context.Background(), "fake"); err != nil {
+			if err := ex.Start(context.Background(), "ollama"); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = ex.Stop("fake") })
+			t.Cleanup(func() { _ = ex.Stop("ollama") })
 			// Process mode has no readiness probe here; wait for the short-lived
 			// fixture to finish writing before inspecting its actual argv.
-			st, err := ex.state("fake")
+			st, err := ex.state("ollama")
 			if err != nil {
 				t.Fatal(err)
 			}

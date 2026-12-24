@@ -20,7 +20,7 @@ func TestPassiveStatusConcurrentRuntimeRestore(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			e := newTestExecutor(t, testEngineManifest(fakeEngineForTest(t)))
-			st, err := e.state("fake")
+			st, err := e.state("ollama")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -56,10 +56,10 @@ func TestPassiveStatusConcurrentRuntimeRestore(t *testing.T) {
 			for range 100 {
 				var installed bool
 				if detect {
-					installed, err = e.Detect("fake")
+					installed, err = e.Detect("ollama")
 				} else {
 					var status EngineStatus
-					status, err = e.statusWithContext(context.Background(), "fake", 0, false)
+					status, err = e.statusWithContext(context.Background(), "ollama", 0, false)
 					installed = status.Installed
 				}
 				if err != nil || !installed {
@@ -74,5 +74,5 @@ func TestHealthStartupWithoutProbe(t *testing.T) {
 	st := &engineState{plat: &Platform{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	(&Executor{}).runHealth(ctx, st, "fake", 0, 0)
+	(&Executor{}).runHealth(ctx, st, "ollama", 0, 0)
 }

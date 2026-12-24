@@ -331,13 +331,13 @@ func (f *opFix) run(ctx context.Context, op, engine string) error {
 	held := f.lock(engine)
 	defer held.Close()
 	if op == "install" {
-		err := f.e.installOp(ctx, held, engine)
+		err := f.e.installLocked(ctx, held, engine)
 		if err == nil {
 			f.holdClaim(engine)
 		}
 		return err
 	}
-	return f.e.uninstallOp(ctx, held, engine)
+	return f.e.uninstallLocked(ctx, held, engine)
 }
 
 func (f *opFix) install(engine string) error {

@@ -9,10 +9,10 @@ import (
 	"nvpair-shared/enginecoord"
 )
 
-// repairOp is only for an explicit, confirmed user action. It neither stops,
+// repairEngine is only for an explicit, confirmed user action. It neither stops,
 // starts nor removes anything. Before it ends a block it saves the intent OFF,
 // because the files may be partial and must not be started unasked.
-func (e *Executor) repairOp(engine string) (enginecoord.RepairResult, error) {
+func (e *Executor) repairEngine(engine string) (enginecoord.RepairResult, error) {
 	var result enginecoord.RepairResult
 	resource, err := engineResource(engine)
 	if err != nil {
@@ -31,11 +31,11 @@ func (e *Executor) repairOp(engine string) (enginecoord.RepairResult, error) {
 	return result, err
 }
 
-// completeRepairsOp ends the repairs that a restart of the computer has made
+// completeRepairs ends the repairs that a restart of the computer has made
 // safe, saving each intent OFF first, and returns the engines it cleared. An
 // engine whose finished save failed after publication is not returned, though
 // it may already be OFF and unblocked.
-func (e *Executor) completeRepairsOp() ([]string, error) {
+func (e *Executor) completeRepairs() ([]string, error) {
 	var cleared []string
 	var failures []error
 	for _, engine := range e.reg.Names() {
@@ -96,10 +96,10 @@ func (e *Executor) intentProvenDamaged() (bool, error) {
 	return intentProof(enginecoord.Read(e.baseDir, enginecoord.DesiredState))
 }
 
-// resetIntentOp replaces an intent store proven damaged with an empty one, and
+// resetIntent replaces an intent store proven damaged with an empty one, and
 // reports whether it did. It is only for an explicit, confirmed user action.
 // False with an error can still mean the store was replaced, so read it again.
-func (e *Executor) resetIntentOp() (bool, error) {
+func (e *Executor) resetIntent() (bool, error) {
 	if damaged, err := e.intentProvenDamaged(); !damaged {
 		return false, err
 	}

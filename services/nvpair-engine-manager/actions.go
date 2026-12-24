@@ -61,47 +61,6 @@ func (e *Executor) Action(ctx context.Context, engine, action string, params jso
 	return res, nil
 }
 
-// restartAfterAction restarts a running engine after one of its actions
-// succeeded (see Action.RestartAfter). A stopped engine has no serving state to
-// reconcile, so it stays stopped. The restart failing is reported as the
-// action failing: the action's effect is only observable once the engine comes
-// back, and leaving it down silently would look like a successful no-op.
-//
-// This deliberately does not call Restart. Two reasons:
-//
-//   - Restart takes opMu itself, so the "is it running?" check would have to sit
-//     outside the lock, and a Stop landing in that window would be undone — the
-//     deletion would start an engine the user had just turned off. Holding opMu
-//     across both makes the two orderings the only possible ones: a Stop either
-//     wins the lock first (we observe stopped and leave it down) or waits and
-//     then stops the engine we brought back.
-//   - Restart ends with setDesiredEnabled(engine, true), which is the right
-//     thing for a user-initiated restart and the wrong thing here: deleting a
-//     model must not rewrite the engine's saved ON/OFF intent. doStop/doStart
-//     are the intent-neutral pair (StopAll uses them for the same reason).
-func (e *Executor) restartAfterAction(ctx context.Context, st *engineState, engine, action string) error {
-	ctx, err := e.prepareStart(ctx, engine)
-	if err != nil {
-		return err
-	}
-	st.lockOperation()
-	defer st.unlockOperation()
-	st.mu.Lock()
-	running := st.running
-	st.mu.Unlock()
-	if !running {
-		return nil
-	}
-	slog.Info("restarting engine after action", "engine", engine, "action", action)
-	if err := e.doStop(st, engine); err != nil {
-		return fmt.Errorf("action %q: engine %q failed to restart: %w", action, engine, err)
-	}
-	if err := e.doStart(ctx, st, engine, startOpts{}); err != nil {
-		return fmt.Errorf("action %q: engine %q failed to restart: %w", action, engine, err)
-	}
-	return nil
-}
-
 // dispatchAction invokes the action itself: a guarded filesystem removal, a CLI
 // command, or an HTTP call against the engine's loopback control API with the
 // caller's params as the body.

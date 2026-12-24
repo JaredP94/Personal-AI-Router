@@ -338,7 +338,7 @@ func (e *Executor) ConfigureLaunch(ctx context.Context, p settings.Configure, re
 	defer st.unlockOperation()
 	return e.configureLaunchLocked(ctx, st, p, rebind, func(resume bool) bool {
 		if resume {
-			if enabled, known, err := e.desired.get(p.Engine); err == nil && known && !enabled {
+			if enabled, known, err := readDesiredIntent(e.baseDir, p.Engine); err == nil && known && !enabled {
 				return false
 			}
 		}

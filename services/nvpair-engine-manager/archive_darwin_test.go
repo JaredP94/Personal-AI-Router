@@ -93,7 +93,7 @@ func TestArchiveSamePinRevalidation(t *testing.T) {
 				t.Fatal(err)
 			}
 			source := archiveFixture(t, archiveEntry{name: "bundle/llama-server", body: string(body)}, archiveEntry{name: "bundle/library", body: string(body)})
-			if err := installArchive(context.Background(), source, st.installDir, "archive-fixture", st.plat.Install.Fetch.SHA256, spec, verifyArchivePlatform); err != nil {
+			if err := installArchive(context.Background(), source, st.installDir, "ollama", st.plat.Install.Fetch.SHA256, spec, verifyArchivePlatform); err != nil {
 				t.Fatal(err)
 			}
 			path := filepath.Join(st.installDir, "library")
@@ -107,7 +107,7 @@ func TestArchiveSamePinRevalidation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := ex.Install(context.Background(), "archive-fixture"); err == nil || !strings.Contains(err.Error(), "library") {
+			if err := ex.Install(context.Background(), "ollama", false, startOpts{}); err == nil || !strings.Contains(err.Error(), "library") {
 				t.Fatalf("same-pin skipped revalidation: %v", err)
 			}
 		})
@@ -128,7 +128,7 @@ func TestArchivePreStartRevalidation(t *testing.T) {
 	}
 	rt := st.plat.Runtime
 	rt.Bin = "/fixture/never-execute"
-	err = ex.bringUpProcess(context.Background(), st, "archive-fixture", rt, 8082, map[string]string{"host": "127.0.0.1", "port": "8082", "install_dir": root})
+	err = ex.bringUpProcess(context.Background(), st, "ollama", rt, 8082, map[string]string{"host": "127.0.0.1", "port": "8082", "install_dir": root})
 	if err == nil || !strings.Contains(err.Error(), "library") {
 		t.Fatalf("start skipped signature checks: %v", err)
 	}
@@ -192,10 +192,10 @@ func TestArchiveExecutorInstallUpdateRollback(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); _, _ = w.Write(payload) }))
 		defer srv.Close()
 		st.plat.Install.Fetch.URL = srv.URL + "/fixture.tar.gz"
-		if err := ex.Install(context.Background(), "archive-fixture"); err != nil {
+		if err := ex.Install(context.Background(), "ollama", false, startOpts{}); err != nil {
 			return err
 		}
-		if err := ex.Install(context.Background(), "archive-fixture"); err != nil {
+		if err := ex.Install(context.Background(), "ollama", false, startOpts{}); err != nil {
 			return err
 		}
 		if requests.Load() != 1 {
@@ -231,7 +231,7 @@ func TestArchiveExecutorInstallUpdateRollback(t *testing.T) {
 	if err != nil || string(body) != "updated" {
 		t.Fatalf("update not published: %q %v", body, err)
 	}
-	if err := ex.Uninstall(context.Background(), "archive-fixture"); err != nil {
+	if err := ex.Uninstall(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
 }

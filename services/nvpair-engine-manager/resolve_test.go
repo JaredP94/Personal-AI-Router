@@ -25,11 +25,12 @@ import (
 
 func resolutionRoot(t *testing.T) string {
 	t.Helper()
-	root := t.TempDir()
+	root := privateDir(t)
 	for _, key := range []string{"HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_CONFIG_HOME"} {
 		t.Setenv(key, root)
 	}
 	_, base := userPaths()
+	makeFoldersPrivate(base)
 	return base
 }
 

@@ -168,7 +168,7 @@ func TestLlamaPortCollision(t *testing.T) {
 	defer srv.Close()
 	reg := NewRegistry()
 	reg.engines["llamacpp"] = m
-	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), nil, t.TempDir()))
+	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), nil, privateDir(t)))
 	dir := filepath.Join(t.TempDir(), "engine")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)

@@ -14,7 +14,7 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
-// settingsCallbackLimit bounds each admit, settle and commit, which run while
+// settingsCallbackLimit bounds each admit and settle, which run while
 // the engine lock is held.
 const settingsCallbackLimit = 15 * time.Second
 
@@ -231,19 +231,5 @@ func (m *Manager) configureLaunchSettings(ctx context.Context, p settings.Config
 		},
 		func(ctx context.Context, failure string) error {
 			return m.settingsCallback(ctx, settings.Relay{Method: "settle-attempt", Request: request, Failure: failure})
-		})
-}
-
-// setPortSettings is setPortOp with the broker answering.
-func (m *Manager) setPortSettings(ctx context.Context, engine string, port int, operationID string) (EngineStatus, error) {
-	request := settings.Request{Engine: engine, RequestID: operationID}
-	return m.exec.setPortOp(ctx, engine, port,
-		func(ctx context.Context) error {
-			return m.settingsCallback(ctx, settings.Relay{Method: "admit-port", Request: request})
-		},
-		func(ctx context.Context, port int) error {
-			saved := request
-			saved.Settings.ServerPort = port
-			return m.settingsCallback(ctx, settings.Relay{Method: "commit-port", Request: saved})
 		})
 }

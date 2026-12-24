@@ -117,31 +117,31 @@ func TestCommandUninstallManifestPolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			base := resolutionRoot(t)
 			reg := resolutionRegistry(t, `{
-				"engine":"policy", "display_name":"Policy", "manifest_version":1,
+				"engine":"ollama", "display_name":"Policy", "manifest_version":1,
 				"platforms":{"`+runtime.GOOS+`/`+runtime.GOARCH+`":{
 					"detect":["{install_dir}/`+tc.cli+`"],
 					"runtime":{"mode":"command","start":[["{cli}","start"]]},
 					"uninstall":{"cli_roots":`+tc.roots+`,"run":["unused"]}
 				}}
 			}`)
-			cli := filepath.Join(base, "policy", tc.cli)
-			if err := os.MkdirAll(filepath.Join(base, "policy", "owned"), 0o700); err != nil {
+			cli := filepath.Join(base, "ollama", tc.cli)
+			if err := os.MkdirAll(filepath.Join(base, "ollama", "owned"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			resolutionFile(t, cli)
-			m, _ := reg.Get("policy")
+			m, _ := reg.Get("ollama")
 			p := m.Platforms[runtime.GOOS+"/"+runtime.GOARCH]
 			p.Uninstall.Run = rmCmd(cli)
 			ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), nil, base))
 			ex.detectTimeout = 0
-			if err := writeInstallMarker(filepath.Join(base, "policy"), "policy", "", ""); err != nil {
+			if err := writeInstallMarker(filepath.Join(base, "ollama"), "ollama", "", ""); err != nil {
 				t.Fatal(err)
 			}
-			status, err := ex.Status("policy")
+			status, err := ex.Status("ollama")
 			if err != nil || status.Capabilities.Uninstall != tc.allowed {
 				t.Errorf("status = %+v, %v; want uninstall=%v", status, err, tc.allowed)
 			}
-			err = ex.Uninstall(context.Background(), "policy")
+			err = ex.Uninstall(context.Background(), "ollama")
 			if tc.allowed {
 				if err != nil || fileExists(cli) {
 					t.Errorf("covered uninstall failed: %v", err)

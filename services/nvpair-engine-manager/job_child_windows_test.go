@@ -49,7 +49,7 @@ func TestWindowsCommandStartJobOwnership(t *testing.T) {
 			ex := newTestExecutor(t, m)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			startErr := ex.Start(ctx, "fake")
+			startErr := ex.Start(ctx, "ollama")
 
 			// The fake CLI recorded its immediate job while still alive, after
 			// spawning the daemon but before returning. The query needs no

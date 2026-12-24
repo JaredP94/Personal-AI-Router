@@ -32,20 +32,20 @@ func TestModelLifecycle(t *testing.T) {
 
 	ex := newTestExecutor(t, m)
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(ctx, "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 
 	list := func() string {
-		r, err := ex.Action(ctx, "fake", "list_models", nil)
+		r, err := ex.Action(ctx, "ollama", "list_models", nil)
 		if err != nil {
 			t.Fatalf("list_models: %v", err)
 		}
 		return string(r)
 	}
 	act := func(name, params string) json.RawMessage {
-		r, err := ex.Action(ctx, "fake", name, json.RawMessage(params))
+		r, err := ex.Action(ctx, "ollama", name, json.RawMessage(params))
 		if err != nil {
 			t.Fatalf("action %s: %v", name, err)
 		}

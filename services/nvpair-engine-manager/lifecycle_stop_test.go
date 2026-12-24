@@ -42,8 +42,8 @@ func spawnFakeListener(t *testing.T, binPath string, port int) *exec.Cmd {
 // engine whose listener is our own managed binary (an orphan left on our
 // port) terminates it, stays off across a health interval, and records OFF.
 func TestStopReclaimsOurOrphanOnManagedPort(t *testing.T) {
-	baseDir := t.TempDir()
-	bin := filepath.Join(baseDir, "fake", "fakeorphan"+strconv.Itoa(os.Getpid())+exeExt())
+	baseDir := privateDir(t)
+	bin := filepath.Join(baseDir, "ollama", "fakeorphan"+strconv.Itoa(os.Getpid())+exeExt())
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -65,21 +65,21 @@ func TestStopReclaimsOurOrphanOnManagedPort(t *testing.T) {
 	reg := NewRegistry()
 	reg.engines[m.Engine] = m
 	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, baseDir))
-	if st, err := ex.Status("fake"); err != nil || !st.Running {
+	if st, err := ex.Status("ollama"); err != nil || !st.Running {
 		t.Fatalf("adopt orphan: status=%+v err=%v", st, err)
 	}
 
-	if err := ex.Stop("fake"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("stop must reclaim our own orphan, got err=%v", err)
 	}
 	if portServing(port) {
 		t.Fatal("orphan on our managed port must be terminated by stop")
 	}
 	time.Sleep(1500 * time.Millisecond) // outlast a health interval
-	if st, _ := ex.Status("fake"); st.Running || st.Healthy {
+	if st, _ := ex.Status("ollama"); st.Running || st.Healthy {
 		t.Fatalf("engine must stay stopped after reclaim, got %+v", st)
 	}
-	if enabled, known, err := ex.desired.get("fake"); err != nil || !known || enabled {
+	if enabled, known, err := readDesiredIntent(ex.baseDir, "ollama"); err != nil || !known || enabled {
 		t.Fatalf("desired state = (%v, %v, %v), want known OFF", enabled, known, err)
 	}
 }
@@ -99,10 +99,10 @@ func TestStopDoesNotReclaimSameExternalImage(t *testing.T) {
 	p.Runtime.Port = port
 	m.Platforms[key] = p
 	ex := newTestExecutor(t, m) // managed install directory is not bin's directory
-	if st, err := ex.Status("fake"); err != nil || !st.Running {
+	if st, err := ex.Status("ollama"); err != nil || !st.Running {
 		t.Fatalf("adopt external image: status=%+v err=%v", st, err)
 	}
-	if err := ex.Stop("fake"); err == nil || !strings.Contains(err.Error(), "external management") {
+	if err := ex.Stop("ollama"); err == nil || !strings.Contains(err.Error(), "external management") {
 		t.Fatalf("external same-image stop error = %v", err)
 	}
 	if !portServing(port) {
@@ -133,11 +133,11 @@ func TestStopDeclinesForeignListenerWithActionableError(t *testing.T) {
 	m.Platforms[key] = p
 
 	ex := newTestExecutor(t, m)
-	if st, err := ex.Status("fake"); err != nil || !st.Running {
+	if st, err := ex.Status("ollama"); err != nil || !st.Running {
 		t.Fatalf("adopt foreign listener: status=%+v err=%v", st, err)
 	}
 
-	err = ex.Stop("fake")
+	err = ex.Stop("ollama")
 	if err == nil || !strings.Contains(err.Error(), "external management") {
 		t.Fatalf("stop error = %v, want external-management decline", err)
 	}
@@ -150,7 +150,7 @@ func TestStopDeclinesForeignListenerWithActionableError(t *testing.T) {
 	if !portServing(port) {
 		t.Fatal("a genuinely foreign listener must be left running")
 	}
-	if enabled, known, err := ex.desired.get("fake"); err != nil || !known || enabled {
+	if enabled, known, err := readDesiredIntent(ex.baseDir, "ollama"); err != nil || !known || enabled {
 		t.Fatalf("desired state = (%v, %v, %v), want known OFF after a declined stop", enabled, known, err)
 	}
 }
@@ -169,7 +169,7 @@ func TestStopRejectsAdoptedProcessEngine(t *testing.T) {
 	p.Runtime.Ready = &Probe{HTTP: srv.URL, Status: http.StatusOK}
 	m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = p
 	ex := newTestExecutor(t, m)
-	if st, err := ex.Status("fake"); err != nil || !st.Running {
+	if st, err := ex.Status("ollama"); err != nil || !st.Running {
 		t.Fatalf("adopt external engine: status=%+v err=%v", st, err)
 	}
 	stateChanged := make(chan EngineStatus, 1)
@@ -179,11 +179,11 @@ func TestStopRejectsAdoptedProcessEngine(t *testing.T) {
 		}
 	}
 
-	err := ex.Stop("fake")
+	err := ex.Stop("ollama")
 	if err == nil || !strings.Contains(err.Error(), "external management") {
 		t.Fatalf("stop error = %v, want actionable external-management error", err)
 	}
-	if st, _ := ex.Status("fake"); !st.Running || !st.Healthy {
+	if st, _ := ex.Status("ollama"); !st.Running || !st.Healthy {
 		t.Fatalf("rejected stop must keep the live engine running, got %+v", st)
 	}
 	select {
@@ -208,15 +208,15 @@ func TestStopReconcilesAdoptedProcessAfterExternalStop(t *testing.T) {
 	p.Runtime.Ready = &Probe{HTTP: srv.URL, Status: http.StatusOK}
 	m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = p
 	ex := newTestExecutor(t, m)
-	if st, err := ex.Status("fake"); err != nil || !st.Running {
+	if st, err := ex.Status("ollama"); err != nil || !st.Running {
 		t.Fatalf("adopt external engine: status=%+v err=%v", st, err)
 	}
 
 	srv.Close()
-	if err := ex.Stop("fake"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("retry after external stop: %v", err)
 	}
-	if st, _ := ex.Status("fake"); st.Running || st.Healthy {
+	if st, _ := ex.Status("ollama"); st.Running || st.Healthy {
 		t.Fatalf("closed external endpoint must reconcile to stopped, got %+v", st)
 	}
 }
@@ -239,15 +239,15 @@ func TestStopKeepsAdoptedProcessRunningWhileEndpointIsUnhealthy(t *testing.T) {
 	p.Runtime.Ready = &Probe{HTTP: srv.URL, Status: http.StatusOK}
 	m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = p
 	ex := newTestExecutor(t, m)
-	if st, err := ex.Status("fake"); err != nil || !st.Running {
+	if st, err := ex.Status("ollama"); err != nil || !st.Running {
 		t.Fatalf("adopt external engine: status=%+v err=%v", st, err)
 	}
 
 	unhealthy.Store(true)
-	if err := ex.Stop("fake"); err == nil || !strings.Contains(err.Error(), "external management") {
+	if err := ex.Stop("ollama"); err == nil || !strings.Contains(err.Error(), "external management") {
 		t.Fatalf("stop error = %v, want live external-management error", err)
 	}
-	if st, _ := ex.Status("fake"); !st.Running {
+	if st, _ := ex.Status("ollama"); !st.Running {
 		t.Fatalf("an unhealthy but reachable endpoint must not report stopped, got %+v", st)
 	}
 }
@@ -260,14 +260,14 @@ func TestCommandStopFailureKeepsLiveEngineRunning(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "stop-attempted")
 	ex := commandStopTestExecutor(t, srv.URL, []string{fakeEngineForTest(t), "failmark", marker}, 1, false)
 
-	err := ex.Stop("command")
-	if err == nil || !strings.Contains(err.Error(), "stop command") {
+	err := ex.Stop("ollama")
+	if err == nil || !strings.Contains(err.Error(), "stop ollama") {
 		t.Fatalf("stop error = %v, want command failure", err)
 	}
 	if !fileExists(marker) {
 		t.Fatal("stop command did not run")
 	}
-	if st, _ := ex.Status("command"); !st.Running || !st.Healthy {
+	if st, _ := ex.Status("ollama"); !st.Running || !st.Healthy {
 		t.Fatalf("failed stop must keep the live engine running, got %+v", st)
 	}
 }
@@ -288,7 +288,7 @@ func TestCommandStopFailureSucceedsWhenEndpointIsConfirmedDown(t *testing.T) {
 	}()
 	ex := commandStopTestExecutor(t, srv.URL, []string{fakeEngineForTest(t), "failmark", marker}, 2, false)
 
-	if err := ex.Stop("command"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("nonzero stop command with a closed endpoint must succeed: %v", err)
 	}
 	select {
@@ -296,7 +296,7 @@ func TestCommandStopFailureSucceedsWhenEndpointIsConfirmedDown(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("test endpoint did not close")
 	}
-	if st, _ := ex.Status("command"); st.Running || st.Healthy {
+	if st, _ := ex.Status("ollama"); st.Running || st.Healthy {
 		t.Fatalf("closed endpoint must report stopped, got %+v", st)
 	}
 }
@@ -304,16 +304,16 @@ func TestCommandStopFailureSucceedsWhenEndpointIsConfirmedDown(t *testing.T) {
 func TestCommandStopWithoutReadinessProbeUsesConfiguredCommand(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "stop-attempted")
 	ex := commandStopTestExecutor(t, "http://127.0.0.1:1", []string{fakeEngineForTest(t), "touch", marker}, 1, false)
-	st, _ := ex.state("command")
+	st, _ := ex.state("ollama")
 	st.plat.Runtime.Ready = nil
 
-	if err := ex.Stop("command"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("stop without readiness probe: %v", err)
 	}
 	if !fileExists(marker) {
 		t.Fatal("configured stop command did not run")
 	}
-	if status, _ := ex.Status("command"); status.Running || status.Healthy {
+	if status, _ := ex.Status("ollama"); status.Running || status.Healthy {
 		t.Fatalf("legacy no-probe command stop must report stopped, got %+v", status)
 	}
 }
@@ -326,11 +326,11 @@ func TestCommandStopRejectsSuccessWhileEndpointIsLive(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "stop-attempted")
 	ex := commandStopTestExecutor(t, srv.URL, []string{fakeEngineForTest(t), "touch", marker}, 1, false)
 
-	err := ex.Stop("command")
+	err := ex.Stop("ollama")
 	if err == nil || !strings.Contains(err.Error(), "still serving") {
 		t.Fatalf("stop error = %v, want endpoint-still-live error", err)
 	}
-	if st, _ := ex.Status("command"); !st.Running || !st.Healthy {
+	if st, _ := ex.Status("ollama"); !st.Running || !st.Healthy {
 		t.Fatalf("live endpoint must remain reported running, got %+v", st)
 	}
 }
@@ -343,11 +343,11 @@ func TestCommandStopRejectsSuccessWhileEndpointIsUnhealthy(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "stop-attempted")
 	ex := commandStopTestExecutor(t, srv.URL, []string{fakeEngineForTest(t), "touch", marker}, 1, false)
 
-	err := ex.Stop("command")
+	err := ex.Stop("ollama")
 	if err == nil || !strings.Contains(err.Error(), "still serving") {
 		t.Fatalf("stop error = %v, want endpoint-still-live error", err)
 	}
-	if st, _ := ex.Status("command"); !st.Running {
+	if st, _ := ex.Status("ollama"); !st.Running {
 		t.Fatalf("an unhealthy but reachable endpoint must remain running, got %+v", st)
 	}
 }
@@ -358,7 +358,7 @@ func TestCommandStopFailureRestartsHealthMonitoring(t *testing.T) {
 	}))
 	marker := filepath.Join(t.TempDir(), "stop-attempted")
 	ex := commandStopTestExecutor(t, srv.URL, []string{fakeEngineForTest(t), "touch", marker}, 1, false)
-	st, _ := ex.state("command")
+	st, _ := ex.state("ollama")
 	st.plat.Runtime.Health = &Probe{HTTP: srv.URL, Status: http.StatusOK, IntervalS: 1}
 	t.Cleanup(func() {
 		st.mu.Lock()
@@ -369,18 +369,18 @@ func TestCommandStopFailureRestartsHealthMonitoring(t *testing.T) {
 		srv.Close()
 	})
 
-	if err := ex.Stop("command"); err == nil {
+	if err := ex.Stop("ollama"); err == nil {
 		t.Fatal("expected the live endpoint to reject the stop")
 	}
 	srv.Close()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if status := ex.snapshot("command", st); status.Running && !status.Healthy {
+		if status := ex.snapshot("ollama", st); status.Running && !status.Healthy {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatalf("health monitoring did not resume after failed stop: %+v", ex.snapshot("command", st))
+	t.Fatalf("health monitoring did not resume after failed stop: %+v", ex.snapshot("ollama", st))
 }
 
 func TestCommandStopReportsStoppedOnlyAfterEndpointCloses(t *testing.T) {
@@ -399,7 +399,7 @@ func TestCommandStopReportsStoppedOnlyAfterEndpointCloses(t *testing.T) {
 	}()
 	ex := commandStopTestExecutor(t, srv.URL, []string{fakeEngineForTest(t), "touch", marker}, 2, true)
 
-	if err := ex.Stop("command"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 	select {
@@ -407,7 +407,7 @@ func TestCommandStopReportsStoppedOnlyAfterEndpointCloses(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("test endpoint did not close")
 	}
-	if st, _ := ex.Status("command"); st.Running || st.Healthy {
+	if st, _ := ex.Status("ollama"); st.Running || st.Healthy {
 		t.Fatalf("closed endpoint must report stopped, got %+v", st)
 	}
 }
@@ -424,7 +424,7 @@ func commandStopTestExecutor(t *testing.T, readyURL string, stopCmd []string, gr
 	}
 	key := runtime.GOOS + "/" + runtime.GOARCH
 	m := &Manifest{
-		Engine: "command", DisplayName: "Command Engine", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Command Engine", ManifestVersion: 1,
 		Platforms: map[string]Platform{
 			key: {
 				Detect: []string{fakeEngineForTest(t)},
@@ -438,7 +438,7 @@ func commandStopTestExecutor(t *testing.T, readyURL string, stopCmd []string, gr
 		},
 	}
 	ex := newTestExecutor(t, m)
-	st, err := ex.state("command")
+	st, err := ex.state("ollama")
 	if err != nil {
 		t.Fatal(err)
 	}

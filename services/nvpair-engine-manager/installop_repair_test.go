@@ -49,7 +49,7 @@ func (f *opFix) damageSave(file, how string) {
 
 func (f *opFix) repaired(engine string, want enginecoord.RepairResult) {
 	f.t.Helper()
-	got, err := f.e.repairOp(engine)
+	got, err := f.e.repairEngine(engine)
 	if err != nil || got != want {
 		f.t.Fatalf("repair %s: %d %t %s", engine, got.Outcome, got.RestartFirst, plain(err))
 	}
@@ -95,7 +95,7 @@ func (f *opFix) turnedOff(engine, other string) {
 	if f.intent(engine) != "off" || f.intent(other) != "on" {
 		f.t.Fatalf("O1 %s %s", f.intent(engine), f.intent(other))
 	}
-	if err := f.e.restoreOp(context.Background(), engine); err != nil || f.ran() || f.serving(engine) {
+	if err := f.e.restoreEnabled(context.Background(), engine); err != nil || f.ran() || f.serving(engine) {
 		f.t.Fatalf("O2 %s %s", f.seen(), plain(err))
 	}
 }
@@ -167,7 +167,7 @@ func TestInstallOpRepair(t *testing.T) {
 		before := content(f.recordPath("lmstudio"))
 		holder := f.peer("hold", "lmstudio")
 		awaitOp(t, "the holder", func() bool { return f.flag("held") })
-		got, err := f.e.repairOp("lmstudio")
+		got, err := f.e.repairEngine("lmstudio")
 		if !errors.Is(err, enginecoord.ErrBusy) || got != (enginecoord.RepairResult{}) || content(f.recordPath("lmstudio")) != before {
 			t.Fatalf("R4 %d %s", got.Outcome, plain(err))
 		}
@@ -177,7 +177,7 @@ func TestInstallOpRepair(t *testing.T) {
 	})
 	t.Run("unknown", func(t *testing.T) {
 		f := newLifeFix(t)
-		_, err := f.e.repairOp("vllm")
+		_, err := f.e.repairEngine("vllm")
 		if err == nil || !strings.Contains(err.Error(), "only Ollama, LM Studio, oMLX and llama.cpp") {
 			t.Fatalf("R5 %s", plain(err))
 		}
@@ -195,7 +195,7 @@ func TestInstallOpRepair(t *testing.T) {
 			f.repaired(engine, repairRestart)
 			f.earlierBoot(engine)
 			f.want(engine, "on")
-			if _, err := f.e.completeRepairsOp(); err != nil {
+			if _, err := f.e.completeRepairs(); err != nil {
 				t.Fatalf("R6 %s", plain(err))
 			}
 			if !f.serving(engine) || f.ran() || strings.Contains(f.seen(), "signal-") || f.intent(engine) != "off" {
@@ -216,27 +216,27 @@ func TestInstallOpCompleteRepairs(t *testing.T) {
 				f.want(another(engine), "on")
 				saved := f.saved()
 				f.damageSave("engine-operation-"+engine+".json", how)
-				if err := f.e.startOp(context.Background(), engine, startOpts{}); err == nil || f.serving(engine) {
+				if err := f.e.StartWith(context.Background(), engine, startOpts{}); err == nil || f.serving(engine) {
 					t.Fatal("C1 a damaged record did not block")
 				}
 				f.repaired(engine, repairRestart)
 				emitted := f.states()
 				f.failedReport(engine)
-				if cleared, err := f.e.completeRepairsOp(); err != nil || len(cleared) != 0 || f.saved() != saved || !f.reported(engine) || emitted(engine) {
+				if cleared, err := f.e.completeRepairs(); err != nil || len(cleared) != 0 || f.saved() != saved || !f.reported(engine) || emitted(engine) {
 					t.Fatalf("C2 %s", plain(err))
 				}
-				if err := f.e.startOp(context.Background(), engine, startOpts{}); !errors.Is(err, enginecoord.ErrUnfinished) {
+				if err := f.e.StartWith(context.Background(), engine, startOpts{}); !errors.Is(err, enginecoord.ErrUnfinished) {
 					t.Fatalf("C3 %s", plain(err))
 				}
 				f.earlierBoot(engine)
-				if cleared, err := f.e.completeRepairsOp(); err != nil || !slices.Equal(cleared, []string{engine}) || f.reported(engine) || !emitted(engine) {
+				if cleared, err := f.e.completeRepairs(); err != nil || !slices.Equal(cleared, []string{engine}) || f.reported(engine) || !emitted(engine) {
 					t.Fatalf("C4 %s", plain(err))
 				}
 				f.free(engine)
 				f.load() // the next launch
-				f.e.restoreAllOp(context.Background())
+				f.e.RestoreEnabled(context.Background())
 				f.turnedOff(engine, another(engine))
-				if err := f.e.startOp(context.Background(), engine, startOpts{}); err != nil || !f.serving(engine) || f.intent(engine) != "on" {
+				if err := f.e.StartWith(context.Background(), engine, startOpts{}); err != nil || !f.serving(engine) || f.intent(engine) != "on" {
 					t.Fatalf("C5 %s", plain(err))
 				}
 			})
@@ -259,7 +259,7 @@ func TestInstallOpCompleteRepairs(t *testing.T) {
 		holder := f.peer("hold", busy)
 		awaitOp(t, "the holder", func() bool { return f.flag("held") })
 		emitted := f.states()
-		cleared, err := f.e.completeRepairsOp()
+		cleared, err := f.e.completeRepairs()
 		if !slices.Equal(cleared, names[1:len(names)-1]) {
 			t.Fatalf("C8 %d cleared", len(cleared))
 		}
@@ -301,8 +301,8 @@ func TestInstallOpRepairSavesOff(t *testing.T) {
 			t.Fatal("fixture")
 		}
 		t.Cleanup(func() { _ = os.Chmod(f.base, 0o700) })
-		got, err := f.e.repairOp("lmstudio")
-		cleared, completeErr := f.e.completeRepairsOp()
+		got, err := f.e.repairEngine("lmstudio")
+		cleared, completeErr := f.e.completeRepairs()
 		saveErr := f.e.savesOff("lmstudio")()
 		if os.Chmod(f.base, 0o700) != nil {
 			t.Fatal("fixture")
@@ -330,7 +330,7 @@ func TestInstallOpRepairSavesOff(t *testing.T) {
 			f.awaiting("lmstudio")
 			f.damageSave(intentFile, how)
 			before := f.saved()
-			cleared, err := f.e.completeRepairsOp()
+			cleared, err := f.e.completeRepairs()
 			if err != nil || !slices.Equal(cleared, []string{"lmstudio"}) || f.saved() != before || f.ran() {
 				t.Fatalf("N4 %d %s", len(cleared), plain(err))
 			}
@@ -400,11 +400,11 @@ func TestInstallOpResetIntent(t *testing.T) {
 			} else {
 				write(f, data)
 			}
-			replaced, err := f.e.resetIntentOp()
+			replaced, err := f.e.resetIntent()
 			if err != nil || !replaced || f.saved() != emptyIntent {
 				t.Fatalf("X1 %t %s", replaced, plain(err))
 			}
-			if replaced, err := f.e.resetIntentOp(); err != nil || replaced {
+			if replaced, err := f.e.resetIntent(); err != nil || replaced {
 				t.Fatalf("X2 %t %s", replaced, plain(err))
 			}
 		})
@@ -412,18 +412,18 @@ func TestInstallOpResetIntent(t *testing.T) {
 	t.Run("kept", func(t *testing.T) {
 		f := newOpFix(t)
 		path := f.base + "/" + intentFile
-		if replaced, err := f.e.resetIntentOp(); err != nil || replaced || exists(path) {
+		if replaced, err := f.e.resetIntent(); err != nil || replaced || exists(path) {
 			t.Fatalf("X3 first absence %t %s", replaced, plain(err))
 		}
 		write(f, valid)
-		if replaced, err := f.e.resetIntentOp(); err != nil || replaced || f.saved() != valid {
+		if replaced, err := f.e.resetIntent(); err != nil || replaced || f.saved() != valid {
 			t.Fatalf("X4 valid %t %s", replaced, plain(err))
 		}
 		write(f, "damaged")
 		if os.Chmod(path, 0o644) != nil {
 			t.Fatal("fixture")
 		}
-		if replaced, err := f.e.resetIntentOp(); !errors.Is(err, enginecoord.ErrUnsafe) || replaced || f.saved() != "damaged" {
+		if replaced, err := f.e.resetIntent(); !errors.Is(err, enginecoord.ErrUnsafe) || replaced || f.saved() != "damaged" {
 			t.Fatalf("X5 unsafe %t %s", replaced, plain(err))
 		}
 	})
@@ -438,7 +438,7 @@ func TestInstallOpResetIntent(t *testing.T) {
 				write(f, valid)
 			}
 		}
-		if replaced, err := f.e.resetIntentOp(); err != nil || replaced || !reached || f.saved() != valid {
+		if replaced, err := f.e.resetIntent(); err != nil || replaced || !reached || f.saved() != valid {
 			t.Fatalf("X6 %t %t %s", replaced, reached, plain(err))
 		}
 	})
@@ -457,9 +457,9 @@ func TestInstallOpResetIntent(t *testing.T) {
 		var cleared []string
 		var wg sync.WaitGroup
 		wg.Add(3)
-		go func() { defer wg.Done(); stopErr = f.e.stopOp("ollama") }()
-		go func() { defer wg.Done(); replaced, resetErr = f.e.resetIntentOp() }()
-		go func() { defer wg.Done(); cleared, completeErr = f.e.completeRepairsOp() }()
+		go func() { defer wg.Done(); stopErr = f.e.Stop("ollama") }()
+		go func() { defer wg.Done(); replaced, resetErr = f.e.resetIntent() }()
+		go func() { defer wg.Done(); cleared, completeErr = f.e.completeRepairs() }()
 		wg.Wait()
 		if holder.Close() != nil {
 			t.Fatal("release the store")
@@ -473,13 +473,13 @@ func TestInstallOpResetIntent(t *testing.T) {
 		if !errors.Is(completeErr, enginecoord.ErrBusy) || len(cleared) != 0 || f.phase("lmstudio") != "repair" {
 			t.Fatalf("B3 %s %s", f.phase("lmstudio"), plain(completeErr))
 		}
-		if replaced, err := f.e.resetIntentOp(); err != nil || !replaced || !f.serving("ollama") {
+		if replaced, err := f.e.resetIntent(); err != nil || !replaced || !f.serving("ollama") {
 			t.Fatalf("B4 %t %s", replaced, plain(err))
 		}
-		if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil || f.intent("ollama") != "on" {
+		if err := f.e.StartWith(context.Background(), "ollama", startOpts{}); err != nil || f.intent("ollama") != "on" {
 			t.Fatalf("B5 %s", plain(err))
 		}
-		if err := f.e.stopOp("ollama"); err != nil || f.intent("ollama") != "off" {
+		if err := f.e.Stop("ollama"); err != nil || f.intent("ollama") != "off" {
 			t.Fatalf("B6 %s", plain(err))
 		}
 	})

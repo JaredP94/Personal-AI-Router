@@ -18,12 +18,12 @@ func TestSettingsOverrideRestrictsExistingPermissions(t *testing.T) {
 	if err := os.Chmod(e.overrideDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(e.overrideDir, "fake.json")
-	if err := os.WriteFile(path, []byte(`{"engine":"fake"}`), 0644); err != nil {
+	path := filepath.Join(e.overrideDir, "ollama.json")
+	if err := os.WriteFile(path, []byte(`{"engine":"ollama"}`), 0644); err != nil {
 		t.Fatal(err)
 	}
 	environment := []string{"PAIR_TEST=private"}
-	if err := e.persistRuntimeConfig("fake", 54321, nil, &environment); err != nil {
+	if err := e.persistRuntimeConfig("ollama", 54321, nil, &environment); err != nil {
 		t.Fatal(err)
 	}
 	for path, want := range map[string]os.FileMode{e.overrideDir: 0700, path: 0600} {

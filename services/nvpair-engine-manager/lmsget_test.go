@@ -149,7 +149,7 @@ func TestCmdActionLMSGetFallback(t *testing.T) {
 	}
 	ex := newTestExecutor(t, m)
 
-	res, err := ex.Action(context.Background(), "fake", "pull_model",
+	res, err := ex.Action(context.Background(), "ollama", "pull_model",
 		json.RawMessage(`{"model":"lmstudio-community/Foo-MLX-4bit"}`))
 	if err != nil {
 		t.Fatalf("expected Hugging Face fallback to succeed, got: %v", err)
@@ -171,7 +171,7 @@ func TestCmdActionLMSGetAllFail(t *testing.T) {
 	ex := newTestExecutor(t, m)
 
 	// "nope" makes even the Hugging Face URL candidate fail in resolvesim.
-	_, err := ex.Action(context.Background(), "fake", "pull_model",
+	_, err := ex.Action(context.Background(), "ollama", "pull_model",
 		json.RawMessage(`{"model":"owner/nope"}`))
 	if err == nil {
 		t.Fatal("expected an error when all candidates fail to resolve")
@@ -196,7 +196,7 @@ func TestCmdActionLMSGetResumesTransientDownload(t *testing.T) {
 	}
 	ex := newTestExecutor(t, m)
 
-	if _, err := ex.Action(context.Background(), "fake", "pull_model",
+	if _, err := ex.Action(context.Background(), "ollama", "pull_model",
 		json.RawMessage(`{"model":"owner/name"}`)); err != nil {
 		t.Fatalf("expected resume to succeed after transient failures, got: %v", err)
 	}
@@ -220,7 +220,7 @@ func TestCmdActionLMSGetResumeExhausted(t *testing.T) {
 	}
 	ex := newTestExecutor(t, m)
 
-	_, err := ex.Action(context.Background(), "fake", "pull_model",
+	_, err := ex.Action(context.Background(), "ollama", "pull_model",
 		json.RawMessage(`{"model":"owner/name"}`))
 	if err == nil {
 		t.Fatal("expected an error when the download never recovers")

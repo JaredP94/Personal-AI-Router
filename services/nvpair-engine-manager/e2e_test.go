@@ -19,12 +19,12 @@ import (
 )
 
 // TestE2EOverStdio drives the real engine-manager binary end-to-end
-// over JSON-RPC stdio: it discovers an injected "fake" engine, starts
+// over JSON-RPC stdio: it discovers an injected "ollama" engine, starts
 // it (spawning the fake-engine child), runs an action, stops it, and
 // shuts down — the same path the supervising broker uses.
 func TestE2EOverStdio(t *testing.T) {
-	cfg := t.TempDir()
-	home := t.TempDir()
+	cfg := privateDir(t)
+	home := privateDir(t)
 	// Drop the test manifest in every location os.UserConfigDir might
 	// resolve to, so the child finds it regardless of OS.
 	for _, dir := range []string{
@@ -59,21 +59,21 @@ func TestE2EOverStdio(t *testing.T) {
 	waitNotify(t, frames, "engine:ready", 5*time.Second)
 
 	send(t, stdin, 1, "engine:get-installed", nil)
-	if r := waitResult(t, frames, "1", 5*time.Second); !strings.Contains(string(r), `"engine":"fake"`) {
+	if r := waitResult(t, frames, "1", 5*time.Second); !strings.Contains(string(r), `"engine":"ollama"`) {
 		t.Fatalf("get-installed did not list the injected engine: %s", r)
 	}
 
-	send(t, stdin, 2, "engine:start", map[string]any{"engine": "fake"})
+	send(t, stdin, 2, "engine:start", map[string]any{"engine": "ollama"})
 	if r := waitResult(t, frames, "2", 20*time.Second); !strings.Contains(string(r), `"running":true`) {
 		t.Fatalf("start did not report running: %s", r)
 	}
 
-	send(t, stdin, 3, "engine:action", map[string]any{"engine": "fake", "action": "list_models"})
+	send(t, stdin, 3, "engine:action", map[string]any{"engine": "ollama", "action": "list_models"})
 	if r := waitResult(t, frames, "3", 10*time.Second); !strings.Contains(string(r), "llama3.2") {
 		t.Fatalf("action result unexpected: %s", r)
 	}
 
-	send(t, stdin, 4, "engine:stop", map[string]any{"engine": "fake"})
+	send(t, stdin, 4, "engine:stop", map[string]any{"engine": "ollama"})
 	if r := waitResult(t, frames, "4", 10*time.Second); !strings.Contains(string(r), `"running":false`) {
 		t.Fatalf("stop did not report stopped: %s", r)
 	}
@@ -83,8 +83,8 @@ func TestE2EOverStdio(t *testing.T) {
 }
 
 func TestE2EDesiredStateAcrossShutdownRPC(t *testing.T) {
-	cfg := t.TempDir()
-	home := t.TempDir()
+	cfg := privateDir(t)
+	home := privateDir(t)
 	for _, dir := range []string{
 		filepath.Join(cfg, "Nvidia Corporation", "Personal AI Router", "engines"),
 		filepath.Join(home, "Library", "Application Support", "Nvidia Corporation", "Personal AI Router", "engines"),
@@ -93,7 +93,7 @@ func TestE2EDesiredStateAcrossShutdownRPC(t *testing.T) {
 	}
 
 	first := startE2EManager(t, cfg, home)
-	send(t, first.stdin, 1, "engine:start", map[string]any{"engine": "fake"})
+	send(t, first.stdin, 1, "engine:start", map[string]any{"engine": "ollama"})
 	var started EngineStatus
 	if err := json.Unmarshal(waitResult(t, first.frames, "1", 20*time.Second), &started); err != nil || !started.Running {
 		t.Fatalf("start status=%+v err=%v", started, err)
@@ -108,17 +108,17 @@ func TestE2EDesiredStateAcrossShutdownRPC(t *testing.T) {
 	second := startE2EManager(t, cfg, home)
 	notify(t, second.codec, restoreEnabledMethod, nil)
 	waitNotify(t, second.frames, "engine:state-changed", 20*time.Second)
-	send(t, second.stdin, 1, "engine:status", map[string]any{"engine": "fake"})
+	send(t, second.stdin, 1, "engine:status", map[string]any{"engine": "ollama"})
 	if r := waitResult(t, second.frames, "1", 5*time.Second); !strings.Contains(string(r), `"running":true`) {
 		t.Fatalf("saved ON state was not restored: %s", r)
 	}
-	send(t, second.stdin, 2, "engine:stop", map[string]any{"engine": "fake"})
+	send(t, second.stdin, 2, "engine:stop", map[string]any{"engine": "ollama"})
 	waitResult(t, second.frames, "2", 10*time.Second)
 	second.stop(t)
 
 	third := startE2EManager(t, cfg, home)
 	notify(t, third.codec, restoreEnabledMethod, nil)
-	send(t, third.stdin, 1, "engine:status", map[string]any{"engine": "fake"})
+	send(t, third.stdin, 1, "engine:status", map[string]any{"engine": "ollama"})
 	if r := waitResult(t, third.frames, "1", 5*time.Second); !strings.Contains(string(r), `"running":false`) {
 		t.Fatalf("explicit OFF state was not preserved: %s", r)
 	}
@@ -130,8 +130,8 @@ func TestE2EDesiredStateAcrossShutdownRPC(t *testing.T) {
 // responds while the manager transport remains alive, and joins the child
 // before reporting completion.
 func TestE2EPrepareShutdownCancelsStartingEngine(t *testing.T) {
-	cfg := t.TempDir()
-	home := t.TempDir()
+	cfg := privateDir(t)
+	home := privateDir(t)
 	pidFile := filepath.Join(t.TempDir(), "fake.pid")
 	bin := fakeEngineForTest(t)
 	manifest := testEngineManifest(bin)
@@ -148,7 +148,7 @@ func TestE2EPrepareShutdownCancelsStartingEngine(t *testing.T) {
 	}
 
 	manager := startE2EManager(t, cfg, home)
-	send(t, manager.stdin, 1, "engine:start", map[string]any{"engine": "fake"})
+	send(t, manager.stdin, 1, "engine:start", map[string]any{"engine": "ollama"})
 
 	var pid int
 	deadline := time.Now().Add(5 * time.Second)
@@ -171,7 +171,7 @@ func TestE2EPrepareShutdownCancelsStartingEngine(t *testing.T) {
 		t.Fatalf("managed fake engine PID %d survived shutdown preparation", pid)
 	}
 
-	send(t, manager.stdin, 3, "engine:status", map[string]any{"engine": "fake"})
+	send(t, manager.stdin, 3, "engine:status", map[string]any{"engine": "ollama"})
 	var stopped EngineStatus
 	if err := json.Unmarshal(waitResult(t, manager.frames, "3", 5*time.Second), &stopped); err != nil || stopped.Running {
 		t.Fatalf("status after shutdown preparation=%+v err=%v", stopped, err)
@@ -184,7 +184,7 @@ func TestE2EPrepareShutdownCancelsStartingEngine(t *testing.T) {
 	if err := json.Unmarshal(waitResult(t, manager.frames, "4", 5*time.Second), &reported); err != nil {
 		t.Fatalf("decode errors after shutdown preparation: %v", err)
 	}
-	if hasErr(reported.Errors, startFailedID("fake")) {
+	if hasErr(reported.Errors, startFailedID("ollama")) {
 		t.Fatalf("shutdown cancellation retained a start-failed error: %+v", reported.Errors)
 	}
 	manager.stop(t)
@@ -201,6 +201,7 @@ type e2eManager struct {
 	frames  chan frame
 	stopped bool
 	codec   *Codec
+	log     string // the file its standard error goes to
 }
 
 func startE2EManager(t *testing.T, cfg, home string) *e2eManager {
@@ -215,10 +216,16 @@ func startE2EManager(t *testing.T, cfg, home string) *e2eManager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	log, err := os.CreateTemp(t.TempDir(), "manager-*.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	cmd.Stderr = log
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	manager := &e2eManager{cmd: cmd, stdin: stdin, codec: NewCodec(e2eWriteStream{Reader: strings.NewReader(""), Writer: stdin}), frames: make(chan frame, 128)}
+	manager := &e2eManager{log: log.Name(), cmd: cmd, stdin: stdin, codec: NewCodec(e2eWriteStream{Reader: strings.NewReader(""), Writer: stdin}), frames: make(chan frame, 128)}
 	t.Cleanup(func() {
 		if !manager.stopped {
 			_ = manager.stdin.Close()
@@ -261,11 +268,16 @@ func writeE2EManifest(t *testing.T, dir string, manifest *Manifest) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The file overlays the bundled manifest, whose fixed port must not be used.
+	if p := manifest.Platforms[hostKey()]; p.Runtime.Port == 0 {
+		p.Runtime.Port = fixturePort(t)
+		manifest.Platforms[hostKey()] = p
+	}
 	data, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "fake.json"), data, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, manifest.Engine+".json"), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
 }

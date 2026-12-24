@@ -61,6 +61,12 @@ type setPortParam struct {
 	Port   int    `json:"port"`
 }
 
+// Lifecycle methods the broker sends to this worker.
+const (
+	restoreEnabledMethod  = "engine:restore-enabled"
+	prepareShutdownMethod = "engine:prepare-shutdown"
+)
+
 // Manager is the engine-manager's JSON-RPC front end. It dispatches the
 // engine:* surface to the Executor. Long-running operations (install,
 // start, stop, restart, action) run in their own goroutine so the read
@@ -220,6 +226,13 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 			return
 		}
 		go func() {
+			cleared, err := m.exec.completeRepairs()
+			if err != nil {
+				slog.Warn("one or more unfinished engine changes could not be cleared", "err", err)
+			}
+			if len(cleared) != 0 {
+				slog.Info("cleared unfinished engine changes after the computer restarted", "engines", cleared)
+			}
 			if err := m.exec.RestoreEnabled(ctx, p.ExcludedEngines...); err != nil {
 				slog.Warn("one or more enabled engines could not be restored", "err", err)
 			}
@@ -398,19 +411,15 @@ func (m *Manager) runOp(ctx context.Context, msg *Message) {
 			return
 		}
 	}
-	start := func() error {
-		return m.exec.StartWith(ctx, p.Engine, startOpts{Port: p.Port, Bind: p.Bind})
-	}
+	opts := startOpts{Port: p.Port, Bind: p.Bind}
 	var err error
 	switch msg.Method {
 	case "engine:install":
-		if err = m.exec.Install(ctx, p.Engine); err == nil && p.Start {
-			err = start()
-		}
+		err = m.exec.Install(ctx, p.Engine, p.Start, opts)
 	case "engine:uninstall":
 		err = m.exec.Uninstall(ctx, p.Engine)
 	case "engine:start":
-		err = start()
+		err = m.exec.StartWith(ctx, p.Engine, opts)
 	case "engine:stop":
 		err = m.exec.Stop(p.Engine)
 	case "engine:restart":

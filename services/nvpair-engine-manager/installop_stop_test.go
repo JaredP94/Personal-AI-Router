@@ -20,7 +20,7 @@ func TestInstallOpStopDamagedIntent(t *testing.T) {
 			f.want(engine, "on")
 			f.damageSave(file, how)
 			before := f.saved()
-			err := f.e.stopOp(engine)
+			err := f.e.Stop(engine)
 			want := errInvalidDesiredIntent
 			if how == "marker" {
 				want = enginecoord.ErrUncertain
@@ -55,7 +55,7 @@ func TestInstallOpStopDamagedIntent(t *testing.T) {
 				}
 				// Blocked too: both faults are answered.
 				f.block(engine, "this-boot")
-				err := f.e.stopOp(engine)
+				err := f.e.Stop(engine)
 				damaged := errors.Is(err, errInvalidDesiredIntent) || errors.Is(err, enginecoord.ErrUncertain)
 				if !errors.Is(err, enginecoord.ErrUnfinished) || !damaged || !f.serving(engine) {
 					t.Fatalf("S9 %s", plain(err))
@@ -96,7 +96,7 @@ func TestInstallOpStopDamagedIntent(t *testing.T) {
 		f.started("lmstudio")
 		f.damageSave(file, "unreadable")
 		f.set("stopfail")
-		err := f.e.stopOp("lmstudio")
+		err := f.e.Stop("lmstudio")
 		if !errors.Is(err, errInvalidDesiredIntent) || !errors.Is(err, errCommandStillRunning) {
 			t.Fatalf("S7 %s", plain(err))
 		}
@@ -112,7 +112,7 @@ func TestInstallOpStopDamagedIntent(t *testing.T) {
 				t.Fatal("fixture")
 			}
 			t.Cleanup(func() { _ = os.Chmod(f.base, 0o700) })
-			err := f.e.stopOp(engine)
+			err := f.e.Stop(engine)
 			if os.Chmod(f.base, 0o700) != nil {
 				t.Fatal("fixture")
 			}

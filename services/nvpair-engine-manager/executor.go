@@ -171,9 +171,6 @@ type Executor struct {
 	pulls    map[string]*activePull
 	progress *progressHub
 	baseDir  string // user-scoped install base
-	// desired persists explicit per-engine ON/OFF intent. Runtime state remains
-	// in-memory; shutdown cleanup must not rewrite this store.
-	desired *desiredStateStore
 	// overrideDir is the per-user manifest-override directory (the same
 	// engines/ dir buildRegistry overlays). engine:set-port persists the
 	// chosen port here as a manifest override. Empty disables persistence.
@@ -227,7 +224,6 @@ func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), base
 		actionClients:       make(map[time.Duration]*http.Client),
 		progress:            newProgressHub(),
 		baseDir:             baseDir,
-		desired:             newDesiredStateStore(baseDir),
 		detectTimeout:       30 * time.Second,
 		actionTimeout:       defaultEngineActionTimeout,
 		engineNativeTimeout: defaultEngineNativeTimeout,

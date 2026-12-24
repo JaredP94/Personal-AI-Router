@@ -8,14 +8,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os/exec"
 	"runtime"
 	"slices"
 	"strconv"
 	"time"
-
-	settings "nvpair-shared/enginesettings"
 )
 
 const profiledLoadFailed = "LM Studio could not load the model with its saved load options. Check the options before retrying; no default load was attempted."
@@ -151,59 +148,6 @@ func (e *Executor) runLMSLoad(ctx context.Context, st *engineState, model string
 	}
 	st.restoreModels[model] = true
 	return json.RawMessage("null"), nil
-}
-
-// The lifecycle operation lock serializes model mutation with restart. The
-// profile store lock is released before any CLI, lifecycle call or callback.
-func (e *Executor) lmsModelAction(ctx context.Context, st *engineState, action string, act Action, params json.RawMessage) (json.RawMessage, error) {
-	ctx, cancel := context.WithTimeout(ctx, settings.LMStudioModelBudget)
-	defer cancel()
-	var p struct {
-		Model string `json:"model"`
-	}
-	if json.Unmarshal(params, &p) != nil || !validProfileModel(p.Model) {
-		return nil, errors.New("An LM Studio model is required.")
-	}
-	if act.RestartAfter {
-		var err error
-		ctx, err = e.prepareStart(ctx, "lmstudio")
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := lockLMSOperation(ctx, st); err != nil {
-		return nil, err
-	}
-	defer st.unlockOperation()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if action == "load_model" {
-		return e.runLMSLoad(ctx, st, p.Model)
-	}
-	result, err := e.dispatchAction(ctx, st, "lmstudio", action, act, params)
-	if err != nil {
-		return nil, err
-	}
-	st.mu.Lock()
-	delete(st.loadModels, p.Model)
-	delete(st.restoreModels, p.Model)
-	running := st.running
-	st.mu.Unlock()
-	if action == "delete_model" {
-		if err := e.deleteLoadProfile(ctx, p.Model); err != nil {
-			return nil, err
-		}
-	}
-	if act.RestartAfter && running {
-		if err := e.doStop(st, "lmstudio"); err != nil {
-			return nil, fmt.Errorf("action %q: engine failed to restart", action)
-		}
-		if err := e.doStart(ctx, st, "lmstudio", startOpts{}); err != nil {
-			return nil, fmt.Errorf("action %q: engine failed to restart: %w", action, err)
-		}
-	}
-	return result, nil
 }
 
 func lockLMSOperation(ctx context.Context, st *engineState) error {

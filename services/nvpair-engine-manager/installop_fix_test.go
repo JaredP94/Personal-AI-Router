@@ -338,9 +338,9 @@ func TestInstallOpWrongLock(t *testing.T) {
 				before, intent := snapshot(f.base), f.intent("llamacpp")
 				var err error
 				if op == "install" {
-					err = f.e.installOp(t.Context(), held, "llamacpp")
+					err = f.e.installLocked(t.Context(), held, "llamacpp")
 				} else {
-					err = f.e.uninstallOp(t.Context(), held, "llamacpp")
+					err = f.e.uninstallLocked(t.Context(), held, "llamacpp")
 				}
 				if err == nil {
 					t.Fatal("E1 the wrong lock was accepted")

@@ -130,11 +130,11 @@ func TestInstallOpPeer(t *testing.T) {
 		}
 		err = held.Close()
 	case "stop":
-		err = f.e.stopOp(engine)
+		err = f.e.Stop(engine)
 	case "start":
-		err = f.e.startOp(context.Background(), engine, startOpts{})
+		err = f.e.StartWith(context.Background(), engine, startOpts{})
 	case "install":
-		err = f.e.installStartOp(context.Background(), engine, false, startOpts{})
+		err = f.e.Install(context.Background(), engine, false, startOpts{})
 	case "start-stop":
 		// Killed between the saved OFF and the signal.
 		installOpPoint = func(p string) {
@@ -144,8 +144,8 @@ func TestInstallOpPeer(t *testing.T) {
 				os.Exit(4)
 			}
 		}
-		if err = f.e.startOp(context.Background(), engine, startOpts{}); err == nil {
-			err = f.e.stopOp(engine)
+		if err = f.e.StartWith(context.Background(), engine, startOpts{}); err == nil {
+			err = f.e.Stop(engine)
 		}
 	}
 	if errors.Is(err, enginecoord.ErrBusy) {
@@ -244,12 +244,12 @@ func (f *opFix) ran() bool {
 
 var startingOps = map[string]func(f *opFix, engine string) error{
 	"start": func(f *opFix, engine string) error {
-		return f.e.startOp(context.Background(), engine, startOpts{})
+		return f.e.StartWith(context.Background(), engine, startOpts{})
 	},
-	"restart": func(f *opFix, engine string) error { return f.e.restartOp(context.Background(), engine) },
-	"restore": func(f *opFix, engine string) error { return f.e.restoreOp(context.Background(), engine) },
+	"restart": func(f *opFix, engine string) error { return f.e.Restart(context.Background(), engine) },
+	"restore": func(f *opFix, engine string) error { return f.e.restoreEnabled(context.Background(), engine) },
 	"install-start": func(f *opFix, engine string) error {
-		return f.e.installStartOp(context.Background(), engine, true, startOpts{})
+		return f.e.Install(context.Background(), engine, true, startOpts{})
 	},
 }
 
@@ -258,7 +258,7 @@ func TestLifecycleStart(t *testing.T) {
 		t.Run(engine, func(t *testing.T) {
 			f := newLifeFix(t)
 			f.ready(engine)
-			err := f.e.startOp(context.Background(), engine, startOpts{})
+			err := f.e.StartWith(context.Background(), engine, startOpts{})
 			if err != nil || !f.serving(engine) || f.intent(engine) != "on" {
 				t.Fatalf("S1 %s %s", f.intent(engine), plain(err))
 			}
@@ -269,7 +269,7 @@ func TestLifecycleStart(t *testing.T) {
 		f := newLifeFix(t)
 		f.ready("ollama")
 		f.set("crash-ollama")
-		if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err == nil || f.intent("ollama") != "unknown" {
+		if err := f.e.StartWith(context.Background(), "ollama", startOpts{}); err == nil || f.intent("ollama") != "unknown" {
 			t.Fatalf("S2 %s %s", f.intent("ollama"), plain(err))
 		}
 		f.free("ollama")
@@ -280,7 +280,7 @@ func TestLifecycleStart(t *testing.T) {
 		if fixtureWrite(f.base+"/engine-state.json", "damaged") != nil {
 			t.Fatal("fixture")
 		}
-		err := f.e.startOp(context.Background(), "ollama", startOpts{})
+		err := f.e.StartWith(context.Background(), "ollama", startOpts{})
 		if err == nil || !f.serving("ollama") || f.saved() != "damaged" {
 			t.Fatalf("S3 %s", plain(err))
 		}
@@ -393,7 +393,7 @@ func TestLifecycleInstallStartAfterEarlierBoot(t *testing.T) {
 			f := newLifeFix(t)
 			f.half(engine)
 			f.earlierBoot(engine)
-			err := f.e.installStartOp(context.Background(), engine, true, startOpts{})
+			err := f.e.Install(context.Background(), engine, true, startOpts{})
 			if err != nil || f.phase(engine) != "finished" || !f.serving(engine) || f.intent(engine) != "on" {
 				t.Fatalf("U4 %s %s %s", f.phase(engine), f.intent(engine), plain(err))
 			}
@@ -406,7 +406,7 @@ func TestLifecycleInstallStartAfterEarlierBoot(t *testing.T) {
 func (f *opFix) started(engine string) {
 	f.t.Helper()
 	f.ready(engine)
-	if err := f.e.startOp(context.Background(), engine, startOpts{}); err != nil || !f.serving(engine) {
+	if err := f.e.StartWith(context.Background(), engine, startOpts{}); err != nil || !f.serving(engine) {
 		f.t.Fatalf("start: %s", plain(err))
 	}
 	f.forget()
@@ -437,7 +437,7 @@ func (f *opFix) orphan(engine string) <-chan struct{} {
 	go func() { _ = cmd.Wait(); close(ended) }()
 	f.t.Cleanup(func() { _ = cmd.Process.Kill(); <-ended })
 	awaitOp(f.t, "the orphan", func() bool { return f.serving(engine) })
-	if err := f.e.startOp(context.Background(), engine, startOpts{}); err != nil {
+	if err := f.e.StartWith(context.Background(), engine, startOpts{}); err != nil {
 		f.t.Fatalf("adopt: %s", plain(err))
 	}
 	st := f.state(engine)
@@ -480,7 +480,7 @@ func TestLifecycleStop(t *testing.T) {
 		t.Run(engine, func(t *testing.T) {
 			f := newLifeFix(t)
 			f.started(engine)
-			err := f.e.stopOp(engine)
+			err := f.e.Stop(engine)
 			awaitOp(t, "the engine to end", func() bool { return !f.serving(engine) })
 			step := map[string]string{"ollama": "signal-", "lmstudio": "stopcmd-"}[engine]
 			if err != nil || f.intent(engine) != "off" || !strings.Contains(f.seen(), step+engine+" record=finished intent=off") {
@@ -495,7 +495,7 @@ func TestLifecycleStop(t *testing.T) {
 		if os.WriteFile(f.base+"/engine-state.json", []byte("damaged"), 0o600) != nil {
 			t.Fatal("fixture")
 		}
-		err := f.e.stopOp("ollama")
+		err := f.e.Stop("ollama")
 		awaitOp(t, "the engine to end", func() bool { return !f.serving("ollama") })
 		if err == nil || !strings.Contains(f.seen(), "signal-ollama") || f.saved() != "damaged" {
 			t.Fatalf("P2 %s %s", f.seen(), plain(err))
@@ -505,10 +505,10 @@ func TestLifecycleStop(t *testing.T) {
 	t.Run("foreign", func(t *testing.T) {
 		f := newLifeFix(t)
 		f.listen("ollama", 200)
-		if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil {
+		if err := f.e.StartWith(context.Background(), "ollama", startOpts{}); err != nil {
 			t.Fatalf("P3 adopt: %s", plain(err))
 		}
-		err := f.e.stopOp("ollama")
+		err := f.e.Stop("ollama")
 		if err == nil || !strings.Contains(err.Error(), "external management") || f.intent("ollama") != "off" || !f.serving("ollama") {
 			t.Fatalf("P3 %s %s", f.intent("ollama"), plain(err))
 		}
@@ -518,7 +518,7 @@ func TestLifecycleStop(t *testing.T) {
 		f := newLifeFix(t)
 		f.started("ollama")
 		f.unfinished("ollama")
-		err := f.e.stopOp("ollama")
+		err := f.e.Stop("ollama")
 		if !errors.Is(err, enginecoord.ErrUnfinished) || f.serving("ollama") || f.intent("ollama") != "off" || f.phase("ollama") != "effects" {
 			t.Fatalf("P4 %s %t %s", f.intent("ollama"), f.serving("ollama"), plain(err))
 		}
@@ -528,7 +528,7 @@ func TestLifecycleStop(t *testing.T) {
 		f := newLifeFix(t)
 		f.external("lmstudio")
 		f.unfinished("lmstudio")
-		err := f.e.stopOp("lmstudio")
+		err := f.e.Stop("lmstudio")
 		if !errors.Is(err, enginecoord.ErrUnfinished) || !f.serving("lmstudio") || f.ran() || f.intent("lmstudio") != "off" {
 			t.Fatalf("P5 %s %s %s", f.intent("lmstudio"), f.seen(), plain(err))
 		}
@@ -541,7 +541,7 @@ func TestLifecycleStop(t *testing.T) {
 		f := newLifeFix(t)
 		f.started("ollama")
 		f.block("ollama", "unreadable")
-		err := f.e.stopOp("ollama")
+		err := f.e.Stop("ollama")
 		if !errors.Is(err, enginecoord.ErrUncertain) || f.serving("ollama") || f.intent("ollama") != "off" {
 			t.Fatalf("P11 %s %t %s", f.intent("ollama"), f.serving("ollama"), plain(err))
 		}
@@ -556,7 +556,7 @@ func TestLifecycleStop(t *testing.T) {
 		f := newLifeFix(t)
 		f.external("lmstudio")
 		f.block("lmstudio", "unreadable")
-		err := f.e.stopOp("lmstudio")
+		err := f.e.Stop("lmstudio")
 		if !errors.Is(err, enginecoord.ErrUncertain) || !f.serving("lmstudio") || f.ran() || f.intent("lmstudio") != "off" {
 			t.Fatalf("P12 %s %s %s", f.intent("lmstudio"), f.seen(), plain(err))
 		}
@@ -570,7 +570,7 @@ func TestLifecycleStop(t *testing.T) {
 		}
 		f := newLifeFix(t)
 		ended := f.orphan("ollama")
-		err := f.e.stopOp("ollama")
+		err := f.e.Stop("ollama")
 		if lookup {
 			if err != nil || f.serving("ollama") || !strings.Contains(f.seen(), "signal-ollama record=finished intent=off") {
 				t.Fatalf("P13 %s %s", f.seen(), plain(err))
@@ -596,7 +596,7 @@ func TestLifecycleStop(t *testing.T) {
 		f.ready("ollama")
 		f.unfinished("ollama")
 		f.listen("ollama", 200)
-		err := f.e.stopOp("ollama")
+		err := f.e.Stop("ollama")
 		status, statusErr := f.e.Status("ollama")
 		if !errors.Is(err, enginecoord.ErrUnfinished) || statusErr != nil || status.Running {
 			t.Fatalf("P9 running=%t %s", status.Running, plain(err))
@@ -607,7 +607,7 @@ func TestLifecycleStop(t *testing.T) {
 		f := newLifeFix(t)
 		f.started("lmstudio")
 		f.unfinished("lmstudio")
-		err := f.e.stopOp("lmstudio")
+		err := f.e.Stop("lmstudio")
 		if !errors.Is(err, enginecoord.ErrUnfinished) || !f.serving("lmstudio") || f.ran() || f.intent("lmstudio") != "off" {
 			t.Fatalf("P6 %s %s %s", f.intent("lmstudio"), f.seen(), plain(err))
 		}
@@ -626,7 +626,7 @@ func TestLifecycleStop(t *testing.T) {
 		f.set("stopped-ollama")
 		awaitOp(t, "the orphan to end", func() bool { return !f.serving("ollama") })
 		f.forget()
-		if err := f.e.restoreAllOp(context.Background()); err != nil || f.ran() || f.serving("ollama") {
+		if err := f.e.RestoreEnabled(context.Background()); err != nil || f.ran() || f.serving("ollama") {
 			t.Fatalf("P8 %s %s", f.seen(), plain(err))
 		}
 	})
@@ -637,7 +637,7 @@ func TestLifecycleRestart(t *testing.T) {
 		f := newLifeFix(t)
 		f.started("ollama")
 		f.want("ollama", "off")
-		err := f.e.restartOp(context.Background(), "ollama")
+		err := f.e.Restart(context.Background(), "ollama")
 		if err != nil || !f.serving("ollama") || f.intent("ollama") != "on" || !strings.Contains(f.seen(), "signal-ollama record=finished intent=off") || !strings.Contains(f.seen(), "serve-ollama") {
 			t.Fatalf("T1 %s %s", f.seen(), plain(err))
 		}
@@ -647,7 +647,7 @@ func TestLifecycleRestart(t *testing.T) {
 		f := newLifeFix(t)
 		f.started("ollama")
 		f.unfinished("ollama")
-		err := f.e.restartOp(context.Background(), "ollama")
+		err := f.e.Restart(context.Background(), "ollama")
 		if !errors.Is(err, enginecoord.ErrUnfinished) || !f.serving("ollama") || strings.Contains(f.seen(), "signal-") {
 			t.Fatalf("T2 %s %s", f.seen(), plain(err))
 		}
@@ -660,7 +660,7 @@ func TestLifecycleRestart(t *testing.T) {
 			f.want("ollama", intent)
 			before := f.saved()
 			f.set("crash-ollama")
-			err := f.e.restartOp(context.Background(), "ollama")
+			err := f.e.Restart(context.Background(), "ollama")
 			if err == nil || f.serving("ollama") || f.saved() != before {
 				t.Fatalf("T3 %s %s", f.intent("ollama"), plain(err))
 			}
@@ -677,7 +677,7 @@ func TestLifecycleRestore(t *testing.T) {
 		f.want("ollama", "on")
 		f.want("lmstudio", "off")
 		before := f.saved()
-		err := f.e.restoreAllOp(context.Background())
+		err := f.e.RestoreEnabled(context.Background())
 		if err != nil || !f.serving("ollama") || f.serving("lmstudio") || f.saved() != before {
 			t.Fatalf("R1 %s %s", f.seen(), plain(err))
 		}
@@ -691,7 +691,7 @@ func TestLifecycleRestore(t *testing.T) {
 		f := newLifeFix(t)
 		f.ready("ollama")
 		f.want("ollama", "on")
-		if err := f.e.restoreAllOp(context.Background(), "ollama"); err != nil || f.ran() {
+		if err := f.e.RestoreEnabled(context.Background(), "ollama"); err != nil || f.ran() {
 			t.Fatalf("R3 %s %s", f.seen(), plain(err))
 		}
 	})
@@ -699,7 +699,7 @@ func TestLifecycleRestore(t *testing.T) {
 		f := newLifeFix(t)
 		f.want("ollama", "on")
 		before := f.saved()
-		if err := f.e.restoreAllOp(context.Background()); err != nil || f.ran() || f.saved() != before {
+		if err := f.e.RestoreEnabled(context.Background()); err != nil || f.ran() || f.saved() != before {
 			t.Fatalf("R4 %s %s", f.seen(), plain(err))
 		}
 		f.free("ollama")
@@ -711,7 +711,7 @@ func TestLifecycleRestore(t *testing.T) {
 		f.want("ollama", "on")
 		f.want("lmstudio", "on")
 		f.unfinished("lmstudio")
-		err := f.e.restoreAllOp(context.Background())
+		err := f.e.RestoreEnabled(context.Background())
 		if !errors.Is(err, enginecoord.ErrUnfinished) || !strings.Contains(err.Error(), "restore lmstudio") || !f.serving("ollama") || f.serving("lmstudio") {
 			t.Fatalf("R5 %s %s", f.seen(), plain(err))
 		}
@@ -722,7 +722,7 @@ func TestLifecycleRestore(t *testing.T) {
 		if fixtureWrite(f.base+"/engine-state.json", "damaged") != nil {
 			t.Fatal("fixture")
 		}
-		err := f.e.restoreAllOp(context.Background())
+		err := f.e.RestoreEnabled(context.Background())
 		if err == nil || !strings.Contains(err.Error(), "restore ollama") || f.ran() || f.serving("ollama") || f.saved() != "damaged" {
 			t.Fatalf("R6 %s %s", f.seen(), plain(err))
 		}
@@ -737,7 +737,7 @@ func TestLifecycleRestore(t *testing.T) {
 				_ = os.WriteFile(f.base+"/engine-state.json", []byte("damaged"), 0o600)
 			}
 		}
-		err := f.e.restoreOp(context.Background(), "ollama")
+		err := f.e.restoreEnabled(context.Background(), "ollama")
 		if err == nil || f.ran() || f.serving("ollama") || f.saved() != "damaged" {
 			t.Fatalf("R7 %s %s", f.seen(), plain(err))
 		}
@@ -754,7 +754,7 @@ func TestLifecycleRestore(t *testing.T) {
 				}
 			}
 		}
-		err := f.e.restoreOp(context.Background(), "ollama")
+		err := f.e.restoreEnabled(context.Background(), "ollama")
 		if err != nil || f.ran() || f.serving("ollama") || f.intent("ollama") != "off" {
 			t.Fatalf("R8 %s %s", f.seen(), plain(err))
 		}
@@ -780,8 +780,8 @@ func TestLifecycleTwoProcesses(t *testing.T) {
 	}
 	before := state()
 	ops := map[string]func(*opFix, string) error{
-		"stop":      func(f *opFix, engine string) error { return f.e.stopOp(engine) },
-		"uninstall": func(f *opFix, engine string) error { return f.e.uninstallHeldOp(context.Background(), engine) },
+		"stop":      func(f *opFix, engine string) error { return f.e.Stop(engine) },
+		"uninstall": func(f *opFix, engine string) error { return f.e.Uninstall(context.Background(), engine) },
 	}
 	for name, op := range startingOps {
 		ops[name] = op
@@ -798,7 +798,7 @@ func TestLifecycleTwoProcesses(t *testing.T) {
 			t.Fatalf("B2 %s %s", name, f.seen())
 		}
 	}
-	if err := f.e.startOp(context.Background(), "lmstudio", startOpts{}); err != nil || !f.serving("lmstudio") {
+	if err := f.e.StartWith(context.Background(), "lmstudio", startOpts{}); err != nil || !f.serving("lmstudio") {
 		t.Fatalf("B3 %s", plain(err))
 	}
 	f.set("release")
@@ -809,7 +809,7 @@ func TestLifecycleTwoProcesses(t *testing.T) {
 func TestLifecycleUninstall(t *testing.T) {
 	f := newLifeFix(t)
 	f.ready("ollama")
-	err := f.e.uninstallHeldOp(context.Background(), "ollama")
+	err := f.e.Uninstall(context.Background(), "ollama")
 	if err != nil || exists(f.dir("ollama")+"/Ollama.app/bin/ollama") || f.phase("ollama") != "finished" {
 		t.Fatalf("N1 %s %s", f.phase("ollama"), plain(err))
 	}
@@ -836,7 +836,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 				}
 			}
 			at("finished", func() { check("finished") })
-			err := f.e.installStartOp(context.Background(), engine, true, startOpts{})
+			err := f.e.Install(context.Background(), engine, true, startOpts{})
 			if err != nil || !f.serving(engine) || f.intent(engine) != "on" || f.phase(engine) != "finished" {
 				t.Fatalf("I1 %s %s %s", f.phase(engine), f.intent(engine), plain(err))
 			}
@@ -850,7 +850,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 		f := newLifeFix(t)
 		f.want("ollama", "off")
 		before := f.saved()
-		err := f.e.installStartOp(context.Background(), "ollama", false, startOpts{})
+		err := f.e.Install(context.Background(), "ollama", false, startOpts{})
 		if err != nil || f.phase("ollama") != "finished" || f.saved() != before || strings.Contains(f.seen(), "serve-") || strings.Contains(f.seen(), "prepare-start") {
 			t.Fatalf("I3 %s %s", f.seen(), plain(err))
 		}
@@ -859,7 +859,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 	t.Run("install-fails", func(t *testing.T) {
 		f := newLifeFix(t)
 		f.set("fail-ollama")
-		err := f.e.installStartOp(context.Background(), "ollama", true, startOpts{})
+		err := f.e.Install(context.Background(), "ollama", true, startOpts{})
 		if err == nil || strings.Contains(f.seen(), "serve-") || f.intent("ollama") != "unknown" {
 			t.Fatalf("I4 %s %s", f.seen(), plain(err))
 		}
@@ -870,7 +870,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		at("downloaded", cancel)
-		err := f.e.installStartOp(ctx, "ollama", true, startOpts{})
+		err := f.e.Install(ctx, "ollama", true, startOpts{})
 		if !errors.Is(err, context.Canceled) || f.ran() && strings.Contains(f.seen(), "serve-") || f.intent("ollama") != "unknown" {
 			t.Fatalf("I5 %s %s", f.seen(), plain(err))
 		}
@@ -884,7 +884,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		done := make(chan error, 1)
-		go func() { done <- f.e.installStartOp(ctx, "ollama", true, startOpts{}) }()
+		go func() { done <- f.e.Install(ctx, "ollama", true, startOpts{}) }()
 		awaitOp(t, "the installer", func() bool { return f.flag("started") || len(done) == 1 })
 		during := f.phase("ollama")
 		cancel()
@@ -909,7 +909,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- f.e.installStartOp(ctx, "ollama", true, startOpts{}) }()
+			go func() { done <- f.e.Install(ctx, "ollama", true, startOpts{}) }()
 			var err error
 			if how == "unready-ollama" {
 				awaitOp(t, "the engine", func() bool { return strings.Contains(f.seen(), "serve-ollama") || len(done) == 1 })
@@ -930,7 +930,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 	t.Run("grant-refused-before", func(t *testing.T) {
 		f := newLifeFix(t)
 		f.set("refuse-prepare-start")
-		err := f.e.installStartOp(context.Background(), "ollama", true, startOpts{})
+		err := f.e.Install(context.Background(), "ollama", true, startOpts{})
 		if err == nil || f.ran() || f.phase("ollama") != "none" || exists(f.dir("ollama")) {
 			t.Fatalf("I7 %s %s", f.seen(), plain(err))
 		}
@@ -939,7 +939,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 	t.Run("grant-refused-after", func(t *testing.T) {
 		f := newLifeFix(t)
 		f.set("refuse-authorize-start")
-		err := f.e.installStartOp(context.Background(), "ollama", true, startOpts{})
+		err := f.e.Install(context.Background(), "ollama", true, startOpts{})
 		if err == nil || !strings.Contains(err.Error(), "was installed, but its start did not complete") || f.phase("ollama") != "finished" || f.intent("ollama") != "unknown" || strings.Contains(f.seen(), "serve-") {
 			t.Fatalf("I8 %s %s", f.phase("ollama"), plain(err))
 		}
@@ -951,7 +951,7 @@ func TestLifecycleInstallStart(t *testing.T) {
 func (f *opFix) swept() {
 	f.t.Helper()
 	done := make(chan struct{})
-	go func() { f.e.shutdownOp(); close(done) }()
+	go func() { f.e.StopAll(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
@@ -984,7 +984,7 @@ func TestLifecycleShutdown(t *testing.T) {
 		f.set("unready-ollama")
 		before := f.saved()
 		done := make(chan error, 1)
-		go func() { done <- f.e.startOp(context.Background(), "ollama", startOpts{}) }()
+		go func() { done <- f.e.StartWith(context.Background(), "ollama", startOpts{}) }()
 		awaitOp(t, "the engine", func() bool { return f.serving("ollama") || len(done) == 1 })
 		f.swept()
 		if err := <-done; !errors.Is(err, context.Canceled) || f.serving("ollama") || f.saved() != before {
@@ -1091,12 +1091,12 @@ func TestLifecycleShutdown(t *testing.T) {
 		f := newLifeFix(t)
 		f.ready("ollama")
 		f.state("ollama").plat.Runtime.Health = &Probe{HTTP: "http://127.0.0.1:{port}/", IntervalS: 1}
-		if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil {
+		if err := f.e.StartWith(context.Background(), "ollama", startOpts{}); err != nil {
 			t.Fatalf("start: %s", plain(err))
 		}
 		f.set("slow-stop")
 		done := make(chan struct{})
-		go func() { f.e.shutdownOp(); close(done) }()
+		go func() { f.e.StopAll(); close(done) }()
 		awaitOp(t, "the signal", func() bool { return strings.Contains(f.seen(), "signal-ollama") })
 		f.set("unready-ollama")
 		reported := func() bool {
@@ -1135,7 +1135,7 @@ func TestLifecycleShutdown(t *testing.T) {
 		f.set("unready-lmstudio")
 		before := f.saved()
 		done := make(chan error, 1)
-		go func() { done <- f.e.startOp(context.Background(), "lmstudio", startOpts{}) }()
+		go func() { done <- f.e.StartWith(context.Background(), "lmstudio", startOpts{}) }()
 		awaitOp(t, "the engine", func() bool { return f.serving("lmstudio") || len(done) == 1 })
 		f.swept()
 		if err := <-done; !errors.Is(err, context.Canceled) || f.serving("lmstudio") || f.saved() != before {
@@ -1157,7 +1157,7 @@ func TestLifecycleShutdown(t *testing.T) {
 		f.started("ollama")
 		f.set("slow-stop")
 		first, second := make(chan struct{}), make(chan bool, 1)
-		go func() { f.e.shutdownOp(); close(first) }()
+		go func() { f.e.StopAll(); close(first) }()
 		awaitOp(t, "the signal", func() bool {
 			select {
 			case <-first:
@@ -1166,7 +1166,7 @@ func TestLifecycleShutdown(t *testing.T) {
 				return strings.Contains(f.seen(), "signal-ollama")
 			}
 		})
-		go func() { f.e.shutdownOp(); second <- f.flag("release-stop") }()
+		go func() { f.e.StopAll(); second <- f.flag("release-stop") }()
 		// Only a chance to return too early; the answer above is the proof.
 		select {
 		case released := <-second:
@@ -1189,7 +1189,7 @@ func TestLifecycleShutdown(t *testing.T) {
 func TestLifecycleRestartCancelBeforeStop(t *testing.T) {
 	f := newLifeFix(t)
 	f.ready("ollama")
-	if err := f.e.startOp(context.Background(), "ollama", startOpts{}); err != nil {
+	if err := f.e.StartWith(context.Background(), "ollama", startOpts{}); err != nil {
 		t.Fatalf("start: %s", plain(err))
 	}
 	t.Cleanup(func() {
@@ -1211,7 +1211,7 @@ func TestLifecycleRestartCancelBeforeStop(t *testing.T) {
 	}
 	go func() {
 		defer close(finished)
-		done <- f.e.restartOp(ctx, "ollama")
+		done <- f.e.Restart(ctx, "ollama")
 	}()
 	t.Cleanup(func() {
 		cancel()

@@ -22,7 +22,7 @@ func TestOmlxStaleLauncherDoesNotRestore(t *testing.T) {
 	_ = os.Remove(target)
 	assertCommandPresence(t, reg, base, "omlx", "", false)
 	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), nil, base))
-	if err := ex.setDesiredEnabled("omlx", true); err != nil {
+	if err := writeDesiredIntent(ex.baseDir, "omlx", true); err != nil {
 		t.Fatal(err)
 	}
 	if err := ex.RestoreEnabled(context.Background()); err != nil {

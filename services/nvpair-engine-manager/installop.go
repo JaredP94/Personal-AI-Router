@@ -47,7 +47,7 @@ func engineResource(engine string) (enginecoord.Resource, error) {
 	}
 }
 
-// installRun is one installOp.
+// installRun is one installLocked.
 type installRun struct {
 	e       *Executor
 	st      *engineState
@@ -69,9 +69,9 @@ type installRun struct {
 	published bool
 }
 
-// installOp makes one Begin on held, so a refused or already installed call uses
+// installLocked makes one Begin on held, so a refused or already installed call uses
 // the lock up for another install or uninstall; Unfinished still answers.
-func (e *Executor) installOp(ctx context.Context, held *enginecoord.EngineLock, engine string) (err error) {
+func (e *Executor) installLocked(ctx context.Context, held *enginecoord.EngineLock, engine string) (err error) {
 	resource, err := engineResource(engine)
 	if err != nil {
 		return err
@@ -486,8 +486,8 @@ func (r *installRun) finish(stage string) error {
 	return nil
 }
 
-// uninstallOp makes one Begin on held, as installOp does.
-func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock, engine string) (err error) {
+// uninstallLocked makes one Begin on held, as installLocked does.
+func (e *Executor) uninstallLocked(ctx context.Context, held *enginecoord.EngineLock, engine string) (err error) {
 	resource, err := engineResource(engine)
 	if err != nil {
 		return err
@@ -575,6 +575,7 @@ func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock
 		paths = leftovers
 	}
 	var runErr error
+	failed := "uninstall failed"
 	if op.Retry() {
 		runErr = e.removeAll(paths, st.modelsDir)
 	} else {
@@ -597,9 +598,12 @@ func (e *Executor) uninstallOp(ctx context.Context, held *enginecoord.EngineLock
 				<-time.After(uninstallBackoff)
 			}
 		}
+		if runErr != nil {
+			failed = fmt.Sprintf("uninstall failed after %d attempts", uninstallRetries)
+		}
 	}
 	if err := errors.Join(checkAllRemoved(paths, st.modelsDir), runErr); err != nil {
-		return fmt.Errorf("uninstall failed: %w", err)
+		return fmt.Errorf("%s: %w", failed, err)
 	}
 	installOpPoint("removed")
 	clearInstallMarker(st.installDir)

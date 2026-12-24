@@ -32,7 +32,7 @@ func adoptedEngineOnLivePort(t *testing.T, ex *Executor) {
 	require.NoError(t, err, "listen")
 	t.Cleanup(func() { _ = ln.Close() })
 
-	st, err := ex.state("fake")
+	st, err := ex.state("ollama")
 	require.NoError(t, err)
 	st.mu.Lock()
 	st.running = true
@@ -53,7 +53,7 @@ func TestStopAll_RunsOneSweepPerProcess(t *testing.T) {
 	adoptedEngineOnLivePort(t, ex)
 
 	ex.StopAll()
-	st, err := ex.state("fake")
+	st, err := ex.state("ollama")
 	require.NoError(t, err)
 	st.mu.Lock()
 	revision := st.revision
@@ -78,7 +78,7 @@ func TestStopAll_RunsOneSweepPerProcess(t *testing.T) {
 func TestStopAll_WaitsForTheSweepInFlight(t *testing.T) {
 	ex := newTestExecutor(t, testEngineManifest(fakeEngineForTest(t)))
 	adoptedEngineOnLivePort(t, ex)
-	st, err := ex.state("fake")
+	st, err := ex.state("ollama")
 	require.NoError(t, err)
 
 	// Holding the engine's opMu parks the sweep before doStop, so it cannot
@@ -168,7 +168,7 @@ func TestStopAll_RetriesAFailedStopCommand(t *testing.T) {
 	stopMarker := filepath.Join(dir, "stopped")
 	port := commandDaemon(t, startMarker, stopMarker)
 	ex := newTestExecutor(t, &Manifest{
-		Engine: "daemon", DisplayName: "Daemon Engine", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Daemon Engine", ManifestVersion: 1,
 		Platforms: map[string]Platform{
 			hostKey(): {
 				Detect: []string{fakeEngineForTest(t)},
@@ -182,16 +182,16 @@ func TestStopAll_RetriesAFailedStopCommand(t *testing.T) {
 			},
 		},
 	})
-	require.NoError(t, ex.Start(context.Background(), "daemon"))
+	require.NoError(t, ex.Start(context.Background(), "ollama"))
 	ex.StopAll()
-	st, err := ex.Status("daemon")
+	st, err := ex.Status("ollama")
 	require.NoError(t, err)
 	require.True(t, st.Running, "the failed stop must leave the engine running after the sweep")
 
 	ex.StopAll()
 
 	assert.FileExists(t, stopMarker, "the later StopAll must run the stop command again")
-	st, err = ex.Status("daemon")
+	st, err = ex.Status("ollama")
 	require.NoError(t, err)
 	assert.False(t, st.Running, "the retried stop must leave the engine stopped")
 }

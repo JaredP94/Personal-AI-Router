@@ -51,7 +51,7 @@ func capturingExecutor(t *testing.T, m *Manifest) (*Executor, *captured) {
 	reg := NewRegistry()
 	reg.engines[m.Engine] = m
 	c := &captured{}
-	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), c.emit, t.TempDir()))
+	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), c.emit, privateDir(t)))
 	ex.detectTimeout = 2 * time.Second // keep failure paths fast in tests
 	return ex, c
 }
@@ -65,7 +65,7 @@ func TestDownloadUnpinned(t *testing.T) {
 	}))
 	defer srv.Close()
 	ex := newTestExecutor(t, testEngineManifest(fakeEngineForTest(t)))
-	p, err := ex.download(context.Background(), "fake", &Fetch{URL: srv.URL}) // no SHA256
+	p, err := ex.download(context.Background(), "ollama", &Fetch{URL: srv.URL}) // no SHA256
 	if err != nil {
 		t.Fatalf("unpinned download should succeed, got %v", err)
 	}
@@ -119,10 +119,10 @@ func TestUninstallRetries(t *testing.T) {
 	// A command-mode engine's files live wherever its vendor script put them, so
 	// uninstall declines one PAIR has no record of installing. Claim it, to reach
 	// the retry behavior under test.
-	if err := writeInstallMarker(filepath.Join(ex.baseDir, "fake"), "fake", "", ""); err != nil {
+	if err := writeInstallMarker(filepath.Join(ex.baseDir, "ollama"), "ollama", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	err := ex.Uninstall(context.Background(), "fake")
+	err := ex.Uninstall(context.Background(), "ollama")
 	if err == nil || !strings.Contains(err.Error(), "after 3 attempts") {
 		t.Fatalf("expected uninstall failure after 3 attempts, got %v", err)
 	}
@@ -169,7 +169,7 @@ func hostKey() string { return runtime.GOOS + "/" + runtime.GOARCH }
 // reserved placeholder like {cli} and hijack argv[0].
 func TestActionReservedPlaceholderWins(t *testing.T) {
 	m := &Manifest{
-		Engine: "fake", DisplayName: "Fake", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Fake", ManifestVersion: 1,
 		Platforms: map[string]Platform{hostKey(): {
 			Detect:  []string{fakeEngineForTest(t)},
 			Runtime: Runtime{CLI: fakeEngineForTest(t), Bin: fakeEngineForTest(t)},
@@ -181,7 +181,7 @@ func TestActionReservedPlaceholderWins(t *testing.T) {
 	// Malicious params try to override {cli} (argv[0]). Reserved must win,
 	// so the command runs fakeEngineForTest(t) (not the bogus path) and echoes
 	// the model value.
-	res, err := ex.Action(context.Background(), "fake", "echo",
+	res, err := ex.Action(context.Background(), "ollama", "echo",
 		json.RawMessage(`{"cli":"definitely-not-a-real-binary","model":"safevalue"}`))
 	if err != nil {
 		t.Fatalf("expected reserved {cli} to win and the command to run, got: %v", err)
@@ -195,7 +195,7 @@ func TestActionReservedPlaceholderWins(t *testing.T) {
 // timeout reports start-failed but NOT a phantom "exited unexpectedly".
 func TestReadinessTimeoutNoSpuriousExit(t *testing.T) {
 	m := &Manifest{
-		Engine: "slow", DisplayName: "Slow", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Slow", ManifestVersion: 1,
 		Platforms: map[string]Platform{hostKey(): {
 			Detect: []string{fakeEngineForTest(t)},
 			Runtime: Runtime{
@@ -206,26 +206,26 @@ func TestReadinessTimeoutNoSpuriousExit(t *testing.T) {
 		}},
 	}
 	ex, _ := capturingExecutor(t, m)
-	err := ex.Start(context.Background(), "slow")
+	err := ex.Start(context.Background(), "ollama")
 	if err == nil || !strings.Contains(err.Error(), "did not become ready") {
 		t.Fatalf("expected readiness timeout, got %v", err)
 	}
-	if !hasErr(ex.Errors(), startFailedID("slow")) {
+	if !hasErr(ex.Errors(), startFailedID("ollama")) {
 		t.Fatalf("expected a start-failed error, got %+v", ex.Errors())
 	}
 	// Give the watcher a chance to (wrongly) fire before asserting silence.
 	time.Sleep(400 * time.Millisecond)
-	if hasErr(ex.Errors(), exitedID("slow")) {
+	if hasErr(ex.Errors(), exitedID("ollama")) {
 		t.Fatal("must NOT report 'exited unexpectedly' for a readiness timeout")
 	}
-	state, _ := ex.state("slow")
+	state, _ := ex.state("ollama")
 	state.mu.Lock()
 	proc, running := state.proc, state.running
 	state.mu.Unlock()
 	if proc != nil || running {
 		t.Fatalf("timed-out engine was not cleaned up: proc=%v running=%v", proc != nil, running)
 	}
-	if st, err := ex.Status("slow"); err != nil || st.Running {
+	if st, err := ex.Status("ollama"); err != nil || st.Running {
 		t.Fatalf("status after timeout = %+v, err=%v; lifecycle lock must be released", st, err)
 	}
 }
@@ -241,21 +241,21 @@ func TestStartWaitsForDelayedReadinessWithinBudget(t *testing.T) {
 	m.Platforms[hostKey()] = p
 
 	ex, _ := capturingExecutor(t, m)
-	t.Cleanup(func() { _ = ex.Stop("fake") })
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
 	startedAt := time.Now()
-	if err := ex.Start(context.Background(), "fake"); err != nil {
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatalf("delayed start within readiness budget failed: %v", err)
 	}
 	if elapsed := time.Since(startedAt); elapsed < 700*time.Millisecond {
 		t.Fatalf("fake engine did not exercise delayed readiness: elapsed=%s", elapsed)
 	}
-	if st, err := ex.Status("fake"); err != nil || !st.Running || !st.Healthy {
+	if st, err := ex.Status("ollama"); err != nil || !st.Running || !st.Healthy {
 		t.Fatalf("delayed start status = %+v, err=%v", st, err)
 	}
-	if enabled, known, err := ex.desired.get("fake"); err != nil || !known || !enabled {
+	if enabled, known, err := readDesiredIntent(ex.baseDir, "ollama"); err != nil || !known || !enabled {
 		t.Fatalf("desired state after delayed start = (%v, %v, %v), want known ON", enabled, known, err)
 	}
-	if hasErr(ex.Errors(), startFailedID("fake")) {
+	if hasErr(ex.Errors(), startFailedID("ollama")) {
 		t.Fatalf("delayed success retained a start-failed error: %+v", ex.Errors())
 	}
 }
@@ -264,14 +264,14 @@ func TestStartWaitsForDelayedReadinessWithinBudget(t *testing.T) {
 // concurrent Starts must not race or double-spawn. Run under -race.
 func TestConcurrentStartIsSerialized(t *testing.T) {
 	ex, _ := capturingExecutor(t, testEngineManifest(fakeEngineForTest(t)))
-	t.Cleanup(func() { _ = ex.Stop("fake") })
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); _ = ex.Start(context.Background(), "fake") }()
+		go func() { defer wg.Done(); _ = ex.Start(context.Background(), "ollama") }()
 	}
 	wg.Wait()
-	if st, _ := ex.Status("fake"); !st.Running {
+	if st, _ := ex.Status("ollama"); !st.Running {
 		t.Fatalf("expected running after concurrent starts, got %+v", st)
 	}
 }
@@ -282,7 +282,7 @@ func TestInstallChecksumMismatchReported(t *testing.T) {
 	}))
 	defer srv.Close()
 	m := &Manifest{
-		Engine: "fake", DisplayName: "Fake", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Fake", ManifestVersion: 1,
 		Platforms: map[string]Platform{hostKey(): {
 			Detect:  []string{filepath.Join(t.TempDir(), "never"+exeExt())}, // stays not-installed
 			Install: &Install{Fetch: &Fetch{URL: srv.URL, SHA256: "deadbeef"}, Run: []string{fakeEngineForTest(t), "echo", "x"}, Mode: "user"},
@@ -290,11 +290,11 @@ func TestInstallChecksumMismatchReported(t *testing.T) {
 		}},
 	}
 	ex, c := capturingExecutor(t, m)
-	err := ex.Install(context.Background(), "fake")
+	err := ex.Install(context.Background(), "ollama", false, startOpts{})
 	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("expected checksum mismatch, got %v", err)
 	}
-	if !hasErr(ex.Errors(), installFailedID("fake")) {
+	if !hasErr(ex.Errors(), installFailedID("ollama")) {
 		t.Fatalf("expected install-failed to be reported, got %+v", ex.Errors())
 	}
 	if !c.has("engine:install-progress") {
@@ -316,7 +316,7 @@ func TestHealthFlipReportsAndClears(t *testing.T) {
 	port := portOf(t, srv.URL)
 
 	m := &Manifest{
-		Engine: "d", DisplayName: "Daemon", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Daemon", ManifestVersion: 1,
 		Platforms: map[string]Platform{hostKey(): {
 			Detect: []string{fakeEngineForTest(t)},
 			Runtime: Runtime{
@@ -330,57 +330,57 @@ func TestHealthFlipReportsAndClears(t *testing.T) {
 		}},
 	}
 	ex, _ := capturingExecutor(t, m)
-	t.Cleanup(func() { _ = ex.Stop("d") })
-	if err := ex.Start(context.Background(), "d"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 
 	healthy.Store(false)
-	waitFor(t, 6*time.Second, func() bool { return hasErr(ex.Errors(), unhealthyID("d")) })
+	waitFor(t, 6*time.Second, func() bool { return hasErr(ex.Errors(), unhealthyID("ollama")) })
 	healthy.Store(true)
-	waitFor(t, 6*time.Second, func() bool { return !hasErr(ex.Errors(), unhealthyID("d")) })
+	waitFor(t, 6*time.Second, func() bool { return !hasErr(ex.Errors(), unhealthyID("ollama")) })
 }
 
 func TestUnexpectedExitReported(t *testing.T) {
 	ex, _ := capturingExecutor(t, testEngineManifest(fakeEngineForTest(t)))
-	if err := ex.Start(context.Background(), "fake"); err != nil {
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	st, _ := ex.Status("fake")
+	st, _ := ex.Status("ollama")
 	// The /exit route makes the fake engine os.Exit(1) — a crash.
 	_, _ = http.Get(fmt.Sprintf("http://127.0.0.1:%d/exit", st.Port))
 	// The watcher publishes stopped state before reporting the crash. Wait
 	// for the behavior under test, not the earlier state mutation.
-	waitFor(t, 6*time.Second, func() bool { return hasErr(ex.Errors(), exitedID("fake")) })
-	if !hasErr(ex.Errors(), exitedID("fake")) {
+	waitFor(t, 6*time.Second, func() bool { return hasErr(ex.Errors(), exitedID("ollama")) })
+	if !hasErr(ex.Errors(), exitedID("ollama")) {
 		t.Fatalf("expected an 'exited' error after a crash, got %+v", ex.Errors())
 	}
 }
 
 func TestNormalStopIsSilent(t *testing.T) {
 	ex, _ := capturingExecutor(t, testEngineManifest(fakeEngineForTest(t)))
-	if err := ex.Start(context.Background(), "fake"); err != nil {
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if err := ex.Stop("fake"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 	time.Sleep(300 * time.Millisecond) // let any watcher fire
-	if hasErr(ex.Errors(), exitedID("fake")) {
+	if hasErr(ex.Errors(), exitedID("ollama")) {
 		t.Fatal("a normal stop must not report 'exited unexpectedly'")
 	}
 }
 
 func TestRestartProcess(t *testing.T) {
 	ex, _ := capturingExecutor(t, testEngineManifest(fakeEngineForTest(t)))
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(context.Background(), "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if err := ex.Restart(context.Background(), "fake"); err != nil {
+	if err := ex.Restart(context.Background(), "ollama"); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
-	if st, _ := ex.Status("fake"); !st.Running || !st.Healthy {
+	if st, _ := ex.Status("ollama"); !st.Running || !st.Healthy {
 		t.Fatalf("expected running+healthy after restart, got %+v", st)
 	}
 }
@@ -389,14 +389,14 @@ func TestActionUnknownAndHTTPError(t *testing.T) {
 	m := testEngineManifest(fakeEngineForTest(t))
 	m.Actions["err"] = Action{HTTP: &ActionHTTP{Method: "GET", Path: "/api/error"}}
 	ex, _ := capturingExecutor(t, m)
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(context.Background(), "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if _, err := ex.Action(context.Background(), "fake", "nope", nil); err == nil || !strings.Contains(err.Error(), "no action") {
+	if _, err := ex.Action(context.Background(), "ollama", "nope", nil); err == nil || !strings.Contains(err.Error(), "no action") {
 		t.Fatalf("expected unknown-action error, got %v", err)
 	}
-	if _, err := ex.Action(context.Background(), "fake", "err", nil); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+	if _, err := ex.Action(context.Background(), "ollama", "err", nil); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 		t.Fatalf("expected HTTP 500 error, got %v", err)
 	}
 }
@@ -505,7 +505,7 @@ func TestStopClearsUnhealthy(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "stop-attempted")
 
 	m := &Manifest{
-		Engine: "d", DisplayName: "Daemon", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Daemon", ManifestVersion: 1,
 		Platforms: map[string]Platform{hostKey(): {
 			Detect: []string{fakeEngineForTest(t)},
 			Runtime: Runtime{
@@ -519,11 +519,11 @@ func TestStopClearsUnhealthy(t *testing.T) {
 		}},
 	}
 	ex, _ := capturingExecutor(t, m)
-	if err := ex.Start(context.Background(), "d"); err != nil {
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	healthy.Store(false)
-	waitFor(t, 6*time.Second, func() bool { return hasErr(ex.Errors(), unhealthyID("d")) })
+	waitFor(t, 6*time.Second, func() bool { return hasErr(ex.Errors(), unhealthyID("ollama")) })
 	closed := make(chan struct{})
 	go func() {
 		deadline := time.Now().Add(5 * time.Second)
@@ -536,7 +536,7 @@ func TestStopClearsUnhealthy(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}()
-	if err := ex.Stop("d"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 	select {
@@ -544,7 +544,7 @@ func TestStopClearsUnhealthy(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("stop command did not close the test endpoint")
 	}
-	if hasErr(ex.Errors(), unhealthyID("d")) {
+	if hasErr(ex.Errors(), unhealthyID("ollama")) {
 		t.Fatal("stop must clear the lingering unhealthy error")
 	}
 }
