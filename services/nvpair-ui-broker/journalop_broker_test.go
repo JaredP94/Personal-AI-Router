@@ -124,6 +124,7 @@ type fakeBrokerManager struct {
 	mu             sync.Mutex
 	onCall         func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError)
 	onReply        func(id string, result json.RawMessage, errMsg string)
+	onNotify       func(method string, params json.RawMessage)
 	replyWait      map[string]chan relayReplyMsg
 	configureCalls atomic.Int32
 	setPortCalls   atomic.Int32
@@ -189,6 +190,12 @@ func newFakeBrokerManager(t *testing.T, journalDir string, proxyPort int) *fakeB
 				return
 			}
 			if msg.IsNotification() {
+				fm.mu.Lock()
+				notifyHook := fm.onNotify
+				fm.mu.Unlock()
+				if notifyHook != nil {
+					notifyHook(msg.Method, msg.Params)
+				}
 				if msg.Method == "engine:settings-reply" {
 					var reply struct {
 						ID     string          `json:"id"`
@@ -1064,6 +1071,9 @@ func TestJournalOpPortChange(t *testing.T) {
 				}
 				_ = json.Unmarshal(params, &p)
 				req := settings.Request{Engine: p.Engine, RequestID: p.OperationID}
+				if _, err := fm.broker.prepareEngineStartOp(ctx, p.Engine, p.OperationID); err != nil {
+					return nil, &RPCError{Code: -32000, Message: err.Error()}
+				}
 				if _, errMsg := fm.relay("admit-port", req, ""); errMsg != "" {
 					return nil, &RPCError{Code: -32000, Message: errMsg}
 				}
@@ -1164,6 +1174,9 @@ func TestJournalOpPortChange(t *testing.T) {
 				}
 				_ = json.Unmarshal(params, &p)
 				req := settings.Request{Engine: p.Engine, RequestID: p.OperationID}
+				if _, err := fm.broker.prepareEngineStartOp(ctx, p.Engine, p.OperationID); err != nil {
+					return nil, &RPCError{Code: -32000, Message: err.Error()}
+				}
 				if _, errMsg := fm.relay("admit-port", req, ""); errMsg != "" {
 					return nil, &RPCError{Code: -32000, Message: errMsg}
 				}
