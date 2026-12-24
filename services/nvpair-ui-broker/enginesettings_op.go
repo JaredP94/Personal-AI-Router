@@ -40,9 +40,18 @@ func settingsFailureText(err error) string {
 	return settingsSanitizeFailure(err.Error())
 }
 
+const settingsFailureLimit = 1000
+
 func settingsSanitizeFailure(text string) string {
 	if text == "" || !utf8.ValidString(text) {
 		return settingsFailureFallback
+	}
+	if len(text) > settingsFailureLimit {
+		cut := settingsFailureLimit
+		for !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut]
 	}
 	return text
 }
@@ -62,12 +71,16 @@ func cloneSettingsRecord(r *engineSettingsRecord) *engineSettingsRecord {
 type settingsJournalHook func(op, engine string, run func() (*engineSettingsRecord, error)) (*engineSettingsRecord, error)
 
 func setSettingsJournalHook(b *Broker, hook settingsJournalHook) {
-	b.settingsJournalHook = hook
+	if hook == nil {
+		b.settingsJournalHook.Store(nil)
+		return
+	}
+	b.settingsJournalHook.Store(&hook)
 }
 
 func (b *Broker) callSettingsJournal(op, engine string, run func() (*engineSettingsRecord, error)) (*engineSettingsRecord, error) {
-	if b.settingsJournalHook != nil {
-		return b.settingsJournalHook(op, engine, run)
+	if hook := b.settingsJournalHook.Load(); hook != nil && *hook != nil {
+		return (*hook)(op, engine, run)
 	}
 	return run()
 }
@@ -84,9 +97,57 @@ func (b *Broker) engineSettingsGenLocked(engine string) uint64 {
 	return b.engineSettingsGen[engine]
 }
 
-// storeCachedSettingsLocked updates the display cache from a fresh read or a
-// committed result. It preserves the local epoch and sequence, never rolls back
-// to an older revision, and reports whether the cache entry was replaced.
+func canStoreCachedSettingsLocked(existing, record *engineSettingsRecord) bool {
+	if record == nil {
+		return false
+	}
+	if existing == nil {
+		return true
+	}
+	if record.Snapshot.Revision < existing.Snapshot.Revision {
+		return false
+	}
+	if record.Snapshot.Revision == existing.Snapshot.Revision &&
+		record.Snapshot.RequestID == existing.Snapshot.RequestID &&
+		record.Snapshot.Phase == "applying" &&
+		existing.Snapshot.Phase != "applying" {
+		return false
+	}
+	return true
+}
+
+func copyObservedFacts(dst *settings.Snapshot, src settings.Snapshot) {
+	dst.EffectiveServerPort = src.EffectiveServerPort
+	dst.EffectiveProxyPort = src.EffectiveProxyPort
+	dst.Running = src.Running
+	dst.Adopted = src.Adopted
+	dst.Format = src.Format
+	dst.Editable = src.Editable
+	dst.Reason = src.Reason
+	if dst.Phase == "applying" {
+		dst.Editable = false
+		dst.Reason = "Settings are being applied."
+	}
+}
+
+func sameCachedEntry(a, b *engineSettingsRecord) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !sameDurableRecord(a, b) {
+		return false
+	}
+	sa, sb := a.Snapshot, b.Snapshot
+	sa.Epoch, sb.Epoch = "", ""
+	sa.Sequence, sb.Sequence = 0, 0
+	return reflect.DeepEqual(sa, sb)
+}
+
+// storeCachedSettingsLocked updates the display cache from a projected record
+// or committed result. It preserves the local epoch and sequence, never rolls
+// back to an older revision or from settled to applying at the same revision
+// and request, bumps the change counter only when the entry really changes, and
+// reports whether the record was accepted.
 func (b *Broker) storeCachedSettingsLocked(engine string, record *engineSettingsRecord) bool {
 	if record == nil {
 		return false
@@ -98,7 +159,7 @@ func (b *Broker) storeCachedSettingsLocked(engine string, record *engineSettings
 		b.engineSettingsEpoch = settingsID()
 	}
 	existing := b.engineSettings[engine]
-	if existing != nil && record.Snapshot.Revision < existing.Snapshot.Revision {
+	if !canStoreCachedSettingsLocked(existing, record) {
 		return false
 	}
 	copied := cloneSettingsRecord(record)
@@ -108,6 +169,9 @@ func (b *Broker) storeCachedSettingsLocked(engine string, record *engineSettings
 	} else {
 		copied.Snapshot.Sequence = 0
 	}
+	if existing != nil && sameCachedEntry(existing, copied) {
+		return true
+	}
 	b.engineSettings[engine] = copied
 	if b.engineSettingsGen == nil {
 		b.engineSettingsGen = make(map[string]uint64)
@@ -116,19 +180,30 @@ func (b *Broker) storeCachedSettingsLocked(engine string, record *engineSettings
 	return true
 }
 
-// storeCachedSettingsIfUnchangedLocked stores record only if the engine's cache
-// entry has not changed since readGen was captured.
+// storeCachedSettingsIfUnchangedLocked stores a fresh journal record only if
+// the engine's cache entry has not changed since readGen was captured, keeping
+// the observed facts already in the cache.
 func (b *Broker) storeCachedSettingsIfUnchangedLocked(engine string, record *engineSettingsRecord, readGen uint64) bool {
 	if b.engineSettingsGenLocked(engine) != readGen {
 		return false
+	}
+	if record == nil {
+		return false
+	}
+	if existing := b.engineSettings[engine]; existing != nil {
+		copied := cloneSettingsRecord(record)
+		copyObservedFacts(&copied.Snapshot, existing.Snapshot)
+		return b.storeCachedSettingsLocked(engine, copied)
 	}
 	return b.storeCachedSettingsLocked(engine, record)
 }
 
 // finishPortOperationIfCleanOp converges the proxy port on exit from an *Op
 // path if and only if the engine is not blocked and the latest fresh journal
-// record is missing or clean (not applying and no attempt). A convergence error
-// blocks the engine, matching finishPortOperationWithin callers.
+// record is missing or clean (not applying and no attempt). The port comes from
+// that fresh record (ProxyPort when Explicit, else proxyStartupPort), never
+// from the cache. An unreadable journal or convergence error blocks the engine
+// and returns an error.
 func (b *Broker) finishPortOperationIfCleanOp(ctx context.Context, engine string, fenceBudget time.Duration) error {
 	b.engineConfigMu.Lock()
 	blocked := b.settingsRecoveryBlocked[engine]
@@ -138,16 +213,27 @@ func (b *Broker) finishPortOperationIfCleanOp(ctx context.Context, engine string
 	}
 	parent, err := b.engineSettingsJournalDir()
 	if err != nil {
-		return nil
+		b.engineConfigMu.Lock()
+		b.finishSettingsRecoveryLocked(engine, false)
+		b.engineConfigMu.Unlock()
+		return err
 	}
 	fresh, err := readSettingsJournal(parent)
 	if err != nil {
+		b.engineConfigMu.Lock()
+		b.finishSettingsRecoveryLocked(engine, false)
+		b.engineConfigMu.Unlock()
+		return err
+	}
+	rec := fresh[engine]
+	if rec != nil && (rec.Snapshot.Phase == "applying" || rec.Attempt != "") {
 		return nil
 	}
-	if rec := fresh[engine]; rec != nil && (rec.Snapshot.Phase == "applying" || rec.Attempt != "") {
-		return nil
+	port := b.proxyStartupPort(engine)
+	if rec != nil && rec.Explicit {
+		port = rec.Snapshot.Settings.ProxyPort
 	}
-	if err := b.finishPortOperationWithin(ctx, engine, fenceBudget); err != nil {
+	if err := b.convergeProxyPortWithin(ctx, engine, port, fenceBudget); err != nil {
 		b.engineConfigMu.Lock()
 		b.finishSettingsRecoveryLocked(engine, false)
 		b.engineConfigMu.Unlock()
@@ -165,14 +251,18 @@ func (b *Broker) publishSettingsSnapshot(changed bool) {
 }
 
 // E7 helper: check if a fresh read confirms a settle outcome after ErrUncertain.
-func settleConfirmed(rec *engineSettingsRecord, attempt, failure string, isRecovery bool) bool {
-	if rec == nil || rec.Attempt == attempt {
+// Only the journal's own request confirms: for an apply and for the recovery
+// of an applying record, the receipt of that record's request id with the
+// wanted phase and error text; for the recovery of a failed record, the same
+// request id and revision as the baseline, attempt gone, and the wanted error.
+func settleConfirmed(rec *engineSettingsRecord, expectedRequestID string, expectedRevision uint64, failure string, isFailedRecovery bool) bool {
+	if rec == nil || rec.Attempt != "" {
 		return false
 	}
-	if rec.Attempt != "" {
+	if expectedRequestID == "" || rec.Snapshot.RequestID != expectedRequestID || rec.Snapshot.Revision != expectedRevision {
 		return false
 	}
-	if isRecovery {
+	if isFailedRecovery {
 		wantErr := failure
 		if wantErr == "" {
 			wantErr = settingsRestoredError
@@ -183,13 +273,8 @@ func settleConfirmed(rec *engineSettingsRecord, attempt, failure string, isRecov
 	if failure != "" {
 		wantPhase = "failed"
 	}
-	if rec.Snapshot.Phase == wantPhase && rec.Snapshot.Error == failure {
-		return true
-	}
-	if receipt, ok := rec.Receipts[rec.Snapshot.RequestID]; ok && receipt.Phase == wantPhase {
-		return true
-	}
-	return false
+	receipt, ok := rec.Receipts[rec.Snapshot.RequestID]
+	return ok && receipt.Phase == wantPhase && rec.Snapshot.Phase == wantPhase && rec.Snapshot.Error == failure
 }
 
 // handleSettingsRelayOp answers admit-attempt and settle-attempt. It never
@@ -212,6 +297,8 @@ func (b *Broker) handleSettingsRelayOp(ctx context.Context, cancel context.Cance
 	}
 	attempt := operation.Attempt
 	baseline := cloneSettingsRecord(operation.Baseline)
+	settingsReqID := operation.SettingsRequestID
+	settingsRev := operation.SettingsRevision
 	admitted := operation.Admitted
 	settled := operation.Settled
 	opCtx := operation.Context
@@ -289,13 +376,31 @@ func (b *Broker) handleSettingsRelayOp(ctx context.Context, cancel context.Cance
 		if txErr != nil {
 			return txErr
 		}
-		// Mark admitted before the reply goes out.
+		// Mark admitted before the reply goes out. If the operation was sealed
+		// or its context ended while the journal was written, keep Admitted set
+		// (the journal carries the attempt) and answer with an error so the
+		// manager starts nothing.
+		var postErr error
 		b.settingsRelayMu.Lock()
 		if cur, active := b.activeSettings[reqID]; active {
 			cur.Admitted = true
 			b.activeSettings[reqID] = cur
+			if cur.Sealed || !cur.Arbitrated || cur.Engine != engine {
+				postErr = fmt.Errorf("settings operation is no longer active")
+			}
+		} else {
+			postErr = fmt.Errorf("settings operation is no longer active")
 		}
 		b.settingsRelayMu.Unlock()
+		if postErr != nil {
+			return postErr
+		}
+		if opCtx != nil && opCtx.Err() != nil {
+			return opCtx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return nil
 
 	case "settle-attempt":
@@ -303,13 +408,18 @@ func (b *Broker) handleSettingsRelayOp(ctx context.Context, cancel context.Cance
 		if relay.Failure != "" {
 			failure = settingsSanitizeFailure(relay.Failure)
 		}
-		isRecovery := baseline != nil && baseline.Snapshot.Phase == "failed"
+		isFailedRecovery := baseline != nil && baseline.Snapshot.Phase == "failed"
+		expectedReqID, expectedRev := settingsReqID, settingsRev
+		if baseline != nil {
+			expectedReqID = baseline.Snapshot.RequestID
+			expectedRev = baseline.Snapshot.Revision
+		}
 		_, txErr := b.callSettingsJournal("settle", engine, func() (*engineSettingsRecord, error) {
 			return settleAttempt(parent, engine, attempt, failure)
 		})
 		if errors.Is(txErr, enginecoord.ErrUncertain) {
 			fresh, readErr := readSettingsJournal(parent)
-			if readErr == nil && settleConfirmed(fresh[engine], attempt, failure, isRecovery) {
+			if readErr == nil && settleConfirmed(fresh[engine], expectedReqID, expectedRev, failure, isFailedRecovery) {
 				txErr = nil
 			}
 		}
@@ -609,14 +719,16 @@ func (b *Broker) runSettingsOp(ctx context.Context, parent, engine, requestID, a
 	}
 	delete(b.settingsStartGrants, engine)
 	b.activeSettings[id] = activeSettingsOperation{
-		Engine:       engine,
-		Port:         accepted.Snapshot.Settings.ProxyPort,
-		PreviousPort: accepted.Previous.ProxyPort,
-		Callbacks:    callbacks,
-		Context:      callbackCtx,
-		Proxy:        callbackProxy,
-		Arbitrated:   true,
-		Attempt:      attempt,
+		Engine:            engine,
+		Port:              accepted.Snapshot.Settings.ProxyPort,
+		PreviousPort:      accepted.Previous.ProxyPort,
+		Callbacks:         callbacks,
+		Context:           callbackCtx,
+		Proxy:             callbackProxy,
+		Arbitrated:        true,
+		Attempt:           attempt,
+		SettingsRequestID: requestID,
+		SettingsRevision:  accepted.Snapshot.Revision,
 	}
 	b.settingsRelayMu.Unlock()
 
@@ -673,7 +785,7 @@ func (b *Broker) runSettingsOp(ctx context.Context, parent, engine, requestID, a
 		})
 		if errors.Is(settleErr, enginecoord.ErrUncertain) {
 			fresh, readErr := readSettingsJournal(parent)
-			if readErr == nil && settleConfirmed(fresh[engine], attempt, failure, false) {
+			if readErr == nil && settleConfirmed(fresh[engine], requestID, accepted.Snapshot.Revision, failure, false) {
 				settledRec, settleErr = fresh[engine], nil
 			}
 		}
@@ -759,10 +871,14 @@ func (b *Broker) recoverEngineSettingsOp() []string {
 		fresh, err = readSettingsJournal(parent)
 	}
 	b.engineConfigMu.Lock()
-	b.settingsRecoveryBlocked = make(map[string]bool)
+	if b.settingsRecoveryBlocked == nil {
+		b.settingsRecoveryBlocked = make(map[string]bool)
+	}
 	for _, engine := range managedSettingsEngines {
 		record := fresh[engine]
-		if err != nil || (record != nil && (record.Snapshot.Phase == "failed" || record.Snapshot.Phase == "applying")) {
+		if err != nil {
+			b.finishSettingsRecoveryLocked(engine, false)
+		} else if record != nil && (record.Snapshot.Phase == "failed" || record.Snapshot.Phase == "applying") {
 			b.settingsRecoveryBlocked[engine] = true
 			b.settingsAvailabilityBlockedLocked(engine)
 		} else if record != nil {
@@ -782,23 +898,23 @@ func (b *Broker) recoverEngineSettingsOp() []string {
 	return excluded
 }
 
-func (b *Broker) recoverEngineSettingsForEngineOp(engine string) bool {
+func (b *Broker) recoverEngineSettingsForEngineOp(engine string) (recovered bool) {
 	op := b.portOperation(engine)
 	op.mu.Lock()
 	op.active.Store(true)
 	defer func() {
 		defer op.mu.Unlock()
 		defer op.active.Store(false)
-		_ = b.finishPortOperationIfCleanOp(context.Background(), engine, portFenceTimeout)
+		err := b.finishPortOperationIfCleanOp(context.Background(), engine, portFenceTimeout)
+		b.engineConfigMu.Lock()
+		recovered = recovered && err == nil && !b.settingsRecoveryBlocked[engine]
+		b.engineConfigMu.Unlock()
 	}()
-	recovered, _ := b.recoverEngineSettingsInOperationOp(engine)
-	b.engineConfigMu.Lock()
-	recovered = recovered && !b.settingsRecoveryBlocked[engine]
-	b.engineConfigMu.Unlock()
+	recovered, _ = b.recoverEngineSettingsInOperationOp(engine)
 	return recovered
 }
 
-func (b *Broker) tryRecoverEngineSettingsForStartOp(engine string) bool {
+func (b *Broker) tryRecoverEngineSettingsForStartOp(engine string) (recovered bool) {
 	op := b.portOperation(engine)
 	if !op.mu.TryLock() {
 		return false
@@ -807,12 +923,12 @@ func (b *Broker) tryRecoverEngineSettingsForStartOp(engine string) bool {
 	defer func() {
 		defer op.mu.Unlock()
 		defer op.active.Store(false)
-		_ = b.finishPortOperationIfCleanOp(context.Background(), engine, portFenceTimeout)
+		err := b.finishPortOperationIfCleanOp(context.Background(), engine, portFenceTimeout)
+		b.engineConfigMu.Lock()
+		recovered = recovered && err == nil && !b.settingsRecoveryBlocked[engine]
+		b.engineConfigMu.Unlock()
 	}()
-	recovered, _ := b.recoverEngineSettingsInOperationOp(engine)
-	b.engineConfigMu.Lock()
-	recovered = recovered && !b.settingsRecoveryBlocked[engine]
-	b.engineConfigMu.Unlock()
+	recovered, _ = b.recoverEngineSettingsInOperationOp(engine)
 	return recovered
 }
 
@@ -950,9 +1066,15 @@ func (b *Broker) recoverEngineSettingsInOperationOp(engine string) (bool, bool) 
 	if launch.Engine == "" {
 		_ = b.settingsWorkerCall(ctx, "engine:get-launch", map[string]string{"engine": engine}, &launch)
 	}
-	proxyReady, proxyPort := false, 0
+	proxyReady, proxyPort, retired := false, 0, false
 	if proxy := b.settingsProxy(engine); proxy != nil {
 		proxyReady, proxyPort = proxy.Status()
+		proxy.readyMu.Lock()
+		retired = proxy.portWritesRetired
+		proxy.readyMu.Unlock()
+	}
+	if retired {
+		recovered = false
 	}
 	projected := cloneSettingsRecord(finalRec)
 	projected.Snapshot = projectSettings(finalRec, launch, proxyReady, proxyPort)
@@ -1068,7 +1190,8 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 			return settings.Snapshot{}, false, err
 		}
 	}
-	snapshot := projectSettings(record, launch, proxyReady, proxyPort)
+	projected := cloneSettingsRecord(record)
+	projected.Snapshot = projectSettings(record, launch, proxyReady, proxyPort)
 
 	b.engineConfigMu.Lock()
 	existing := b.engineSettings[engine]
@@ -1077,33 +1200,49 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 		if existing != nil {
 			current = existing.Snapshot
 		} else {
-			current = snapshot
+			current = projected.Snapshot
 		}
 		b.engineConfigMu.Unlock()
 		return current, false, nil
+	}
+	if !canStoreCachedSettingsLocked(existing, projected) {
+		var current settings.Snapshot
+		if existing != nil {
+			current = existing.Snapshot
+		} else {
+			current = projected.Snapshot
+		}
+		b.engineConfigMu.Unlock()
+		return current, false, nil
+	}
+	if b.engineSettings == nil {
+		b.engineSettings = make(map[string]*engineSettingsRecord)
+	}
+	if b.engineSettingsEpoch == "" {
+		b.engineSettingsEpoch = settingsID()
 	}
 	var before settings.Snapshot
 	if existing != nil {
 		before = existing.Snapshot
 	}
-	if !b.storeCachedSettingsLocked(engine, record) {
-		var current settings.Snapshot
-		if existing != nil {
-			current = existing.Snapshot
-		} else {
-			current = snapshot
-		}
-		b.engineConfigMu.Unlock()
-		return current, false, nil
+	projected.Snapshot.Epoch = b.engineSettingsEpoch
+	if existing != nil {
+		projected.Snapshot.Sequence = existing.Snapshot.Sequence
+	} else {
+		projected.Snapshot.Sequence = 0
 	}
-	cached := b.engineSettings[engine]
-	snapshot.Epoch = cached.Snapshot.Epoch
-	snapshot.Sequence = cached.Snapshot.Sequence
-	changed := !reflect.DeepEqual(before, snapshot)
+	changed := existing == nil || !reflect.DeepEqual(before, projected.Snapshot)
 	if changed {
-		snapshot.Sequence++
-		cached.Snapshot = snapshot
+		projected.Snapshot.Sequence++
 	}
+	if existing == nil || !sameCachedEntry(existing, projected) {
+		b.engineSettings[engine] = projected
+		if b.engineSettingsGen == nil {
+			b.engineSettingsGen = make(map[string]uint64)
+		}
+		b.engineSettingsGen[engine]++
+	}
+	snapshot := projected.Snapshot
 	b.engineConfigMu.Unlock()
 	return snapshot, changed, nil
 }

@@ -45,12 +45,14 @@ type activeSettingsOperation struct {
 	Proxy        *proxyProcess
 	// Arbitration fields, populated only for arbitrated operations and guarded
 	// by settingsRelayMu. Legacy operations leave Arbitrated false.
-	Arbitrated bool
-	Sealed     bool
-	Attempt    string
-	Baseline   *engineSettingsRecord
-	Admitted   bool
-	Settled    bool
+	Arbitrated        bool
+	Sealed            bool
+	Attempt           string
+	Baseline          *engineSettingsRecord
+	SettingsRequestID string
+	SettingsRevision  uint64
+	Admitted          bool
+	Settled           bool
 }
 
 func settingsID() string                     { var id [16]byte; _, _ = rand.Read(id[:]); return hex.EncodeToString(id[:]) }

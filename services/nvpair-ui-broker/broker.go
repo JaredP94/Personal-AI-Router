@@ -202,7 +202,7 @@ type Broker struct {
 	engineSettings            map[string]*engineSettingsRecord
 	engineSettingsGen         map[string]uint64 // per-engine cache change counter, guarded by engineConfigMu
 	settingsRecoveryBlocked   map[string]bool   // guarded by engineConfigMu
-	settingsJournalHook       settingsJournalHook
+	settingsJournalHook       atomic.Pointer[settingsJournalHook]
 	settingsRelayMu           sync.Mutex
 	settingsCancels           map[string]context.CancelFunc
 	activeSettings            map[string]activeSettingsOperation

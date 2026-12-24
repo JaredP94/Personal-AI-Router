@@ -69,6 +69,12 @@ func (b *Broker) finishPortOperationWithin(ctx context.Context, engine string, f
 	if r := b.engineSettings[engine]; r != nil && r.Explicit {
 		port = r.Snapshot.Settings.ProxyPort
 	}
+	b.engineConfigMu.Unlock()
+	return b.convergeProxyPortWithin(ctx, engine, port, fenceBudget)
+}
+
+func (b *Broker) convergeProxyPortWithin(ctx context.Context, engine string, port int, fenceBudget time.Duration) error {
+	b.engineConfigMu.Lock()
 	p := b.settingsProxy(engine)
 	b.engineConfigMu.Unlock()
 	if port <= 0 || p == nil {
