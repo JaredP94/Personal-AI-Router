@@ -31,7 +31,15 @@ func recoveryWorker(t *testing.T, intercept func(string, json.RawMessage) bool) 
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build worker: %v\n%s", err, output)
 	}
-	home, config := t.TempDir(), t.TempDir()
+	// The engine lock refuses a folder reached through a link, as macOS's is.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for key, value := range map[string]string{"HOME": home, "APPDATA": config, "LOCALAPPDATA": config, "XDG_CONFIG_HOME": config} {
 		t.Setenv(key, value)
 	}
