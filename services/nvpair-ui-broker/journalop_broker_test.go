@@ -132,7 +132,9 @@ type fakeBrokerManager struct {
 	done           chan struct{}
 	brokerDone     chan struct{}
 	closeOnce      sync.Once
+	ctx            context.Context // ends handlers when the fake closes
 	cancel         context.CancelFunc
+	handlers       sync.WaitGroup
 	writers        []*io.PipeWriter
 	readers        []*io.PipeReader
 }
@@ -162,6 +164,7 @@ func newFakeBrokerManager(t *testing.T, journalDir string, proxyPort int) *fakeB
 		replyWait:  make(map[string]chan relayReplyMsg),
 		done:       make(chan struct{}),
 		brokerDone: make(chan struct{}),
+		ctx:        ctx,
 		cancel:     cancel,
 		writers:    []*io.PipeWriter{bToMgrW, mgrToBW},
 		readers:    []*io.PipeReader{mgrToBR, bToMgrR},
@@ -219,7 +222,9 @@ func newFakeBrokerManager(t *testing.T, journalDir string, proxyPort int) *fakeB
 				continue
 			}
 			if msg.IsRequest() {
+				fm.handlers.Add(1)
 				go func(m *Message) {
+					defer fm.handlers.Done()
 					switch m.Method {
 					case "engine:configure-launch":
 						fm.configureCalls.Add(1)
@@ -259,10 +264,18 @@ func (fm *fakeBrokerManager) Close() {
 		for _, r := range fm.readers {
 			_ = r.Close()
 		}
-		for _, ch := range []chan struct{}{fm.done, fm.brokerDone} {
+		handled := make(chan struct{})
+		go func() {
+			<-fm.done // no handler starts after the reader ends
+			fm.handlers.Wait()
+			close(handled)
+		}()
+		for _, ch := range []chan struct{}{fm.done, fm.brokerDone, handled} {
 			select {
 			case <-ch:
-			case <-time.After(3 * time.Second):
+			case <-time.After(10 * time.Second):
+				fm.t.Error("the fake engine manager did not stop")
+				return
 			}
 		}
 	})
@@ -298,6 +311,8 @@ func (fm *fakeBrokerManager) relay(method string, req settings.Request, failure 
 	select {
 	case got := <-ch:
 		return got.result, got.errMsg
+	case <-fm.ctx.Done():
+		return nil, "the fake engine manager closed"
 	case <-time.After(5 * time.Second):
 		// relay runs in handlers, so it must not stop the test goroutine.
 		msg := "timeout waiting for relay reply to " + method
@@ -360,6 +375,8 @@ func awaitOffTest(t *testing.T, ch <-chan struct{}, label string) error {
 	select {
 	case <-ch:
 		return nil
+	case <-t.Context().Done(): // ends before the fakes are closed
+		return t.Context().Err()
 	case <-time.After(5 * time.Second):
 		t.Errorf("timeout waiting for %s", label)
 		return fmt.Errorf("timeout waiting for %s", label)
