@@ -1418,6 +1418,13 @@ func (b *Broker) refreshEngineSettings(ctx context.Context) {
 	if !b.waitForManagedPortOwnership(ctx) {
 		return
 	}
+	if b.savedPortsRepaired != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-b.savedPortsRepaired:
+		}
+	}
 	b.runEngineRefresh(ctx, "settings", func() {
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()

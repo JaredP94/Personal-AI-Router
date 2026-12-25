@@ -4,8 +4,11 @@
 package main
 
 import (
+	"context"
+	"log/slog"
 	settings "nvpair-shared/enginesettings"
 	serviceerrors "nvpair-shared/errors"
+	"time"
 )
 
 // explicitEngineSettings reads the journal fresh: another PAIR process may
@@ -100,4 +103,45 @@ func (b *Broker) withdrawAvailabilityLocked(engine string) {
 			b.setProxyLocalBackend(proxy, engine, 0, false)
 		}
 	}()
+}
+
+// followManagedMove saves a port that PAIR moved and the manager confirmed.
+func (b *Broker) followManagedMove(engine string, from, to int) {
+	parent, err := b.engineSettingsJournalDir()
+	followed := false
+	if err == nil {
+		followed, err = followServerPort(parent, engine, from, to)
+	}
+	if err != nil {
+		slog.Warn("failed to save the port of a managed move; the next start repairs it", "engine", engine)
+	}
+	if followed {
+		b.wakeEngineRefresh("settings")
+	}
+}
+
+// repairSavedPorts is the one repair at start of records a managed move left behind.
+func (b *Broker) repairSavedPorts(ctx context.Context) {
+	parent, err := b.engineSettingsJournalDir()
+	if err != nil {
+		return
+	}
+	fresh, err := readSettingsJournal(parent)
+	if err != nil {
+		return
+	}
+	for _, engine := range managedSettingsEngines {
+		record := fresh[engine]
+		if !mirrorsConfiguration(record) {
+			continue
+		}
+		var launch settings.LaunchState
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := b.settingsWorkerCall(callCtx, "engine:get-launch", map[string]string{"engine": engine}, &launch)
+		cancel()
+		if err != nil {
+			continue
+		}
+		b.followManagedMove(engine, record.Snapshot.Settings.ServerPort, launch.ServerPort)
+	}
 }

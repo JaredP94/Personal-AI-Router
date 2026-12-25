@@ -149,3 +149,25 @@ func projectSettings(record *engineSettingsRecord, launch settings.LaunchState, 
 	}
 	return snapshot
 }
+
+// mirrorsConfiguration: a record no user choice or apply has touched.
+func mirrorsConfiguration(record *engineSettingsRecord) bool {
+	return record != nil && !record.Explicit && record.Attempt == "" &&
+		(record.Snapshot.Phase == "idle" || record.Snapshot.Phase == "succeeded")
+}
+
+// followServerPort moves a mirroring record from one configured port to another.
+func followServerPort(parent, engine string, from, to int) (bool, error) {
+	followed := false
+	_, err := updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+		if !mirrorsConfiguration(record) || record.Snapshot.Settings.ServerPort != from || from == to || to <= 0 {
+			return nil, nil
+		}
+		record.Snapshot.Settings.ServerPort = to
+		record.Snapshot.Revision++
+		record.Snapshot.AppliedRevision = record.Snapshot.Revision
+		followed = true
+		return record, nil
+	})
+	return followed, err
+}

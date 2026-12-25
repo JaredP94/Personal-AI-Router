@@ -200,6 +200,7 @@ type Broker struct {
 	engineSettings            map[string]*engineSettingsRecord
 	engineSettingsGen         map[string]uint64 // per-engine cache change counter, guarded by engineConfigMu
 	settingsRecoveryBlocked   map[string]bool   // guarded by engineConfigMu
+	savedPortsRepaired        chan struct{}     // closed after the repair at start
 	settingsJournalHook       atomic.Pointer[settingsJournalHook]
 	settingsRelayMu           sync.Mutex
 	settingsCancels           map[string]context.CancelFunc
@@ -567,6 +568,7 @@ func NewBroker(codec *Codec, paths workerPaths) *Broker {
 		metricsWake:             make(chan struct{}, 1),
 		nodeMetricsPushInterval: nodeMetricsPushIntervalDefault,
 		ollamaPortReady:         make(chan struct{}),
+		savedPortsRepaired:      make(chan struct{}),
 		lmstudioPortReady:       make(chan struct{}),
 	}
 	b.relayDir.Authorize = b.authorizedDirectoryNode
@@ -703,6 +705,10 @@ func (b *Broker) restoreEnabledEnginesAfterPortGate(ctx context.Context) bool {
 		return false
 	}
 	b.restoreEnabledEngines(b.getEngineMgr())
+	b.repairSavedPorts(ctx)
+	if b.savedPortsRepaired != nil {
+		close(b.savedPortsRepaired)
+	}
 	return true
 }
 

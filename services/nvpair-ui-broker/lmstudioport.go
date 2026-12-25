@@ -290,6 +290,7 @@ func (b *Broker) prepareManagedLMStudioFacadeWithPortCheck(portAvailable func(in
 		if json.Unmarshal(result, &moved) == nil && moved.Port > 0 {
 			b.lmstudioBackendPort.Store(int32(moved.Port))
 		}
+		b.followManagedMove("lmstudio", st.Port, int(b.lmstudioBackendPort.Load()))
 	}
 	if !portAvailable(managedLMStudioFacadePort) {
 		_, _ = b.blockManagedLMStudioFacade("the compatibility port is already in use", nil, st.Port)

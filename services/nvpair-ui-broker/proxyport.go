@@ -404,7 +404,12 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 			if em == nil {
 				err = fmt.Errorf("engine manager unavailable")
 			} else {
-				current := call(func() { rpcErr, err, fenced = b.moveManagedOllamaPort(context.Background(), em, backend, state) })
+				current := call(func() {
+					rpcErr, err, fenced = b.moveManagedOllamaPort(context.Background(), em, backend, state)
+					if err == nil && rpcErr == nil {
+						b.followManagedMove("ollama", sourcePort, backend)
+					}
+				})
 				if !fenced {
 					retry, releaseMove = false, false
 					b.reportPortOwnershipBlocked("the backend move could not be canceled; ownership is still reconciling")
