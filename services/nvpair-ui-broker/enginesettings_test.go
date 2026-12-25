@@ -61,6 +61,9 @@ func TestRefreshEngineSettingsOnProxyChange(t *testing.T) {
 }
 
 type settingsHarness struct {
+	pushMu          sync.Mutex
+	pushes          []proxyLocalBackend
+	onGetLaunch     atomic.Pointer[func()] // runs before the fixture answers
 	b               *Broker
 	notifications   chan *Message
 	applies         atomic.Int32
@@ -193,6 +196,13 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 				if !msg.IsRequest() {
 					continue
 				}
+				if msg.Method == "node/set-local-backend" {
+					var p proxyLocalBackend
+					_ = json.Unmarshal(msg.Params, &p)
+					h.pushMu.Lock()
+					h.pushes = append(h.pushes, p)
+					h.pushMu.Unlock()
+				}
 				if msg.Method == "set-port" {
 					var p struct {
 						Port int `json:"port"`
@@ -237,6 +247,9 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 					_ = codec.Respond(msg.ID, map[string]bool{"running": true})
 				}(msg)
 			case "engine:get-launch":
+				if hook := h.onGetLaunch.Load(); hook != nil {
+					(*hook)()
+				}
 				h.launchMu.Lock()
 				current := h.launch
 				h.launchMu.Unlock()

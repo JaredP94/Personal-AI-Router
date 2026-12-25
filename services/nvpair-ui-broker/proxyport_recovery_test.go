@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -192,6 +191,15 @@ func TestManagedOllamaTimeoutFencesLatePortMove(t *testing.T) {
 func TestManagedOllamaMoveRevalidatesNewSettings(t *testing.T) {
 	intercept, held := holdFirstPrepare()
 	h, worker := recoveryWorker(t, intercept)
+	// Saved before the move starts, so the refused apply changes nothing under it.
+	request := h.request(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Settings.ServerPort = listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+	saved := savedRecord(t, h.b, "ollama").Snapshot
 	done := make(chan struct{})
 	go func() { defer close(done); h.b.reconcileProxyPortOnReady(11434) }()
 	var delayed json.RawMessage
@@ -200,29 +208,24 @@ func TestManagedOllamaMoveRevalidatesNewSettings(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("no prepare-start")
 	}
-	request := h.request(t)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if _, err := h.b.applyEngineSettings(context.Background(), request, ""); err == nil || err.Error() != ollamaPendingRefusal {
+		t.Fatalf("apply during the move was not refused: %v", err != nil)
+	}
+	if now := savedRecord(t, h.b, "ollama").Snapshot; now.Revision != saved.Revision || now.Settings != saved.Settings {
+		t.Fatal("a refused apply changed the saved record")
+	}
+	eventuallyTrue(t, "the end of the move", func() bool { return !h.b.ollamaMoveIsPending() })
+	waitPortReconcile(t, done)
+	current, err := h.b.getEngineSettings(context.Background(), request, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Settings.ServerPort = listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
+	request.ExpectedRevision = current.Revision
 	receipt, err := h.b.applyEngineSettings(context.Background(), request, "")
-	if err != nil && strings.Contains(err.Error(), "settings changed") {
-		// Port operations now queue: a fenced fallback may commit its
-		// observed baseline before this Apply enters. Reload, not overwrite.
-		snapshot, readErr := h.b.getEngineSettings(context.Background(), request, "")
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		request.ExpectedRevision = snapshot.Revision
-		receipt, err = h.b.applyEngineSettings(context.Background(), request, "")
-	}
 	if err != nil || receipt.Phase != "succeeded" {
-		t.Fatalf("concurrent apply: %+v, %v", receipt, err)
+		t.Fatalf("apply after the move: phase %s failed %v", receipt.Phase, err != nil)
 	}
 	h.b.forwardEngineNotification("engine:settings-request", delayed)
-	waitPortReconcile(t, done)
 	if port := workerServerPort(t, worker); port != request.Settings.ServerPort {
 		t.Fatalf("stale managed move overwrote explicit settings: port=%d want=%d", port, request.Settings.ServerPort)
 	}

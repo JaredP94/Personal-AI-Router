@@ -660,6 +660,9 @@ func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings
 	deadline := time.Now().Add(timing.total)
 	admissionCtx, cancel := context.WithDeadline(ctx, deadline.Add(-timing.execution-timing.cleanup))
 	defer cancel()
+	if p.Engine == "ollama" && b.ollamaMoveIsPending() {
+		return settingsReceipt{}, errors.New(ollamaPendingRefusal)
+	}
 	op := b.portOperation(p.Engine)
 	if err := lockSettingsWithin(admissionCtx, &op.mu); err != nil {
 		return settingsReceipt{}, err
@@ -732,6 +735,11 @@ func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings
 			b.engineConfigMu.Unlock()
 			return existing, nil
 		}
+	}
+
+	// A change saved now would hold the port PAIR is about to move away from.
+	if p.Engine == "ollama" && b.ollamaMoveIsPending() {
+		return settingsReceipt{}, errors.New(ollamaPendingRefusal)
 	}
 
 	// Read observed launch state and preview OFF engineConfigMu (D7).

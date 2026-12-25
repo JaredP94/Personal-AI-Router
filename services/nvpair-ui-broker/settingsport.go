@@ -37,6 +37,11 @@ func (b *Broker) handleSettingsPortRPC(msg *Message, proxyEngine string) {
 	if b.rejectOllamaHostAliasPort(msg, p.Port, p.Engine) {
 		return
 	}
+	// Refused before the read below, which may save a first record.
+	if p.Engine == "ollama" && b.ollamaMoveIsPending() {
+		_ = b.codec.RespondError(msg.ID, -32000, ollamaPendingRefusal)
+		return
+	}
 	target := settings.Request{Engine: p.Engine}
 	snapshot, err := b.getEngineSettings(context.Background(), target, "")
 	if err == nil {

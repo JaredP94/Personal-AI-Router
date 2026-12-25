@@ -3717,7 +3717,7 @@ func (b *Broker) relayToEngineNow(msg *Message) {
 				// Recovery opens the general port gate before a best-effort live
 				// rebind can finish. Never probe if the proxy still owns :11434.
 				if b.ollamaFacadeIsPendingBackend() {
-					_ = b.codec.RespondError(msg.ID, -32000, "Ollama port setup is still reconciling; retry")
+					_ = b.codec.RespondError(msg.ID, -32000, ollamaPendingRefusal)
 					return
 				}
 				b.relayToEngine(msg)

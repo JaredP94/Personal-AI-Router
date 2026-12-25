@@ -394,3 +394,11 @@ func checkOMLXHealth(client *http.Client, port int) bool {
 	httpcon.DrainAndClose(resp.Body)
 	return resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusUnauthorized
 }
+
+// ollamaMoveIsPending refuses settings changes. With managed mode off no move is
+// coming, and a change is how the user gets the engine off the port.
+func (b *Broker) ollamaMoveIsPending() bool {
+	return b.managedOllamaFacade.Load() && b.ollamaFacadeIsPendingBackend()
+}
+
+const ollamaPendingRefusal = "Ollama port setup is still reconciling; retry"
