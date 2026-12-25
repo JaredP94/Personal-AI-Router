@@ -206,6 +206,14 @@ func newCutoverHome(t *testing.T) *cutoverHome {
 	return h
 }
 
+// ollamaBinary is the fake engine's path inside its install folder.
+func (h *cutoverHome) ollamaBinary() string {
+	if runtime.GOOS == "darwin" {
+		return "Ollama.app/Contents/Resources/ollama"
+	}
+	return "bin/ollama"
+}
+
 // killEngines ends every fake engine that a killed manager left behind.
 func (h *cutoverHome) killEngines() {
 	records, _ := filepath.Glob(filepath.Join(h.engines, "process-*"))
@@ -369,23 +377,24 @@ func (b *cutoverBroker) ok(method string, params any, result any) {
 	}
 }
 
-// startsEventually retries a refused start; a permanent block fails the test.
+// startsEventually retries a refused start. A block that only a manual restart
+// would lift shows as more refusals than cutoverStartRefusals.
 func (b *cutoverBroker) startsEventually(engine string) {
 	b.t.Helper()
-	refused := 0
-	for deadline := time.Now().Add(cutoverWait); ; time.Sleep(200 * time.Millisecond) {
+	for refused := 0; ; time.Sleep(200 * time.Millisecond) {
 		msg := b.call("engine:start", map[string]string{"engine": engine})
 		if msg.Error == nil {
 			b.t.Logf("broker %s started %s after %d refusals", b.name, engine, refused)
 			return
 		}
 		cutoverClear(b.t, msg.Error.Message)
-		refused++
-		if time.Now().After(deadline) {
-			b.t.Fatalf("broker %s never started %s: %s", b.name, engine, cutoverScrub(msg.Error.Message))
+		if refused++; refused > cutoverStartRefusals {
+			b.t.Fatalf("broker %s was refused %d starts of %s: %s", b.name, refused, engine, cutoverScrub(msg.Error.Message))
 		}
 	}
 }
+
+const cutoverStartRefusals = 25
 
 func (b *cutoverBroker) snapshot(engine string) (settings.Snapshot, string) {
 	b.t.Helper()
@@ -432,13 +441,26 @@ type cutoverReply struct {
 	Error string `json:"error"`
 }
 
-// configured saves a distinct port pair first. A fresh home can still have the
-// engine and its proxy on one port, which a failed apply would then restore.
-func (b *cutoverBroker) configured(engine string) settings.Snapshot {
+// configured returns Ollama's settings once the managed move has finished. It
+// writes nothing: an apply at a future revision is refused either way.
+func (b *cutoverBroker) configured() settings.Snapshot {
 	b.t.Helper()
-	server, proxy := cutoverFreePort(b.t), cutoverFreePort(b.t)
-	b.apply(b.editable(engine), func(c *settings.Config) { c.ServerPort, c.ProxyPort = server, proxy })
-	return b.editable(engine)
+	var seen settings.Snapshot
+	b.eventually("the end of the managed move", func() bool {
+		var failure string
+		seen, failure = b.snapshot("ollama")
+		if failure != "" || !seen.Editable || seen.Settings.ServerPort == seen.Settings.ProxyPort {
+			return false
+		}
+		probe := b.applyRequest(seen, func(*settings.Config) {})
+		probe.ExpectedRevision += 1000
+		refused := b.applied(b.call("engine:apply-settings", probe))
+		if refused == "" {
+			b.t.Fatal("an apply at a future revision succeeded")
+		}
+		return !strings.Contains(refused, "still reconciling")
+	})
+	return seen
 }
 
 func (b *cutoverBroker) applyRequest(current settings.Snapshot, change func(*settings.Config)) settings.Request {
