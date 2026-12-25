@@ -38,6 +38,16 @@ type rpcWorker struct {
 // process has exited (cmd.Wait returned).
 func (w *rpcWorker) Done() <-chan struct{} { return w.done }
 
+// exited reports that the process is gone. A worker without one never is.
+func (w *rpcWorker) exited() bool {
+	select {
+	case <-w.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (w *rpcWorker) PID() int { return w.cmd.Process.Pid }
 
 func (w *rpcWorker) Health(ctx context.Context) error { return healthCall(ctx, w.peer) }

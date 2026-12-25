@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	settings "nvpair-shared/enginesettings"
 )
@@ -149,7 +150,7 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 			return err
 		}); err != nil {
 			if !b.isStopping() {
-				b.blockUnreadableOllamaFacade(boundPort)
+				b.blockOllamaFacadeSetup(unreadableSettingsReason, boundPort)
 			}
 			return
 		}
@@ -166,20 +167,21 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 			b.engineConfigMu.Unlock()
 			return
 		}
-		var result json.RawMessage
-		var rpcErr *RPCError
-		var err error
+		var status ollamaPortStatus
+		var known bool
 		current := b.ollamaPortIOUnlockedLocked(func() {
-			result, rpcErr, err = state.worker.Call(context.Background(), "engine:status", settingsJSON(map[string]string{"engine": "ollama"}))
+			status, known = b.ollamaPortStatusWithRetry(state.worker)
 		})
 		if !current {
 			b.engineConfigMu.Unlock()
 			continue
 		}
-		var status ollamaPortStatus
-		if err != nil || rpcErr != nil || json.Unmarshal(result, &status) != nil || status.Port <= 0 {
+		if !known {
 			b.engineConfigMu.Unlock()
-			return // no authoritative configuration: retain the ownership gate
+			if !b.isStopping() {
+				b.blockOllamaFacadeSetup("Ollama status could not be verified", boundPort)
+			}
+			return
 		}
 		if state.proxy != nil {
 			if ready, port := state.proxy.Status(); ready {
@@ -203,6 +205,34 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 		b.engineConfigMu.Unlock()
 		b.reconcileProxyPortOnReadyInOperation(boundPort)
 		return
+	}
+}
+
+// ollamaStatusBudget bounds all attempts together, calls included.
+const ollamaStatusBudget = 15 * time.Second
+
+// ollamaPortStatusWithRetry asks one manager for Ollama's configured port. It
+// gives up early once that manager is replaced. No lock may be held for it.
+func (b *Broker) ollamaPortStatusWithRetry(worker *rpcWorker) (ollamaPortStatus, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), ollamaStatusBudget)
+	defer cancel()
+	params := settingsJSON(map[string]string{"engine": "ollama"})
+	for attempt := 0; ; attempt++ {
+		result, rpcErr, err := worker.Call(ctx, "engine:status", params)
+		var status ollamaPortStatus
+		if err == nil && rpcErr == nil && json.Unmarshal(result, &status) == nil && status.Port > 0 {
+			return status, true
+		}
+		if attempt == len(journalRetryDelays) || b.getEngineMgr() != worker {
+			return ollamaPortStatus{}, false
+		}
+		select {
+		case <-b.stopping:
+			return ollamaPortStatus{}, false
+		case <-ctx.Done():
+			return ollamaPortStatus{}, false
+		case <-time.After(journalRetryDelays[attempt]):
+		}
 	}
 }
 

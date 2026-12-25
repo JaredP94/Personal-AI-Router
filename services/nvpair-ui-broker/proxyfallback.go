@@ -46,7 +46,8 @@ func (b *Broker) proxyFallbackExclusions(engine string, excluded []int) []int {
 			}
 		}
 	}
-	if b.getEngineMgr() != nil {
+	// An exited manager counts as absent: asking it would leave no candidate.
+	if em := b.getEngineMgr(); em != nil && !em.exited() {
 		var configured struct {
 			Engines []struct {
 				Port int `json:"port"`

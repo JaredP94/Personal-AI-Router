@@ -256,11 +256,13 @@ type Broker struct {
 	// supervisor/reader goroutines. Ollama commits its pending backend move after
 	// its proxy reserves :11434; LM Studio moves through engine-manager first,
 	// then releases its gate after the proxy owns :1234 and has its backend.
-	managedOllamaFacade    atomic.Bool
-	managedOllamaBackend   atomic.Int32
-	ollamaMoveInFlight     atomic.Bool
-	ollamaBackendPort      atomic.Int32
-	ollamaProxyStartupPort atomic.Int32
+	managedOllamaFacade  atomic.Bool
+	managedOllamaBackend atomic.Int32
+	ollamaMoveInFlight   atomic.Bool
+	// Set when a move was given up and the engine port is not known.
+	ollamaBackendUnconfirmed atomic.Bool
+	ollamaBackendPort        atomic.Int32
+	ollamaProxyStartupPort   atomic.Int32
 	// ollamaHostAlias is one synchronized snapshot because engine-manager and
 	// proxy supervisors can respawn while startup is still committing (or
 	// rolling back) the inherited, local-http OLLAMA_HOST alias.
@@ -1047,6 +1049,7 @@ func (b *Broker) spawnEngineMgr() (supervisedHandle, error) {
 	// adopt or start a backend on the port the proxy alias owns.
 	b.syncCurrentEngineOllamaHostAliasReservation()
 	b.reconcileLMStudioProxyAfterEngineManagerReady()
+	b.reconcileOllamaAfterEngineManagerReady()
 	// Initial restore waits for both managed compatibility ports below. A later
 	// engine-manager respawn sees the already-open gates and restores here.
 	if b.managedPortOwnershipReady() {

@@ -187,15 +187,17 @@ func (b *Broker) isStopping() bool {
 	}
 }
 
-// blockUnreadableOllamaFacade ends a facade setup whose saved settings stay
-// unreadable: no pending backend, proxy off the compatibility port, gate open.
-func (b *Broker) blockUnreadableOllamaFacade(boundPort int) {
+const unreadableSettingsReason = "the saved engine settings could not be read"
+
+// blockOllamaFacadeSetup ends a facade setup that cannot be completed: no
+// pending backend, proxy off the compatibility port, gate open.
+func (b *Broker) blockOllamaFacadeSetup(reason string, boundPort int) {
 	defer b.markOllamaPortReady()
 	if !b.managedOllamaFacade.Load() && b.managedOllamaBackend.Load() == 0 {
-		slog.Warn("the saved engine settings could not be read")
+		slog.Warn(reason)
 		return
 	}
-	fallback := b.blockManagedOllamaFacadePending("the saved engine settings could not be read")
+	fallback := b.blockManagedOllamaFacadePending(reason)
 	p := b.getProxy()
 	if p == nil || fallback == 0 {
 		return

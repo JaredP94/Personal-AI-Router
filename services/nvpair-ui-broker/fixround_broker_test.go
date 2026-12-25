@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -458,4 +459,205 @@ func TestLateAvailableDoesNotReplaceNewerBlock(t *testing.T) {
 	if last, ok := lastPush(h); !ok || last.Healthy {
 		t.Fatalf("last push healthy=%v found=%v", last.Healthy, ok)
 	}
+}
+
+// statusWorker answers each request with what reply returns. A nil result with
+// no error closes the connection instead.
+func statusWorker(t *testing.T, reply func(method string) (any, string)) *rpcWorker {
+	t.Helper()
+	worker, codec := newTestRPCWorkerPipe(t)
+	worker.done = make(chan struct{})
+	go func() {
+		for {
+			msg, err := codec.Read()
+			if err != nil {
+				return
+			}
+			if !msg.IsRequest() {
+				continue
+			}
+			result, failure := reply(msg.Method)
+			switch {
+			case failure != "":
+				_ = codec.RespondError(msg.ID, -32000, failure)
+			case result != nil:
+				_ = codec.Respond(msg.ID, result)
+			default:
+				worker.peer.Close()
+				return
+			}
+		}
+	}()
+	return worker
+}
+
+func assertSettledOllama(t *testing.T, b *Broker, proxy *proxyProcess, backend int) {
+	t.Helper()
+	assertBlockedOllama(t, b, proxy)
+	if b.ollamaMoveInFlight.Load() || b.ollamaFacadeIsPendingBackend() {
+		t.Fatal("the move stayed under way")
+	}
+	if _, port := proxy.Status(); port == backend || port == int(b.ollamaBackendPort.Load()) {
+		t.Fatal("the proxy took an engine port")
+	}
+}
+
+// restoredAndStartable runs the start of restore with a manager that lives.
+func restoredAndStartable(t *testing.T, h *settingsHarness, respawned *rpcWorker) {
+	t.Helper()
+	b := h.b
+	b.setEngineMgr(respawned)
+	b.lmstudioPortReady = make(chan struct{})
+	close(b.lmstudioPortReady)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !b.restoreEnabledEnginesAfterPortGate(ctx) {
+		t.Fatal("the other engines were not restored")
+	}
+	for deadline := time.After(5 * time.Second); ; {
+		select {
+		case msg := <-h.notifications:
+			if msg.Method != restoreEnabledEnginesMethod {
+				continue
+			}
+		case <-deadline:
+			t.Fatal("no restore request reached the manager")
+		}
+		break
+	}
+	if _, err := b.prepareEngineStart(ctx, "ollama", ""); err != nil {
+		t.Fatalf("Ollama cannot start with the respawned manager: %v", err)
+	}
+}
+
+func TestUncanceledMoveSettlesOnceTheManagerIsGone(t *testing.T) {
+	h, proxy := pendingOllama(t)
+	b := h.b
+	b.ollamaBackendPort.Store(11435)
+	respawned := b.getEngineMgr()
+	gone := statusWorker(t, func(string) (any, string) { return nil, "" })
+	gone.peer.Close()
+	close(gone.done)
+	b.setEngineMgr(gone)
+	b.reconcileProxyPortOnReady(managedOllamaFacadePort)
+	assertSettledOllama(t, b, proxy, 11436)
+	restoredAndStartable(t, h, respawned)
+}
+
+func TestUncanceledRollbackSettlesOnceTheManagerIsGone(t *testing.T) {
+	h, proxy := pendingOllama(t)
+	b := h.b
+	b.ollamaBackendPort.Store(11435)
+	respawned := b.getEngineMgr()
+	var moves atomic.Int32
+	var gone *rpcWorker
+	gone = statusWorker(t, func(method string) (any, string) {
+		if method != "internal:set-port" {
+			return map[string]bool{}, ""
+		}
+		if moves.Add(1) == 1 {
+			return nil, "fixture refused the move"
+		}
+		close(gone.done)
+		return nil, ""
+	})
+	b.setEngineMgr(gone)
+	b.reconcileProxyPortOnReady(managedOllamaFacadePort)
+	if moves.Load() != 2 {
+		t.Fatalf("moves = %d, want a move and a rollback", moves.Load())
+	}
+	assertSettledOllama(t, b, proxy, 11436)
+	restoredAndStartable(t, h, respawned)
+}
+
+func TestUncanceledMoveWaitsForTheManagerToExit(t *testing.T) {
+	defer func(wait time.Duration) { ollamaExitWait = wait }(ollamaExitWait)
+	ollamaExitWait = 50 * time.Millisecond
+	h, proxy := pendingOllama(t)
+	b := h.b
+	b.ollamaBackendPort.Store(11435)
+	hung := statusWorker(t, func(string) (any, string) { return nil, "" })
+	hung.peer.Close()
+	b.setEngineMgr(hung)
+	b.reconcileProxyPortOnReady(managedOllamaFacadePort)
+	if isClosed(b.ollamaPortReady) || !b.ollamaMoveInFlight.Load() || !b.managedOllamaFacade.Load() {
+		t.Fatal("the move was given up while the manager still ran")
+	}
+	close(hung.done)
+	eventuallyTrue(t, "the opening of the gate", func() bool { return isClosed(b.ollamaPortReady) })
+	assertSettledOllama(t, b, proxy, 11436)
+}
+
+func TestRespawnedManagerFinishesThePendingMove(t *testing.T) {
+	h, first := recoveryWorker(t, nil)
+	b := h.b
+	proxy := b.getProxy()
+	proxy.readyMu.Lock()
+	proxy.port = managedOllamaFacadePort
+	proxy.readyMu.Unlock()
+	b.engineMgrPath = first.cmd.Path
+	b.setEngineMgr(nil)
+	b.reconcileCurrentOllamaPorts(managedOllamaFacadePort)
+	if isClosed(b.ollamaPortReady) || !b.managedOllamaFacade.Load() {
+		t.Fatal("managed setup was given up without a manager")
+	}
+	if _, err := b.spawnEngineMgr(); err != nil {
+		t.Fatal(err)
+	}
+	respawned := b.getEngineMgr()
+	t.Cleanup(func() { _ = respawned.stdin.Close(); _ = respawned.cmd.Process.Kill(); <-respawned.done })
+	eventuallyTrue(t, "the pending move", func() bool { return isClosed(b.ollamaPortReady) })
+	port := workerServerPort(t, respawned)
+	if !b.managedOllamaFacade.Load() || port == managedOllamaFacadePort || int(b.ollamaBackendPort.Load()) != port {
+		t.Fatalf("managed %v backend %d engine port %d", b.managedOllamaFacade.Load(), b.ollamaBackendPort.Load(), port)
+	}
+}
+
+func stoppedOnFacade() map[string]any {
+	return map[string]any{"running": false, "port": managedOllamaFacadePort}
+}
+
+func TestLastingStatusErrorEndsInTheBlockedPath(t *testing.T) {
+	h, proxy := pendingOllama(t)
+	b := h.b
+	b.setEngineMgr(statusWorker(t, func(method string) (any, string) {
+		if method == "engine:status" {
+			return nil, "fixture has no status"
+		}
+		return map[string]any{}, ""
+	}))
+	b.reconcileCurrentOllamaPorts(managedOllamaFacadePort)
+	assertBlockedOllama(t, b, proxy)
+}
+
+func TestShortStatusErrorRecovers(t *testing.T) {
+	h, _ := pendingOllama(t)
+	b := h.b
+	var asked atomic.Int32
+	b.setEngineMgr(statusWorker(t, func(method string) (any, string) {
+		if method == "engine:status" && asked.Add(1) <= 2 {
+			return nil, "fixture has no status yet"
+		}
+		return stoppedOnFacade(), ""
+	}))
+	b.reconcileCurrentOllamaPorts(managedOllamaFacadePort)
+	if !isClosed(b.ollamaPortReady) || !b.managedOllamaFacade.Load() || b.ollamaBackendPort.Load() == managedOllamaFacadePort {
+		t.Fatalf("managed %v backend %d", b.managedOllamaFacade.Load(), b.ollamaBackendPort.Load())
+	}
+}
+
+func TestRespawnAfterAGivenUpMoveReadsTheEnginePort(t *testing.T) {
+	h, _ := pendingOllama(t)
+	b := h.b
+	b.ollamaBackendPort.Store(11435)
+	gone := statusWorker(t, func(string) (any, string) { return nil, "" })
+	gone.peer.Close()
+	close(gone.done)
+	b.setEngineMgr(gone)
+	b.reconcileProxyPortOnReady(managedOllamaFacadePort)
+	b.setEngineMgr(statusWorker(t, func(string) (any, string) {
+		return map[string]any{"running": false, "port": 11436}, ""
+	}))
+	b.reconcileOllamaAfterEngineManagerReady()
+	eventuallyTrue(t, "the read of the engine port", func() bool { return b.ollamaBackendPort.Load() == 11436 })
 }

@@ -67,6 +67,9 @@ func writeProxyPortWithFence(ctx context.Context, p *proxyProcess, params json.R
 // Use the normal control-plane deadline, not an engine restart budget.
 const portFenceTimeout = proxyCallTimeout
 
+// ollamaExitWait bounds the wait for a manager whose move could not be canceled.
+var ollamaExitWait = 5 * time.Second
+
 func (p *proxyProcess) retirePortWrites() {
 	p.readyMu.Lock()
 	p.portWritesRetired = true
