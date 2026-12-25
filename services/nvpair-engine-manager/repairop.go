@@ -39,12 +39,18 @@ func (e *Executor) completeRepairs() ([]string, error) {
 	var cleared []string
 	var failures []error
 	for _, engine := range e.reg.Names() {
-		if _, err := engineResource(engine); err != nil {
+		resource, err := engineResource(engine)
+		if err != nil {
 			continue
 		}
 		st, err := e.state(engine)
 		if err != nil {
 			continue // no platform block, so PAIR never changed it here
+		}
+		// Taking the lock refuses a change another process is making, so take
+		// it only for a waiting repair, or for a record that must be reported.
+		if waiting, err := enginecoord.RepairWaiting(e.baseDir, resource); err == nil && !waiting {
+			continue
 		}
 		failures = append(failures, e.withEngine(st, engine, func(held *enginecoord.EngineLock, err error) error {
 			if err != nil {
