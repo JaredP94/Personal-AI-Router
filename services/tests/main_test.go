@@ -37,6 +37,10 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	if dir := os.Getenv(cutoverRelayEnv); dir != "" {
+		cutoverRelay(dir)
+		return
+	}
 	tmpDir, err := os.MkdirTemp("", "nvpair-tests-*")
 	if err != nil {
 		log.Fatalf("failed to create temp dir: %v", err)

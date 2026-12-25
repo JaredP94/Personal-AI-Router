@@ -1,0 +1,284 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package tests
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	settings "nvpair-shared/enginesettings"
+	"nvpair-shared/jsonrpc"
+)
+
+func TestCutoverOtherBrokerBuildsOnAnApply(t *testing.T) {
+	h := newCutoverHome(t)
+	one := h.start("one")
+	current := one.editable("ollama")
+	two := h.start("two")
+	two.editable("ollama")
+
+	server := cutoverFreePort(t)
+	one.apply(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = server, cutoverFreePort(t) })
+	first := one.editable("ollama")
+	if first.Settings.ServerPort != server {
+		t.Fatalf("applied server port = %d, want %d", first.Settings.ServerPort, server)
+	}
+	h.agree("ollama", first.Settings, one, two)
+
+	seen := two.editable("ollama")
+	if seen.Revision != first.Revision {
+		t.Fatalf("revision seen by the other broker = %d, want %d", seen.Revision, first.Revision)
+	}
+	proxy := cutoverFreePort(t)
+	two.apply(seen, func(c *settings.Config) { c.ProxyPort = proxy })
+	second := two.editable("ollama")
+	if second.Settings.ServerPort != server || second.Settings.ProxyPort != proxy || second.Revision <= first.Revision {
+		t.Fatalf("second apply ports = %d %d revision %d", second.Settings.ServerPort, second.Settings.ProxyPort, second.Revision)
+	}
+	h.agree("ollama", second.Settings, two, one)
+}
+
+func TestCutoverAppliesToOneEngineDoNotMix(t *testing.T) {
+	h := newCutoverHome(t)
+	one := h.start("one")
+	current := one.editable("ollama")
+	two := h.start("two")
+	two.editable("ollama")
+
+	wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+	one.holdAt("admit-attempt")
+	first := one.send("engine:apply-settings", wanted)
+	one.reached("admit-attempt")
+
+	refused := two.applied(two.call("engine:apply-settings",
+		two.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })))
+	if refused == "" {
+		t.Fatal("a second apply to the same engine succeeded while the first was under way")
+	}
+	cutoverClear(t, refused)
+	one.signal("release-admit-attempt")
+	if failure := one.applied(one.await("engine:apply-settings", first)); failure != "" {
+		t.Fatalf("the first apply failed: %s", failure)
+	}
+	h.agree("ollama", wanted.Settings, one)
+	two.eventually("the winning settings", func() bool {
+		seen, failure := two.snapshot("ollama")
+		return failure == "" && seen.Settings == wanted.Settings
+	})
+}
+
+func TestCutoverAppliesToDifferentEnginesAreBothSaved(t *testing.T) {
+	if !hasLlama() {
+		t.Skip("the second engine is supported on macOS arm64 only")
+	}
+	h := newCutoverHome(t)
+	one := h.start("one")
+	ollama := one.editable("ollama")
+	two := h.start("two")
+	llama := two.editable("llamacpp")
+
+	first := one.applyRequest(ollama, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+	one.holdAt("admit-attempt")
+	reply := one.send("engine:apply-settings", first)
+	one.reached("admit-attempt")
+	second := two.applyRequest(llama, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+	if failure := two.applied(two.call("engine:apply-settings", second)); failure != "" {
+		t.Fatalf("apply to another engine failed: %s", failure)
+	}
+	one.signal("release-admit-attempt")
+	if failure := one.applied(one.await("engine:apply-settings", reply)); failure != "" {
+		t.Fatalf("the held apply failed: %s", failure)
+	}
+	for engine, want := range map[string]settings.Config{"ollama": first.Settings, "llamacpp": second.Settings} {
+		if got := h.journal(engine).Settings; got != want || h.savedPort(engine) != want.ServerPort {
+			t.Fatalf("%s saved ports = %d %d file %d, want %d %d", engine,
+				got.ServerPort, got.ProxyPort, h.savedPort(engine), want.ServerPort, want.ProxyPort)
+		}
+	}
+}
+
+func TestCutoverStartWaitsForOrRefusesAnApply(t *testing.T) {
+	h := newCutoverHome(t)
+	one := h.start("one")
+	current := one.configured("ollama")
+	two := h.start("two")
+	// The first broker holds the saved proxy port, so this view is not editable.
+	two.eventually("the other broker's settings", func() bool {
+		seen, failure := two.snapshot("ollama")
+		return failure == "" && seen.Revision == current.Revision
+	})
+
+	wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+	one.holdAt("settle-attempt")
+	reply := one.send("engine:apply-settings", wanted)
+	one.reached("settle-attempt")
+
+	start := two.send("engine:start", map[string]string{"engine": "ollama"})
+	var early bool
+	var started jsonrpc.Message
+	select {
+	case started = <-start:
+		early = true
+		if started.Error == nil {
+			t.Fatal("engine start succeeded in the middle of another broker's apply")
+		}
+		cutoverClear(t, started.Error.Message)
+	case <-time.After(5 * time.Second): // still waiting, which is also allowed
+	}
+	one.signal("release-settle-attempt")
+	if failure := one.applied(one.await("engine:apply-settings", reply)); failure != "" {
+		t.Fatalf("the apply failed: %s", failure)
+	}
+	if !early {
+		started = two.await("engine:start", start)
+	}
+	h.agree("ollama", wanted.Settings, two)
+	// The other broker cannot bind the proxy port its peer holds, so a refused
+	// start is retried on the owner.
+	if started.Error != nil {
+		one.startsEventually("ollama")
+	}
+	one.eventually("the engine on the applied port", func() bool { return cutoverServes(wanted.Settings.ServerPort) })
+}
+
+func TestCutoverKilledDuringAnApply(t *testing.T) {
+	for _, victim := range []string{"broker", "manager"} {
+		for _, at := range []string{"admit-attempt", "settle-attempt"} {
+			t.Run(victim+"/"+at, func(t *testing.T) {
+				h := newCutoverHome(t)
+				one := h.start("one")
+				current := one.configured("ollama")
+				if hasLlama() {
+					one.editable("llamacpp")
+				}
+				wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+				one.holdAt(at)
+				reply := one.send("engine:apply-settings", wanted)
+				one.reached(at)
+				if victim == "broker" {
+					one.kill()
+				} else {
+					one.signal("kill")
+					if failure := one.applied(one.await("engine:apply-settings", reply)); failure == "" {
+						t.Fatal("apply succeeded although its manager was killed")
+					} else {
+						cutoverClear(t, failure)
+					}
+					one.stop()
+				}
+
+				next := h.start("next")
+				if hasLlama() {
+					llama := next.editable("llamacpp")
+					next.ok("engine:start", map[string]string{"engine": "llamacpp"}, nil)
+					next.eventually("the other engine serving", func() bool { return cutoverServes(llama.Settings.ServerPort) })
+				}
+				var seen settings.Snapshot
+				next.eventually("the interrupted apply settled or blocked", func() bool {
+					var failure string
+					seen, failure = next.snapshot("ollama")
+					return failure == "" && seen.Phase != "applying"
+				})
+				// A manager that dies before admission leaves nothing to recover;
+				// every other interruption is finished by the next start.
+				if victim == "manager" && at == "admit-attempt" {
+					if seen.Phase != "failed" || seen.Settings.ServerPort == wanted.Settings.ServerPort {
+						t.Fatalf("after the kill: phase %s server port %d", seen.Phase, seen.Settings.ServerPort)
+					}
+				} else {
+					if seen.Phase != "succeeded" {
+						t.Fatalf("after the kill: phase %s %s", seen.Phase, cutoverScrub(seen.Error))
+					}
+					h.agree("ollama", wanted.Settings, next)
+				}
+				next.startsEventually("ollama")
+				var last string
+				for deadline := time.Now().Add(cutoverWait); ; time.Sleep(50 * time.Millisecond) {
+					saved, file := h.journal("ollama").Settings, h.savedPort("ollama")
+					shown, failure := next.snapshot("ollama")
+					if failure == "" && shown.Settings == saved && file == saved.ServerPort && cutoverServes(file) {
+						break
+					}
+					last = fmt.Sprintf("journal %d %d file %d shown %d %d", saved.ServerPort, saved.ProxyPort, file,
+						shown.Settings.ServerPort, shown.Settings.ProxyPort)
+					if time.Now().After(deadline) {
+						t.Fatalf("the saved values never agreed with the running engine: %s", last)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestCutoverSetPortSurvivesRestart(t *testing.T) {
+	h := newCutoverHome(t)
+	one := h.start("one")
+	one.editable("ollama")
+	two := h.start("two")
+	two.editable("ollama")
+	port := cutoverFreePort(t)
+	one.ok("engine:set-port", map[string]any{"engine": "ollama", "port": port}, nil)
+	one.eventually("the new port saved", func() bool { return h.savedPort("ollama") == port })
+	one.stop()
+	two.stop()
+
+	one = h.start("one-again")
+	one.editable("ollama")
+	two = h.start("two-again")
+	for _, b := range []*cutoverBroker{one, two} {
+		// Only one broker can hold the proxy, so the other view is not editable.
+		b.eventually("the saved port shown after restart", func() bool {
+			seen, failure := b.snapshot("ollama")
+			return failure == "" && seen.Settings.ServerPort == port
+		})
+	}
+	if got := h.savedPort("ollama"); got != port {
+		t.Fatalf("saved engine port after restart = %d, want %d", got, port)
+	}
+}
+
+func TestCutoverStoppedEngineStaysOff(t *testing.T) {
+	h := newCutoverHome(t)
+	one := h.start("one")
+	current := one.editable("ollama")
+	two := h.start("two")
+	two.editable("ollama")
+	start := map[string]string{"engine": "ollama"}
+	one.ok("engine:start", start, nil)
+	one.eventually("the engine serving", func() bool { return cutoverServes(current.Settings.ServerPort) })
+	one.ok("engine:stop", start, nil)
+	if h.desired("ollama") {
+		t.Fatal("stop did not save the engine as off")
+	}
+
+	current = two.editable("ollama")
+	two.apply(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+	applied := two.editable("ollama")
+	if applied.Running || h.desired("ollama") || cutoverServes(applied.Settings.ServerPort) {
+		t.Fatal("an apply started an engine that was saved off")
+	}
+	one.stop()
+	two.stop()
+
+	one = h.start("one-again")
+	one.editable("ollama")
+	two = h.start("two-again")
+	for _, b := range []*cutoverBroker{one, two} {
+		b.eventually("the settings after restart", func() bool {
+			seen, failure := b.snapshot("ollama")
+			return failure == "" && seen.Settings == applied.Settings && !seen.Running
+		})
+		var status struct {
+			Running bool `json:"running"`
+		}
+		b.ok("engine:status", start, &status)
+		if status.Running {
+			t.Fatalf("broker %s started an engine that was saved off", b.name)
+		}
+	}
+	if h.desired("ollama") || cutoverServes(applied.Settings.ServerPort) {
+		t.Fatal("the engine did not stay off")
+	}
+}
