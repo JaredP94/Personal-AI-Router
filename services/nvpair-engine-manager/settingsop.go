@@ -74,11 +74,13 @@ var errSettingsChanged = errors.New("settings changed by another PAIR process; s
 // syncOverrideForChange is syncOverride for an operation that changes or
 // restarts an engine. When the saved port was new to this process and the
 // engine already answers there, it refuses: what this process believed about
-// the engine was wrong. The engine is adopted, as status would do. The caller
-// holds the engine lock.
+// the engine was wrong. The engine is adopted even after a deliberate Stop,
+// unlike status, or a second call would pass and report a false success. A
+// probe that the caller cut short leaves the old port in memory, so that the
+// next call probes again. The caller holds the engine lock.
 func (e *Executor) syncOverrideForChange(ctx context.Context, st *engineState, engine string) error {
 	st.mu.Lock()
-	before := st.plat.Runtime.Port
+	before, listener := st.plat.Runtime.Port, st.port
 	st.mu.Unlock()
 	if err := e.syncOverride(st, engine); err != nil {
 		return err
@@ -95,7 +97,13 @@ func (e *Executor) syncOverrideForChange(ctx context.Context, st *engineState, e
 	if e.reconcilePresence(probeCtx, engine, st, pathInstalled, port, true).Identified {
 		return errSettingsChanged
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		st.mu.Lock()
+		st.plat.Runtime.Port, st.port = before, listener
+		st.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // dropMovedAdopted forgets an adopted engine whose owner moved it: the saved

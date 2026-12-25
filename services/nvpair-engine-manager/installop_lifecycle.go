@@ -153,7 +153,7 @@ func (e *Executor) Restart(ctx context.Context, engine string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := e.syncOverride(st, engine); err != nil {
+		if err := e.syncOverrideForChange(ctx, st, engine); err != nil {
 			return err
 		}
 		if err := e.doStop(st, engine); err != nil {

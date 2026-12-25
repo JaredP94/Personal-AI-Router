@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -106,7 +107,7 @@ func TestSettingsOpMovedNeedsConfirmedRefusal(t *testing.T) {
 // there, so it may not move or restart it on what it still believes.
 func TestSettingsOpMovedEngineStillServes(t *testing.T) {
 	for _, believed := range []string{"adopted", "stopped"} {
-		for _, op := range []string{"set port", "delete_model"} {
+		for _, op := range []string{"set port", "delete_model", "restart"} {
 			if believed == "stopped" && op == "delete_model" {
 				continue // deleting never restarts an engine that is not running
 			}
@@ -131,9 +132,12 @@ func TestSettingsOpMovedEngineStillServes(t *testing.T) {
 				saved := f.overrideContent("lmstudio")
 
 				var err error
-				if op == "set port" {
+				switch op {
+				case "set port":
 					_, err = f.e.SetPort(context.Background(), "lmstudio", next)
-				} else {
+				case "restart":
+					err = f.e.Restart(context.Background(), "lmstudio")
+				default:
 					_, err = f.e.lmsModelAction(context.Background(), st, op, st.manifest.Actions[op], json.RawMessage(`{"model":"demo/m"}`))
 				}
 				if err == nil || err.Error() != changedElsewhere {
@@ -177,8 +181,10 @@ func TestSettingsOpActionWaitsForOperation(t *testing.T) {
 	if err := remove(ctx); !errors.Is(err, context.DeadlineExceeded) || len(requests) != 0 {
 		t.Errorf("during an operation: err=%s requests=%d", plain(err), len(requests))
 	}
+	bounded, stop := context.WithTimeout(context.Background(), 20*time.Second)
+	defer stop()
 	done := make(chan error, 1)
-	go func() { done <- remove(context.Background()) }()
+	go func() { done <- remove(bounded) }()
 	st.unlockOperation()
 	if err := <-done; err != nil || len(requests) != 1 {
 		t.Errorf("after the operation: err=%s requests=%d", plain(err), len(requests))
@@ -189,7 +195,75 @@ func TestSettingsOpActionWaitsForOperation(t *testing.T) {
 	st.mu.Unlock()
 	st.lockOperation()
 	defer st.unlockOperation()
-	if err := remove(context.Background()); err == nil || !strings.Contains(err.Error(), "is not running") {
+	if err := remove(bounded); err == nil || !strings.Contains(err.Error(), "is not running") {
 		t.Errorf("an engine that is off: %s", plain(err))
+	}
+}
+
+// A cancel during the probe must not leave the saved port in memory: the next
+// change would not probe again and would report a change that did not happen.
+func TestSettingsOpCanceledProbeChecksAgain(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installLMSActions(true)
+	old, moved, next := f.ports["lmstudio"], fixturePort(t), fixturePort(t)
+	if code := f.settingsPeer("port", "lmstudio", moved); code != 0 {
+		t.Fatalf("peer exit %d", code)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(moved))
+	if err != nil {
+		t.Fatal("listen on the moved port")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var cut atomic.Bool
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cut.CompareAndSwap(false, true) {
+			cancel()
+			<-r.Context().Done()
+			return
+		}
+		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+	}))
+	_ = server.Listener.Close()
+	server.Listener = l
+	server.Start()
+	t.Cleanup(server.Close)
+	st := f.adoptedOn("lmstudio", old)
+
+	if _, err := f.e.SetPort(ctx, "lmstudio", next); !errors.Is(err, context.Canceled) {
+		t.Fatalf("not canceled: %s", plain(err))
+	}
+	st.mu.Lock()
+	port, configured := st.port, st.plat.Runtime.Port
+	st.mu.Unlock()
+	if port != old || configured != old {
+		t.Errorf("the moved port stayed in memory: listener old=%t configured old=%t", port == old, configured == old)
+	}
+	again, stop := context.WithTimeout(context.Background(), 20*time.Second)
+	defer stop()
+	if _, err := f.e.SetPort(again, "lmstudio", next); err == nil || err.Error() != changedElsewhere {
+		t.Errorf("the next call: %s", plain(err))
+	}
+}
+
+// The desktop gives up on a model action after two minutes, so an action may not
+// wait that long for this process's own operation and then run.
+func TestSettingsOpActionWaitIsBounded(t *testing.T) {
+	f := newSettingsFix(t)
+	previous := actionLockWait
+	actionLockWait = 200 * time.Millisecond
+	t.Cleanup(func() { actionLockWait = previous })
+	if previous != time.Minute {
+		t.Errorf("the wait is %s", previous)
+	}
+	st := f.adoptedOn("ollama", fixturePort(t))
+	st.manifest.Actions = map[string]Action{"delete_model": {HTTP: &ActionHTTP{Method: "DELETE", Path: "/api/delete"}}}
+	st.lockOperation()
+	defer st.unlockOperation()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := f.e.Action(ctx, "ollama", "delete_model", json.RawMessage(`{"name":"demo"}`))
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("the caller's own limit ended the wait: %t, err=%s", ctx.Err() != nil, plain(err))
 	}
 }

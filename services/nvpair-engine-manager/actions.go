@@ -66,6 +66,10 @@ func (e *Executor) Action(ctx context.Context, engine, action string, params jso
 	return res, nil
 }
 
+// actionLockWait bounds the wait for this process's own operation. A caller
+// gives up after two minutes, and the action must not run long after that.
+var actionLockWait = time.Minute
+
 func errNotRunning(engine string) error {
 	return fmt.Errorf("engine %q is not running", engine)
 }
@@ -79,7 +83,7 @@ func (e *Executor) checkEngineFree(ctx context.Context, st *engineState, engine 
 	if act.RemovePath == nil && len(act.Cmd) == 0 && !st.isRunning() {
 		return errNotRunning(engine)
 	}
-	ctx, cancel := context.WithTimeout(ctx, e.actionTimeout)
+	ctx, cancel := context.WithTimeout(ctx, min(e.actionTimeout, actionLockWait))
 	defer cancel()
 	if err := waitOperationLock(ctx, st); err != nil {
 		return err
