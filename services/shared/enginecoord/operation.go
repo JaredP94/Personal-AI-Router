@@ -88,6 +88,22 @@ func OpenEngine(parent string, engine Resource) (*EngineLock, error) {
 		readBoot: readBootID, update: Update}, nil
 }
 
+// RepairWaiting reports whether the record of engine is a repair waiting for a
+// restart, without taking the engine lock. The answer can be stale at once, so
+// CompleteRepair decides again under the lock.
+func RepairWaiting(parent string, engine Resource) (bool, error) {
+	names, err := namespaceOf(engine)
+	if err != nil {
+		return false, err
+	}
+	data, err := Read(parent, names.record)
+	if err != nil {
+		return false, err
+	}
+	record, err := decodeRecord(data, names.name)
+	return record != nil && record.Phase == repairPhase, err
+}
+
 // Resource is the engine whose lock this is.
 func (l *EngineLock) Resource() Resource { return l.engine }
 
