@@ -67,6 +67,37 @@ func (e *Executor) syncOverride(st *engineState, engine string) error {
 	return err
 }
 
+// errSettingsChanged refuses to change an engine that runs with settings this
+// process has not applied.
+var errSettingsChanged = errors.New("settings changed by another PAIR process; stop the engine and try again")
+
+// syncOverrideForChange is syncOverride for an operation that changes or
+// restarts an engine. When the saved port was new to this process and the
+// engine already answers there, it refuses: what this process believed about
+// the engine was wrong. The engine is adopted, as status would do. The caller
+// holds the engine lock.
+func (e *Executor) syncOverrideForChange(ctx context.Context, st *engineState, engine string) error {
+	st.mu.Lock()
+	before := st.plat.Runtime.Port
+	st.mu.Unlock()
+	if err := e.syncOverride(st, engine); err != nil {
+		return err
+	}
+	st.mu.Lock()
+	port := st.plat.Runtime.Port
+	st.mu.Unlock()
+	if port == before {
+		return ctx.Err()
+	}
+	pathInstalled, _ := e.Detect(engine)
+	probeCtx, cancel := context.WithTimeout(ctx, passiveProbeTimeout)
+	defer cancel()
+	if e.reconcilePresence(probeCtx, engine, st, pathInstalled, port, true).Identified {
+		return errSettingsChanged
+	}
+	return ctx.Err()
+}
+
 // dropMovedAdopted forgets an adopted engine whose owner moved it: the saved
 // port differs and nothing listens on the old one any more. The caller holds
 // the engine lock.
@@ -81,7 +112,13 @@ func (e *Executor) dropMovedAdopted(st *engineState, engine string, savedPort in
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), presenceRefusalWindow)
 	defer cancel()
-	if probeListener(ctx, llamaRuntimeProbes(plat.Runtime, installDir).Ready, old) != listenerProbeRefused {
+	ready := llamaRuntimeProbes(plat.Runtime, installDir).Ready
+	if probeListener(ctx, ready, old) != listenerProbeRefused {
+		return
+	}
+	installOpPoint("unanswered")
+	// As in status, one refused connection does not prove it is gone.
+	if !e.waitUnavailableContext(ctx, ready, old, presenceRefusalWindow) {
 		return
 	}
 	e.markStopped(st, engine)
@@ -102,7 +139,7 @@ func adoptSaved(st *engineState, saved Runtime) (bool, error) {
 		return false, nil
 	}
 	if st.running {
-		return false, errors.New("settings changed by another PAIR process; stop the engine and try again")
+		return false, errSettingsChanged
 	}
 	memory.Port, memory.LaunchArgs, memory.LaunchEnv = saved.Port, saved.LaunchArgs, saved.LaunchEnv
 	st.port = saved.Port
@@ -171,10 +208,7 @@ func (e *Executor) SetPort(ctx context.Context, engine string, port int) (Engine
 		if err != nil {
 			return err
 		}
-		if err := e.syncOverride(st, engine); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
+		if err := e.syncOverrideForChange(ctx, st, engine); err != nil {
 			return err
 		}
 		installOpPoint("saving")
@@ -278,10 +312,7 @@ func (e *Executor) restartAfterAction(ctx context.Context, st *engineState, engi
 		if err := blocked(held, err); err != nil {
 			return err
 		}
-		st.mu.Lock()
-		running := st.running
-		st.mu.Unlock()
-		if !running {
+		if !st.isRunning() {
 			return nil
 		}
 		_, allowStart, err := e.readIntentGate(engine)
@@ -290,6 +321,10 @@ func (e *Executor) restartAfterAction(ctx context.Context, st *engineState, engi
 		}
 		if err := e.syncOverride(st, engine); err != nil {
 			return fmt.Errorf("action %q: engine %q failed to restart: %w", action, engine, err)
+		}
+		// The check may have found the engine gone; an action starts nothing.
+		if !st.isRunning() {
+			return nil
 		}
 		slog.Info("restarting engine after action", "engine", engine, "action", action)
 		if err := e.restartUnderLock(ctx, st, engine, allowStart); err != nil {
@@ -334,18 +369,18 @@ func (e *Executor) lmsModelAction(ctx context.Context, st *engineState, action s
 			result, err = e.runLMSLoad(ctx, st, p.Model)
 			return err
 		}
-		st.mu.Lock()
-		running := st.running
-		st.mu.Unlock()
+		restart := act.RestartAfter && st.isRunning()
 		var allowStart func() error
-		if act.RestartAfter && running {
+		if restart {
 			_, allowStart, err = e.readIntentGate("lmstudio")
 			if err != nil {
 				return err
 			}
-			if err := e.syncOverride(st, "lmstudio"); err != nil {
+			if err := e.syncOverrideForChange(ctx, st, "lmstudio"); err != nil {
 				return err
 			}
+			// The check may have found the engine gone; an action starts nothing.
+			restart = st.isRunning()
 		}
 		result, err = e.dispatchAction(ctx, st, "lmstudio", action, act, params)
 		if err != nil {
@@ -360,7 +395,7 @@ func (e *Executor) lmsModelAction(ctx context.Context, st *engineState, action s
 				return err
 			}
 		}
-		if act.RestartAfter && running {
+		if restart {
 			if err := e.restartUnderLock(ctx, st, "lmstudio", allowStart); err != nil {
 				return fmt.Errorf("action %q: engine failed to restart: %w", action, err)
 			}

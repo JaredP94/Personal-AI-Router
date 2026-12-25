@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"path/filepath"
+	"strconv"
+	"testing"
+)
+
+// adoptedOn makes the manager believe it adopted the engine on port, as it did
+// before another process saved a different one.
+func (f *opFix) adoptedOn(engine string, port int) *engineState {
+	f.t.Helper()
+	st := f.state(engine)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.running, st.healthy, st.adopted, st.stopping = true, true, true, false
+	st.port, st.plat.Runtime.Port = port, port
+	return st
+}
+
+func (f *opFix) isRunning(engine string) bool {
+	st := f.state(engine)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.running
+}
+
+// The owner moved the engine and nothing listens any more: an action has no
+// running engine to restart, whatever the saved choice is.
+func TestSettingsOpMovedEngineIsNotStarted(t *testing.T) {
+	for _, intent := range []string{"off", "on"} {
+		for _, action := range []string{"delete_model", "restart after action"} {
+			t.Run(action+", saved "+intent, func(t *testing.T) {
+				f := newSettingsFix(t)
+				f.installLMSActions(true)
+				modelDir := f.setLMSDeleteRemovePath(filepath.Join(f.home, ".lmstudio", "models"), true)
+				old, moved := f.ports["lmstudio"], fixturePort(t)
+				t.Cleanup(func() { f.stopEnginesOnPorts("lmstudio", old, moved) })
+				if code := f.settingsPeer("port", "lmstudio", moved); code != 0 {
+					t.Fatalf("peer exit %d", code)
+				}
+				f.want("lmstudio", intent)
+				st := f.adoptedOn("lmstudio", old)
+
+				var err error
+				if action == "delete_model" {
+					_, err = f.e.lmsModelAction(context.Background(), st, action, st.manifest.Actions[action], json.RawMessage(`{"model":"demo/m"}`))
+				} else {
+					err = f.e.restartAfterAction(context.Background(), st, "lmstudio", "custom")
+				}
+				if err != nil || f.isRunning("lmstudio") || f.portOpen("lmstudio", moved) || f.portOpen("lmstudio", old) {
+					t.Fatalf("err=%s running=%t moved port open=%t", plain(err), f.isRunning("lmstudio"), f.portOpen("lmstudio", moved))
+				}
+				if action == "delete_model" && exists(modelDir) {
+					t.Fatal("the model was not deleted")
+				}
+			})
+		}
+	}
+}
+
+// One refused connection is not proof that the adopted engine is gone.
+func TestSettingsOpMovedNeedsConfirmedRefusal(t *testing.T) {
+	f := newSettingsFix(t)
+	old, moved := f.ports["ollama"], fixturePort(t)
+	if code := f.settingsPeer("port", "ollama", moved); code != 0 {
+		t.Fatalf("peer exit %d", code)
+	}
+	st := f.adoptedOn("ollama", old)
+	refused := false
+	installOpPoint = func(p string) {
+		if p != "unanswered" || refused {
+			return
+		}
+		refused = true
+		l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(old))
+		if err != nil {
+			t.Error("listen again on the old port")
+			return
+		}
+		t.Cleanup(func() { _ = l.Close() })
+	}
+	err := f.e.syncOverride(st, "ollama")
+	if !refused {
+		t.Fatal("the first refusal was not reached")
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if err == nil || err.Error() != changedElsewhere || !st.running || !st.adopted || st.port != old {
+		t.Fatalf("err=%s running=%t adopted=%t port kept=%t", plain(err), st.running, st.adopted, st.port == old)
+	}
+}
+
+// The engine answers on the port its owner saved. This manager has not seen it
+// there, so it may not move or restart it on what it still believes.
+func TestSettingsOpMovedEngineStillServes(t *testing.T) {
+	for _, believed := range []string{"adopted", "stopped"} {
+		for _, op := range []string{"set port", "delete_model"} {
+			if believed == "stopped" && op == "delete_model" {
+				continue // deleting never restarts an engine that is not running
+			}
+			t.Run(op+", believed "+believed, func(t *testing.T) {
+				f := newSettingsFix(t)
+				f.installLMSActions(true)
+				modelDir := f.setLMSDeleteRemovePath(filepath.Join(f.home, ".lmstudio", "models"), true)
+				old, moved, next := f.ports["lmstudio"], fixturePort(t), fixturePort(t)
+				t.Cleanup(func() { f.stopEnginesOnPorts("lmstudio", old, moved, next) })
+				if code := f.settingsPeer("port", "lmstudio", moved); code != 0 {
+					t.Fatalf("peer exit %d", code)
+				}
+				f.ports["lmstudio"] = moved
+				f.mustStartLMS()
+				st := f.adoptedOn("lmstudio", old)
+				if believed == "stopped" {
+					st.mu.Lock()
+					st.running, st.healthy, st.adopted = false, false, false
+					st.mu.Unlock()
+				}
+				f.forget()
+				saved := f.overrideContent("lmstudio")
+
+				var err error
+				if op == "set port" {
+					_, err = f.e.SetPort(context.Background(), "lmstudio", next)
+				} else {
+					_, err = f.e.lmsModelAction(context.Background(), st, op, st.manifest.Actions[op], json.RawMessage(`{"model":"demo/m"}`))
+				}
+				if err == nil || err.Error() != changedElsewhere {
+					t.Fatalf("not refused: %s", plain(err))
+				}
+				if f.overrideContent("lmstudio") != saved || f.effects() != "" || !exists(modelDir) || !f.portOpen("lmstudio", moved) || f.portOpen("lmstudio", next) {
+					t.Fatal("the refused change had an effect")
+				}
+				if err := f.e.StartWith(context.Background(), "lmstudio", startOpts{}); err != nil || !f.isRunning("lmstudio") {
+					t.Fatalf("start does not adopt it: %s", plain(err))
+				}
+			})
+		}
+	}
+}

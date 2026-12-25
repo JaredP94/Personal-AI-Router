@@ -105,6 +105,12 @@ func (st *engineState) platformSnapshot() (Platform, string) {
 	return *st.plat, st.installDir
 }
 
+func (st *engineState) isRunning() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.running
+}
+
 // lockOperation marks the entire serialized operation, including external I/O.
 func (st *engineState) lockOperation() {
 	st.opMu.Lock()
