@@ -82,8 +82,19 @@ func (p *proxyProcess) retirePortWrites() {
 func (b *Broker) recoverProxyBindFailure(engine string, generation uint64, port int) {
 	finish := b.beginPortOperation(engine)
 	defer finish()
-	// An unreadable journal blocks the engine when this operation finishes.
-	if _, explicit, _ := b.explicitEngineSettings(engine); explicit {
+	// Without the saved choice no fallback port may be picked.
+	var explicit bool
+	if err := b.retryJournalRead(func() (err error) {
+		_, explicit, err = b.explicitEngineSettings(engine)
+		return err
+	}); err != nil {
+		b.engineConfigMu.Lock()
+		b.blockUnreadableSettingsLocked(engine)
+		b.engineConfigMu.Unlock()
+		go b.retryProxyBindFailure(engine, generation, port)
+		return
+	}
+	if explicit {
 		return
 	}
 	switch engine {

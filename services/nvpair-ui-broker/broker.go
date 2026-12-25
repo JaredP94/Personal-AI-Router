@@ -198,9 +198,12 @@ type Broker struct {
 	managedPortOperations     map[string]managedPortAuthorization // guarded by engineConfigMu
 	engineSettingsEpoch       string
 	engineSettings            map[string]*engineSettingsRecord
-	engineSettingsGen         map[string]uint64 // per-engine cache change counter, guarded by engineConfigMu
-	settingsRecoveryBlocked   map[string]bool   // guarded by engineConfigMu
-	savedPortsRepaired        chan struct{}     // closed after the repair at start
+	engineSettingsGen         map[string]uint64  // per-engine cache change counter, guarded by engineConfigMu
+	settingsRecoveryBlocked   map[string]bool    // guarded by engineConfigMu
+	stopping                  <-chan struct{}    // closed at shutdown; set by Serve
+	settingsReadBlocked       map[string]bool    // blocked only by a failed read; guarded by engineConfigMu
+	savedPortsRepaired        chan struct{}      // closed after the repair at start
+	testBeforeBackendPush     func(healthy bool) // test barrier between a push decision and the push
 	settingsJournalHook       atomic.Pointer[settingsJournalHook]
 	settingsRelayMu           sync.Mutex
 	settingsCancels           map[string]context.CancelFunc
@@ -2089,7 +2092,7 @@ func (b *Broker) runWorkloadHistoryFlusher(ctx context.Context) func() {
 
 func (b *Broker) Serve(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
-	b.cancel = cancel
+	b.cancel, b.stopping = cancel, ctx.Done()
 	defer cancel()
 	// Installed before heartbeat, worker callbacks or startup notifications:
 	// cancellation must not depend on reaching readLoop or an unwind defer.

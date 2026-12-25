@@ -206,9 +206,18 @@ func (b *Broker) setProxyLocalBackend(p *proxyProcess, engine string, port int, 
 	if p == nil {
 		return
 	}
+	b.pushProxyLocalBackend(p, engine, port, healthy, p.backendSeq.Add(1))
+}
+
+// pushProxyLocalBackend drops a push that a later decision has overtaken.
+func (b *Broker) pushProxyLocalBackend(p *proxyProcess, engine string, port int, healthy bool, seq uint64) {
 	want := proxyLocalBackend{Engine: engine, Host: "127.0.0.1", Port: port, Healthy: healthy}
 	p.backendMu.Lock()
 	defer p.backendMu.Unlock()
+	if seq < p.backendSent {
+		return
+	}
+	p.backendSent = seq
 	if p.appliedBackend != nil && *p.appliedBackend == want {
 		return
 	}

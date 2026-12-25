@@ -52,6 +52,7 @@ func (b *Broker) prepareExplicitEngineSettings(engine string) bool {
 const settingsRecoveryError = "Engine settings could not be reconciled. This engine is unavailable; restart it to retry."
 
 func (b *Broker) finishSettingsRecoveryLocked(engine string, recovered bool) {
+	delete(b.settingsReadBlocked, engine)
 	if b.settingsRecoveryBlocked == nil {
 		b.settingsRecoveryBlocked = make(map[string]bool)
 	}
@@ -95,14 +96,25 @@ func (b *Broker) withdrawAvailabilityLocked(engine string) {
 		b.unregisterService(service)
 	}
 	proxy := b.settingsProxy(engine)
+	if proxy == nil {
+		return
+	}
 	go func() {
 		b.engineConfigMu.Lock()
 		blocked := b.settingsRecoveryBlocked[engine]
+		seq := proxy.backendSeq.Add(1)
 		b.engineConfigMu.Unlock()
 		if blocked {
-			b.setProxyLocalBackend(proxy, engine, 0, false)
+			b.beforeBackendPush(false)
+			b.pushProxyLocalBackend(proxy, engine, 0, false, seq)
 		}
 	}()
+}
+
+func (b *Broker) beforeBackendPush(healthy bool) {
+	if b.testBeforeBackendPush != nil {
+		b.testBeforeBackendPush(healthy)
+	}
 }
 
 // followManagedMove saves a port that PAIR moved and the manager confirmed.
@@ -143,5 +155,92 @@ func (b *Broker) repairSavedPorts(ctx context.Context) {
 			continue
 		}
 		b.followManagedMove(engine, record.Snapshot.Settings.ServerPort, launch.ServerPort)
+	}
+}
+
+var journalRetryDelays = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1600 * time.Millisecond}
+
+// retryJournalRead repeats a failed journal read for a few seconds, or until
+// shutdown. No lock may be taken for it while it waits.
+func (b *Broker) retryJournalRead(read func() error) error {
+	err := read()
+	for _, delay := range journalRetryDelays {
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-b.stopping:
+			return err
+		case <-time.After(delay):
+		}
+		err = read()
+	}
+	return err
+}
+
+func (b *Broker) isStopping() bool {
+	select {
+	case <-b.stopping:
+		return true
+	default:
+		return false
+	}
+}
+
+// blockUnreadableOllamaFacade ends a facade setup whose saved settings stay
+// unreadable: no pending backend, proxy off the compatibility port, gate open.
+func (b *Broker) blockUnreadableOllamaFacade(boundPort int) {
+	defer b.markOllamaPortReady()
+	if !b.managedOllamaFacade.Load() && b.managedOllamaBackend.Load() == 0 {
+		slog.Warn("the saved engine settings could not be read")
+		return
+	}
+	fallback := b.blockManagedOllamaFacadePending("the saved engine settings could not be read")
+	p := b.getProxy()
+	if p == nil || fallback == 0 {
+		return
+	}
+	if ready, port := p.Status(); ready {
+		boundPort = port
+	}
+	if boundPort != managedOllamaFacadePort {
+		return
+	}
+	body := settingsJSON(map[string]int{"port": fallback})
+	if _, rpcErr, err := writeProxyPort(context.Background(), p, body); err != nil || rpcErr != nil {
+		slog.Warn("failed to vacate managed Ollama facade", "err", err, "rpcErr", rpcErr)
+	}
+}
+
+// blockUnreadableSettingsLocked blocks an engine only because the journal could
+// not be read. A block for another reason stays one.
+func (b *Broker) blockUnreadableSettingsLocked(engine string) {
+	only := !b.settingsRecoveryBlocked[engine] || b.settingsReadBlocked[engine]
+	b.finishSettingsRecoveryLocked(engine, false)
+	if only {
+		if b.settingsReadBlocked == nil {
+			b.settingsReadBlocked = make(map[string]bool)
+		}
+		b.settingsReadBlocked[engine] = true
+	}
+}
+
+// recoverReadBlockedEngines runs the normal recovery once the journal can be
+// read again. The port operation admits one per engine at a time.
+func (b *Broker) recoverReadBlockedEngines() {
+	b.engineConfigMu.Lock()
+	defer b.engineConfigMu.Unlock()
+	for engine := range b.settingsReadBlocked {
+		go b.tryRecoverEngineSettingsForStart(engine)
+	}
+}
+
+// retryProxyBindFailure hands a bind failure that could not be decided back to
+// its handler after one refresh interval.
+func (b *Broker) retryProxyBindFailure(engine string, generation uint64, port int) {
+	select {
+	case <-b.stopping:
+	case <-time.After(engineReconcileInterval):
+		b.recoverProxyBindFailure(engine, generation, port)
 	}
 }

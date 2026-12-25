@@ -278,14 +278,14 @@ func (b *Broker) finishPortOperationWithin(ctx context.Context, engine string, f
 	parent, err := b.engineSettingsJournalDir()
 	if err != nil {
 		b.engineConfigMu.Lock()
-		b.finishSettingsRecoveryLocked(engine, false)
+		b.blockUnreadableSettingsLocked(engine)
 		b.engineConfigMu.Unlock()
 		return err
 	}
 	fresh, err := readSettingsJournal(parent)
 	if err != nil {
 		b.engineConfigMu.Lock()
-		b.finishSettingsRecoveryLocked(engine, false)
+		b.blockUnreadableSettingsLocked(engine)
 		b.engineConfigMu.Unlock()
 		return err
 	}
@@ -973,9 +973,15 @@ func (b *Broker) runSettingsOp(ctx context.Context, parent, engine, requestID, a
 	}
 	b.storeCachedSettingsLocked(engine, projected)
 	b.queueSettingsPublicationLocked(true)
+	pushProxy := b.settingsProxy(engine)
+	var seq uint64
+	if pushBackend && pushProxy != nil {
+		seq = pushProxy.backendSeq.Add(1)
+	}
 	b.engineConfigMu.Unlock()
-	if pushBackend {
-		b.setProxyLocalBackend(b.settingsProxy(engine), engine, launch.EffectivePort, true)
+	if pushBackend && pushProxy != nil {
+		b.beforeBackendPush(true)
+		b.pushProxyLocalBackend(pushProxy, engine, launch.EffectivePort, true, seq)
 	}
 	return ownReceipt, nil
 }
@@ -1002,7 +1008,7 @@ func (b *Broker) recoverEngineSettings() []string {
 	for _, engine := range managedSettingsEngines {
 		record := fresh[engine]
 		if err != nil {
-			b.finishSettingsRecoveryLocked(engine, false)
+			b.blockUnreadableSettingsLocked(engine)
 		} else if record != nil && (record.Snapshot.Phase == "failed" || record.Snapshot.Phase == "applying") {
 			b.settingsRecoveryBlocked[engine] = true
 			b.withdrawAvailabilityLocked(engine)
@@ -1087,7 +1093,7 @@ func (b *Broker) recoverEngineSettingsInOperation(engine string) (bool, bool) {
 	}
 	if err != nil {
 		b.engineConfigMu.Lock()
-		b.finishSettingsRecoveryLocked(engine, false)
+		b.blockUnreadableSettingsLocked(engine)
 		b.engineConfigMu.Unlock()
 		return false, false
 	}
@@ -1106,6 +1112,7 @@ func (b *Broker) recoverEngineSettingsInOperation(engine string) (bool, bool) {
 	if b.settingsRecoveryBlocked == nil {
 		b.settingsRecoveryBlocked = make(map[string]bool)
 	}
+	delete(b.settingsReadBlocked, engine)
 	b.settingsRecoveryBlocked[engine] = true
 	b.withdrawAvailabilityLocked(engine)
 	b.engineConfigMu.Unlock()
@@ -1429,6 +1436,9 @@ func (b *Broker) refreshEngineSettings(ctx context.Context) {
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		changed, read := b.refreshSettingsSnapshots(readCtx, managedSettingsEngines)
+		if read {
+			b.recoverReadBlockedEngines()
+		}
 		if !read || changed {
 			return
 		}

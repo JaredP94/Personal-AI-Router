@@ -140,12 +140,17 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 		b.engineConfigMu.Lock()
 		readGen := b.engineSettingsGenLocked("ollama")
 		b.engineConfigMu.Unlock()
-		parent, err := b.engineSettingsJournalDir()
-		if err != nil {
-			return
-		}
-		fresh, err := readSettingsJournal(parent)
-		if err != nil {
+		var fresh map[string]*engineSettingsRecord
+		if err := b.retryJournalRead(func() error {
+			parent, err := b.engineSettingsJournalDir()
+			if err == nil {
+				fresh, err = readSettingsJournal(parent)
+			}
+			return err
+		}); err != nil {
+			if !b.isStopping() {
+				b.blockUnreadableOllamaFacade(boundPort)
+			}
 			return
 		}
 		b.engineConfigMu.Lock()
@@ -163,6 +168,7 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 		}
 		var result json.RawMessage
 		var rpcErr *RPCError
+		var err error
 		current := b.ollamaPortIOUnlockedLocked(func() {
 			result, rpcErr, err = state.worker.Call(context.Background(), "engine:status", settingsJSON(map[string]string{"engine": "ollama"}))
 		})
