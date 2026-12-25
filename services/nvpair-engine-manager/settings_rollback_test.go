@@ -134,10 +134,19 @@ func TestSettingsApplyRestoresPreviousState(t *testing.T) {
 			if err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
-			next, err := freePort()
+			// Both are held until every port is chosen, so the engine that listens
+			// elsewhere in the readiness case cannot get the requested one.
+			requested, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer requested.Close()
+			elsewhere, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer elsewhere.Close()
+			next, elsewhereAddr := requested.Addr().(*net.TCPAddr).Port, elsewhere.Addr().String()
 			request.Settings.ServerPort = next
 			proxy, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -149,12 +158,14 @@ func TestSettingsApplyRestoresPreviousState(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			_ = requested.Close()
+			_ = elsewhere.Close()
 			request.Settings.LaunchText += " --parallel 3"
 			switch point {
 			case "start":
 				request.Settings.LaunchText += " --fail-launch private-value"
 			case "readiness":
-				request.Settings.LaunchText = "FAKE_ADDR=127.0.0.1:0 " + request.Settings.LaunchText
+				request.Settings.LaunchText = "FAKE_ADDR=" + elsewhereAddr + " " + request.Settings.LaunchText
 				settingsState(t, e).plat.Runtime.Ready.TimeoutS = 1
 			}
 			result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(_ context.Context, rollback bool) error {

@@ -20,7 +20,7 @@ import (
 )
 
 // The install and uninstall operations under an engine lock. The caller holds
-// the engine's operation lock and held. No production path calls them yet.
+// the engine's operation lock and held.
 
 var (
 	installOpDiskImage    = installAppFromDiskImage
