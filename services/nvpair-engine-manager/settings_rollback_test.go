@@ -34,7 +34,7 @@ func TestSettingsRollbackNeverWidensPreviousBind(t *testing.T) {
 			return nil
 		}
 		return fmt.Errorf("bind failed")
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil || !result.Running {
 		t.Fatal("previous running state not restored")
 	}
@@ -64,7 +64,7 @@ func TestSettingsRollbackSurvivesApplyCancellation(t *testing.T) {
 		}
 		cancel()
 		return ctx.Err()
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil || !result.Running || result.LaunchText != previous.LaunchText || !strings.Contains(err.Error(), "previous settings were restored") {
 		t.Fatal("cancellation abandoned compensation")
 	}
@@ -94,7 +94,7 @@ func TestSettingsRollbackPersistenceFailureLeavesEngineStopped(t *testing.T) {
 			t.Fatal(err)
 		}
 		return fmt.Errorf("bind failed")
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil || result.Running || !strings.Contains(err.Error(), "restoration failed") {
 		t.Fatal("failed persistence compensation restarted the engine or reported success")
 	}
@@ -109,7 +109,7 @@ func TestSettingsApplyRestoresPreviousState(t *testing.T) {
 			request := settingsRequest(t, e)
 			if point != "persist" {
 				request.Settings.LaunchText += " --parallel 2"
-				if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+				if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -197,7 +197,7 @@ func TestSettingsApplyRestoresPreviousState(t *testing.T) {
 					return fmt.Errorf("private-value")
 				}
 				return nil
-			})
+			}, allowAdmit, allowSettle)
 			if err == nil {
 				t.Fatal("failed apply reported success")
 			}

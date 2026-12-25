@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -156,8 +157,11 @@ func TestSettingsCallbackJoinIsBounded(t *testing.T) {
 	request := h.request(t)
 	request.Settings.LaunchText += " --join-bound"
 	h.entered, h.release = make(chan struct{}, 1), make(chan struct{})
-	done := make(chan settingsReceipt, 1)
-	go func() { receipt, _ := h.b.applyEngineSettings(context.Background(), request, ""); done <- receipt }()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.b.applyEngineSettings(context.Background(), request, "")
+		done <- err
+	}()
 	select {
 	case <-h.entered:
 	case <-time.After(time.Second):
@@ -177,10 +181,8 @@ func TestSettingsCallbackJoinIsBounded(t *testing.T) {
 	defer operation.Callbacks.Done()
 	close(h.release)
 	select {
-	case receipt := <-done:
-		if receipt.Phase != "failed" {
-			t.Fatalf("unjoined callback accepted: %+v", receipt)
-		}
+	case err := <-done:
+		assertSettingsUnresolved(t, h, err)
 	case <-time.After(proxyCallTimeout + portFenceTimeout + time.Second):
 		t.Fatal("Apply callback join is unbounded")
 	}
@@ -199,6 +201,7 @@ func TestSettingsCallbackJoinIsBounded(t *testing.T) {
 func TestSettingsCallbackCancellationJoinsBeforeApplyReturns(t *testing.T) {
 	h := newSettingsHarness(t)
 	request := h.request(t)
+	request.Settings.LaunchText += " --fence"
 	worker, codec := newTestRPCWorkerPipe(t)
 	h.b.setEngineMgr(worker)
 	proxyWorker, proxyCodec := newTestRPCWorkerPipe(t)
@@ -235,6 +238,15 @@ func TestSettingsCallbackCancellationJoinsBeforeApplyReturns(t *testing.T) {
 				h.b.handleEngineSettingsRead(settingsJSON(settings.Relay{ID: "borrowed", Method: "rebind", Request: settings.Request{Engine: "ollama", RequestID: configure.OperationID, Settings: configure.Settings}}))
 				<-entered
 				_ = codec.RespondError(msg.ID, -32000, "configure failed")
+			} else if msg.Method == "engine:preview-launch" {
+				var candidate settings.Request
+				_ = json.Unmarshal(msg.Params, &candidate)
+				_ = codec.Respond(msg.ID, settings.Preview{Settings: candidate.Settings})
+			} else if msg.Method == "engine:get-launch" {
+				h.launchMu.Lock()
+				current := h.launch
+				h.launchMu.Unlock()
+				_ = codec.Respond(msg.ID, current)
 			} else if msg.IsRequest() {
 				_ = codec.Respond(msg.ID, settings.LaunchState{})
 			}
@@ -242,11 +254,10 @@ func TestSettingsCallbackCancellationJoinsBeforeApplyReturns(t *testing.T) {
 	}()
 	done := make(chan error, 1)
 	go func() {
-		h.b.engineConfigMu.Lock()
-		record := h.b.engineSettings["ollama"]
-		record.Previous = request.Settings
-		err := h.b.runSettingsOperationLocked(context.Background(), "ollama", record)
-		h.b.engineConfigMu.Unlock()
+		receipt, err := h.b.applyEngineSettings(context.Background(), request, "")
+		if err == nil && receipt.Phase == "failed" {
+			err = errors.New("apply failed")
+		}
 		done <- err
 	}()
 	select {

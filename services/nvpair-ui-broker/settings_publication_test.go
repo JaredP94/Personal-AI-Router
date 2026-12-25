@@ -104,7 +104,7 @@ func TestSettingsProjectionBackpressureDoesNotHoldApplyMutex(t *testing.T) {
 	sink := &blockedSettingsSink{entered: make(chan struct{}), release: make(chan struct{}), frames: make(chan []byte, 10)}
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(sink.release) })
-	b := &Broker{engineSettingsLoaded: true, engineSettings: map[string]*engineSettingsRecord{
+	b := &Broker{engineSettings: map[string]*engineSettingsRecord{
 		"ollama": {Snapshot: settings.Snapshot{Engine: "ollama", Epoch: "fixture"}},
 	}}
 	b.setEngineMgr(&rpcWorker{peer: NewPeer(NewCodec(sink))})
@@ -112,7 +112,7 @@ func TestSettingsProjectionBackpressureDoesNotHoldApplyMutex(t *testing.T) {
 	go func() {
 		b.settingsApplyMu.Lock()
 		b.engineConfigMu.Lock()
-		b.publishSettingsLocked()
+		b.queueSettingsPublicationLocked(true)
 		b.engineConfigMu.Unlock()
 		b.settingsApplyMu.Unlock()
 		close(captured)
@@ -143,7 +143,7 @@ func TestSettingsProjectionBackpressureDoesNotHoldApplyMutex(t *testing.T) {
 		t.Fatal("worker Notify blocked another Apply")
 	}
 	b.engineConfigMu.Lock()
-	b.publishSettingsLocked()
+	b.queueSettingsPublicationLocked(true)
 	b.engineConfigMu.Unlock()
 	releaseOnce.Do(func() { close(sink.release) })
 	var previous uint64
@@ -184,7 +184,7 @@ func TestSettingsPublicationBackpressureDoesNotHoldApplyMutex(t *testing.T) {
 		h.b.settingsApplyMu.Lock()
 		h.b.engineConfigMu.Lock()
 		h.b.codec = NewCodec(sink)
-		h.b.publishSettingsLocked()
+		h.b.queueSettingsPublicationLocked(true)
 		h.b.engineConfigMu.Unlock()
 		h.b.settingsApplyMu.Unlock()
 		close(captured)

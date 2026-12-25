@@ -52,19 +52,15 @@ func (f *opFix) cancelPort(port int) error {
 	return err
 }
 
-// spoilOverride makes the save fail. forOp returns an admit that does it after
-// the override check; otherwise the file is written now.
-func (f *opFix) spoilOverride(forOp bool) func(context.Context) error {
-	write := func() {
+// spoilOverride returns an admit that writes an unusable override file, after
+// the override check has passed.
+func (f *opFix) spoilOverride() func(context.Context) error {
+	return func(context.Context) error {
 		if err := os.WriteFile(f.overridePath("ollama"), []byte(`{"engine":"wrong"}`), 0o600); err != nil {
 			f.t.Fatal("spoil override")
 		}
+		return nil
 	}
-	if !forOp {
-		write()
-		return allowAdmit
-	}
-	return func(context.Context) error { write(); return nil }
 }
 
 // effects is what the fixture saw, without the grant asked before any lock and
@@ -417,7 +413,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 		})
 		admit := allowAdmit
 		if failWrite {
-			admit = f.spoilOverride(true)
+			admit = f.spoilOverride()
 		}
 		beforeIntent := f.saved()
 		beforeSeen := f.seen()
@@ -468,7 +464,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 		})
 	}
 
-	runConfigure := func(t *testing.T, useNew bool, mode string) outcome {
+	runConfigure := func(t *testing.T, mode string) outcome {
 		f := newSettingsFix(t)
 		f.installOllamaWrapper()
 		oldPort := f.ports["ollama"]
@@ -486,7 +482,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 		})
 		admit := allowAdmit
 		if mode == "write-fail" {
-			admit = f.spoilOverride(useNew)
+			admit = f.spoilOverride()
 		}
 		if mode == "start-fail" || mode == "comp-fail" || mode == "rollback-rebind-fail" {
 			f.set("crash-ollama")
@@ -520,11 +516,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 			res settings.LaunchState
 			err error
 		)
-		if useNew {
-			res, err = f.e.configureLaunchOp(context.Background(), cfg, rebind, admit, allowSettle)
-		} else {
-			res, err = f.e.ConfigureLaunch(context.Background(), cfg, rebind)
-		}
+		res, err = f.e.ConfigureLaunch(context.Background(), cfg, rebind, admit, allowSettle)
 		if f.saved() != beforeIntent {
 			t.Fatalf("intent changed: got %q want %q", f.saved(), beforeIntent)
 		}
@@ -544,11 +536,7 @@ func TestSettingsOpSharedBodies(t *testing.T) {
 
 	for _, mode := range []string{"stopped", "running", "unchanged", "write-fail", "rebind-fail", "start-fail", "comp-fail", "rollback-rebind-fail"} {
 		t.Run("launch-"+mode, func(t *testing.T) {
-			oldOut := runConfigure(t, false, mode)
-			newOut := runConfigure(t, true, mode)
-			if oldOut != newOut {
-				t.Fatalf("mismatch:\nold=%+v\nnew=%+v", oldOut, newOut)
-			}
+			newOut := runConfigure(t, mode)
 			sigCount := strings.Count(newOut.seen, "signal-ollama")
 			serveCount := strings.Count(newOut.seen, "serve-ollama")
 			switch mode {
@@ -683,13 +671,13 @@ func TestSettingsOpBusyFromPeer(t *testing.T) {
 	if !errors.Is(err, enginecoord.ErrBusy) {
 		t.Fatalf("setPortOp: want ErrBusy, got %s", plain(err))
 	}
-	_, err = f.e.configureLaunchOp(context.Background(), settings.Configure{
+	_, err = f.e.ConfigureLaunch(context.Background(), settings.Configure{
 		Engine:      "ollama",
 		OperationID: "op-busy",
 		Settings:    settings.Config{ServerPort: fixturePort(t), ProxyPort: fixturePort(t), LaunchText: "--busy"},
 	}, func(context.Context, bool) error { rebindCalled = true; return nil }, allowAdmit, allowSettle)
 	if !errors.Is(err, enginecoord.ErrBusy) || rebindCalled {
-		t.Fatalf("configureLaunchOp: want ErrBusy and no rebind, got %s rebind=%t", plain(err), rebindCalled)
+		t.Fatalf("ConfigureLaunch: want ErrBusy and no rebind, got %s rebind=%t", plain(err), rebindCalled)
 	}
 	err = f.e.restartAfterAction(context.Background(), f.state("ollama"), "ollama", "custom_restart")
 	if !errors.Is(err, enginecoord.ErrBusy) {
@@ -776,7 +764,7 @@ func TestSettingsOpHoldsLockAcrossRebindAndCompensation(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		_, err := f.e.configureLaunchOp(context.Background(), settings.Configure{
+		_, err := f.e.ConfigureLaunch(context.Background(), settings.Configure{
 			Engine:      "ollama",
 			OperationID: "op-hold",
 			Settings:    settings.Config{ServerPort: newPort, ProxyPort: fixturePort(t), LaunchText: "--hold"},
@@ -805,7 +793,7 @@ func TestSettingsOpHoldsLockAcrossRebindAndCompensation(t *testing.T) {
 	select {
 	case <-inRebind:
 	case err := <-done:
-		t.Fatalf("configureLaunchOp returned before rebind: %s", plain(err))
+		t.Fatalf("ConfigureLaunch returned before rebind: %s", plain(err))
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for rebind")
 	}
@@ -827,7 +815,7 @@ func TestSettingsOpHoldsLockAcrossRebindAndCompensation(t *testing.T) {
 	select {
 	case <-inRollback:
 	case err := <-done:
-		t.Fatalf("configureLaunchOp returned before rollback: %s", plain(err))
+		t.Fatalf("ConfigureLaunch returned before rollback: %s", plain(err))
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for rollback")
 	}
@@ -909,12 +897,12 @@ func TestSettingsOpBlockedRecords(t *testing.T) {
 			if _, err := f.e.SetPort(context.Background(), "ollama", fixturePort(t)); !errors.Is(err, wantErr) {
 				t.Fatalf("setPortOp %s: %s", how, plain(err))
 			}
-			if _, err := f.e.configureLaunchOp(context.Background(), settings.Configure{
+			if _, err := f.e.ConfigureLaunch(context.Background(), settings.Configure{
 				Engine:      "ollama",
 				OperationID: "op-blk",
 				Settings:    settings.Config{ServerPort: fixturePort(t), ProxyPort: fixturePort(t), LaunchText: "--blk"},
 			}, func(context.Context, bool) error { rebindCalled = true; return nil }, allowAdmit, allowSettle); !errors.Is(err, wantErr) || rebindCalled {
-				t.Fatalf("configureLaunchOp %s: %s rebind=%t", how, plain(err), rebindCalled)
+				t.Fatalf("ConfigureLaunch %s: %s rebind=%t", how, plain(err), rebindCalled)
 			}
 			if err := f.e.restartAfterAction(context.Background(), f.state("ollama"), "ollama", "custom_restart"); !errors.Is(err, wantErr) {
 				t.Fatalf("restartAfterActionOp %s: %s", how, plain(err))
@@ -988,7 +976,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 				newPort := fixturePort(t)
 				t.Cleanup(func() { f.stopEnginesOnPorts("ollama", f.ports["ollama"], newPort) })
 				rebindCalled := false
-				_, err := f.e.configureLaunchOp(context.Background(), settings.Configure{
+				_, err := f.e.ConfigureLaunch(context.Background(), settings.Configure{
 					Engine:      "ollama",
 					OperationID: "op-resume",
 					Resume:      true,
@@ -1030,7 +1018,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 				t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort, newPort) })
 				beforeSeen := f.seen()
 				var flipped, rollbackCalled atomic.Bool
-				_, err := f.e.configureLaunchOp(context.Background(), settings.Configure{
+				_, err := f.e.ConfigureLaunch(context.Background(), settings.Configure{
 					Engine:      "ollama",
 					OperationID: "op-flip",
 					Settings:    settings.Config{ServerPort: newPort, ProxyPort: fixturePort(t), LaunchText: "--flip"},
@@ -1081,7 +1069,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 				t.Cleanup(func() { f.stopEnginesOnPorts("ollama", oldPort, newPort) })
 				f.set("crash-ollama")
 				var afterCrashSeen string
-				_, err := f.e.configureLaunchOp(context.Background(), settings.Configure{
+				_, err := f.e.ConfigureLaunch(context.Background(), settings.Configure{
 					Engine:      "ollama",
 					OperationID: "op-comp-flip",
 					Settings:    settings.Config{ServerPort: newPort, ProxyPort: fixturePort(t), LaunchText: "--comp"},
@@ -1179,7 +1167,7 @@ func TestSettingsOpIntentRules(t *testing.T) {
 					}
 				}
 				emitHook.Store(&onEmit)
-				_, err := f.setPort(context.Background(), "ollama", newPort, f.spoilOverride(true))
+				_, err := f.setPort(context.Background(), "ollama", newPort, f.spoilOverride())
 				if err == nil {
 					t.Fatalf("setPortOp comp %s: expected error", flip)
 				}
@@ -1418,10 +1406,10 @@ func TestSettingsOpCancel(t *testing.T) {
 				_, err := f.e.SetPort(ctx, "ollama", fixturePort(t))
 				return err
 			}},
-			// configureLaunchOp does not call prepareStart and reads ctx only
+			// ConfigureLaunch does not call prepareStart and reads ctx only
 			// after taking both locks, which we release after cancel.
-			{"configureLaunchOp", false, func(ctx context.Context) error {
-				_, err := f.e.configureLaunchOp(ctx, settings.Configure{
+			{"ConfigureLaunch", false, func(ctx context.Context) error {
+				_, err := f.e.ConfigureLaunch(ctx, settings.Configure{
 					Engine:      "ollama",
 					OperationID: "op-cancel",
 					Settings:    settings.Config{ServerPort: fixturePort(t), ProxyPort: fixturePort(t), LaunchText: "--c"},
@@ -1563,7 +1551,7 @@ func TestSettingsOpCancel(t *testing.T) {
 	})
 
 	t.Run("configure-launch-cancel-in-forward-rebind", func(t *testing.T) {
-		run := func(t *testing.T, useNew bool) (string, bool, bool, bool, string, int) {
+		run := func(t *testing.T) (string, bool, bool, bool, string, int) {
 			f := newSettingsFix(t)
 			f.installOllamaWrapper()
 			oldPort := f.ports["ollama"]
@@ -1587,11 +1575,7 @@ func TestSettingsOpCancel(t *testing.T) {
 				Settings:    settings.Config{ServerPort: newPort, ProxyPort: fixturePort(t), LaunchText: "--cf"},
 			}
 			var err error
-			if useNew {
-				_, err = f.e.configureLaunchOp(ctx, cfg, rebind, allowAdmit, allowSettle)
-			} else {
-				_, err = f.e.ConfigureLaunch(ctx, cfg, rebind)
-			}
+			_, err = f.e.ConfigureLaunch(ctx, cfg, rebind, allowAdmit, allowSettle)
 			st := f.state("ollama")
 			st.mu.Lock()
 			portRestored := st.port == oldPort && st.plat.Runtime.Port == oldPort
@@ -1599,11 +1583,7 @@ func TestSettingsOpCancel(t *testing.T) {
 			f.assertLocksFree("ollama")
 			return f.fullErr(err, oldPort, newPort), f.portOpen("ollama", oldPort), f.portOpen("ollama", newPort), portRestored, f.overrideContent("ollama"), rebinds
 		}
-		textOld, oldOpenOld, newOpenOld, portOld, ovOld, rbOld := run(t, false)
-		textNew, oldOpenNew, newOpenNew, portNew, ovNew, rbNew := run(t, true)
-		if textOld != textNew || oldOpenOld != oldOpenNew || newOpenOld != newOpenNew || portOld != portNew || ovOld != ovNew || rbOld != rbNew {
-			t.Fatalf("old/new mismatch: old=(%s,%t,%t,%t,%q,%d) new=(%s,%t,%t,%t,%q,%d)", textOld, oldOpenOld, newOpenOld, portOld, ovOld, rbOld, textNew, oldOpenNew, newOpenNew, portNew, ovNew, rbNew)
-		}
+		textNew, oldOpenNew, newOpenNew, portNew, ovNew, rbNew := run(t)
 		if !strings.Contains(textNew, "previous settings were restored") || !oldOpenNew || newOpenNew || !portNew || ovNew != "" || rbNew != 2 {
 			t.Fatalf("expected rollback restored old port/override: err=%s oldOpen=%t newOpen=%t portRestored=%t ov=%q rebinds=%d", textNew, oldOpenNew, newOpenNew, portNew, ovNew, rbNew)
 		}
@@ -1820,7 +1800,7 @@ func TestSettingsOpPrepareStartBeforeLocks(t *testing.T) {
 			return err
 		})
 	})
-	t.Run("configureLaunchOp-no-prepareStart", func(t *testing.T) {
+	t.Run("ConfigureLaunch-no-prepareStart", func(t *testing.T) {
 		f := newSettingsFix(t)
 		f.installOllamaWrapper()
 		called := false
@@ -1829,15 +1809,15 @@ func TestSettingsOpPrepareStartBeforeLocks(t *testing.T) {
 				called = true
 			}
 		}
-		if _, err := f.e.configureLaunchOp(context.Background(), settings.Configure{
+		if _, err := f.e.ConfigureLaunch(context.Background(), settings.Configure{
 			Engine:      "ollama",
 			OperationID: "op-no-prep",
 			Settings:    settings.Config{ServerPort: fixturePort(t), ProxyPort: fixturePort(t), LaunchText: "--np"},
 		}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
-			t.Fatalf("configureLaunchOp: %s", plain(err))
+			t.Fatalf("ConfigureLaunch: %s", plain(err))
 		}
 		if called {
-			t.Fatal("configureLaunchOp must not call prepare-start")
+			t.Fatal("ConfigureLaunch must not call prepare-start")
 		}
 		f.assertLocksFree("ollama")
 	})
@@ -1892,7 +1872,7 @@ func TestSettingsOpPeer(t *testing.T) {
 	case "launch":
 		_, err = f.e.ConfigureLaunch(context.Background(), settings.Configure{Engine: engine, OperationID: "op-peer",
 			Settings: settings.Config{ServerPort: port, ProxyPort: 1, LaunchText: "--peer"}},
-			func(context.Context, bool) error { return nil })
+			func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 	case "port":
 		_, err = f.e.SetPort(context.Background(), engine, port)
 	}
@@ -1940,7 +1920,7 @@ func TestSettingsOpArbitrationOrder(t *testing.T) {
 		busy := f.settingsPeer("probe", "ollama", 0) == peerExitBusy
 		events = append(events, fmt.Sprintf("%s %s held=%t", name, f.world(from, to), busy))
 	}
-	_, err := f.e.configureLaunchOp(context.Background(), launchRequest(newPort, "--order"),
+	_, err := f.e.ConfigureLaunch(context.Background(), launchRequest(newPort, "--order"),
 		func(context.Context, bool) error { note("rebind", oldPort, newPort); return nil },
 		func(context.Context) error { note("admit", oldPort, newPort); return nil },
 		func(_ context.Context, failure string) error {
@@ -1981,7 +1961,7 @@ func TestSettingsOpArbitrationOrder(t *testing.T) {
 	f.block("ollama", "this-boot")
 	events = nil
 	admit := func(context.Context) error { events = append(events, "admit"); return nil }
-	_, err = f.e.configureLaunchOp(context.Background(), launchRequest(oldPort, "--b"), allowRebind, admit, allowSettle)
+	_, err = f.e.ConfigureLaunch(context.Background(), launchRequest(oldPort, "--b"), allowRebind, admit, allowSettle)
 	_, portErr := f.setPort(context.Background(), "ollama", oldPort, admit)
 	if !errors.Is(err, enginecoord.ErrUnfinished) || !errors.Is(portErr, enginecoord.ErrUnfinished) || len(events) != 0 {
 		t.Fatalf("blocked engine: admits=%d", len(events))
@@ -2001,7 +1981,7 @@ func TestSettingsOpAdmitRefused(t *testing.T) {
 		after := 0
 		admit := func(context.Context) error { return refused }
 		snap, file, intent, seen := f.settingsSnapshot("ollama"), f.overrideContent("ollama"), f.saved(), f.effects()
-		_, err := f.e.configureLaunchOp(context.Background(), launchRequest(newPort, "--no"),
+		_, err := f.e.ConfigureLaunch(context.Background(), launchRequest(newPort, "--no"),
 			func(context.Context, bool) error { after++; return nil }, admit,
 			func(context.Context, string) error { after++; return nil })
 		if !errors.Is(err, refused) || after != 0 {
@@ -2020,7 +2000,7 @@ func TestSettingsOpAdmitRefused(t *testing.T) {
 	cancel()
 	asked := 0
 	admit := func(context.Context) error { asked++; return nil }
-	_, _ = f.e.configureLaunchOp(ctx, launchRequest(newPort, "--gone"), allowRebind, admit, allowSettle)
+	_, _ = f.e.ConfigureLaunch(ctx, launchRequest(newPort, "--gone"), allowRebind, admit, allowSettle)
 	_, _ = f.setPort(ctx, "ollama", newPort, admit)
 	if asked != 0 {
 		t.Fatalf("canceled operation asked for admission %d times", asked)
@@ -2055,7 +2035,7 @@ func TestSettingsOpSettle(t *testing.T) {
 	}
 	configure := func(ctx context.Context, text string, port int, rebind func(context.Context, bool) error, admit func(context.Context) error, settleErr error) run {
 		var r run
-		_, r.err = f.e.configureLaunchOp(ctx, launchRequest(port, text), rebind, admit, func(sctx context.Context, failure string) error {
+		_, r.err = f.e.ConfigureLaunch(ctx, launchRequest(port, text), rebind, admit, func(sctx context.Context, failure string) error {
 			r.calls++
 			r.failure = failure
 			deadline, ok := sctx.Deadline()
@@ -2235,7 +2215,7 @@ func (f *opFix) ollamaOps(port int, admitted *int) map[string]func() error {
 			return err
 		},
 		"configure": func() error {
-			_, err := f.e.configureLaunchOp(bg, launchRequest(port, "--mine"), allowRebind, admit, allowSettle)
+			_, err := f.e.ConfigureLaunch(bg, launchRequest(port, "--mine"), allowRebind, admit, allowSettle)
 			return err
 		},
 		"start":        func() error { return f.e.StartWith(bg, "ollama", startOpts{}) },
@@ -2388,7 +2368,7 @@ func TestSettingsOpOverridePerCallPort(t *testing.T) {
 	perCall()
 	meets("failed save")
 	configured := f.state("ollama").plat.Runtime.Port
-	if _, err := f.setPort(context.Background(), "ollama", fixturePort(t), f.spoilOverride(true)); err == nil {
+	if _, err := f.setPort(context.Background(), "ollama", fixturePort(t), f.spoilOverride()); err == nil {
 		t.Fatal("spoiled save succeeded")
 	}
 	st := f.state("ollama")
@@ -2714,7 +2694,7 @@ func TestSettingsOpFailureText(t *testing.T) {
 	writeFileChecked(t, f.home+"/.lmstudio/bin/lms", []byte("#!/bin/sh\n"+
 		"i=0; while [ $i -lt 200 ]; do printf 'sortie \\303\\251chou\\303\\251e '; i=$((i+1)); done\nexit 1\n"), 0o700)
 	var failure string
-	_, err := f.e.configureLaunchOp(context.Background(), settings.Configure{Engine: "lmstudio", OperationID: "op-stop",
+	_, err := f.e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "lmstudio", OperationID: "op-stop",
 		Settings: settings.Config{ServerPort: fixturePort(t), ProxyPort: 1}}, allowRebind, allowAdmit,
 		func(_ context.Context, text string) error { failure = text; return nil })
 	if err == nil || len(err.Error()) <= 1000 {

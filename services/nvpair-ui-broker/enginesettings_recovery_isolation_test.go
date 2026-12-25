@@ -80,21 +80,19 @@ func checkSettingsRecoverySwap(t *testing.T, relayed, refused bool) {
 
 	// Only seed an idle baseline, avoiding the configured-port environment
 	// lookup for a new record. Apply itself must write the failed journal.
-	f.b.engineConfigMu.Lock()
-	loadErr := f.b.loadEngineSettingsLocked()
-	if loadErr == nil && len(f.b.engineSettings) == 0 {
-		f.b.engineSettings[launch.Engine] = &engineSettingsRecord{
+	_, seedErr := updateSettingsRecord(f.b.clusterManagerConfigDir(), launch.Engine, false, func(current *engineSettingsRecord) (*engineSettingsRecord, error) {
+		if current != nil {
+			return nil, errors.New("scratch journal was not empty")
+		}
+		return &engineSettingsRecord{
 			Snapshot: settings.Snapshot{
-				NodeID: f.b.nodeID, Engine: launch.Engine, Phase: "idle", Epoch: f.b.engineSettingsEpoch,
+				NodeID: f.b.nodeID, Engine: launch.Engine, Phase: "idle",
 				Settings: previous, Revision: recoveryBaseRevision, AppliedRevision: recoveryBaseRevision,
 			},
 			Receipts: make(map[string]settingsReceipt),
-		}
-	} else if loadErr == nil {
-		loadErr = errors.New("scratch journal was not empty")
-	}
-	f.b.engineConfigMu.Unlock()
-	if loadErr != nil {
+		}, nil
+	})
+	if seedErr != nil {
 		t.Fatal("could not initialize scratch settings baseline")
 	}
 	f.b.settingsStartupPort(launch.Engine, previous.ProxyPort)
@@ -167,7 +165,6 @@ func checkSettingsRecoverySwap(t *testing.T, relayed, refused bool) {
 	// Explicitly discard the in-memory journal; recoverEngineSettings must
 	// read the scratch file on disk. The same synthetic peers stay attached.
 	f.b.engineConfigMu.Lock()
-	f.b.engineSettingsLoaded = false
 	f.b.engineSettings = nil
 	f.b.engineSettingsEpoch = ""
 	f.b.engineConfigMu.Unlock()
@@ -177,7 +174,11 @@ func checkSettingsRecoverySwap(t *testing.T, relayed, refused bool) {
 	if restore.OperationID == candidate.OperationID {
 		t.Fatal("recovery reused the candidate operation")
 	}
-	f.assertFailed(request, previous, receipt)
+	view, err := readSettingsJournal(f.b.clusterManagerConfigDir())
+	if r := view[launch.Engine]; err != nil || r == nil || r.Receipts[request.RequestID] != receipt || r.Snapshot.Settings != previous ||
+		r.Snapshot.Phase != "failed" || r.Snapshot.Revision != receipt.Revision {
+		t.Fatal("recovery configure started without the failed journal record")
+	}
 	if !f.b.engineConfigMu.TryLock() {
 		t.Fatal("recovery configure did not release the settings lock")
 	}
@@ -203,6 +204,15 @@ func checkSettingsRecoverySwap(t *testing.T, relayed, refused bool) {
 	f.assertRegistration(0)
 
 	f.portCallback(restore, "rebind", "recovery-rebind", previous.ProxyPort, false)
+	// Like engine-manager: claim the attempt and record its result before replying.
+	for _, method := range []string{"admit-attempt", "settle-attempt"} {
+		relayCtx, relayCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := f.b.handleSettingsRelayOp(relayCtx, relayCancel, settings.Relay{Method: method, Request: settings.Request{Engine: restore.Engine, RequestID: restore.OperationID}})
+		relayCancel()
+		if err != nil {
+			t.Fatal("recovery attempt was not admitted and settled")
+		}
+	}
 	f.respond(recoveryEngineSide, pending, launch)
 	f.await(recovered, false)
 	f.settle()
@@ -285,7 +295,7 @@ type recoveryIsolationFixture struct {
 
 func newRecoveryIsolationFixture(t *testing.T, relayed bool) *recoveryIsolationFixture {
 	t.Helper()
-	root := t.TempDir()
+	root := privateDir(t)
 	clusterDir := filepath.Join(root, "cluster")
 	b := &Broker{clusterDir: clusterDir, nodeID: "synthetic-target", regCache: relay.NewRegistrationCache()}
 	path, err := b.engineSettingsPath()
@@ -575,7 +585,7 @@ func (f *recoveryIsolationFixture) assertFailed(request settings.Request, previo
 	}
 	defer f.b.engineConfigMu.Unlock()
 	r := f.b.engineSettings[request.Engine]
-	if r == nil || !f.b.engineSettingsLoaded || f.b.engineSettingsError != nil || !r.Explicit || r.Resume ||
+	if r == nil || !r.Explicit || r.Resume ||
 		r.Receipts[request.RequestID] != receipt || r.Previous != previous || r.Snapshot.Settings != previous ||
 		r.Snapshot.RequestID != request.RequestID || r.Snapshot.Phase != "failed" || r.Snapshot.Error == "" ||
 		r.Snapshot.Revision != receipt.Revision || r.Snapshot.AppliedRevision != recoveryBaseRevision ||

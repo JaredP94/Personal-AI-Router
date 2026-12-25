@@ -94,7 +94,7 @@ func TestJournalOpL2ConvergenceFreshPortAndUnreadable(t *testing.T) {
 		other.Previous = other.Snapshot.Settings
 		writeRecordForTest(t, parent, other)
 
-		if err := fm.broker.finishPortOperationIfCleanOp(context.Background(), "ollama", portFenceTimeout); err != nil {
+		if err := fm.broker.finishPortOperationWithin(context.Background(), "ollama", portFenceTimeout); err != nil {
 			t.Fatalf("convergence failed: %v", err)
 		}
 		if got := fm.proxy.lastPort.Load(); got != 20103 {
@@ -117,7 +117,7 @@ func TestJournalOpL2ConvergenceFreshPortAndUnreadable(t *testing.T) {
 		fm.broker.engineConfigMu.Unlock()
 
 		makeUnreadableJournal(t, parent)
-		err := fm.broker.finishPortOperationIfCleanOp(context.Background(), "ollama", portFenceTimeout)
+		err := fm.broker.finishPortOperationWithin(context.Background(), "ollama", portFenceTimeout)
 		if err == nil {
 			t.Fatal("expected error when journal is unreadable")
 		}
@@ -247,9 +247,9 @@ func TestJournalOpL3CacheKeepsObservedFacts(t *testing.T) {
 		waitBarrier(t, inGetLaunch, "refresh in get-launch")
 
 		// get completes while refresh is in flight.
-		snap, err := fm.broker.getEngineSettingsOp(context.Background(), settings.Request{Engine: "ollama"}, "")
+		snap, err := fm.broker.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
 		if err != nil {
-			t.Fatalf("getEngineSettingsOp failed: %v", err)
+			t.Fatalf("getEngineSettings failed: %v", err)
 		}
 		if !snap.Running || !snap.Editable || snap.EffectiveServerPort != 20221 || snap.EffectiveProxyPort != 20222 {
 			t.Fatalf("get lost observed facts: running=%v editable=%v effServer=%d effProxy=%d", snap.Running, snap.Editable, snap.EffectiveServerPort, snap.EffectiveProxyPort)
@@ -313,8 +313,8 @@ func TestJournalOpL3CacheKeepsObservedFacts(t *testing.T) {
 		fm.broker.storeCachedSettingsLocked("ollama", projected)
 		fm.broker.engineConfigMu.Unlock()
 
-		if _, err := fm.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err != nil {
-			t.Fatalf("prepareEngineStartOp failed: %v", err)
+		if _, err := fm.broker.prepareEngineStart(context.Background(), "ollama", ""); err != nil {
+			t.Fatalf("prepareEngineStart failed: %v", err)
 		}
 		checkFacts := func(label string) {
 			t.Helper()
@@ -331,9 +331,9 @@ func TestJournalOpL3CacheKeepsObservedFacts(t *testing.T) {
 				t.Fatalf("%s wiped observed facts: running=%v editable=%v effServer=%d effProxy=%d", label, run, edit, effS, effP)
 			}
 		}
-		checkFacts("prepareEngineStartOp")
+		checkFacts("prepareEngineStart")
 
-		if _, err := fm.broker.applyEngineSettingsOp(context.Background(), req, ""); err != nil {
+		if _, err := fm.broker.applyEngineSettings(context.Background(), req, ""); err != nil {
 			t.Fatalf("known request apply failed: %v", err)
 		}
 		checkFacts("known-request apply")
@@ -386,7 +386,7 @@ func TestJournalOpL5RecoveryConvergenceError(t *testing.T) {
 		fm.broker.proxy = rej.proc
 		fm.broker.workersMu.Unlock()
 
-		excluded := fm.broker.recoverEngineSettingsOp()
+		excluded := fm.broker.recoverEngineSettings()
 		if !containsString(excluded, "ollama") {
 			t.Fatalf("expected ollama in excluded after proxy rejection, got %v", excluded)
 		}
@@ -413,10 +413,10 @@ func TestJournalOpL5RecoveryConvergenceError(t *testing.T) {
 		fm.broker.proxy = rej.proc
 		fm.broker.workersMu.Unlock()
 
-		if fm.broker.tryRecoverEngineSettingsForStartOp("ollama") {
-			t.Fatal("expected tryRecoverEngineSettingsForStartOp to return false when proxy rejects convergence")
+		if fm.broker.tryRecoverEngineSettingsForStart("ollama") {
+			t.Fatal("expected tryRecoverEngineSettingsForStart to return false when proxy rejects convergence")
 		}
-		if grant, err := fm.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err == nil || grant != "" {
+		if grant, err := fm.broker.prepareEngineStart(context.Background(), "ollama", ""); err == nil || grant != "" {
 			t.Fatalf("expected no grant after convergence failure, got grant=%q err=%v", grant, err)
 		}
 	})
@@ -440,7 +440,7 @@ func TestJournalOpL6RecoveryAndBlocks(t *testing.T) {
 			fm.proxy.proc.retirePortWrites()
 			return fm.defaultLaunch("ollama", 20501, "new", true), "", nil
 		})
-		recovered := fm.broker.recoverEngineSettingsForEngineOp("ollama")
+		recovered := fm.broker.recoverEngineSettingsForEngine("ollama")
 		if recovered {
 			t.Fatal("expected recovery to return false when proxy was retired during recovery")
 		}
@@ -452,7 +452,7 @@ func TestJournalOpL6RecoveryAndBlocks(t *testing.T) {
 		}
 	})
 
-	t.Run("retired-engine-never-unblocked-during-recoverEngineSettingsOp", func(t *testing.T) {
+	t.Run("retired-engine-never-unblocked-during-recoverEngineSettings", func(t *testing.T) {
 		parent, supported := opStore(t, seeded())
 		if !supported {
 			return
@@ -463,12 +463,12 @@ func TestJournalOpL6RecoveryAndBlocks(t *testing.T) {
 		fm.broker.finishSettingsRecoveryLocked("ollama", false)
 		fm.broker.engineConfigMu.Unlock()
 
-		// Hold settingsApplyMu so recoverEngineSettingsOp pauses right after
-		// its initial lock section and before recoverEngineSettingsInOperationOp.
+		// Hold settingsApplyMu so recoverEngineSettings pauses right after
+		// its initial lock section and before recoverEngineSettingsInOperation.
 		fm.broker.settingsApplyMu.Lock()
 		excludedCh := make(chan []string, 1)
 		go func() {
-			excludedCh <- fm.broker.recoverEngineSettingsOp()
+			excludedCh <- fm.broker.recoverEngineSettings()
 		}()
 
 		op := fm.broker.portOperation("ollama")
@@ -477,7 +477,7 @@ func TestJournalOpL6RecoveryAndBlocks(t *testing.T) {
 			if time.Now().After(deadline) {
 				fm.broker.settingsApplyMu.Unlock()
 				<-excludedCh
-				t.Fatal("timeout waiting for recoverEngineSettingsOp to enter ollama recovery")
+				t.Fatal("timeout waiting for recoverEngineSettings to enter ollama recovery")
 			}
 			time.Sleep(1 * time.Millisecond)
 		}
@@ -489,7 +489,7 @@ func TestJournalOpL6RecoveryAndBlocks(t *testing.T) {
 
 		excluded := <-excludedCh
 		if !blocked {
-			t.Fatal("retired ollama was observed unblocked during recoverEngineSettingsOp")
+			t.Fatal("retired ollama was observed unblocked during recoverEngineSettings")
 		}
 		if !containsString(excluded, "ollama") {
 			t.Fatalf("expected retired ollama to remain excluded, got %v", excluded)
@@ -507,7 +507,7 @@ func TestJournalOpL6RecoveryAndBlocks(t *testing.T) {
 		fm.broker.settingsRelayMu.Unlock()
 
 		makeUnreadableJournal(t, parent)
-		excluded := fm.broker.recoverEngineSettingsOp()
+		excluded := fm.broker.recoverEngineSettings()
 		if len(excluded) != len(managedSettingsEngines) {
 			t.Fatalf("expected all engines excluded on unreadable journal, got %d", len(excluded))
 		}
@@ -556,7 +556,7 @@ func TestJournalOpL7SettleConfirmed(t *testing.T) {
 		standardApplyHandler(fm, fm.defaultLaunch("ollama", 20601, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 			return fm.defaultLaunch("ollama", 20603, "new", true), "", nil
 		})
-		_, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		_, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-ours",
@@ -615,7 +615,7 @@ func TestJournalOpL7SettleConfirmed(t *testing.T) {
 				standardApplyHandler(fm, fm.defaultLaunch("ollama", 20611, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 					return fm.defaultLaunch("ollama", 20611, "new", true), "", nil
 				})
-				recovered := fm.broker.recoverEngineSettingsForEngineOp("ollama")
+				recovered := fm.broker.recoverEngineSettingsForEngine("ollama")
 				if recovered != written {
 					t.Fatalf("recovery applying uncertain (written=%v): got recovered=%v", written, recovered)
 				}
@@ -670,7 +670,7 @@ func TestJournalOpL7SettleConfirmed(t *testing.T) {
 				standardApplyHandler(fm, fm.defaultLaunch("ollama", 20621, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 					return fm.defaultLaunch("ollama", 20621, "old", true), "", nil
 				})
-				recovered := fm.broker.recoverEngineSettingsForEngineOp("ollama")
+				recovered := fm.broker.recoverEngineSettingsForEngine("ollama")
 				if recovered != written {
 					t.Fatalf("recovery failed uncertain (written=%v): got recovered=%v", written, recovered)
 				}
@@ -805,7 +805,7 @@ func TestJournalOpApplyOverFailedWhileOtherBrokerRecoversBusy(t *testing.T) {
 		return fmB.defaultLaunch("ollama", 20801, "old", true), "", nil
 	})
 	go func() {
-		bRecoverDone <- fmB.broker.recoverEngineSettingsForEngineOp("ollama")
+		bRecoverDone <- fmB.broker.recoverEngineSettingsForEngine("ollama")
 	}()
 	waitBarrier(t, bAdmitted, "broker B recovery admitted")
 
@@ -825,7 +825,7 @@ func TestJournalOpApplyOverFailedWhileOtherBrokerRecoversBusy(t *testing.T) {
 			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
 		}
 	})
-	aReceipt, aErr := fmA.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+	aReceipt, aErr := fmA.broker.applyEngineSettings(context.Background(), settings.Request{
 		Engine:           "ollama",
 		ExpectedRevision: 2,
 		RequestID:        "req-a-busy",
@@ -853,7 +853,7 @@ func TestJournalOpApplyOverFailedWhileOtherBrokerRecoversBusy(t *testing.T) {
 	standardApplyHandler(fmB2, fmB2.defaultLaunch("ollama", 20801, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 		return fmB2.defaultLaunch("ollama", 20801, "old", true), "", nil
 	})
-	if !fmB2.broker.recoverEngineSettingsForEngineOp("ollama") {
+	if !fmB2.broker.recoverEngineSettingsForEngine("ollama") {
 		t.Fatal("subsequent recovery failed to clean up")
 	}
 	after := readJournal(t, parent)["ollama"]

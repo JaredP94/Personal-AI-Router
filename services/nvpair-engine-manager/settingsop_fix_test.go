@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	settings "nvpair-shared/enginesettings"
 )
 
 // adoptedOn makes the manager believe it adopted the engine on port, as it did
@@ -107,7 +109,7 @@ func TestSettingsOpMovedNeedsConfirmedRefusal(t *testing.T) {
 // there, so it may not move or restart it on what it still believes.
 func TestSettingsOpMovedEngineStillServes(t *testing.T) {
 	for _, believed := range []string{"adopted", "stopped"} {
-		for _, op := range []string{"set port", "delete_model", "restart"} {
+		for _, op := range []string{"set port", "delete_model", "restart", "configure launch"} {
 			if believed == "stopped" && op == "delete_model" {
 				continue // deleting never restarts an engine that is not running
 			}
@@ -137,6 +139,12 @@ func TestSettingsOpMovedEngineStillServes(t *testing.T) {
 					_, err = f.e.SetPort(context.Background(), "lmstudio", next)
 				case "restart":
 					err = f.e.Restart(context.Background(), "lmstudio")
+				case "configure launch":
+					_, err = f.e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "lmstudio", OperationID: "op-moved",
+						Settings: settings.Config{ServerPort: next, ProxyPort: fixturePort(t)}},
+						func(context.Context, bool) error { t.Error("rebound"); return nil },
+						func(context.Context) error { t.Error("admitted"); return nil },
+						func(context.Context, string) error { t.Error("settled"); return nil })
 				default:
 					_, err = f.e.lmsModelAction(context.Background(), st, op, st.manifest.Actions[op], json.RawMessage(`{"model":"demo/m"}`))
 				}
@@ -265,5 +273,36 @@ func TestSettingsOpActionWaitIsBounded(t *testing.T) {
 	_, err := f.e.Action(ctx, "ollama", "delete_model", json.RawMessage(`{"name":"demo"}`))
 	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 		t.Fatalf("the caller's own limit ended the wait: %t, err=%s", ctx.Err() != nil, plain(err))
+	}
+}
+
+// The broker's request must run under the engine lock and ask to be admitted.
+func TestSettingsOpConfigureLaunchRequestAsksToBeAdmitted(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installOllamaWrapper()
+	port := fixturePort(t)
+	t.Cleanup(func() { f.stopEnginesOnPorts("ollama", f.ports["ollama"], port) })
+	b := newFakeBroker(f)
+	ours, theirs := net.Pipe()
+	defer ours.Close()
+	defer theirs.Close()
+	b.m.codec = NewCodec(ours)
+	if err := theirs.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		t.Fatal("deadline")
+	}
+	id := json.RawMessage(`1`)
+	params, err := json.Marshal(launchRequest(port, "--request"))
+	if err != nil {
+		t.Fatal("encode request")
+	}
+	if !b.m.handleSettingsMessage(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "engine:configure-launch", Params: params}) {
+		t.Fatal("not handled")
+	}
+	var reply Message
+	if err := json.NewDecoder(theirs).Decode(&reply); err != nil || reply.Error != nil {
+		t.Fatalf("no result: decoded=%t", err == nil)
+	}
+	if b.methods() != "admit-attempt rebind settle-attempt" || !b.carried("ollama", "op-arb") {
+		t.Fatalf("the request sent %q", b.methods())
 	}
 }

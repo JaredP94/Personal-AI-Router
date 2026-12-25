@@ -338,6 +338,7 @@ func (b *Broker) reconcileProxyPortOnReady(boundPort int) {
 
 func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 	defer b.wakeEngineRefresh("ollama")
+	_, explicit, journalErr := b.explicitEngineSettings("ollama")
 	b.engineConfigMu.Lock()
 	retry := false
 	defer func() {
@@ -359,11 +360,7 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 		retry = true
 		return false
 	}
-	if b.loadEngineSettingsLocked() != nil {
-		b.markOllamaPortReady()
-		return
-	}
-	if _, explicit := b.explicitEngineSettingsLocked("ollama"); explicit {
+	if journalErr != nil || explicit {
 		b.markOllamaPortReady()
 		return
 	}

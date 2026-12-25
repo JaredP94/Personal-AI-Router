@@ -298,7 +298,11 @@ func main() {
 		clusterDir:           clusterDir,
 		closeTransport:       transport.Close,
 	}
-	if err := NewBroker(codec, paths).Serve(ctx); err != nil && ctx.Err() == nil {
+	broker := NewBroker(codec, paths)
+	if _, err := broker.engineSettingsJournalDir(); err != nil {
+		slog.Warn("engine settings cannot be saved", "err", err)
+	}
+	if err := broker.Serve(ctx); err != nil && ctx.Err() == nil {
 		fatalf("broker error: %v", err)
 	}
 	slog.Info("shutdown complete")

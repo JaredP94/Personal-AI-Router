@@ -82,10 +82,8 @@ func (p *proxyProcess) retirePortWrites() {
 func (b *Broker) recoverProxyBindFailure(engine string, generation uint64, port int) {
 	finish := b.beginPortOperation(engine)
 	defer finish()
-	b.engineConfigMu.Lock()
-	_, explicit := b.explicitEngineSettingsLocked(engine)
-	b.engineConfigMu.Unlock()
-	if explicit {
+	// An unreadable journal blocks the engine when this operation finishes.
+	if _, explicit, _ := b.explicitEngineSettings(engine); explicit {
 		return
 	}
 	switch engine {

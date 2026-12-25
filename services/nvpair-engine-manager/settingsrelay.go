@@ -183,7 +183,7 @@ func (m *Manager) handleSettingsMessage(ctx context.Context, msg *Message) bool 
 				if !m.parse(msg, &configure) {
 					return
 				}
-				result, err := m.exec.ConfigureLaunch(configureCtx, configure, m.rebindCallback(configure))
+				result, err := m.configureLaunchSettings(configureCtx, configure)
 				m.respondOrErr(msg, result, err)
 			}
 		}()
@@ -222,10 +222,10 @@ func (m *Manager) settingsCallback(ctx context.Context, message settings.Relay) 
 	return err
 }
 
-// configureLaunchSettings is configureLaunchOp with the broker answering.
+// configureLaunchSettings is ConfigureLaunch with the broker answering.
 func (m *Manager) configureLaunchSettings(ctx context.Context, p settings.Configure) (settings.LaunchState, error) {
 	request := settings.Request{Engine: p.Engine, RequestID: p.OperationID}
-	return m.exec.configureLaunchOp(ctx, p, m.rebindCallback(p),
+	return m.exec.ConfigureLaunch(ctx, p, m.rebindCallback(p),
 		func(ctx context.Context) error {
 			return m.settingsCallback(ctx, settings.Relay{Method: "admit-attempt", Request: request})
 		},

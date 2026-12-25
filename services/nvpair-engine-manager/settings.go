@@ -323,29 +323,6 @@ func (e *Executor) previewLaunchLocked(st *engineState, request settings.Request
 	return result
 }
 
-// ConfigureLaunch owns the entire engine operation lock, including the narrow
-// parent rebind callback. The parent serializes settings operations, releasing
-// its journal lock during this call; the callback uses only its operation token.
-// Explicit ON/OFF intent is untouched.
-func (e *Executor) ConfigureLaunch(ctx context.Context, p settings.Configure, rebind func(context.Context, bool) error) (settings.LaunchState, error) {
-	st, err := e.state(p.Engine)
-	if err != nil {
-		return settings.LaunchState{}, err
-	}
-	// Invalidate passive observations across the entire settings operation,
-	// just like Start/Stop/SetPort; a stale probe cannot adopt a vacated port.
-	st.lockOperation()
-	defer st.unlockOperation()
-	return e.configureLaunchLocked(ctx, st, p, rebind, func(resume bool) bool {
-		if resume {
-			if enabled, known, err := readDesiredIntent(e.baseDir, p.Engine); err == nil && known && !enabled {
-				return false
-			}
-		}
-		return true
-	})
-}
-
 // configureLaunchLocked applies launch settings and compensation while the
 // caller holds st.opMu.
 func (e *Executor) configureLaunchLocked(ctx context.Context, st *engineState, p settings.Configure, rebind func(context.Context, bool) error, allowLaunch func(resume bool) bool) (settings.LaunchState, error) {

@@ -101,12 +101,11 @@ func TestLlamaSettingsRecoveryWithProxy(t *testing.T) {
 	r.Previous = s.Settings
 	r.Snapshot.Phase = "applying"
 	r.Snapshot.Settings.LaunchText = "--threads 2"
-	if err := h.b.saveEngineSettingsLocked(); err != nil {
-		t.Fatal(err)
-	}
+	saveSettings(t, h.b)
 	if excluded := h.b.recoverEngineSettings(); len(excluded) != 0 {
 		t.Fatalf("recovery blocked: %v", excluded)
 	}
+	r = h.b.engineSettings["llamacpp"]
 	if r.Snapshot.Phase != "succeeded" || r.Snapshot.Settings.ProxyPort != s.Settings.ProxyPort {
 		t.Fatalf("bad recovery: %+v", r.Snapshot)
 	}

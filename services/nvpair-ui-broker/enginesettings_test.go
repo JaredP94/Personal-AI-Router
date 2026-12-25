@@ -167,7 +167,7 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 	for _, ln := range listeners {
 		_ = ln.Close()
 	}
-	h := &settingsHarness{b: &Broker{codec: NewCodec(&bytes.Buffer{}), nodeID: "target", clusterDir: filepath.Join(t.TempDir(), "cluster")}, notifications: make(chan *Message, 100)}
+	h := &settingsHarness{b: &Broker{codec: NewCodec(&bytes.Buffer{}), nodeID: "target", clusterDir: filepath.Join(privateDir(t), "cluster")}, notifications: make(chan *Message, 100)}
 	worker, codec := newTestRPCWorkerPipe(t)
 	h.b.setEngineMgr(worker)
 	for i, engine := range []string{"ollama", "lmstudio", "omlx", "llamacpp"} {
@@ -281,6 +281,23 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 				// exactly what the broker's lock split makes possible.
 				go func(msg *Message) {
 					h.applies.Add(1)
+					var p settings.Configure
+					_ = json.Unmarshal(msg.Params, &p)
+					// Like engine-manager: claim the attempt before any effect
+					// and record the result before replying.
+					relay := func(method, failure string) error {
+						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						defer cancel()
+						return h.b.handleSettingsRelayOp(ctx, cancel, settings.Relay{Method: method, Failure: failure, Request: settings.Request{Engine: p.Engine, RequestID: p.OperationID}})
+					}
+					if err := relay("admit-attempt", ""); err != nil {
+						_ = codec.RespondError(msg.ID, -32000, "fixture attempt was not admitted")
+						return
+					}
+					refuse := func(failure string) {
+						_ = relay("settle-attempt", failure)
+						_ = codec.RespondError(msg.ID, -32000, failure)
+					}
 					if h.entered != nil {
 						h.entered <- struct{}{}
 						<-h.release
@@ -292,11 +309,9 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 							proxy.ready = false
 							proxy.readyMu.Unlock()
 						}
-						_ = codec.RespondError(msg.ID, -32000, "stop failure")
+						refuse("stop failure")
 						return
 					}
-					var p settings.Configure
-					_ = json.Unmarshal(msg.Params, &p)
 					h.launchMu.Lock()
 					h.appliedSettings = append(h.appliedSettings, p)
 					h.launchMu.Unlock()
@@ -328,7 +343,7 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 						h.launchMu.Lock()
 						h.launch = previousLaunch
 						h.launchMu.Unlock()
-						_ = codec.RespondError(msg.ID, -32000, "Settings could not be applied; previous settings were restored.")
+						refuse("Settings could not be applied; previous settings were restored.")
 						return
 					}
 					if h.fail.Load() && (!h.failOllamaOnly.Load() || p.Engine == "ollama") {
@@ -336,7 +351,7 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 						h.launchMu.Lock()
 						h.launch = previousLaunch
 						h.launchMu.Unlock()
-						_ = codec.RespondError(msg.ID, -32000, "Settings could not be applied; previous settings were restored.")
+						refuse("Settings could not be applied; previous settings were restored.")
 						return
 					}
 					h.launchMu.Lock()
@@ -355,6 +370,7 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 							t.Error("could not obstruct the fixture journal path")
 						}
 					}
+					_ = relay("settle-attempt", "")
 					_ = codec.Respond(msg.ID, current)
 				}(msg)
 			default:
@@ -529,9 +545,12 @@ func TestSettingsResultPersistenceFailureReturnsFailedReceipt(t *testing.T) {
 	p := h.request(t)
 	p.Settings.LaunchText += " --new"
 	h.failResultSave.Store(true)
-	receipt, err := h.b.applyEngineSettings(context.Background(), p, "")
-	if err != nil || receipt.Phase != "failed" || h.b.engineSettings["ollama"].Snapshot.Phase != "failed" {
-		t.Fatal("result persistence failure did not preserve the failed outcome")
+	_, err := h.b.applyEngineSettings(context.Background(), p, "")
+	h.b.engineConfigMu.Lock()
+	blocked := h.b.settingsRecoveryBlocked["ollama"]
+	h.b.engineConfigMu.Unlock()
+	if err == nil || err.Error() != settingsUnresolvedError || !blocked {
+		t.Fatalf("unsaved result was not reported as unknown: blocked=%t err=%v", blocked, err)
 	}
 }
 
@@ -540,6 +559,10 @@ func TestSettingsJournalFailureAndInterruptedRecovery(t *testing.T) {
 	p := h.request(t)
 	p.Settings.LaunchText += " --new"
 	path, _ := h.b.engineSettingsPath()
+	journal, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal("could not remove the fixture journal before blocking writes")
 	}
@@ -552,18 +575,18 @@ func TestSettingsJournalFailureAndInterruptedRecovery(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal("could not unblock writes to the fixture journal")
 	}
+	if err := os.WriteFile(path, journal, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	r := h.b.engineSettings["ollama"]
 	r.Snapshot.Settings = p.Settings
 	r.Snapshot.Revision++
 	r.Snapshot.Phase = "applying"
 	r.Resume = true
 	r.Explicit = true
-	if err := h.b.saveEngineSettingsLocked(); err != nil {
-		t.Fatal("could not save the interrupted operation fixture")
-	}
+	saveSettings(t, h.b)
 	// Simulate a fresh coordinator after its journal was written but component
 	// writes/rebind/start had not completed. The same replay handles later cuts.
-	h.b.engineSettingsLoaded = false
 	if len(h.b.recoverEngineSettings()) != 0 {
 		t.Fatal("recovery refused")
 	}
@@ -573,7 +596,7 @@ func TestSettingsJournalFailureAndInterruptedRecovery(t *testing.T) {
 	if len(h.b.recoverEngineSettings()) != 0 || h.applies.Load() != 1 {
 		t.Fatal("completed operation replayed")
 	}
-	if _, ok := h.b.explicitEngineSettings("ollama"); !ok {
+	if _, ok, err := h.b.explicitEngineSettings("ollama"); err != nil || !ok {
 		t.Fatal("explicit startup preference lost")
 	}
 }
@@ -651,9 +674,6 @@ func TestSettingsProxyMoveOntoRunningListener(t *testing.T) {
 		t.Fatalf("previous proxy binding changed: ready=%v port=%d want=%d", ready, port, before.ProxyPort)
 	}
 
-	h.b.engineConfigMu.Lock()
-	h.b.engineSettingsLoaded = false
-	h.b.engineConfigMu.Unlock()
 	snapshot, err := h.b.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
 	if err != nil {
 		t.Fatal("could not reload settings after the occupied-port rejection")
@@ -699,9 +719,6 @@ func TestSettingsProxyMoveOntoReportedRunningListener(t *testing.T) {
 		t.Fatalf("previous proxy binding changed: ready=%v port=%d want=%d", ready, port, before.ProxyPort)
 	}
 
-	h.b.engineConfigMu.Lock()
-	h.b.engineSettingsLoaded = false
-	h.b.engineConfigMu.Unlock()
 	snapshot, err := h.b.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
 	if err != nil {
 		t.Fatal("could not reload settings after the reported-listener rejection")

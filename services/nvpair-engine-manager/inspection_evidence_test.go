@@ -228,7 +228,7 @@ func TestInspectionEvidencePersistedLaunchSettings(t *testing.T) {
 			applied, err := e.ConfigureLaunch(ctx, settings.Configure{
 				Engine: "ollama", Resume: false,
 				Settings: settings.Config{ServerPort: port, ProxyPort: 23457, LaunchText: strings.TrimSpace(old.LaunchText + " " + tc.launch)},
-			}, func(context.Context, bool) error { return nil }) // no proxy rebind
+			}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle) // no proxy rebind
 			if err != nil || applied.Running || applied.ServerPort != port {
 				t.Fatal("could not save stopped fixture settings")
 			}

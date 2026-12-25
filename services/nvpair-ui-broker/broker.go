@@ -196,8 +196,6 @@ type Broker struct {
 	settingsApplyMu           sync.Mutex
 	engineConfigMu            sync.Mutex
 	managedPortOperations     map[string]managedPortAuthorization // guarded by engineConfigMu
-	engineSettingsLoaded      bool
-	engineSettingsError       error
 	engineSettingsEpoch       string
 	engineSettings            map[string]*engineSettingsRecord
 	engineSettingsGen         map[string]uint64 // per-engine cache change counter, guarded by engineConfigMu
@@ -3741,13 +3739,7 @@ func (b *Broker) relayToEngineNow(msg *Message) {
 		// The worker retries recovery before its engine lock and checks the
 		// broker's grant at doStart. Do not hold settings locks across worker
 		// lifecycle calls: their recovery callback needs those same locks.
-		defer func() {
-			b.settingsApplyMu.Lock()
-			defer b.settingsApplyMu.Unlock()
-			b.engineConfigMu.Lock()
-			defer b.engineConfigMu.Unlock()
-			b.reconcileLegacySettingsLocked()
-		}()
+		defer b.refreshCachedSettings()
 	}
 	isOllamaPortAssignment := isEnginePortAssignment && requestedEngine == "ollama"
 	if isEnginePortAssignment && b.rejectOllamaHostAliasPort(msg, requestedPort, requestedEngine) {

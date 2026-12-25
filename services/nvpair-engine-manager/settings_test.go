@@ -312,7 +312,7 @@ func TestSettingsConfigureLifecycle(t *testing.T) {
 				t.Fatalf("preview: %+v", preview)
 			}
 			rebinds := 0
-			result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { rebinds++; return nil })
+			result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { rebinds++; return nil }, allowAdmit, allowSettle)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -416,7 +416,7 @@ func TestSettingsProxyOnlyApplyPreservesEffectiveListener(t *testing.T) {
 		t.Fatalf("FF-ASSERT: proxy-only preview errors=%d conflict=%v restart=%v", len(preview.Errors), preview.Conflict != nil, preview.Restart)
 	}
 	rebinds := 0
-	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { rebinds++; return nil })
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { rebinds++; return nil }, allowAdmit, allowSettle)
 	if err != nil {
 		t.Fatalf("FF-ASSERT: proxy-only apply failed")
 	}
@@ -446,7 +446,7 @@ func TestSettingsProxyOnlyApplyPreservesEffectiveListener(t *testing.T) {
 	if len(preview.Errors) != 0 || !preview.Restart {
 		t.Fatalf("FF-ASSERT: restart preview errors=%d restart=%v", len(preview.Errors), preview.Restart)
 	}
-	result, err = e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { return nil })
+	result, err = e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 	if err != nil {
 		t.Fatalf("FF-ASSERT: restart apply failed")
 	}
@@ -469,7 +469,7 @@ func TestSettingsNoOpApplyKeepsEngineLogCapture(t *testing.T) {
 	if err != nil || len(preview.Errors) > 0 {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 		t.Fatal(err)
 	}
 	st.mu.Lock()
@@ -498,7 +498,7 @@ func TestSettingsEarlyLaunchFailureRestoresPreviousOptions(t *testing.T) {
 	p := settingsRequest(t, e)
 	p.Settings.LaunchText += " --fail-launch private-value"
 	started := time.Now()
-	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil })
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 	if err == nil || !result.Running || !strings.Contains(err.Error(), "previous settings were restored") {
 		t.Fatalf("early failure misreported: %+v %v", result, err)
 	}
@@ -520,7 +520,7 @@ func TestEarlyExitHasOneStartError(t *testing.T) {
 	e := settingsExecutor(t, false)
 	p := settingsRequest(t, e)
 	p.Settings.LaunchText += " --fail-launch"
-	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.Start(context.Background(), "ollama"); err == nil {
@@ -598,7 +598,7 @@ func TestSettingsManifestEnvironmentCanBeOverridden(t *testing.T) {
 			if preview := previewSettings(t, e, request); len(preview.Errors) != 0 {
 				t.Fatalf("rejected replacement library path %q: %+v", replacement, preview)
 			}
-			if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+			if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 				t.Fatal(err)
 			}
 			override := readSettingsOverride(t, e)
@@ -639,7 +639,7 @@ func TestSettingsSafeEditPreservesManifestEnvironment(t *testing.T) {
 			if len(actual) == 0 || actual[0] != tokens[0] {
 				t.Fatalf("safe edit lost fixed library path: %v", actual)
 			}
-			if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+			if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 				t.Fatal(err)
 			}
 			state := settingsState(t, e)
@@ -728,7 +728,7 @@ func TestSettingsSwapsLiveServerAndProxyPorts(t *testing.T) {
 		_ = proxy.Close()
 		proxy = next
 		return nil
-	})
+	}, allowAdmit, allowSettle)
 	if err != nil || !result.Running || result.EffectivePort != p.Settings.ServerPort || rebinds != 1 {
 		t.Fatalf("live swap: %+v rebinds=%d err=%v", result, rebinds, err)
 	}
@@ -747,7 +747,7 @@ func TestSettingsCommandLaunchPreservesLiteralsAndCleansFailedStart(t *testing.T
 	rt.Stop = &StopSpec{Cmd: []string{fakeEngineForTest(t), "touch", stopped}}
 	p := settingsRequest(t, e)
 	p.Settings.LaunchText += ` "{port}" "$HOME" "two words" ""`
-	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.Start(context.Background(), "ollama"); err != nil {
@@ -766,7 +766,7 @@ func TestSettingsCommandLaunchPreservesLiteralsAndCleansFailedStart(t *testing.T
 	}
 	p = settingsRequest(t, e)
 	p.Settings.LaunchText += " --fail-launch private-value"
-	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 		t.Fatal(err)
 	}
 	err = e.Start(context.Background(), "ollama")
@@ -799,7 +799,7 @@ func TestSettingsEnvironmentReachesEngineAndCanBeEditedAndRemoved(t *testing.T) 
 			p := settingsRequest(t, e)
 			p.Settings.LaunchText = prefix + " " + p.Settings.LaunchText
 			configure := func() settings.LaunchState {
-				result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil })
+				result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -888,7 +888,7 @@ func TestSettingsFailedStopLeavesSavedConfigurationIntact(t *testing.T) {
 	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error {
 		t.Error("rebound an engine that could not be stopped")
 		return nil
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil {
 		t.Fatalf("failed stop reported success: %+v", result)
 	}
@@ -914,7 +914,7 @@ func TestSettingsRejectBeforeMutationAndRestoreAcceptedFailure(t *testing.T) {
 	st.adopted = true
 	st.mu.Unlock()
 	request.Settings.LaunchText += " --new"
-	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { t.Fatal("rebound adopted engine"); return nil }); err == nil {
+	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { t.Fatal("rebound adopted engine"); return nil }, allowAdmit, allowSettle); err == nil {
 		t.Fatal("adopted process accepted")
 	}
 	assertNoSettingsOverride(t, e)
@@ -927,7 +927,7 @@ func TestSettingsRejectBeforeMutationAndRestoreAcceptedFailure(t *testing.T) {
 			return nil
 		}
 		return fmt.Errorf("bind failed")
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil || result.Running || strings.Contains(result.LaunchText, "--new") || !strings.Contains(err.Error(), "previous settings were restored") {
 		t.Fatalf("previous stopped configuration not restored: %+v %v", result, err)
 	}
@@ -1026,7 +1026,7 @@ func TestSettingsOmlxLaunchStateAndRestrictions(t *testing.T) {
 	_, err = e.ConfigureLaunch(context.Background(), settings.Configure{
 		Engine:   "omlx",
 		Settings: settings.Config{ServerPort: 9999, ProxyPort: 54321, LaunchText: ""},
-	}, func(context.Context, bool) error { return nil })
+	}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 	if err == nil {
 		t.Fatal("expected ConfigureLaunch to reject changed serverPort")
 	}
@@ -1035,7 +1035,7 @@ func TestSettingsOmlxLaunchStateAndRestrictions(t *testing.T) {
 	_, err = e.ConfigureLaunch(context.Background(), settings.Configure{
 		Engine:   "omlx",
 		Settings: settings.Config{ServerPort: 1235, ProxyPort: 54321, LaunchText: "--arg"},
-	}, func(context.Context, bool) error { return nil })
+	}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 	if err == nil {
 		t.Fatal("expected ConfigureLaunch to reject non-empty launchText")
 	}
@@ -1048,7 +1048,7 @@ func TestSettingsOmlxLaunchStateAndRestrictions(t *testing.T) {
 	}, func(context.Context, bool) error {
 		rebound = true
 		return nil
-	})
+	}, allowAdmit, allowSettle)
 	if err != nil {
 		t.Fatalf("ConfigureLaunch failed for proxyPort: %v", err)
 	}

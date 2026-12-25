@@ -173,7 +173,7 @@ func (c *publicationCapture) requireOne(label string) map[string]settings.Snapsh
 	return byEngine
 }
 
-// refreshOnce runs the real refreshEngineSettingsOp until one whole pass is
+// refreshOnce runs the real refreshEngineSettings until one whole pass is
 // done: the first launch query of the second pass proves that.
 func refreshOnce(t *testing.T, fm *fakeBrokerManager) {
 	t.Helper()
@@ -189,7 +189,7 @@ func refreshOnce(t *testing.T, fm *fakeBrokerManager) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		b.refreshEngineSettingsOp(ctx)
+		b.refreshEngineSettings(ctx)
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for fm.getLaunchCalls.Load() < want && time.Now().Before(deadline) {
@@ -201,7 +201,7 @@ func refreshOnce(t *testing.T, fm *fakeBrokerManager) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("refreshEngineSettingsOp did not stop")
+		t.Fatal("refreshEngineSettings did not stop")
 	}
 	if got < want {
 		t.Fatalf("refresh pass did not finish: %d launch queries, want %d", got, want)
@@ -320,17 +320,17 @@ func TestJournalOpN1ForeignChangeIsPublished(t *testing.T) {
 
 	actions := map[string]func(*testing.T, *fakeBrokerManager){
 		"prepare-start": func(t *testing.T, fm *fakeBrokerManager) {
-			if _, err := fm.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err != nil {
+			if _, err := fm.broker.prepareEngineStart(context.Background(), "ollama", ""); err != nil {
 				t.Fatalf("prepare-start: %v", err)
 			}
 		},
 		"known-request": func(t *testing.T, fm *fakeBrokerManager) {
-			if _, err := fm.broker.applyEngineSettingsOp(context.Background(), req, ""); err != nil {
+			if _, err := fm.broker.applyEngineSettings(context.Background(), req, ""); err != nil {
 				t.Fatalf("known request: %v", err)
 			}
 		},
 		"recover": func(t *testing.T, fm *fakeBrokerManager) {
-			if excluded := fm.broker.recoverEngineSettingsOp(); len(excluded) != 0 {
+			if excluded := fm.broker.recoverEngineSettings(); len(excluded) != 0 {
 				t.Fatalf("recovery excluded %v", excluded)
 			}
 		},
@@ -485,7 +485,7 @@ func TestJournalOpN2BothLaunchCallsFailKeepFacts(t *testing.T) {
 
 		next := publicationPorts["ollama"]
 		next.LaunchText = "next"
-		if _, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		if _, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine: "ollama", ExpectedRevision: 1, RequestID: "req-n2", Settings: next,
 		}, ""); err != nil {
 			t.Fatalf("apply: %v", err)
@@ -525,7 +525,7 @@ func TestJournalOpN2BothLaunchCallsFailKeepFacts(t *testing.T) {
 			}
 		})
 
-		if !fm.broker.recoverEngineSettingsForEngineOp("ollama") {
+		if !fm.broker.recoverEngineSettingsForEngine("ollama") {
 			t.Fatal("recovery failed")
 		}
 		requireKept(t, "cache", "succeeded", cachedSnapshot(t, fm.broker, "ollama"))

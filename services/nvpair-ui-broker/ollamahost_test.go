@@ -211,7 +211,7 @@ func brokerWithEngineInventory(t *testing.T, ports map[string]int) *Broker {
 
 func isolateOllamaHostTestConfig(t *testing.T) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := resolvedTempDir(t)
 	t.Setenv("LOCALAPPDATA", dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("HOME", dir)
@@ -418,9 +418,20 @@ func TestManagedAliasReservationSyncUsesReplacementEngineManager(t *testing.T) {
 	// Hold preparation at its first blocking RPC, replace engine-manager, then
 	// let it commit the alias. The deferred final sync must resolve this new
 	// generation at execution time rather than use the entry-time handle.
-	settingsRequest, err := settingsCodec.Read()
-	if err != nil {
-		t.Fatal(err)
+	var settingsRequest *Message
+	asked := make(chan error, 1)
+	go func() {
+		msg, err := settingsCodec.Read()
+		settingsRequest = msg
+		asked <- err
+	}()
+	select {
+	case err := <-asked:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the settings worker was never asked")
 	}
 	b.setEngineMgr(replacement)
 	if err := settingsCodec.Respond(settingsRequest.ID, map[string]bool{"value": true}); err != nil {

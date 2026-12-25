@@ -22,6 +22,7 @@ func TestPrepareStartCompletesWhilePortOperationHeld(t *testing.T) {
 			h.b.engineConfigMu.Lock()
 			h.b.engineSettings["ollama"].Snapshot.Phase = phase
 			h.b.engineConfigMu.Unlock()
+			saveSettings(t, h.b)
 			worker, replies := newTestRPCWorkerPipe(t)
 			h.b.setEngineMgr(worker)
 			finish := h.b.beginPortOperation("ollama")
@@ -63,6 +64,7 @@ func TestPortOperationConvergenceFailureBlocksStart(t *testing.T) {
 	h.b.engineConfigMu.Lock()
 	h.b.engineSettings["ollama"].Explicit = true
 	h.b.engineConfigMu.Unlock()
+	saveSettings(t, h.b)
 	worker, _ := newTestRPCWorkerPipe(t)
 	worker.peer.Close()
 	h.b.setProxy(&proxyProcess{peer: worker.peer, ready: true, port: request.Settings.ProxyPort + 1})

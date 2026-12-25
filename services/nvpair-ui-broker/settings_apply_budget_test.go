@@ -53,10 +53,10 @@ func TestSettingsApplyBudgetIncludesConcurrentSnapshot(t *testing.T) {
 	h.entered, h.release = make(chan struct{}, 1), make(chan struct{})
 	defer close(h.release)
 	const budget = 400 * time.Millisecond
-	done := make(chan settingsReceipt, 1)
+	done := make(chan error, 1)
 	go func() {
-		receipt, _ := h.b.applyEngineSettingsWithinBudget(context.Background(), request, "", settingsApplyTiming{total: budget, execution: budget / 2, cleanup: budget / 4})
-		done <- receipt
+		_, err := h.b.applyEngineSettingsWithinBudget(context.Background(), request, "", settingsApplyTiming{total: budget, execution: budget / 2, cleanup: budget / 4})
+		done <- err
 	}()
 	select {
 	case <-h.entered:
@@ -73,10 +73,8 @@ func TestSettingsApplyBudgetIncludesConcurrentSnapshot(t *testing.T) {
 		read <- err
 	}()
 	select {
-	case receipt := <-done:
-		if receipt.Phase != "failed" {
-			t.Fatalf("expired configure: %+v", receipt)
-		}
+	case err := <-done:
+		assertSettingsUnresolved(t, h, err)
 	case <-time.After(budget * 14 / 12):
 		t.Fatal("concurrent snapshot pushed Apply past desktop envelope")
 	}
@@ -100,6 +98,7 @@ func TestSettingsApplyBudgetIncludesFinalConvergence(t *testing.T) {
 	h.b.engineConfigMu.Lock()
 	h.b.engineSettings["ollama"].Explicit = true
 	h.b.engineConfigMu.Unlock()
+	saveSettings(t, h.b)
 	cancellation := make(chan struct{})
 	go func() {
 		for {
@@ -152,11 +151,11 @@ func TestSettingsApplyBudgetIncludesExecutionAndCallbackJoin(t *testing.T) {
 	h.entered, h.release = make(chan struct{}, 1), make(chan struct{})
 	defer close(h.release)
 	const budget = 400 * time.Millisecond
-	done := make(chan settingsReceipt, 1)
+	done := make(chan error, 1)
 	started := time.Now()
 	go func() {
-		receipt, _ := h.b.applyEngineSettingsWithinBudget(context.Background(), request, "", settingsApplyTiming{total: budget, execution: budget / 2, cleanup: budget / 4})
-		done <- receipt
+		_, err := h.b.applyEngineSettingsWithinBudget(context.Background(), request, "", settingsApplyTiming{total: budget, execution: budget / 2, cleanup: budget / 4})
+		done <- err
 	}()
 	select {
 	case <-h.entered:
@@ -172,10 +171,8 @@ func TestSettingsApplyBudgetIncludesExecutionAndCallbackJoin(t *testing.T) {
 	h.b.settingsRelayMu.Unlock()
 	defer operation.Callbacks.Done()
 	select {
-	case receipt := <-done:
-		if receipt.Phase != "failed" {
-			t.Fatalf("expired operation did not fail safely: %+v", receipt)
-		}
+	case err := <-done:
+		assertSettingsUnresolved(t, h, err)
 	case <-time.After(budget * 14 / 12):
 		t.Fatal("execution/join restarted the Apply budget")
 	}

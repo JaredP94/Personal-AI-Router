@@ -80,7 +80,7 @@ func waitProjectionForEngine(t *testing.T, ch <-chan []settings.Snapshot, engine
 }
 
 // Managed moves still refuse a changed state and never start recovery from an
-// operation id in prepareEngineStartOp.
+// operation id in prepareEngineStart.
 func TestJournalOpManagedPortStartGate(t *testing.T) {
 	t.Run("managed-move-changed-state-still-refused", func(t *testing.T) {
 		parent, supported := opStore(t, seeded())
@@ -122,11 +122,11 @@ func TestJournalOpManagedPortStartGate(t *testing.T) {
 			"mv-2": {Engine: "ollama", State: state},
 		}
 		fm.broker.engineConfigMu.Unlock()
-		if _, err := fm.broker.prepareEngineStartOp(context.Background(), "ollama", "mv-2"); err == nil {
+		if _, err := fm.broker.prepareEngineStart(context.Background(), "ollama", "mv-2"); err == nil {
 			t.Fatal("managed move prepare-start unexpectedly granted on failed record")
 		}
 		if fm.configureCalls.Load() != 0 {
-			t.Fatalf("prepareEngineStartOp started recovery for operation id: %d calls", fm.configureCalls.Load())
+			t.Fatalf("prepareEngineStart started recovery for operation id: %d calls", fm.configureCalls.Load())
 		}
 	})
 }
@@ -167,11 +167,11 @@ func TestJournalOpJ4ViewDoesNotRollBackCache(t *testing.T) {
 		gotCh := make(chan settings.Snapshot, 1)
 		errCh := make(chan error, 1)
 		go func() {
-			s, err := fm.broker.getEngineSettingsOp(context.Background(), settings.Request{Engine: "ollama"}, "")
+			s, err := fm.broker.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
 			gotCh <- s
 			errCh <- err
 		}()
-		waitBarrier(t, inGetLaunch, "getEngineSettingsOp in get-launch")
+		waitBarrier(t, inGetLaunch, "getEngineSettings in get-launch")
 
 		settled, err := settleAttempt(parent, "ollama", "a1", "")
 		if err != nil {
@@ -183,11 +183,11 @@ func TestJournalOpJ4ViewDoesNotRollBackCache(t *testing.T) {
 
 		close(releaseGetLaunch)
 		if err := <-errCh; err != nil {
-			t.Fatalf("getEngineSettingsOp failed: %v", err)
+			t.Fatalf("getEngineSettings failed: %v", err)
 		}
 		got := <-gotCh
 		if got.Phase != "succeeded" {
-			t.Fatalf("getEngineSettingsOp returned stale phase %q (want succeeded)", got.Phase)
+			t.Fatalf("getEngineSettings returned stale phase %q (want succeeded)", got.Phase)
 		}
 		fm.broker.engineConfigMu.Lock()
 		cachedPhase := fm.broker.engineSettings["ollama"].Snapshot.Phase
@@ -305,7 +305,7 @@ func TestJournalOpJ5PublishedFactsNotInJournal(t *testing.T) {
 		standardApplyHandler(fm, launch, func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 			return launch, "", nil
 		})
-		if _, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		if _, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine: "ollama", RequestID: "j5-ok", ExpectedRevision: 1,
 			Settings: settings.Config{ServerPort: 19501, ProxyPort: 19502, LaunchText: "next"},
 		}, ""); err != nil {
@@ -326,7 +326,7 @@ func TestJournalOpJ5PublishedFactsNotInJournal(t *testing.T) {
 		standardApplyHandler(fm, launch, func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 			return launch, "apply failed", nil
 		})
-		if _, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		if _, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine: "ollama", RequestID: "j5-fail", ExpectedRevision: 2,
 			Settings: settings.Config{ServerPort: 19501, ProxyPort: 19502, LaunchText: "bad"},
 		}, ""); err != nil {
@@ -373,7 +373,7 @@ func TestJournalOpJ5PublishedFactsNotInJournal(t *testing.T) {
 			}
 			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
 		})
-		if !fm.broker.recoverEngineSettingsForEngineOp("ollama") {
+		if !fm.broker.recoverEngineSettingsForEngine("ollama") {
 			t.Fatal("recovery failed")
 		}
 		snap := waitProjectionForEngine(t, projCh, "ollama", func(s settings.Snapshot) bool {
@@ -406,7 +406,7 @@ func TestJournalOpJ6ProxyConvergence(t *testing.T) {
 		standardApplyHandler(fm, launch, func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 			return launch, "__NO_SETTLE__", &RPCError{Code: -32000, Message: "lost"}
 		})
-		_, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		_, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine: "ollama", RequestID: "j6-unres", ExpectedRevision: 1,
 			Settings: settings.Config{ServerPort: 19601, ProxyPort: 19602, LaunchText: "next"},
 		}, "")
@@ -447,7 +447,7 @@ func TestJournalOpJ6ProxyConvergence(t *testing.T) {
 		fm.broker.engineConfigMu.Lock()
 		fm.broker.storeCachedSettingsLocked("ollama", rec)
 		fm.broker.engineConfigMu.Unlock()
-		_, _ = fm.broker.applyEngineSettingsOp(context.Background(), req, "")
+		_, _ = fm.broker.applyEngineSettings(context.Background(), req, "")
 		if fm.proxy.portWrites.Load() != 0 {
 			t.Fatalf("unexpected proxy write while another broker is applying: %d", fm.proxy.portWrites.Load())
 		}
@@ -464,7 +464,7 @@ func TestJournalOpJ6ProxyConvergence(t *testing.T) {
 		}
 		fm := newFakeBrokerManager(t, parent, 19699) // differs from saved 19622
 		fm.broker.ollamaProxyStartupPort.Store(19622)
-		if !fm.broker.recoverEngineSettingsForEngineOp("ollama") {
+		if !fm.broker.recoverEngineSettingsForEngine("ollama") {
 			t.Fatal("expected clean recovery to succeed")
 		}
 		if fm.proxy.portWrites.Load() == 0 || fm.proxy.lastPort.Load() != 19622 {
@@ -495,7 +495,7 @@ func TestJournalOpJ6ProxyConvergence(t *testing.T) {
 			}
 			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
 		})
-		if !fm.broker.recoverEngineSettingsForEngineOp("ollama") {
+		if !fm.broker.recoverEngineSettingsForEngine("ollama") {
 			t.Fatal("expected recovery of settled failure to succeed")
 		}
 		if fm.proxy.portWrites.Load() == 0 || fm.proxy.lastPort.Load() != 19632 {
@@ -522,7 +522,7 @@ func TestJournalOpJ7RetiredProxyAndNewerRequest(t *testing.T) {
 			fm.proxy.proc.retirePortWrites()
 			return launch, "", nil
 		})
-		_, _ = fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		_, _ = fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine: "ollama", RequestID: "j7-ret", ExpectedRevision: 1,
 			Settings: settings.Config{ServerPort: 19701, ProxyPort: 19702, LaunchText: "next"},
 		}, "")
@@ -584,7 +584,7 @@ func TestJournalOpJ7RetiredProxyAndNewerRequest(t *testing.T) {
 				}
 			}
 		})
-		receipt, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		receipt, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine: "ollama", RequestID: "j7-mine", ExpectedRevision: 1,
 			Settings: settings.Config{ServerPort: 19711, ProxyPort: 19712, LaunchText: "next"},
 		}, "")

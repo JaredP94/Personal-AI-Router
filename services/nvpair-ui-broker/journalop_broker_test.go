@@ -464,7 +464,7 @@ func TestJournalOpPausedAfterAdmit(t *testing.T) {
 		err error
 	}, 1)
 	go func() {
-		r, err := fmA.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		r, err := fmA.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-pause",
@@ -480,7 +480,7 @@ func TestJournalOpPausedAfterAdmit(t *testing.T) {
 	before := journalOpBytes(t, parent)
 	pwBefore := fmB.proxy.portWrites.Load()
 
-	excluded := fmB.broker.recoverEngineSettingsOp()
+	excluded := fmB.broker.recoverEngineSettings()
 	if !containsString(excluded, "ollama") {
 		t.Fatalf("B recovery did not exclude ollama while A was admitted: %v", excluded)
 	}
@@ -488,7 +488,7 @@ func TestJournalOpPausedAfterAdmit(t *testing.T) {
 	if fmB.proxy.portWrites.Load() != pwBefore {
 		t.Fatal("B recovery wrote proxy port although not admitted")
 	}
-	if grant, err := fmB.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err == nil || grant != "" {
+	if grant, err := fmB.broker.prepareEngineStart(context.Background(), "ollama", ""); err == nil || grant != "" {
 		t.Fatalf("B prepare-start granted while A was admitted: grant=%q err=%v", grant, err)
 	}
 	requireUnchanged(t, parent, before)
@@ -500,7 +500,7 @@ func TestJournalOpPausedAfterAdmit(t *testing.T) {
 	}
 
 	// Next prepare-start on B sees succeeded and grants.
-	grant, err := fmB.broker.prepareEngineStartOp(context.Background(), "ollama", "")
+	grant, err := fmB.broker.prepareEngineStart(context.Background(), "ollama", "")
 	if err != nil || grant == "" {
 		t.Fatalf("B prepare-start refused after A settled: grant=%q err=%v", grant, err)
 	}
@@ -555,7 +555,7 @@ func TestJournalOpOvertakenBeforeAdmission(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := fmA.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		_, err := fmA.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-a",
@@ -615,7 +615,7 @@ func TestJournalOpLateReclaim(t *testing.T) {
 		err error
 	}, 1)
 	go func() {
-		r, err := fmB.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		r, err := fmB.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-late",
@@ -666,7 +666,7 @@ func TestJournalOpLateReclaim(t *testing.T) {
 		}
 		return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
 	})
-	if !fmA.broker.recoverEngineSettingsForEngineOp("ollama") {
+	if !fmA.broker.recoverEngineSettingsForEngine("ollama") {
 		t.Fatal("later recovery did not repair unresolved record")
 	}
 	after := readJournal(t, parent)["ollama"]
@@ -705,7 +705,7 @@ func TestJournalOpManagerCrashAndGiveUp(t *testing.T) {
 			}
 			return nil, &RPCError{Code: -32000, Message: "unexpected: " + method}
 		})
-		r, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		r, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-die-before",
@@ -738,7 +738,7 @@ func TestJournalOpManagerCrashAndGiveUp(t *testing.T) {
 		standardApplyHandler(fm, fm.defaultLaunch("ollama", 18311, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 			return settings.LaunchState{}, "__NO_SETTLE__", &RPCError{Code: -32000, Message: "gave up after admit"}
 		})
-		_, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		_, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-giveup",
@@ -772,7 +772,7 @@ func TestJournalOpManagerCrashAndGiveUp(t *testing.T) {
 		standardApplyHandler(fm, fm.defaultLaunch("ollama", 18321, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 			return settings.LaunchState{}, "", &RPCError{Code: -32000, Message: "manager died after settle"}
 		})
-		r, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		r, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-after-settle",
@@ -811,7 +811,7 @@ func TestJournalOpSettleErrorsAndUncertain(t *testing.T) {
 		standardApplyHandler(fm, fm.defaultLaunch("ollama", 18401, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 			return fm.defaultLaunch("ollama", 18403, "new", true), "", nil
 		})
-		_, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		_, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-settle-fail",
@@ -848,7 +848,7 @@ func TestJournalOpSettleErrorsAndUncertain(t *testing.T) {
 		standardApplyHandler(fm, fm.defaultLaunch("ollama", 18411, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 			return fm.defaultLaunch("ollama", 18413, "new", true), "", nil
 		})
-		r, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		r, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-unc-written",
@@ -887,7 +887,7 @@ func TestJournalOpSettleErrorsAndUncertain(t *testing.T) {
 		standardApplyHandler(fm, fm.defaultLaunch("ollama", 18421, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 			return fm.defaultLaunch("ollama", 18423, "new", true), "", nil
 		})
-		_, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		_, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-unc-unwritten",
@@ -930,7 +930,7 @@ func TestJournalOpSettleErrorsAndUncertain(t *testing.T) {
 			}
 			return nil, &RPCError{Code: -32000, Message: "unexpected"}
 		})
-		r, err := fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		r, err := fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-bad-utf8",
@@ -968,19 +968,19 @@ func TestJournalOpApplyIdempotentAndNoChange(t *testing.T) {
 		RequestID:        "req-same",
 		Settings:         settings.Config{ServerPort: 18501, ProxyPort: 18502, LaunchText: "same"},
 	}
-	r, err := fm.broker.applyEngineSettingsOp(context.Background(), req, "")
+	r, err := fm.broker.applyEngineSettings(context.Background(), req, "")
 	if err != nil || r.Phase != "succeeded" {
 		t.Fatalf("no-change apply failed: r=%+v err=%v", r, err)
 	}
 	// Replay same request id -> same receipt, no manager call.
-	r2, err := fm.broker.applyEngineSettingsOp(context.Background(), req, "")
+	r2, err := fm.broker.applyEngineSettings(context.Background(), req, "")
 	if err != nil || r2 != r {
 		t.Fatalf("idempotent replay mismatch: r2=%+v r=%+v err=%v", r2, r, err)
 	}
 	// Changed request with same request id -> refused.
 	reqChanged := req
 	reqChanged.Settings.LaunchText = "different"
-	if _, err := fm.broker.applyEngineSettingsOp(context.Background(), reqChanged, ""); err == nil {
+	if _, err := fm.broker.applyEngineSettings(context.Background(), reqChanged, ""); err == nil {
 		t.Fatal("changed request with reused id should be refused")
 	}
 	if fm.configureCalls.Load() != 0 {
@@ -1024,10 +1024,10 @@ func TestJournalOpFailedReplayedByTwoBrokersPrepareStart(t *testing.T) {
 	makeHandler(fmA)
 	makeHandler(fmB)
 
-	if grant, err := fmA.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err != nil || grant == "" {
+	if grant, err := fmA.broker.prepareEngineStart(context.Background(), "ollama", ""); err != nil || grant == "" {
 		t.Fatalf("broker A prepare-start failed: grant=%q err=%v", grant, err)
 	}
-	if grant, err := fmB.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err != nil || grant == "" {
+	if grant, err := fmB.broker.prepareEngineStart(context.Background(), "ollama", ""); err != nil || grant == "" {
 		t.Fatalf("broker B prepare-start failed: grant=%q err=%v", grant, err)
 	}
 	mu.Lock()
@@ -1057,7 +1057,7 @@ func TestJournalOpFailedReplayedByTwoBrokersPrepareStart(t *testing.T) {
 		fm.setHandler(func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError) {
 			return nil, &RPCError{Code: -32000, Message: enginecoord.ErrBusy.Error()}
 		})
-		if grant, err := fm.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err == nil || grant != "" {
+		if grant, err := fm.broker.prepareEngineStart(context.Background(), "ollama", ""); err == nil || grant != "" {
 			t.Fatalf("prepare-start granted from stale cache: grant=%q err=%v", grant, err)
 		}
 	})
@@ -1092,7 +1092,7 @@ func TestJournalOpFailedReplayedByTwoBrokersPrepareStart(t *testing.T) {
 			}
 			return fm.defaultLaunch("ollama", 18621, "ok", true), nil
 		})
-		if grant, err := fm.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err == nil || grant != "" {
+		if grant, err := fm.broker.prepareEngineStart(context.Background(), "ollama", ""); err == nil || grant != "" {
 			t.Fatalf("prepare-start granted despite second read seeing applying: grant=%q err=%v", grant, err)
 		}
 	})
@@ -1124,9 +1124,9 @@ func TestJournalOpViewAndTwoBrokersTwoEngines(t *testing.T) {
 			}
 			return nil, &RPCError{Code: -32000, Message: "unexpected"}
 		})
-		snap, err := fm.broker.getEngineSettingsOp(context.Background(), settings.Request{Engine: "ollama"}, "")
+		snap, err := fm.broker.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
 		if err != nil {
-			t.Fatalf("getEngineSettingsOp failed: %v", err)
+			t.Fatalf("getEngineSettings failed: %v", err)
 		}
 		if snap.Settings.ServerPort != 18801 || snap.EffectiveServerPort != 18888 {
 			t.Fatalf("observed port leaked into saved settings: serverPort=%d proxyPort=%d", snap.Settings.ServerPort, snap.Settings.ProxyPort)
@@ -1139,7 +1139,7 @@ func TestJournalOpViewAndTwoBrokersTwoEngines(t *testing.T) {
 		callsBefore := fm.getLaunchCalls.Load()
 		refreshCtx, cancelRefresh := context.WithCancel(context.Background())
 		refreshDone := make(chan struct{})
-		go func() { defer close(refreshDone); fm.broker.refreshEngineSettingsOp(refreshCtx) }()
+		go func() { defer close(refreshDone); fm.broker.refreshEngineSettings(refreshCtx) }()
 		deadline := time.Now().Add(5 * time.Second)
 		for fm.getLaunchCalls.Load() < callsBefore+4 && time.Now().Before(deadline) {
 			fm.broker.wakeEngineRefresh("")
@@ -1148,7 +1148,7 @@ func TestJournalOpViewAndTwoBrokersTwoEngines(t *testing.T) {
 		cancelRefresh()
 		<-refreshDone
 		if fm.getLaunchCalls.Load() < callsBefore+1 {
-			t.Fatal("refreshEngineSettingsOp never queried launch state")
+			t.Fatal("refreshEngineSettings never queried launch state")
 		}
 		requireUnchanged(t, parent, before)
 	})
@@ -1203,13 +1203,13 @@ func TestJournalOpViewAndTwoBrokersTwoEngines(t *testing.T) {
 		olDone := make(chan struct{})
 		go func() {
 			defer close(olDone)
-			_, err1 = fm1.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+			_, err1 = fm1.broker.applyEngineSettings(context.Background(), settings.Request{
 				Engine: "ollama", ExpectedRevision: 1, RequestID: "ol-1",
 				Settings: settings.Config{ServerPort: 18903, ProxyPort: 18902, LaunchText: "o2"},
 			}, "")
 		}()
 		waitBarrier(t, olAdmitted, "ollama admitted")
-		_, err2 = fm2.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		_, err2 = fm2.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine: "lmstudio", ExpectedRevision: 1, RequestID: "lm-1",
 			Settings: settings.Config{ServerPort: 18913, ProxyPort: 18912, LaunchText: "l2"},
 		}, "")
@@ -1301,7 +1301,7 @@ func TestJournalOpTwoProcessCrash(t *testing.T) {
 			// Wait forever until parent kills this child process.
 			select {}
 		})
-		_, _ = fm.broker.applyEngineSettingsOp(context.Background(), settings.Request{
+		_, _ = fm.broker.applyEngineSettings(context.Background(), settings.Request{
 			Engine:           "ollama",
 			ExpectedRevision: 1,
 			RequestID:        "req-child-crash",
@@ -1374,7 +1374,7 @@ func TestJournalOpTwoProcessCrash(t *testing.T) {
 
 	// Prepare-start without recovery gives no grant.
 	fm := newFakeBrokerManager(t, parent, 20902)
-	if grant, err := fm.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err == nil || grant != "" {
+	if grant, err := fm.broker.prepareEngineStart(context.Background(), "ollama", ""); err == nil || grant != "" {
 		t.Fatalf("expected no grant before recovery, got grant=%q err=%v", grant, err)
 	}
 
@@ -1382,7 +1382,7 @@ func TestJournalOpTwoProcessCrash(t *testing.T) {
 	standardApplyHandler(fm, fm.defaultLaunch("ollama", 20901, "old", true), func(cfg settings.Configure) (settings.LaunchState, string, *RPCError) {
 		return fm.defaultLaunch("ollama", 20903, "new", true), "", nil
 	})
-	if !fm.broker.recoverEngineSettingsForEngineOp("ollama") {
+	if !fm.broker.recoverEngineSettingsForEngine("ollama") {
 		t.Fatal("recovery failed to reclaim and settle child attempt")
 	}
 	afterRec := readJournal(t, parent)["ollama"]
@@ -1391,7 +1391,7 @@ func TestJournalOpTwoProcessCrash(t *testing.T) {
 	}
 
 	// Next prepare-start is granted.
-	if grant, err := fm.broker.prepareEngineStartOp(context.Background(), "ollama", ""); err != nil || grant == "" {
+	if grant, err := fm.broker.prepareEngineStart(context.Background(), "ollama", ""); err != nil || grant == "" {
 		t.Fatalf("expected grant after recovery, got grant=%q err=%v", grant, err)
 	}
 }

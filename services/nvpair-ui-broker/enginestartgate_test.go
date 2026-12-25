@@ -61,6 +61,9 @@ func TestStartGateRetriesRecoveryAndWithdrawsAdvertisement(t *testing.T) {
 			record := h.b.engineSettings["ollama"]
 			record.Previous = record.Snapshot.Settings
 			record.Snapshot.Phase = phase
+			if phase != "unreadable" {
+				saveSettings(t, h.b)
+			}
 			if phase == "unreadable" {
 				path, err := h.b.engineSettingsPath()
 				if err != nil {
@@ -69,7 +72,6 @@ func TestStartGateRetriesRecoveryAndWithdrawsAdvertisement(t *testing.T) {
 				if err := os.WriteFile(path, []byte(`{"private-launch-value":`), 0600); err != nil {
 					t.Fatal(err)
 				}
-				h.b.engineSettingsLoaded = false
 			}
 			h.b.regCache = relay.NewRegistrationCache()
 			h.b.regCache.Register(noderec.RegisterParams{Service: noderec.ServiceOllama, Port: 12345})

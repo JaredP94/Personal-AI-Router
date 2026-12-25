@@ -137,7 +137,7 @@ func TestRecoveryGateAllowsApplyRollbackRestart(t *testing.T) {
 			return nil
 		}
 		return fmt.Errorf("rebind failed")
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil || !result.Running || !strings.Contains(err.Error(), "previous settings were restored") || authorizations != 1 {
 		t.Fatalf("rollback result=%+v err=%v authorizations=%d", result, err, authorizations)
 	}

@@ -138,10 +138,19 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 	defer finish()
 	for {
 		b.engineConfigMu.Lock()
-		if b.loadEngineSettingsLocked() != nil {
-			b.engineConfigMu.Unlock()
+		readGen := b.engineSettingsGenLocked("ollama")
+		b.engineConfigMu.Unlock()
+		parent, err := b.engineSettingsJournalDir()
+		if err != nil {
 			return
 		}
+		fresh, err := readSettingsJournal(parent)
+		if err != nil {
+			return
+		}
+		b.engineConfigMu.Lock()
+		// Another PAIR process may have saved a choice since the last read.
+		b.storeCachedSettingsIfUnchangedLocked("ollama", fresh["ollama"], readGen)
 		state := b.ollamaPortReconcileStateLocked()
 		if state.explicit || !state.managed {
 			b.engineConfigMu.Unlock()
@@ -154,7 +163,6 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 		}
 		var result json.RawMessage
 		var rpcErr *RPCError
-		var err error
 		current := b.ollamaPortIOUnlockedLocked(func() {
 			result, rpcErr, err = state.worker.Call(context.Background(), "engine:status", settingsJSON(map[string]string{"engine": "ollama"}))
 		})

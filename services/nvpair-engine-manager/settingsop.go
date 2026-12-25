@@ -240,11 +240,11 @@ func (e *Executor) SetPort(ctx context.Context, engine string, port int) (Engine
 	return status, nil
 }
 
-// configureLaunchOp applies launch settings and any compensation under one hold
+// ConfigureLaunch applies launch settings and any compensation under one hold
 // of both the operation lock and the engine lock, without calling prepareStart
 // or writing desired intent. The broker's operation ID authorizes starts. After
 // a successful admit, settle records the result before the locks are released.
-func (e *Executor) configureLaunchOp(ctx context.Context, p settings.Configure, rebind func(context.Context, bool) error,
+func (e *Executor) ConfigureLaunch(ctx context.Context, p settings.Configure, rebind func(context.Context, bool) error,
 	admit func(context.Context) error, settle func(context.Context, string) error) (settings.LaunchState, error) {
 	st, err := e.state(p.Engine)
 	if err != nil {
@@ -269,7 +269,7 @@ func (e *Executor) configureLaunchOp(ctx context.Context, p settings.Configure, 
 			}
 			return true
 		}
-		if err := e.syncOverride(st, p.Engine); err != nil {
+		if err := e.syncOverrideForChange(ctx, st, p.Engine); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {

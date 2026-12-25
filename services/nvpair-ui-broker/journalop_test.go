@@ -61,7 +61,7 @@ func TestJournalOpAttemptField(t *testing.T) {
 		next.Snapshot.Revision = 2
 		requireRefused(t, parent, "ollama", stale, next, errSettingsConflict)
 	})
-	t.Run("legacy-loader-and-new-reader", func(t *testing.T) {
+	t.Run("attempt-and-no-attempt", func(t *testing.T) {
 		parent, supported := journalFixture(t)
 		if !supported {
 			return
@@ -70,10 +70,6 @@ func TestJournalOpAttemptField(t *testing.T) {
 		view, err := readSettingsJournal(parent)
 		if err != nil || view["ollama"] == nil || view["ollama"].Attempt != "a1" {
 			t.Fatal("new reader did not read the attempt")
-		}
-		b := &Broker{clusterDir: filepath.Join(parent, "cluster")}
-		if err := b.loadEngineSettingsLocked(); err != nil || b.engineSettings["ollama"] == nil || b.engineSettings["ollama"].Attempt != "a1" {
-			t.Fatal("broker loader did not read the attempt")
 		}
 		writeJournalDocument(t, parent, validDocument)
 		if view, err := readSettingsJournal(parent); err != nil || view["ollama"] == nil || view["ollama"].Attempt != "" {

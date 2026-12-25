@@ -359,10 +359,7 @@ func (b *Broker) reconcileLMStudioProxyPortOnReadyForGeneration(generation uint6
 	defer b.wakeEngineRefresh("lmstudio")
 	finish := b.beginPortOperation("lmstudio")
 	defer finish()
-	b.engineConfigMu.Lock()
-	loadErr := b.loadEngineSettingsLocked()
-	_, explicit := b.explicitEngineSettingsLocked("lmstudio")
-	b.engineConfigMu.Unlock()
+	_, explicit, loadErr := b.explicitEngineSettings("lmstudio")
 	if loadErr != nil || explicit || b.lmstudioExplicitSettings.Load() {
 		if b.lmstudioProxyGeneration.Load() == generation {
 			b.markLMStudioPortReady()

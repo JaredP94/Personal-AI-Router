@@ -56,7 +56,13 @@ func TestSettingsReservesAllFourProxies(t *testing.T) {
 			if err != nil || preview.Errors["ports"] == "" {
 				t.Fatalf("other proxy port accepted: %v %v", preview.Errors, err)
 			}
-			h.b.engineSettings[engine] = &engineSettingsRecord{Explicit: true, Snapshot: settings.Snapshot{Settings: settings.Config{ProxyPort: port}}}
+			saved := settings.Config{ServerPort: reserveLoopbackPort(t), ProxyPort: port}
+			if _, err := updateSettingsRecord(h.b.clusterManagerConfigDir(), engine, false, func(*engineSettingsRecord) (*engineSettingsRecord, error) {
+				return &engineSettingsRecord{Explicit: true, Previous: saved, Receipts: map[string]settingsReceipt{},
+					Snapshot: settings.Snapshot{NodeID: h.b.nodeID, Engine: engine, Revision: 1, AppliedRevision: 1, Phase: "idle", Settings: saved}}, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			if engine == "omlx" {
 				h.b.setOMLXProxy(nil)
 			} else if engine == "llamacpp" {
