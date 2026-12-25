@@ -36,19 +36,20 @@ type switchFix struct {
 	hit             chan string
 	serve           atomic.Bool // downloads end at once
 	server          *httptest.Server
+	body, bin       []byte
 }
 
 func newSwitchFix(t *testing.T) *switchFix {
 	f := &switchFix{t: t, cfg: privateDir(t), home: privateDir(t), ports: map[string]int{}, binAt: map[string]string{},
 		hit: make(chan string, 64)}
-	body := []byte("install")
+	f.body = []byte("install")
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case f.hit <- r.URL.Path:
 		default:
 		}
 		if f.serve.Load() {
-			_, _ = w.Write(body)
+			_, _ = w.Write(f.body)
 			return
 		}
 		<-r.Context().Done()
@@ -73,30 +74,54 @@ func newSwitchFix(t *testing.T) *switchFix {
 	if err != nil {
 		t.Fatal("read test engine")
 	}
-	for _, name := range []string{"ollama", "lmstudio"} {
-		f.ports[name] = fixturePort(t)
-		f.binAt[name] = filepath.Join(f.home, name+"-engine")
-		m := testEngineManifest(f.binAt[name])
-		m.Engine = name
-		p := m.Platforms[runtime.GOOS+"/"+runtime.GOARCH]
-		p.Runtime.Mode, p.Runtime.Port = "process", f.ports[name]
-		// The bundled LM Studio manifest fixes the arguments of its own command.
-		p.Runtime.Args = []string{"serve"}
-		p.Runtime.EditableLaunch = &EditableLaunch{FixedArgs: []string{"serve"}, Controls: []LaunchControl{
-			{Value: "{server.host}:{server.port}", Env: []string{"OLLAMA_HOST"}}}}
-		p.Runtime.Ready = &Probe{HTTP: "http://127.0.0.1:{port}/", Status: 200, TimeoutS: 120}
-		p.Install = &Install{Fetch: &Fetch{URL: f.server.URL + "/download", SHA256: fmt.Sprintf("%x", sha256.Sum256(body))}, Run: []string{f.installer(), "{download}"}}
-		m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = p
-		data, err := json.Marshal(m)
-		if err != nil {
-			t.Fatal("encode manifest")
-		}
-		if err := os.WriteFile(filepath.Join(engines, name+".json"), data, 0o644); err != nil {
-			t.Fatal("write manifest")
-		}
-		f.put(name, bin)
-	}
+	f.bin = bin
+	f.add("ollama", nil)
+	f.add("lmstudio", nil)
 	return f
+}
+
+// add gives the managers the test engine under that name. clear names bundled
+// platform settings, as dotted paths, that the test engine does without.
+func (f *switchFix) add(name string, clear []string) {
+	f.ports[name] = fixturePort(f.t)
+	f.binAt[name] = filepath.Join(f.home, name+"-engine")
+	m := testEngineManifest(f.binAt[name])
+	m.Engine = name
+	host := runtime.GOOS + "/" + runtime.GOARCH
+	p := m.Platforms[host]
+	p.Runtime.Mode, p.Runtime.Port = "process", f.ports[name]
+	// The bundled LM Studio manifest fixes the arguments of its own command.
+	p.Runtime.Args = []string{"serve"}
+	p.Runtime.EditableLaunch = &EditableLaunch{FixedArgs: []string{"serve"}, Controls: []LaunchControl{
+		{Value: "{server.host}:{server.port}", Env: []string{"OLLAMA_HOST"}}}}
+	p.Runtime.Ready = &Probe{HTTP: "http://127.0.0.1:{port}/", Status: 200, TimeoutS: 120}
+	p.Install = &Install{Fetch: &Fetch{URL: f.server.URL + "/download", SHA256: fmt.Sprintf("%x", sha256.Sum256(f.body))}, Run: []string{f.installer(), "{download}"}}
+	m.Platforms[host] = p
+	data, err := json.Marshal(m)
+	if err != nil {
+		f.t.Fatal("encode manifest")
+	}
+	if len(clear) != 0 {
+		var file map[string]any
+		if err := json.Unmarshal(data, &file); err != nil {
+			f.t.Fatal("decode manifest")
+		}
+		for _, path := range clear {
+			at := file["platforms"].(map[string]any)[host].(map[string]any)
+			keys := strings.Split(path, ".")
+			for _, key := range keys[:len(keys)-1] {
+				at = at[key].(map[string]any)
+			}
+			at[keys[len(keys)-1]] = nil
+		}
+		if data, err = json.Marshal(file); err != nil {
+			f.t.Fatal("encode manifest")
+		}
+	}
+	if err := os.WriteFile(f.settingsPath(name), data, 0o644); err != nil {
+		f.t.Fatal("write manifest")
+	}
+	f.put(name, f.bin)
 }
 
 func (f *switchFix) installer() string { return filepath.Join(f.home, "installer") }

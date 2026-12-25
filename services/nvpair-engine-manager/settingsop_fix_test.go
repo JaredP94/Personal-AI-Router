@@ -6,10 +6,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 // adoptedOn makes the manager believe it adopted the engine on port, as it did
@@ -142,5 +147,49 @@ func TestSettingsOpMovedEngineStillServes(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An action waits for this process's own running operation instead of refusing,
+// its caller can end that wait, and an engine that is off answers at once.
+func TestSettingsOpActionWaitsForOperation(t *testing.T) {
+	f := newSettingsFix(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("listen")
+	}
+	requests := make(chan string, 4)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests <- r.Method }))
+	_ = server.Listener.Close()
+	server.Listener = l
+	server.Start()
+	t.Cleanup(server.Close)
+	st := f.adoptedOn("ollama", l.Addr().(*net.TCPAddr).Port)
+	st.manifest.Actions = map[string]Action{"delete_model": {HTTP: &ActionHTTP{Method: "DELETE", Path: "/api/delete"}}}
+	remove := func(ctx context.Context) error {
+		_, err := f.e.Action(ctx, "ollama", "delete_model", json.RawMessage(`{"name":"demo"}`))
+		return err
+	}
+
+	st.lockOperation()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := remove(ctx); !errors.Is(err, context.DeadlineExceeded) || len(requests) != 0 {
+		t.Errorf("during an operation: err=%s requests=%d", plain(err), len(requests))
+	}
+	done := make(chan error, 1)
+	go func() { done <- remove(context.Background()) }()
+	st.unlockOperation()
+	if err := <-done; err != nil || len(requests) != 1 {
+		t.Errorf("after the operation: err=%s requests=%d", plain(err), len(requests))
+	}
+
+	st.mu.Lock()
+	st.running, st.adopted = false, false
+	st.mu.Unlock()
+	st.lockOperation()
+	defer st.unlockOperation()
+	if err := remove(context.Background()); err == nil || !strings.Contains(err.Error(), "is not running") {
+		t.Errorf("an engine that is off: %s", plain(err))
 	}
 }

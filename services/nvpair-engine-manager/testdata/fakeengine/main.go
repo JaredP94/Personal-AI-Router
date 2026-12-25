@@ -491,6 +491,15 @@ func main() {
 				return
 			}
 		}
+		// A generation that lasts until its client or the engine goes away.
+		// The model shows as loaded once the request is here.
+		if bstr(b, "prompt") == "hang" {
+			modelsMu.Lock()
+			loaded[model] = true
+			modelsMu.Unlock()
+			<-r.Context().Done()
+			return
+		}
 		if model != "" && bstr(b, "prompt") == "" {
 			modelsMu.Lock()
 			loaded[model] = true

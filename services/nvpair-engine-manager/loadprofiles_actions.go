@@ -151,20 +151,28 @@ func (e *Executor) runLMSLoad(ctx context.Context, st *engineState, model string
 }
 
 func lockLMSOperation(ctx context.Context, st *engineState) error {
+	if err := waitOperationLock(ctx, st); err != nil {
+		return errors.New(profiledLoadFailed)
+	}
+	st.beginOperation(false)
+	return nil
+}
+
+// waitOperationLock takes the engine's operation lock unless ctx ends first.
+func waitOperationLock(ctx context.Context, st *engineState) error {
 	for !st.opMu.TryLock() {
 		timer := time.NewTimer(5 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return errors.New(profiledLoadFailed)
+			return ctx.Err()
 		case <-timer.C:
 		}
 	}
-	if ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
 		st.opMu.Unlock()
-		return errors.New(profiledLoadFailed)
+		return err
 	}
-	st.beginOperation(false)
 	return nil
 }
 

@@ -98,7 +98,7 @@ func TestActionDeclaredTimeoutBoundsResponseHeaders(t *testing.T) {
 	port, _ := strconv.Atoi(u.Port())
 
 	m := testEngineManifest(fakeEngineForTest(t))
-	m.Engine = "other"
+	m.Engine = "ollama"
 	platform := m.Platforms[runtime.GOOS+"/"+runtime.GOARCH]
 	platform.Runtime.Port = port
 	m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = platform
@@ -108,16 +108,16 @@ func TestActionDeclaredTimeoutBoundsResponseHeaders(t *testing.T) {
 	}
 	ex := newTestExecutor(t, m)
 	ex.client = newEngineHTTPClient(20 * time.Millisecond)
-	st, err := ex.state("other")
+	st, err := ex.state("ollama")
 	if err != nil {
 		t.Fatal(err)
 	}
 	st.running = true
 
-	if _, err := ex.Action(context.Background(), "other", "chat", json.RawMessage(`{"model":"tiny"}`)); err != nil {
+	if _, err := ex.Action(context.Background(), "ollama", "chat", json.RawMessage(`{"model":"tiny"}`)); err != nil {
 		t.Fatalf("an action declaring timeout_s was cut off by the default budget: %v", err)
 	}
-	if _, err := ex.Action(context.Background(), "other", "delete_model", json.RawMessage(`{"name":"tiny"}`)); err == nil || !strings.Contains(err.Error(), "timeout awaiting response headers") {
+	if _, err := ex.Action(context.Background(), "ollama", "delete_model", json.RawMessage(`{"name":"tiny"}`)); err == nil || !strings.Contains(err.Error(), "timeout awaiting response headers") {
 		t.Fatalf("ordinary action error = %v, want bounded response-header timeout", err)
 	}
 }

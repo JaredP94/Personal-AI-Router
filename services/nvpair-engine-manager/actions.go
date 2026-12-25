@@ -47,6 +47,11 @@ func (e *Executor) Action(ctx context.Context, engine, action string, params jso
 	if engine == "lmstudio" && (action == "load_model" || action == "unload_model" || action == "delete_model") {
 		return e.lmsModelAction(ctx, st, action, act, params)
 	}
+	if !residencyNeutralActions[action] && action != "chat" && action != "pull_model" {
+		if err := e.checkEngineFree(ctx, st, engine, act); err != nil {
+			return nil, err
+		}
+	}
 	res, err := e.dispatchAction(ctx, st, engine, action, act, params)
 	if err != nil {
 		return nil, err
@@ -59,6 +64,29 @@ func (e *Executor) Action(ctx context.Context, engine, action string, params jso
 		}
 	}
 	return res, nil
+}
+
+func errNotRunning(engine string) error {
+	return fmt.Errorf("engine %q is not running", engine)
+}
+
+// checkEngineFree refuses an action while another PAIR process changes the
+// engine, or after a change that did not finish. The lock is not kept: an
+// action may take minutes, and Stop must stay possible meanwhile. It waits for
+// this process's own operation, so two actions here do not refuse each other.
+func (e *Executor) checkEngineFree(ctx context.Context, st *engineState, engine string, act Action) error {
+	// dispatchAction would refuse this one anyway; it need not wait for that.
+	if act.RemovePath == nil && len(act.Cmd) == 0 && !st.isRunning() {
+		return errNotRunning(engine)
+	}
+	ctx, cancel := context.WithTimeout(ctx, e.actionTimeout)
+	defer cancel()
+	if err := waitOperationLock(ctx, st); err != nil {
+		return err
+	}
+	// Not an operation for status: nothing about the engine changes here.
+	defer st.opMu.Unlock()
+	return e.underEngineLock(engine, blocked)
 }
 
 // dispatchAction invokes the action itself: a guarded filesystem removal, a CLI
@@ -84,7 +112,7 @@ func (e *Executor) dispatchAction(ctx context.Context, st *engineState, engine, 
 		return e.runCmdAction(ctx, st, act, port, params)
 	}
 	if !running {
-		return nil, fmt.Errorf("engine %q is not running", engine)
+		return nil, errNotRunning(engine)
 	}
 
 	vars := map[string]string{}
