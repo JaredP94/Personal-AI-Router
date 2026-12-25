@@ -446,11 +446,17 @@ type cutoverReply struct {
 func (b *cutoverBroker) configured() settings.Snapshot {
 	b.t.Helper()
 	var seen settings.Snapshot
-	b.eventually("the end of the managed move", func() bool {
+	var last string
+	for deadline := time.Now().Add(cutoverWait); ; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			b.t.Fatalf("broker %s: the managed move never finished: %s", b.name, last)
+		}
 		var failure string
 		seen, failure = b.snapshot("ollama")
+		last = fmt.Sprintf("phase %s editable %v server %d proxy %d effective %d running %v failure %s", seen.Phase,
+			seen.Editable, seen.Settings.ServerPort, seen.Settings.ProxyPort, seen.EffectiveServerPort, seen.Running, cutoverScrub(failure))
 		if failure != "" || !seen.Editable || seen.Settings.ServerPort == seen.Settings.ProxyPort {
-			return false
+			continue
 		}
 		probe := b.applyRequest(seen, func(*settings.Config) {})
 		probe.ExpectedRevision += 1000
@@ -458,9 +464,11 @@ func (b *cutoverBroker) configured() settings.Snapshot {
 		if refused == "" {
 			b.t.Fatal("an apply at a future revision succeeded")
 		}
-		return !strings.Contains(refused, "still reconciling")
-	})
-	return seen
+		if !strings.Contains(refused, "still reconciling") {
+			return seen
+		}
+		last = "the setup is still reconciling"
+	}
 }
 
 func (b *cutoverBroker) applyRequest(current settings.Snapshot, change func(*settings.Config)) settings.Request {
