@@ -4,7 +4,10 @@
 package tests
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -281,4 +284,64 @@ func TestCutoverStoppedEngineStaysOff(t *testing.T) {
 	if h.desired("ollama") || cutoverServes(applied.Settings.ServerPort) {
 		t.Fatal("the engine did not stay off")
 	}
+}
+
+// cutoverAllRunning reports whether every worker the broker was given runs.
+func cutoverAllRunning(data json.RawMessage) bool {
+	var result struct {
+		Workers []struct {
+			State string `json:"state"`
+		} `json:"workers"`
+	}
+	if json.Unmarshal(data, &result) != nil {
+		return false
+	}
+	running := 0
+	for _, worker := range result.Workers {
+		switch worker.State {
+		case "running":
+			running++
+		case "missing":
+		default:
+			return false
+		}
+	}
+	return running >= 7
+}
+
+// A settings folder reached through a link cannot be read safely: the broker
+// still runs, engines cannot be started, and stopping still works.
+func TestCutoverLinkedSettingsFolder(t *testing.T) {
+	h := newCutoverHome(t)
+	link := filepath.Join(filepath.Dir(h.base), "linked")
+	if os.Symlink(h.base, link) != nil {
+		t.Fatal("link the settings folder")
+	}
+	h.base, h.cluster = link, filepath.Join(link, "cluster")
+	one := h.start("one")
+	engine := map[string]string{"engine": "ollama"}
+	msg := one.call("engine:start", engine)
+	if msg.Error == nil {
+		t.Fatal("engine start succeeded without a readable journal")
+	}
+	cutoverClear(t, msg.Error.Message)
+	if one.call("engine:set-port", map[string]any{"engine": "ollama", "port": cutoverFreePort(t)}).Error == nil {
+		t.Fatal("a port change was accepted without a readable journal")
+	}
+	if _, err := os.Lstat(filepath.Join(h.base, "engine-settings-operations.json")); !os.IsNotExist(err) {
+		t.Fatal("something was saved in the linked folder")
+	}
+	one.ok("engine:stop", engine, nil)
+	var status struct {
+		Running bool `json:"running"`
+	}
+	one.ok("engine:status", engine, &status)
+	if status.Running {
+		t.Fatal("the engine is running")
+	}
+	one.eventually("the other workers running", func() bool {
+		var workers json.RawMessage
+		one.ok("workers:get-status", nil, &workers)
+		return cutoverAllRunning(workers)
+	})
 }
