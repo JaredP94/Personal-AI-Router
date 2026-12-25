@@ -77,12 +77,6 @@ func startBrokerWithDirsAndEnv(t *testing.T, configDir, clusterDir string, extra
 
 func startSupervisedBrokerInDir(t *testing.T, workDir, configDir, clusterDir string, extraEnv []string, extraArgs ...string) (stdin io.WriteCloser, msgs <-chan jsonrpc.Message, stderrLines <-chan string, cleanup func()) {
 	t.Helper()
-	// The engine lock refuses a home reached through a link, as the temporary
-	// folder of macOS is.
-	configDir, err := filepath.EvalSymlinks(configDir)
-	if err != nil {
-		t.Fatalf("resolve broker home: %v", err)
-	}
 	args := append([]string{"--scanner-path", scannerBin, "--cluster-dir", clusterDir}, extraArgs...)
 	cmd := testCommandInDir(t, configDir, brokerBin, args...)
 	cmd.Dir = workDir

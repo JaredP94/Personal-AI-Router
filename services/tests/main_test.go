@@ -41,6 +41,11 @@ func TestMain(m *testing.M) {
 		cutoverRelay(dir)
 		return
 	}
+	// The settings journal and engine lock refuse folders reached through a link,
+	// as the temporary folder of macOS is.
+	if dir, err := filepath.EvalSymlinks(os.TempDir()); err == nil {
+		os.Setenv("TMPDIR", dir)
+	}
 	tmpDir, err := os.MkdirTemp("", "nvpair-tests-*")
 	if err != nil {
 		log.Fatalf("failed to create temp dir: %v", err)
