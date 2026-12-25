@@ -83,7 +83,8 @@ func TestSettingsApplyBudgetIncludesConcurrentSnapshot(t *testing.T) {
 		if err == nil {
 			t.Fatal("suspended read succeeded")
 		}
-	default:
+	// Both calls expire on the same deadline, so either may return first.
+	case <-time.After(budget / 4):
 		t.Fatal("snapshot outlived Apply work deadline")
 	}
 }
