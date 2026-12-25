@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -31,19 +32,20 @@ func recoveryWorker(t *testing.T, intercept func(string, json.RawMessage) bool) 
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build worker: %v\n%s", err, output)
 	}
-	// The engine lock refuses a folder reached through a link, as macOS's is.
-	home, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	config, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	home, config := t.TempDir(), t.TempDir()
 	for key, value := range map[string]string{"HOME": home, "APPDATA": config, "LOCALAPPDATA": config, "XDG_CONFIG_HOME": config} {
 		t.Setenv(key, value)
 	}
 	h := newSettingsHarness(t)
+	// The harness set its own folders. The engine lock refuses a folder reached
+	// through a link, as the temporary folder of macOS is.
+	for _, key := range []string{"HOME", "XDG_CONFIG_HOME"} {
+		dir, err := filepath.EvalSymlinks(os.Getenv(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(key, dir)
+	}
 	b := h.b
 	b.ollamaPortReady = make(chan struct{})
 	b.managedOllamaFacade.Store(true)
