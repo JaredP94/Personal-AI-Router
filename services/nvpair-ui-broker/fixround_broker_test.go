@@ -340,7 +340,7 @@ func TestRefreshRecoversReadBlockedEngine(t *testing.T) {
 	b.finishSettingsRecoveryLocked("lmstudio", false)
 	b.engineConfigMu.Unlock()
 	// A later failed read must not turn that block into one a read can lift.
-	_ = b.finishPortOperationWithin(context.Background(), "lmstudio", portFenceTimeout)
+	b.recoverEngineSettingsInOperation("lmstudio")
 	if !blockedEngine(b, "ollama") {
 		t.Fatal("an unreadable journal did not block the engine")
 	}
