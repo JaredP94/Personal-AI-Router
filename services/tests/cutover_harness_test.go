@@ -26,6 +26,7 @@ import (
 	"nvpair-shared/enginecoord"
 	settings "nvpair-shared/enginesettings"
 	"nvpair-shared/jsonrpc"
+	"nvpair-shared/listen"
 )
 
 // Two real brokers, each with its own real manager, share one home and journal.
@@ -178,7 +179,14 @@ func newCutoverHome(t *testing.T) *cutoverHome {
 		binaries["ollama"] = []string{"Ollama.app/Contents/Resources/ollama"}
 		binaries["llamacpp"] = cutoverLlamaFiles(t)
 	}
-	t.Cleanup(h.killEngines) // registered first, so it runs after every broker has stopped
+	for _, port := range cutoverHeld() {
+		t.Logf("port %d is already held as the test starts", port)
+	}
+	// Cleanups run last to first: every broker stops, what is left is noted,
+	// the fake engines are ended, and then nothing may remain.
+	t.Cleanup(h.checkReleased)
+	t.Cleanup(h.killEngines)
+	t.Cleanup(h.noteLeftovers)
 	if !hasLlama() {
 		delete(binaries, "llamacpp")
 	}
@@ -214,6 +222,107 @@ func (h *cutoverHome) ollamaBinary() string {
 	return "bin/ollama"
 }
 
+// cutoverPorts are the managed ports that every cutover home may bind.
+var cutoverPorts = []int{11434, 11435}
+
+const cutoverReleaseWait = 30 * time.Second
+
+// cutoverHeld lists the managed ports that PAIR could not bind now.
+func cutoverHeld() (held []int) {
+	for _, port := range cutoverPorts {
+		listener, err := listen.TCP(fmt.Sprintf(":%d", port))
+		if err != nil {
+			held = append(held, port)
+			continue
+		}
+		_ = listener.Close()
+	}
+	return held
+}
+
+// running names the processes that this home's brokers started and are alive.
+func (h *cutoverHome) running() (names []string) {
+	var commands []string
+	if runtime.GOOS == "linux" {
+		files, _ := filepath.Glob("/proc/[0-9]*/cmdline")
+		for _, file := range files {
+			if data, err := os.ReadFile(file); err == nil && filepath.Base(filepath.Dir(file)) != strconv.Itoa(os.Getpid()) {
+				commands = append(commands, strings.ReplaceAll(string(data), "\x00", " "))
+			}
+		}
+	} else {
+		data, err := exec.Command("/bin/ps", "-axww", "-o", "pid=,command=").Output()
+		if err != nil {
+			return []string{"process list unavailable"}
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			pid, command, _ := strings.Cut(strings.TrimSpace(line), " ")
+			if pid != strconv.Itoa(os.Getpid()) {
+				commands = append(commands, strings.TrimSpace(command))
+			}
+		}
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return []string{"test binary unknown"}
+	}
+	root, built := filepath.Dir(h.base), filepath.Dir(brokerBin)+string(filepath.Separator)
+	for _, command := range commands {
+		switch {
+		case strings.HasPrefix(command, self): // the shim runs this binary again
+			names = append(names, "manager relay")
+		case strings.HasPrefix(command, h.home):
+			names = append(names, "fake engine")
+		case strings.Contains(command, root) || strings.Contains(command, built):
+			names = append(names, filepath.Base(strings.Fields(command)[0]))
+		}
+	}
+	return names
+}
+
+// cutoverList writes ports and process names without paths.
+func cutoverList(ports []int, names []string) string {
+	text := "ports"
+	for _, port := range ports {
+		text += fmt.Sprintf(" %d", port)
+	}
+	return cutoverScrub(text + ", processes " + strings.Join(names, " "))
+}
+
+// noteLeftovers records what outlived the brokers, before any engine is ended.
+func (h *cutoverHome) noteLeftovers() {
+	if held, names := cutoverHeld(), h.running(); len(held)+len(names) != 0 {
+		h.t.Logf("left after the brokers: %s", cutoverList(held, names))
+	}
+}
+
+// checkReleased waits for the managed ports and the processes. It ends nothing.
+func (h *cutoverHome) checkReleased() {
+	if h.t.Skipped() {
+		return
+	}
+	start := time.Now()
+	ports, processes := time.Duration(-1), time.Duration(-1)
+	for {
+		held, names := cutoverHeld(), h.running()
+		if len(held) == 0 && ports < 0 {
+			ports = time.Since(start)
+		}
+		if len(names) == 0 && processes < 0 {
+			processes = time.Since(start)
+		}
+		if len(held)+len(names) == 0 {
+			h.t.Logf("released: ports after %d ms, processes after %d ms", ports.Milliseconds(), processes.Milliseconds())
+			return
+		}
+		if time.Since(start) > cutoverReleaseWait {
+			h.t.Errorf("still there %d s after the test: %s", int(cutoverReleaseWait.Seconds()), cutoverList(held, names))
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // killEngines ends every fake engine that a killed manager left behind.
 func (h *cutoverHome) killEngines() {
 	records, _ := filepath.Glob(filepath.Join(h.engines, "process-*"))
@@ -239,6 +348,7 @@ func (h *cutoverHome) killEngines() {
 
 type cutoverBroker struct {
 	t       *testing.T
+	home    *cutoverHome
 	name    string
 	hold    string
 	cmd     *exec.Cmd
@@ -260,7 +370,7 @@ func (h *cutoverHome) start(name string) *cutoverBroker {
 	if err != nil {
 		t.Fatal("find the test binary")
 	}
-	b := &cutoverBroker{t: t, name: name, hold: hold, waiting: make(map[string]chan jsonrpc.Message), done: make(chan struct{})}
+	b := &cutoverBroker{t: t, home: h, name: name, hold: hold, waiting: make(map[string]chan jsonrpc.Message), done: make(chan struct{})}
 	b.cmd = testCommandInDir(t, h.home, brokerBin, "--scanner-path", scannerBin, "--cluster-dir", h.cluster,
 		"--engine-manager-path", h.shim, "--proxy-path", proxyBin, "--llamacpp-proxy-path", llamacppProxyBin,
 		"--lmstudio-proxy-path", lmstudioProxyBin, "--settings-path", nodeSettingsBin, "--errors-path", errorsBin)
@@ -453,8 +563,9 @@ func (b *cutoverBroker) configured() settings.Snapshot {
 		}
 		var failure string
 		seen, failure = b.snapshot("ollama")
-		last = fmt.Sprintf("phase %s editable %v server %d proxy %d effective %d running %v failure %s", seen.Phase,
-			seen.Editable, seen.Settings.ServerPort, seen.Settings.ProxyPort, seen.EffectiveServerPort, seen.Running, cutoverScrub(failure))
+		last = fmt.Sprintf("%s editable %v saved %d/%d effective %d/%d running %v override %v failure %s",
+			seen.Phase, seen.Editable, seen.Settings.ServerPort, seen.Settings.ProxyPort, seen.EffectiveServerPort,
+			seen.EffectiveProxyPort, seen.Running, b.home.hasOverride("ollama"), cutoverScrub(failure))
 		if failure != "" || !seen.Editable || seen.Settings.ServerPort == seen.Settings.ProxyPort {
 			continue
 		}
@@ -467,7 +578,7 @@ func (b *cutoverBroker) configured() settings.Snapshot {
 		if !strings.Contains(refused, "still reconciling") {
 			return seen
 		}
-		last = "the setup is still reconciling"
+		last = "still reconciling: " + last
 	}
 }
 
@@ -541,6 +652,16 @@ func (h *cutoverHome) journal(engine string) settings.Snapshot {
 		h.t.Fatal("read the settings journal")
 	}
 	return records[engine].Snapshot
+}
+
+// hasOverride reports whether an engine's override file exists.
+func (h *cutoverHome) hasOverride(engine string) bool {
+	dir, err := appdir.Path("engines")
+	if err != nil {
+		h.t.Fatal("resolve override folder")
+	}
+	_, err = os.Stat(filepath.Join(dir, engine+".json"))
+	return err == nil
 }
 
 // savedPort is the port in the override file the managers load.

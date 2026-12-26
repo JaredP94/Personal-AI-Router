@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
@@ -356,9 +355,9 @@ func TestCutoverManagedMoveKeepsTheSavedRecordCurrent(t *testing.T) {
 		t.Skip("another program holds the Ollama port")
 	}
 	own := testCommandInDir(t, h.home, filepath.Join(h.install["ollama"], h.ollamaBinary()), "serve")
-	addTestEnv(t, own, "OLLAMA_HOST=0.0.0.0:11434", "PAIR_TEST_PROCESS_ROOT="+h.engines)
+	addTestEnv(t, own, "OLLAMA_HOST=127.0.0.1:11434", "PAIR_TEST_PROCESS_ROOT="+h.engines)
 	// The manager signals a whole process group when it stops this engine.
-	own.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	ownProcessGroup(own)
 	if own.Start() != nil {
 		t.Fatal("start the user's engine")
 	}
