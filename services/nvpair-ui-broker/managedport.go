@@ -150,7 +150,7 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 			return err
 		}); err != nil {
 			if !b.isStopping() {
-				b.blockOllamaFacadeSetup(unreadableSettingsReason, boundPort)
+				b.endUnreadableOllamaSetup(boundPort)
 			}
 			return
 		}

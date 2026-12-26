@@ -455,7 +455,14 @@ func (b *Broker) reconcileLMStudioProxyPortOnReadyForGeneration(generation uint6
 	if !b.lmstudioProxyGenerationIsCurrent(generation, p) {
 		return
 	}
-	b.setProxyLocalBackend(p, "lmstudio", backend, healthy)
+	b.engineConfigMu.Lock()
+	if b.settingsRecoveryBlocked["lmstudio"] {
+		backend, healthy = 0, false
+	}
+	seq := p.backendSeq.Add(1)
+	b.engineConfigMu.Unlock()
+	b.beforeBackendPush(healthy)
+	b.pushProxyLocalBackend(p, "lmstudio", backend, healthy, seq)
 	if !b.lmstudioProxyGenerationIsCurrent(generation, p) {
 		return
 	}

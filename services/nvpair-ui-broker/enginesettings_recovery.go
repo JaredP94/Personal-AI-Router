@@ -252,6 +252,19 @@ func (b *Broker) isStopping() bool {
 
 const unreadableSettingsReason = "the saved engine settings could not be read"
 
+// endUnreadableOllamaSetup ends a facade setup whose saved settings could not be
+// read. An engine that needs no move keeps its managed mode and its proxy; the
+// end of the port operation reports the read error and the refresh lifts it.
+func (b *Broker) endUnreadableOllamaSetup(boundPort int) {
+	backend := b.ollamaBackendPort.Load()
+	if b.managedOllamaBackend.Load() == 0 && !b.ollamaMoveInFlight.Load() && backend > 0 && backend != managedOllamaFacadePort {
+		slog.Warn(unreadableSettingsReason)
+		b.markOllamaPortReady()
+		return
+	}
+	b.blockOllamaFacadeSetup(unreadableSettingsReason, boundPort)
+}
+
 // blockOllamaFacadeSetup ends a facade setup that cannot be completed: no
 // pending backend, proxy off the compatibility port, gate open.
 func (b *Broker) blockOllamaFacadeSetup(reason string, boundPort int) {
@@ -347,6 +360,9 @@ func (b *Broker) restoreLeftOutEngine(engine string) {
 // retryProxyBindFailure hands a bind failure that could not be decided back to
 // its handler after one refresh interval.
 func (b *Broker) retryProxyBindFailure(engine string, generation uint64, port int) {
+	if b.isStopping() || !b.proxyGenerationIsCurrent(engine, generation) {
+		return
+	}
 	select {
 	case <-b.stopping:
 	case <-time.After(engineReconcileInterval):

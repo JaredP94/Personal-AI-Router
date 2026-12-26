@@ -835,8 +835,15 @@ func (b *Broker) runSettingsOp(ctx context.Context, parent, engine, requestID, a
 	if b.regCache != nil && service != "" {
 		b.unregisterService(service)
 	}
+	proxy := b.settingsProxy(engine)
+	var withdrawal uint64
+	if proxy != nil {
+		withdrawal = proxy.backendSeq.Add(1)
+	}
 	b.engineConfigMu.Unlock()
-	b.setProxyLocalBackend(b.settingsProxy(engine), engine, observedServerPort, false)
+	if proxy != nil {
+		b.pushProxyLocalBackend(proxy, engine, observedServerPort, false, withdrawal)
+	}
 
 	id := settingsID()
 	callbackProxy := b.settingsProxy(engine)

@@ -81,16 +81,49 @@ func (p *proxyProcess) retirePortWrites() {
 	}
 }
 
+// proxyGenerationIsCurrent reports whether an engine's proxy was not replaced
+// since the given generation started.
+func (b *Broker) proxyGenerationIsCurrent(engine string, generation uint64) bool {
+	switch engine {
+	case "ollama":
+		return generation == b.currentOllamaProxyGeneration()
+	case "lmstudio":
+		return generation == b.lmstudioProxyGeneration.Load()
+	case "omlx":
+		return generation == b.omlxProxyGeneration.Load()
+	case "llamacpp":
+		return generation == b.llamacppProxyGeneration.Load()
+	}
+	return false
+}
+
 // Error readers only enqueue this operation; they never acquire port-op.
 func (b *Broker) recoverProxyBindFailure(engine string, generation uint64, port int) {
+	if b.isStopping() || !b.proxyGenerationIsCurrent(engine, generation) {
+		return
+	}
 	finish := b.beginPortOperation(engine)
 	defer finish()
-	// Without the saved choice no fallback port may be picked.
-	var explicit bool
-	if err := b.retryJournalRead(func() (err error) {
-		_, explicit, err = b.explicitEngineSettings(engine)
+	// Without the saved choice no fallback port may be picked. A replaced proxy
+	// ends its own chain, also between two reads.
+	var explicit, over bool
+	ended := func() bool {
+		over = b.isStopping() || !b.proxyGenerationIsCurrent(engine, generation)
+		return over
+	}
+	err := b.retryJournalRead(func() (err error) {
+		if ended() {
+			return nil
+		}
+		if _, explicit, err = b.explicitEngineSettings(engine); err != nil && ended() {
+			return nil
+		}
 		return err
-	}); err != nil {
+	})
+	if over {
+		return
+	}
+	if err != nil {
 		b.engineConfigMu.Lock()
 		b.blockUnreadableSettingsLocked(engine)
 		b.engineConfigMu.Unlock()

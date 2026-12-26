@@ -346,7 +346,7 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 	})
 	if journalErr != nil {
 		if !b.isStopping() {
-			b.blockOllamaFacadeSetup(unreadableSettingsReason, boundPort)
+			b.endUnreadableOllamaSetup(boundPort)
 		}
 		return
 	}
@@ -578,15 +578,32 @@ func (b *Broker) abandonOllamaMove(gone *rpcWorker, vacate bool, source, backend
 	b.ollamaMoveInFlight.Store(false)
 	b.markOllamaPortReady()
 	if current := b.getEngineMgr(); current != nil && current != gone {
-		go b.cacheOllamaPortStatus()
+		go b.confirmOllamaBackend()
 	}
 	b.wakeEngineRefresh("ollama")
+}
+
+// confirmOllamaBackend asks the current manager where a given-up move left the
+// engine. Without an answer the port stays unconfirmed for the next manager.
+func (b *Broker) confirmOllamaBackend() {
+	finish := b.beginPortOperation("ollama")
+	defer finish()
+	worker := b.getEngineMgr()
+	if worker == nil || !b.ollamaBackendUnconfirmed.Load() {
+		return
+	}
+	status, known := b.ollamaPortStatusWithRetry(worker)
+	if !known || b.getEngineMgr() != worker {
+		return
+	}
+	b.ollamaBackendPort.Store(int32(status.Port))
+	b.ollamaBackendUnconfirmed.Store(false)
 }
 
 // reconcileOllamaAfterEngineManagerReady resumes what needed a manager.
 func (b *Broker) reconcileOllamaAfterEngineManagerReady() {
 	if b.ollamaBackendUnconfirmed.Load() {
-		go b.cacheOllamaPortStatus()
+		go b.confirmOllamaBackend()
 	}
 	if !b.managedOllamaFacade.Load() || b.ollamaPortReady == nil {
 		return

@@ -342,6 +342,72 @@ func TestEnginesLeftOutAtStartAreRestoredOnce(t *testing.T) {
 	noRestoreRequest(t, h)
 }
 
+func TestReplacedProxyEndsItsBindFailure(t *testing.T) {
+	for name, tc := range map[string]struct {
+		after time.Duration
+		limit time.Duration
+	}{
+		"before":     {0, time.Second},
+		"in between": {200 * time.Millisecond, 2 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newSettingsHarness(t)
+			b := h.b
+			breakJournal(t, b)
+			generation := b.lmstudioProxyGeneration.Load()
+			if tc.after == 0 {
+				b.lmstudioProxyGeneration.Add(1)
+			} else {
+				defer time.AfterFunc(tc.after, func() { b.lmstudioProxyGeneration.Add(1) }).Stop()
+			}
+			started := time.Now()
+			b.recoverProxyBindFailure("lmstudio", generation, 23456)
+			if took := time.Since(started); took > tc.limit {
+				t.Fatalf("the replaced proxy held the port operation for %s", took.Round(time.Millisecond))
+			}
+			if b.lmstudioProxyStartupPort.Load() != 0 {
+				t.Fatal("a replaced proxy chose a port")
+			}
+		})
+	}
+}
+
+func TestUnreadableJournalLeavesASettledOllamaAlone(t *testing.T) {
+	entries := map[string]func(*Broker){
+		"ready":     func(b *Broker) { b.reconcileProxyPortOnReady(managedOllamaFacadePort) },
+		"reconcile": func(b *Broker) { b.reconcileCurrentOllamaPorts(managedOllamaFacadePort) },
+	}
+	for name, run := range entries {
+		t.Run(name, func(t *testing.T) {
+			h, proxy := pendingOllama(t)
+			b := h.b
+			b.managedOllamaBackend.Store(0)
+			b.ollamaBackendPort.Store(11435)
+			breakJournal(t, b)
+			run(b)
+			if !isClosed(b.ollamaPortReady) {
+				t.Fatal("the ownership gate stayed closed")
+			}
+			if !b.managedOllamaFacade.Load() {
+				t.Fatal("managed mode ended without a need to move")
+			}
+			if _, port := proxy.Status(); port != managedOllamaFacadePort {
+				t.Fatalf("the proxy left the compatibility port for %d", port)
+			}
+			if !blockedEngine(b, "ollama") {
+				t.Fatal("the read error was not reported")
+			}
+		})
+		t.Run(name+" on the compatibility port", func(t *testing.T) {
+			h, proxy := pendingOllama(t)
+			h.b.managedOllamaBackend.Store(0)
+			breakJournal(t, h.b)
+			run(h.b)
+			assertBlockedOllama(t, h.b, proxy)
+		})
+	}
+}
+
 // With an unreadable journal a saved proxy port may be an explicit choice, so
 // the proxy keeps it, busy or not. Without one the engine's port is avoided.
 func TestUnreadableJournalAtStartKeepsASavedProxyPort(t *testing.T) {
@@ -384,5 +450,120 @@ func TestUnreadableJournalAtStartKeepsASavedProxyPort(t *testing.T) {
 				t.Fatalf("startup port without a saved port = %d", chosen)
 			}
 		})
+	}
+}
+
+func givenUpOllamaMove(t *testing.T) *Broker {
+	t.Helper()
+	h, _ := pendingOllama(t)
+	b := h.b
+	b.ollamaBackendPort.Store(11435)
+	gone := statusWorker(t, func(string) (any, string) { return nil, "" })
+	gone.peer.Close()
+	close(gone.done)
+	b.setEngineMgr(gone)
+	b.reconcileProxyPortOnReady(managedOllamaFacadePort)
+	if !b.ollamaBackendUnconfirmed.Load() {
+		t.Fatal("the given-up move left a confirmed port")
+	}
+	return b
+}
+
+// respawnOllamaManager sets a manager whose first status calls fail.
+func respawnOllamaManager(t *testing.T, b *Broker, failures int32) *atomic.Int32 {
+	t.Helper()
+	asked := new(atomic.Int32)
+	b.setEngineMgr(statusWorker(t, func(method string) (any, string) {
+		if method == "engine:status" && asked.Add(1) <= failures {
+			return nil, "fixture has no status yet"
+		}
+		return map[string]any{"running": false, "port": 11436}, ""
+	}))
+	b.reconcileOllamaAfterEngineManagerReady()
+	return asked
+}
+
+func TestEnginePortAfterAGivenUpMoveSurvivesAFailedStatus(t *testing.T) {
+	b := givenUpOllamaMove(t)
+	respawnOllamaManager(t, b, 1)
+	eventuallyTrue(t, "the read of the engine port", func() bool {
+		return b.ollamaBackendPort.Load() == 11436 && !b.ollamaBackendUnconfirmed.Load()
+	})
+}
+
+func TestEnginePortStaysUnconfirmedWithoutAnAnswer(t *testing.T) {
+	b := givenUpOllamaMove(t)
+	asked := respawnOllamaManager(t, b, 1000)
+	eventuallyTrue(t, "the last status call", func() bool { return asked.Load() > int32(len(journalRetryDelays)) })
+	b.beginPortOperation("ollama")() // the read has ended
+	if !b.ollamaBackendUnconfirmed.Load() {
+		t.Fatal("a failed read confirmed the port")
+	}
+	respawnOllamaManager(t, b, 0)
+	eventuallyTrue(t, "the read by the next manager", func() bool {
+		return b.ollamaBackendPort.Load() == 11436 && !b.ollamaBackendUnconfirmed.Load()
+	})
+}
+
+func lastLMStudioPush(h *settingsHarness) (last proxyLocalBackend, ok bool) {
+	h.pushMu.Lock()
+	defer h.pushMu.Unlock()
+	for _, push := range h.pushes {
+		if push.Engine == "lmstudio" {
+			last, ok = push, true
+		}
+	}
+	return last, ok
+}
+
+func blockLMStudio(t *testing.T, h *settingsHarness) {
+	t.Helper()
+	h.b.engineConfigMu.Lock()
+	h.b.finishSettingsRecoveryLocked("lmstudio", false)
+	h.b.engineConfigMu.Unlock()
+	eventuallyTrue(t, "the unavailable push", func() bool {
+		last, ok := lastLMStudioPush(h)
+		return ok && !last.Healthy && last.Port == 0
+	})
+}
+
+func runningLMStudio(t *testing.T) (*settingsHarness, int) {
+	t.Helper()
+	h := newSettingsHarness(t)
+	h.b.lmstudioPortReady = make(chan struct{})
+	h.b.setEngineMgr(statusWorker(t, func(string) (any, string) {
+		return map[string]any{"running": true, "port": 23456}, ""
+	}))
+	_, port := h.b.getLMStudioProxy().Status()
+	return h, port
+}
+
+func TestReadyLMStudioProxyRespectsABlock(t *testing.T) {
+	h, port := runningLMStudio(t)
+	blockLMStudio(t, h)
+	h.b.reconcileLMStudioProxyPortOnReady(port)
+	if last, ok := lastLMStudioPush(h); !ok || last.Healthy {
+		t.Fatalf("last push healthy=%v found=%v", last.Healthy, ok)
+	}
+	if !isClosed(h.b.lmstudioPortReady) {
+		t.Fatal("the ownership gate stayed closed")
+	}
+}
+
+func TestLateReadyLMStudioProxyDoesNotReplaceNewerBlock(t *testing.T) {
+	h, port := runningLMStudio(t)
+	first := true
+	h.b.testBeforeBackendPush = func(healthy bool) {
+		if healthy && first {
+			first = false
+			blockLMStudio(t, h)
+		}
+	}
+	h.b.reconcileLMStudioProxyPortOnReady(port)
+	if first {
+		t.Fatal("the available push was never decided")
+	}
+	if last, ok := lastLMStudioPush(h); !ok || last.Healthy {
+		t.Fatalf("last push healthy=%v found=%v", last.Healthy, ok)
 	}
 }
