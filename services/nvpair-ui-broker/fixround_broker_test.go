@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -301,23 +300,13 @@ func TestLeftOnFacadePortStillAcceptsAWayOut(t *testing.T) {
 		t.Fatal("the start check does not hold this state")
 	}
 	request := settings.Request{Engine: "ollama", ExpectedRevision: 1, RequestID: "out",
-		Settings: settings.Config{ServerPort: cutoverFreeTestPort(t), ProxyPort: cutoverFreeTestPort(t)}}
+		Settings: settings.Config{ServerPort: reserveLoopbackPort(t), ProxyPort: reserveLoopbackPort(t)}}
 	if receipt, err := b.applyEngineSettings(context.Background(), request, ""); err != nil || receipt.Phase != "succeeded" {
 		t.Fatalf("apply with different ports: phase %s failed %v", receipt.Phase, err != nil)
 	}
 	if b.ollamaFacadeIsPendingBackend() {
 		t.Fatal("Ollama still cannot start")
 	}
-}
-
-func cutoverFreeTestPort(t *testing.T) int {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
 }
 
 func runRefresh(t *testing.T, b *Broker) {

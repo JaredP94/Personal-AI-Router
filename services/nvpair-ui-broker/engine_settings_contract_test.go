@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"os"
 	"runtime"
 	"testing"
@@ -23,12 +22,7 @@ func TestSettingsRebindOnlySelectedProxy(t *testing.T) {
 			for _, name := range []string{"ollama", "lmstudio", "omlx", "llamacpp"} {
 				_, before[name] = h.b.settingsProxy(name).Status()
 			}
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			port := listener.Addr().(*net.TCPAddr).Port
-			_ = listener.Close()
+			port := reserveLoopbackPort(t)
 			if err := h.b.rebindSettingsProxy(context.Background(), engine, port); err != nil {
 				t.Fatal(err)
 			}

@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -193,12 +192,7 @@ func TestManagedOllamaMoveRevalidatesNewSettings(t *testing.T) {
 	h, worker := recoveryWorker(t, intercept)
 	// Saved before the move starts, so the refused apply changes nothing under it.
 	request := h.request(t)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Settings.ServerPort = listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
+	request.Settings.ServerPort = reserveLoopbackPort(t)
 	saved := savedRecord(t, h.b, "ollama").Snapshot
 	done := make(chan struct{})
 	go func() { defer close(done); h.b.reconcileProxyPortOnReady(11434) }()

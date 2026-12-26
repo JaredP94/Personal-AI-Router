@@ -158,17 +158,8 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 	t.Helper()
 	isolateOllamaHostTestConfig(t)
 	ports := make([]int, 5)
-	listeners := []net.Listener{}
 	for i := range ports {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal("could not reserve fixture port")
-		}
-		listeners = append(listeners, ln)
-		ports[i] = ln.Addr().(*net.TCPAddr).Port
-	}
-	for _, ln := range listeners {
-		_ = ln.Close()
+		ports[i] = reserveLoopbackPort(t)
 	}
 	h := &settingsHarness{b: &Broker{codec: NewCodec(&bytes.Buffer{}), nodeID: "target", clusterDir: filepath.Join(privateDir(t), "cluster")}, notifications: make(chan *Message, 100)}
 	worker, codec := newTestRPCWorkerPipe(t)
@@ -651,12 +642,7 @@ func TestSettingsPortValidationIncludesStoppedEnginesAndAliases(t *testing.T) {
 
 func TestSettingsProxyMoveOntoRunningListener(t *testing.T) {
 	h := newSettingsHarness(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("could not open the fixture engine listener")
-	}
-	defer ln.Close()
-	effectivePort := ln.Addr().(*net.TCPAddr).Port
+	effectivePort := listenLoopbackPort(t)
 	h.setEffectivePort(effectivePort)
 
 	p := h.request(t)

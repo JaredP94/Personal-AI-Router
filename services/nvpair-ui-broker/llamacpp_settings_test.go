@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"net"
 	"strings"
 	"testing"
 
@@ -77,12 +76,7 @@ func TestLlamaSettingsPortReservations(t *testing.T) {
 		t.Fatalf("reservation not enforced: %+v %v", p, err)
 	}
 	h.otherEnginePort.Store(0)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	request.Settings.ServerPort = listener.Addr().(*net.TCPAddr).Port
+	request.Settings.ServerPort = listenLoopbackPort(t)
 	p, err = h.b.previewEngineSettings(ctx, request, "")
 	if err == nil && !strings.Contains(p.Errors["ports"], "in use") {
 		t.Fatalf("occupied port accepted: %+v %v", p, err)

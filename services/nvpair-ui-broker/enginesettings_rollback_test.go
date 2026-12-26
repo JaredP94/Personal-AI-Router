@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,16 +24,11 @@ func TestSettingsForeignLoopbackPortRejectedWithoutMutation(t *testing.T) {
 	h := newSettingsHarness(t)
 	request := h.request(t)
 	before := request.Settings
-	foreign, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("could not open the foreign listener fixture")
-	}
-	defer foreign.Close()
-	request.Settings.ProxyPort = foreign.Addr().(*net.TCPAddr).Port
+	request.Settings.ProxyPort = listenLoopbackPort(t)
 	if tcpPortAvailable(request.Settings.ProxyPort) {
 		t.Error("broker probe accepted foreign loopback owner")
 	}
-	_, err = h.b.applyEngineSettings(context.Background(), request, "")
+	_, err := h.b.applyEngineSettings(context.Background(), request, "")
 	if err == nil || !strings.Contains(err.Error(), "already in use") {
 		t.Fatal("apply did not reject the occupied proxy port")
 	}
@@ -156,25 +152,55 @@ func TestSettingsFailedRevisionPersistsRestoredConfiguration(t *testing.T) {
 	}
 }
 
+// fixturePorts holds the loopback ports that running tests use. A reserved
+// port is closed again, so the system may give it to the next listener; a test
+// whose engine then got the port of another fixture proxy saw a real conflict.
+var fixturePorts = struct {
+	sync.Mutex
+	used map[int]bool
+}{used: map[int]bool{}}
+
+// fixtureListener opens a loopback listener on a port that no running test
+// has. The port stays taken for others until the test ends.
+func fixtureListener(t *testing.T) (net.Listener, int) {
+	t.Helper()
+	fixturePorts.Lock()
+	defer fixturePorts.Unlock()
+	for range 100 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal("could not open a loopback fixture listener")
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if fixturePorts.used[port] {
+			// Held until this function returns, so the next try gets another.
+			defer ln.Close()
+			continue
+		}
+		fixturePorts.used[port] = true
+		t.Cleanup(func() {
+			fixturePorts.Lock()
+			defer fixturePorts.Unlock()
+			delete(fixturePorts.used, port)
+		})
+		return ln, port
+	}
+	t.Fatal("no free loopback fixture port")
+	return nil, 0
+}
+
 func reserveLoopbackPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("could not reserve a loopback fixture port")
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
+	ln, port := fixtureListener(t)
 	_ = ln.Close()
 	return port
 }
 
 func listenLoopbackPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("could not open a loopback fixture listener")
-	}
+	ln, port := fixtureListener(t)
 	t.Cleanup(func() { _ = ln.Close() })
-	return ln.Addr().(*net.TCPAddr).Port
+	return port
 }
 
 func callSettingsRelay[T any](t *testing.T, h *settingsHarness, method, caller string, req settings.Request) (T, string) {
@@ -312,7 +338,8 @@ func TestSettingsListenerMoveMatrix(t *testing.T) {
 
 				preview, errMsg := previewCall(t, h, caller, req)
 				if errMsg != "" || preview.Restart || len(preview.Errors) != 0 {
-					t.Fatal("unchanged engine listener preview did not allow the proxy move without restart")
+					_, conflict := preview.Errors["ports"]
+					t.Fatalf("unchanged engine listener preview did not allow the proxy move without restart: failed %v restart %v port conflict %v", errMsg != "", preview.Restart, conflict)
 				}
 				receipt, errMsg := applyCall(t, h, caller, req)
 				if errMsg != "" || receipt.Phase != "succeeded" {
