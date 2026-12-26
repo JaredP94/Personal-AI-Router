@@ -46,24 +46,25 @@ func hasRecord(t *testing.T, b *Broker, engine string) bool {
 	return view[engine] != nil
 }
 
-func TestRepairFollowsOnlyAMoveAwayFromTheManagedPort(t *testing.T) {
+func TestRepairFollowsOnlyAnAuthoritativeSavedPort(t *testing.T) {
 	for name, tc := range map[string]struct {
-		engine                  string
-		saved, configured, want int
+		engine                              string
+		record, memory, savedOverride, want int
 	}{
-		"ollama moved":            {"ollama", managedOllamaFacadePort, 11435, 11435},
-		"ollama saved elsewhere":  {"ollama", 11435, managedOllamaFacadePort, 11435},
-		"ollama two other ports":  {"ollama", 11436, 11435, 11436},
-		"lmstudio moved":          {"lmstudio", managedLMStudioFacadePort, 1235, 1235},
-		"lmstudio elsewhere":      {"lmstudio", 1235, managedLMStudioFacadePort, 1235},
-		"ollama port on lmstudio": {"lmstudio", managedOllamaFacadePort, 1235, managedOllamaFacadePort},
-		"omlx":                    {"omlx", managedOllamaFacadePort, 8001, managedOllamaFacadePort},
-		"llamacpp":                {"llamacpp", managedLMStudioFacadePort, 8001, managedLMStudioFacadePort},
+		"ollama moved":          {"ollama", 11434, 11434, 11435, 11435},
+		"ollama memory stale":   {"ollama", 11435, 11434, 11435, 11435},
+		"ollama no override":    {"ollama", 11436, 11435, 0, 11436},
+		"lmstudio moved":        {"lmstudio", 1234, 1234, 1235, 1235},
+		"lmstudio memory stale": {"lmstudio", 1235, 1234, 1235, 1235},
+		"lmstudio no override":  {"lmstudio", 1234, 1235, 0, 1234},
+		"omlx":                  {"omlx", 11434, 8001, 8001, 11434},
+		"llamacpp":              {"llamacpp", 1234, 8001, 8001, 1234},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newSettingsHarness(t)
-			setLaunchPort(h, tc.configured)
-			seedRecord(t, h.b, tc.engine, settings.Config{ServerPort: tc.saved, ProxyPort: 12345})
+			setLaunchPort(h, tc.memory)
+			h.savedPort.Store(int32(tc.savedOverride))
+			seedRecord(t, h.b, tc.engine, settings.Config{ServerPort: tc.record, ProxyPort: 12345})
 			h.b.repairSavedPorts(context.Background())
 			if got := savedRecord(t, h.b, tc.engine).Snapshot.Settings.ServerPort; got != tc.want {
 				t.Fatalf("saved server port = %d, want %d", got, tc.want)
@@ -78,6 +79,7 @@ func TestRepairIsRepeatedAfterAFailedJournalRead(t *testing.T) {
 	openPortGates(b)
 	b.savedPortsRepaired = make(chan struct{})
 	setLaunchPort(h, 11435)
+	h.savedPort.Store(11435)
 	path := breakJournal(t, b)
 	b.restoreEnabledEnginesAfterPortGate(context.Background())
 	if !isClosed(b.savedPortsRepaired) {
@@ -101,20 +103,20 @@ func TestRepairIsRepeatedAfterAFailedJournalRead(t *testing.T) {
 	}
 }
 
-func TestRepairIsRepeatedAfterAFailedLaunchRead(t *testing.T) {
+func TestRepairIsRepeatedAfterAFailedOverrideRead(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
 	openPortGates(b)
 	b.savedPortsRepaired = make(chan struct{})
 	var answers atomic.Bool
 	b.setEngineMgr(statusWorker(t, func(method string) (any, string) {
-		if method != "engine:get-launch" {
+		if method != "engine:saved-port" {
 			return map[string]any{}, ""
 		}
 		if !answers.Load() {
-			return nil, "fixture has no launch yet"
+			return nil, "fixture could not read the override"
 		}
-		return settings.LaunchState{Engine: "ollama", ServerPort: 11435, EffectivePort: 11435, Editable: true, Format: "pair-arguments-v1"}, ""
+		return map[string]int{"port": 11435}, ""
 	}))
 	seedRecord(t, b, "ollama", settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: 12345})
 	b.restoreEnabledEnginesAfterPortGate(context.Background())
@@ -250,6 +252,7 @@ func TestLateFirstRecordOfAnotherProcessIsRepaired(t *testing.T) {
 			openPortGates(b)
 			b.savedPortsRepaired = make(chan struct{})
 			setLaunchPort(h, 11435)
+			h.savedPort.Store(11435)
 			b.restoreEnabledEnginesAfterPortGate(context.Background())
 			if !isClosed(b.savedPortsRepaired) || hasRecord(t, b, "ollama") {
 				t.Fatal("the first repair pass did not end without a record")

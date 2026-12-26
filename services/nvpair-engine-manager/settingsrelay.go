@@ -163,6 +163,16 @@ func (m *Manager) handleSettingsMessage(ctx context.Context, msg *Message) bool 
 			m.respondOrErr(msg, map[string]any{"engines": ports}, nil)
 		}()
 		return true
+	case "engine:saved-port":
+		go func() {
+			var p settings.Request
+			if !m.parse(msg, &p) {
+				return
+			}
+			port, err := m.exec.savedOverridePort(p.Engine)
+			m.respondOrErr(msg, map[string]int{"port": port}, err)
+		}()
+		return true
 	case "engine:get-launch", "engine:preview-launch", "engine:configure-launch":
 		go func() {
 			var p settings.Request

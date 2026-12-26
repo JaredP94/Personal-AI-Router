@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	settings "nvpair-shared/enginesettings"
@@ -88,6 +90,77 @@ func TestApplyRejectsDifferentFirstRecordSeededDuringPreview(t *testing.T) {
 				t.Fatalf("the competing baseline was used: conflict=%t configure calls=%d", errors.Is(err, errSettingsConflict), h.applies.Load())
 			}
 		})
+	}
+}
+
+func TestRepairFollowsConfirmedMoveFromBusyCustomPort(t *testing.T) {
+	for _, tc := range []struct {
+		engine string
+		plan   func(bool, ollamaPortStatus, func(int) bool) managedPortPlan
+		want   int
+	}{{"ollama", planManagedOllamaPorts, 11435}, {"lmstudio", planManagedLMStudioPorts, 1235}} {
+		t.Run(tc.engine, func(t *testing.T) {
+			h := newSettingsHarness(t)
+			b := h.b
+			const source = 15123
+			plan := tc.plan(true, ollamaPortStatus{Port: source}, func(port int) bool { return port != source })
+			if plan.Blocked != "" || plan.BackendPort != tc.want {
+				t.Fatal("the custom busy port did not result in a managed move")
+			}
+			seedRecord(t, b, tc.engine, settings.Config{ServerPort: source, ProxyPort: 12345})
+			b.setEngineMgr(statusWorker(t, func(method string) (any, string) {
+				switch method {
+				case "engine:get-launch":
+					// A replacement manager's memory has not adopted the saved move.
+					return settings.LaunchState{Engine: tc.engine, ServerPort: source}, ""
+				case "engine:saved-port":
+					return map[string]int{"port": plan.BackendPort}, ""
+				default:
+					return nil, "unexpected fixture method"
+				}
+			}))
+			// Make the write fail after the manager has saved the destination.
+			// Preserve the seed; a directory in place of the journal makes the
+			// follow fail regardless of the uid running the test.
+			path := filepath.Join(b.clusterManagerConfigDir(), journalFileName)
+			if os.Rename(path, path+".held") != nil || os.Mkdir(path, 0o700) != nil {
+				t.Fatal("could not withhold the journal")
+			}
+			if b.followManagedMove(tc.engine, source, plan.BackendPort) {
+				t.Fatal("the immediate follow did not fail")
+			}
+			if os.Remove(path) != nil || os.Rename(path+".held", path) != nil {
+				t.Fatal("could not restore the journal")
+			}
+			if got := savedRecord(t, b, tc.engine).Snapshot.Settings.ServerPort; got != source {
+				t.Fatal("the record was already repaired before the repair pass")
+			}
+			b.repairSavedPorts(context.Background())
+			if got := savedRecord(t, b, tc.engine).Snapshot.Settings.ServerPort; got != tc.want {
+				t.Fatalf("repair did not follow the confirmed move: port = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRepairDoesNotUseStaleManagerMemory(t *testing.T) {
+	h := newSettingsHarness(t)
+	b := h.b
+	const engine, oldPort, savedPort = "ollama", 11434, 11435
+	seedRecord(t, b, engine, settings.Config{ServerPort: oldPort, ProxyPort: 12345})
+	b.setEngineMgr(statusWorker(t, func(method string) (any, string) {
+		switch method {
+		case "engine:get-launch":
+			return settings.LaunchState{Engine: engine, ServerPort: oldPort}, ""
+		case "engine:saved-port":
+			return map[string]int{"port": savedPort}, ""
+		default:
+			return nil, "unexpected fixture method"
+		}
+	}))
+	b.repairSavedPorts(context.Background())
+	if got := savedRecord(t, b, engine).Snapshot.Settings.ServerPort; got != savedPort {
+		t.Fatal("stale memory prevented the move from being repaired")
 	}
 }
 

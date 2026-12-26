@@ -140,6 +140,7 @@ func TestStartRepairsOnlyMirrorRecords(t *testing.T) {
 			b.engineSettings = map[string]*engineSettingsRecord{"ollama": record}
 			saveSettings(t, b)
 			b.engineSettings = nil
+			h.savedPort.Store(int32(h.launch.ServerPort))
 			b.repairSavedPorts(context.Background())
 			want := stale
 			if tc.repairs {
@@ -159,6 +160,7 @@ func TestStartRepairsStaleRecordBeforeRestore(t *testing.T) {
 	close(b.ollamaPortReady)
 	close(b.lmstudioPortReady)
 	seedRecord(t, b, "ollama", settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: configuredProxyPort("ollama")})
+	h.savedPort.Store(int32(h.launch.ServerPort))
 	b.restoreEnabledEnginesAfterPortGate(context.Background())
 	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != h.launch.ServerPort {
 		t.Fatalf("saved server port = %d, want the configured %d", got, h.launch.ServerPort)
@@ -179,7 +181,8 @@ func TestStartRepairKeepsANewerChoice(t *testing.T) {
 		saveSettings(t, b)
 		b.engineSettings = nil
 	}
-	h.onGetLaunch.Store(&hook)
+	h.onSavedPort.Store(&hook)
+	h.savedPort.Store(int32(h.launch.ServerPort))
 	b.repairSavedPorts(context.Background())
 	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != newer {
 		t.Fatalf("saved server port = %d, want the newer %d", got, newer)

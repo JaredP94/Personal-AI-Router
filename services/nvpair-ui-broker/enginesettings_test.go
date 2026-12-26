@@ -65,6 +65,8 @@ type settingsHarness struct {
 	pushes          []proxyLocalBackend
 	onGetLaunch     atomic.Pointer[func()] // runs before the fixture answers
 	onPreviewLaunch atomic.Pointer[func()] // runs before the fixture answers
+	onSavedPort     atomic.Pointer[func()] // runs before the fixture answers
+	savedPort       atomic.Int32
 	b               *Broker
 	notifications   chan *Message
 	applies         atomic.Int32
@@ -238,6 +240,11 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 					h.starts.Add(1)
 					_ = codec.Respond(msg.ID, map[string]bool{"running": true})
 				}(msg)
+			case "engine:saved-port":
+				if hook := h.onSavedPort.Load(); hook != nil {
+					(*hook)()
+				}
+				_ = codec.Respond(msg.ID, map[string]int{"port": int(h.savedPort.Load())})
 			case "engine:get-launch":
 				if hook := h.onGetLaunch.Load(); hook != nil {
 					(*hook)()

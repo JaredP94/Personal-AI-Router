@@ -46,6 +46,26 @@ func (e *Executor) readIntentGate(engine string) (desiredIntent, func() error, e
 	return first, allow, nil
 }
 
+// savedOverridePort reads the canonical override without touching engine
+// state or taking the engine operation lock. Zero means no authoritative file.
+func (e *Executor) savedOverridePort(engine string) (int, error) {
+	// Validate the engine before using it to identify a file.
+	if _, err := e.state(engine); err != nil {
+		return 0, errors.New("unknown engine")
+	}
+	if e.overrideDir == "" {
+		return 0, nil
+	}
+	saved, found, err := e.reg.resolveRuntime(e.overrideDir, engine, true)
+	if err != nil {
+		return 0, fmt.Errorf("the saved settings of %s could not be read; fix or remove its settings file", engine)
+	}
+	if !found {
+		return 0, nil
+	}
+	return saved.Port, nil
+}
+
 // syncOverride brings memory in line with the engine's override file, which
 // another PAIR process may have written. The caller holds the engine lock.
 func (e *Executor) syncOverride(st *engineState, engine string) error {

@@ -2955,6 +2955,56 @@ func TestSettingsOpOverrideCaseVariant(t *testing.T) {
 	})
 }
 
+func TestSettingsOpSavedPortReadsOnlyTheAuthoritativeFile(t *testing.T) {
+	f := newSettingsFix(t)
+	const engine = "ollama"
+	st := f.state(engine)
+	old := st.plat.Runtime.Port
+	if port, err := f.e.savedOverridePort(engine); port != 0 || err != nil {
+		t.Fatal("an absent override supplied a port")
+	}
+	saved := fixturePort(t)
+	f.writeOverride("ollama.json", fmt.Sprintf(`"port":%d`, saved))
+	// A port observation must not wait on an operation or touch state.
+	st.lockOperation()
+	defer st.unlockOperation()
+	if err := f.e.underEngineLock(engine, func(_ *enginecoord.EngineLock, lockErr error) error {
+		if lockErr != nil {
+			return lockErr
+		}
+		result := make(chan bool, 1)
+		go func() {
+			port, err := f.e.savedOverridePort(engine)
+			result <- port == saved && err == nil
+		}()
+		select {
+		case ok := <-result:
+			if !ok {
+				t.Error("the observation did not return the saved port")
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("a saved port read waited for the operation")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal("could not hold the engine lock")
+	}
+	if got := st.plat.Runtime.Port; got != old {
+		t.Fatal("a saved port read changed manager memory")
+	}
+	f.writeOverride("alias.json", fmt.Sprintf(`"port":%d`, fixturePort(t)))
+	if port, err := f.e.savedOverridePort(engine); port != 0 || err != nil {
+		t.Fatal("an override with a competing file supplied a port")
+	}
+	if os.Remove(filepath.Join(f.e.overrideDir, "alias.json")) != nil ||
+		os.WriteFile(f.overridePath(engine), []byte("{"), 0o600) != nil {
+		t.Fatal("could not damage the test override")
+	}
+	if port, err := f.e.savedOverridePort(engine); port != 0 || err == nil {
+		t.Fatal("a malformed override did not refuse the read")
+	}
+}
+
 func TestSettingsOpOverrideInvalidOthers(t *testing.T) {
 	shared := newSettingsFix(t)
 	shared.installOllamaWrapper()

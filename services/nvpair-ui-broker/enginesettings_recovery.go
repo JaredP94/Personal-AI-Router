@@ -143,17 +143,11 @@ func (b *Broker) followManagedMove(engine string, from, to int) bool {
 	return err == nil
 }
 
-// managedSourcePorts are the ports a managed move takes an engine away from.
-var managedSourcePorts = map[string]int{"ollama": managedOllamaFacadePort, "lmstudio": managedLMStudioFacadePort}
-
 // repairSavedPorts is the first repair pass over records a managed move left
 // behind. An engine it could not check stays due for repeatSavedPortRepair.
 func (b *Broker) repairSavedPorts(ctx context.Context) {
 	b.engineConfigMu.Lock()
-	b.savedPortsUnrepaired = make(map[string]bool, len(managedSourcePorts))
-	for engine := range managedSourcePorts {
-		b.savedPortsUnrepaired[engine] = true
-	}
+	b.savedPortsUnrepaired = map[string]bool{"ollama": true, "lmstudio": true}
 	b.engineConfigMu.Unlock()
 	b.repeatSavedPortRepair(ctx)
 }
@@ -191,20 +185,22 @@ func (b *Broker) repeatSavedPortRepair(ctx context.Context) {
 	}
 }
 
-// repairSavedPort follows a move only away from the managed source port. Any
-// other difference may be the newer save of another PAIR process.
+// repairSavedPort compares a mirror with the override on disk. Manager
+// memory is not evidence of a move; it may predate another process's save.
 func (b *Broker) repairSavedPort(ctx context.Context, engine string, record *engineSettingsRecord) bool {
-	source := managedSourcePorts[engine]
-	if !mirrorsConfiguration(record) || record.Snapshot.Settings.ServerPort != source {
+	if !mirrorsConfiguration(record) {
 		return true
 	}
-	var launch settings.LaunchState
+	var saved struct {
+		Port int `json:"port"`
+	}
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := b.settingsWorkerCall(callCtx, "engine:get-launch", map[string]string{"engine": engine}, &launch); err != nil {
+	if err := b.settingsWorkerCall(callCtx, "engine:saved-port", map[string]string{"engine": engine}, &saved); err != nil {
 		return false
 	}
-	return b.followManagedMove(engine, source, launch.ServerPort)
+	source := record.Snapshot.Settings.ServerPort
+	return saved.Port == 0 || saved.Port == source || b.followManagedMove(engine, source, saved.Port)
 }
 
 // firstRepairOver reports whether a port read now may become a first record.
