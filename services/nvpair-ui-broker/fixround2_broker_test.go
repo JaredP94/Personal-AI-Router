@@ -33,7 +33,7 @@ func openPortGates(b *Broker) {
 func repairJournal(t *testing.T, path string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
-		t.Fatal(err)
+		t.Fatal("could not restore the test journal")
 	}
 }
 
@@ -87,17 +87,19 @@ func TestRepairIsRepeatedAfterAFailedJournalRead(t *testing.T) {
 	}
 	repairJournal(t, path)
 	seedRecord(t, b, "ollama", settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: 12345})
-	runRefresh(t, b)
-	eventuallyTrue(t, "the repeated repair", func() bool {
-		return savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort == 11435
-	})
+	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != managedOllamaFacadePort {
+		t.Fatal("the stale record was not seeded before repair")
+	}
+	b.repeatSavedPortRepair(context.Background())
+	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != 11435 {
+		t.Fatal("the repeated repair did not update the record")
+	}
 	// It succeeded once, so a later difference is left alone. The record changes
 	// in one step: a refresh that met an empty journal would save its own first.
 	if back, err := followServerPort(b.clusterManagerConfigDir(), "ollama", 11435, managedOllamaFacadePort); err != nil || !back {
 		t.Fatalf("put the old port back: changed %v failed %v", back, err != nil)
 	}
-	b.wakeEngineRefresh("settings")
-	time.Sleep(300 * time.Millisecond)
+	b.repeatSavedPortRepair(context.Background())
 	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != managedOllamaFacadePort {
 		t.Fatalf("a finished repair ran again: saved server port = %d", got)
 	}
@@ -190,8 +192,12 @@ func lateLaunchManager(t *testing.T, port int) (worker *rpcWorker, asked, releas
 				first = false
 				go func() {
 					close(asked)
-					<-release
-					_ = codec.Respond(msg.ID, launch)
+					select {
+					case <-release:
+						_ = codec.Respond(msg.ID, launch)
+					case <-time.After(5 * time.Second):
+						_ = codec.RespondError(msg.ID, -32000, "held launch reply timed out")
+					}
 				}()
 				continue
 			case "internal:set-port":
@@ -214,12 +220,28 @@ func TestLateFirstReadDoesNotSaveTheOldPort(t *testing.T) {
 	b.savedPortsRepaired = make(chan struct{})
 	worker, asked, release := lateLaunchManager(t, managedOllamaFacadePort)
 	b.setEngineMgr(worker)
-	answered := make(chan error, 1)
-	go func() {
-		_, err := b.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
-		answered <- err
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
 	}()
-	<-asked
+	type heldReply struct {
+		snapshot settings.Snapshot
+		err      error
+	}
+	answered := make(chan heldReply, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		snapshot, err := b.getEngineSettings(ctx, settings.Request{Engine: "ollama"}, "")
+		answered <- heldReply{snapshot, err}
+	}()
+	select {
+	case <-asked:
+	case <-ctx.Done():
+		t.Fatal("the first get did not ask for launch settings")
+	}
 	b.reconcileProxyPortOnReady(managedOllamaFacadePort)
 	if !isClosed(b.ollamaPortReady) || b.ollamaBackendPort.Load() != 11436 {
 		t.Fatalf("the managed move did not finish: backend %d", b.ollamaBackendPort.Load())
@@ -229,8 +251,14 @@ func TestLateFirstReadDoesNotSaveTheOldPort(t *testing.T) {
 		t.Fatal("the first repair pass did not end")
 	}
 	close(release)
-	if err := <-answered; err != nil {
-		t.Fatalf("the held get-settings failed: %v", err)
+	released = true
+	select {
+	case reply := <-answered:
+		if reply.err != nil || reply.snapshot.Editable || reply.snapshot.Revision != 0 || reply.snapshot.Settings.ServerPort != managedOllamaFacadePort {
+			t.Fatal("the held answer was not a provisional view of the old port")
+		}
+	case <-ctx.Done():
+		t.Fatal("the first get did not return")
 	}
 	seen := cutoverGet(t, h)
 	if seen.Settings.ServerPort != 11436 {
@@ -257,48 +285,41 @@ func TestLateFirstRecordOfAnotherProcessIsRepaired(t *testing.T) {
 			if !isClosed(b.savedPortsRepaired) || hasRecord(t, b, "ollama") {
 				t.Fatal("the first repair pass did not end without a record")
 			}
-			if !explicit {
-				runRefresh(t, b)
-			}
 			seedRecord(t, b, "ollama", settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: 12345})
 			if explicit {
 				if _, err := updateSettingsRecord(b.clusterManagerConfigDir(), "ollama", false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
 					record.Explicit = true
 					return record, nil
 				}); err != nil {
-					t.Fatalf("mark the record: %v", err)
+					t.Fatal("could not mark the record explicit")
 				}
-				runRefresh(t, b)
 			}
-			saved := func() int {
-				b.wakeEngineRefresh("settings")
-				return savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort
+			if record := savedRecord(t, b, "ollama"); record.Snapshot.Settings.ServerPort != managedOllamaFacadePort || record.Explicit != explicit {
+				t.Fatal("the stale record was not seeded before refresh")
 			}
-			if !explicit {
-				eventuallyTrue(t, "the repair of the late first record", func() bool { return saved() == 11435 })
-				return
+			runRefresh(t, b)
+			eventuallyTrue(t, "the completed repair pass", func() bool {
+				b.engineConfigMu.Lock()
+				defer b.engineConfigMu.Unlock()
+				return !b.savedPortsUnrepaired["ollama"]
+			})
+			want := 11435
+			if explicit {
+				want = managedOllamaFacadePort
 			}
-			for range 10 {
-				if got := saved(); got != managedOllamaFacadePort {
-					t.Fatalf("an explicit choice was changed to %d", got)
-				}
-				time.Sleep(50 * time.Millisecond)
+			if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != want {
+				t.Fatalf("the completed repair pass saved port %d, want %d", got, want)
 			}
 		})
 	}
 }
 
-func noRestoreRequest(t *testing.T, h *settingsHarness) {
+func noRestorePending(t *testing.T, b *Broker) {
 	t.Helper()
-	for quiet := time.After(500 * time.Millisecond); ; {
-		select {
-		case msg := <-h.notifications:
-			if msg.Method == restoreEnabledEnginesMethod {
-				t.Fatal("an unexpected restore request reached the manager")
-			}
-		case <-quiet:
-			return
-		}
+	b.engineConfigMu.Lock()
+	defer b.engineConfigMu.Unlock()
+	if len(b.restoreLeftOut) != 0 {
+		t.Fatal("a restore is still pending")
 	}
 }
 
@@ -328,7 +349,11 @@ func TestEnginesLeftOutAtStartAreRestoredOnce(t *testing.T) {
 	if len(restored) != len(managedSettingsEngines) {
 		t.Fatalf("%d different engines restored", len(restored))
 	}
-	noRestoreRequest(t, h)
+	eventuallyTrue(t, "the end of deferred restoration", func() bool {
+		b.engineConfigMu.Lock()
+		defer b.engineConfigMu.Unlock()
+		return len(b.restoreLeftOut) == 0
+	})
 
 	// A block during the session starts nothing.
 	breakJournal(t, b)
@@ -341,7 +366,7 @@ func TestEnginesLeftOutAtStartAreRestoredOnce(t *testing.T) {
 		b.wakeEngineRefresh("settings")
 		return !blockedEngine(b, "ollama")
 	})
-	noRestoreRequest(t, h)
+	noRestorePending(t, b)
 }
 
 func TestReplacedProxyEndsItsBindFailure(t *testing.T) {

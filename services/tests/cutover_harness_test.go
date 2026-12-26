@@ -5,6 +5,7 @@ package tests
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -51,7 +52,28 @@ func cutoverRelay(dir string) {
 	}
 	gone := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(in, os.Stdin)
+		reader := bufio.NewReader(os.Stdin)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				if _, writeErr := in.Write(line); writeErr != nil {
+					break
+				}
+				var msg jsonrpc.Message
+				var restore settings.RestoreEnabled
+				if json.Unmarshal(line, &msg) == nil && msg.Method == "engine:restore-enabled" &&
+					json.Unmarshal(msg.Params, &restore) == nil {
+					phase := "restore-dispatched-ollama"
+					if slices.Contains(restore.ExcludedEngines, "ollama") {
+						phase = "restore-left-out-ollama"
+					}
+					_ = os.WriteFile(filepath.Join(dir, phase), nil, 0o600)
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
 		close(gone)
 		_ = in.Close()
 		time.Sleep(20 * time.Second) // only reached if the manager hangs
@@ -242,7 +264,7 @@ func cutoverHeld() (held []int) {
 }
 
 // running names the processes that this home's brokers started and are alive.
-func (h *cutoverHome) running() (names []string) {
+func (h *cutoverHome) running(ctx context.Context) (names []string) {
 	var commands []string
 	if runtime.GOOS == "linux" {
 		files, _ := filepath.Glob("/proc/[0-9]*/cmdline")
@@ -252,7 +274,9 @@ func (h *cutoverHome) running() (names []string) {
 			}
 		}
 	} else {
-		data, err := exec.Command("/bin/ps", "-axww", "-o", "pid=,command=").Output()
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		data, err := exec.CommandContext(ctx, "/bin/ps", "-axww", "-o", "pid=,command=").Output()
 		if err != nil {
 			return []string{"process list unavailable"}
 		}
@@ -283,7 +307,7 @@ func (h *cutoverHome) running() (names []string) {
 
 // engineRuns looks for the process, because a proxy may listen on the port.
 func (h *cutoverHome) engineRuns() bool {
-	return slices.Contains(h.running(), "fake engine")
+	return slices.Contains(h.running(context.Background()), "fake engine")
 }
 
 // cutoverList writes ports and process names without paths.
@@ -297,7 +321,7 @@ func cutoverList(ports []int, names []string) string {
 
 // noteLeftovers records what outlived the brokers, before any engine is ended.
 func (h *cutoverHome) noteLeftovers() {
-	if held, names := cutoverHeld(), h.running(); len(held)+len(names) != 0 {
+	if held, names := cutoverHeld(), h.running(context.Background()); len(held)+len(names) != 0 {
 		h.t.Logf("left after the brokers: %s", cutoverList(held, names))
 	}
 }
@@ -308,9 +332,11 @@ func (h *cutoverHome) checkReleased() {
 		return
 	}
 	start := time.Now()
+	ctx, cancel := context.WithDeadline(context.Background(), start.Add(cutoverReleaseWait))
+	defer cancel()
 	ports, processes := time.Duration(-1), time.Duration(-1)
 	for {
-		held, names := cutoverHeld(), h.running()
+		held, names := cutoverHeld(), h.running(ctx)
 		if len(held) == 0 && ports < 0 {
 			ports = time.Since(start)
 		}
@@ -321,11 +347,12 @@ func (h *cutoverHome) checkReleased() {
 			h.t.Logf("released: ports after %d ms, processes after %d ms", ports.Milliseconds(), processes.Milliseconds())
 			return
 		}
-		if time.Since(start) > cutoverReleaseWait {
+		select {
+		case <-ctx.Done():
 			h.t.Errorf("still there %d s after the test: %s", int(cutoverReleaseWait.Seconds()), cutoverList(held, names))
 			return
+		case <-time.After(50 * time.Millisecond):
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 

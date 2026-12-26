@@ -39,11 +39,11 @@ func breakJournal(t *testing.T, b *Broker) string {
 	t.Helper()
 	dir := b.clusterManagerConfigDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
+		t.Fatal("could not initialize the test journal directory")
 	}
 	path := filepath.Join(dir, journalFileName)
 	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
-		t.Fatal(err)
+		t.Fatal("could not write the damaged test journal")
 	}
 	return path
 }

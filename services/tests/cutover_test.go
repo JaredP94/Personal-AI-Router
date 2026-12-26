@@ -471,7 +471,18 @@ func TestCutoverEngineLeftOutAtStart(t *testing.T) {
 			one = h.start("one-again")
 			// This request is held back until the broker is done with the ports.
 			one.ok("engine:status", engine, nil)
-			time.Sleep(3 * time.Second)
+			one.eventually("the initial restore omitting Ollama", func() bool {
+				_, err := os.Stat(filepath.Join(one.hold, "restore-left-out-ollama"))
+				return err == nil
+			})
+			one.eventually("the session-only proxy port", func() bool {
+				var proxy struct {
+					Ready bool `json:"ready"`
+					Port  int  `json:"port"`
+				}
+				reply := one.call("proxy:get-status", nil)
+				return reply.Error == nil && json.Unmarshal(reply.Result, &proxy) == nil && proxy.Ready && proxy.Port == 11436
+			})
 			if h.engineRuns() {
 				t.Fatal("an engine started without readable settings")
 			}
@@ -479,6 +490,10 @@ func TestCutoverEngineLeftOutAtStart(t *testing.T) {
 				t.Fatal("put the settings journal back")
 			}
 			one.editable("ollama")
+			one.eventually("the deferred restore for Ollama", func() bool {
+				_, err := os.Stat(filepath.Join(one.hold, "restore-dispatched-ollama"))
+				return err == nil
+			})
 			if on {
 				one.eventually("the engine serving again", h.engineRuns)
 				one.eventually("the engine on its saved port", func() bool {
@@ -486,11 +501,8 @@ func TestCutoverEngineLeftOutAtStart(t *testing.T) {
 					return failure == "" && now.Running && now.EffectiveServerPort == now.Settings.ServerPort &&
 						now.EffectiveProxyPort != now.EffectiveServerPort
 				})
-			} else {
-				time.Sleep(5 * time.Second)
-				if h.engineRuns() {
-					t.Fatal("an engine that was saved off started")
-				}
+			} else if h.engineRuns() {
+				t.Fatal("an engine that was saved off started")
 			}
 			if h.desired("ollama") != on {
 				t.Fatal("the saved choice changed")
