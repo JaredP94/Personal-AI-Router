@@ -593,11 +593,20 @@ func (b *Broker) confirmOllamaBackend() {
 		return
 	}
 	status, known := b.ollamaPortStatusWithRetry(worker)
-	if !known || b.getEngineMgr() != worker {
-		return
+	if known {
+		b.commitConfirmedOllamaBackend(worker, status.Port)
 	}
-	b.ollamaBackendPort.Store(int32(status.Port))
+}
+
+func (b *Broker) commitConfirmedOllamaBackend(worker *rpcWorker, port int) bool {
+	b.workersMu.Lock()
+	defer b.workersMu.Unlock()
+	if worker == nil || b.engineMgr != worker {
+		return false
+	}
+	b.ollamaBackendPort.Store(int32(port))
 	b.ollamaBackendUnconfirmed.Store(false)
+	return true
 }
 
 // reconcileOllamaAfterEngineManagerReady resumes what needed a manager.

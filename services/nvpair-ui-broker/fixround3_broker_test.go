@@ -10,8 +10,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
+	"nvpair-shared/enginecoord"
 	settings "nvpair-shared/enginesettings"
 )
 
@@ -208,6 +211,197 @@ func TestManagedPortAuthorizationReadsTheRecordAgain(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDeferredAndFullRestoreShareClaim(t *testing.T) {
+	for _, deferredFirst := range []bool{true, false} {
+		name := "full-first"
+		if deferredFirst {
+			name = "deferred-first"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newSettingsHarness(t)
+			b := h.b
+			const engine = "ollama"
+			b.engineConfigMu.Lock()
+			b.restoreLeftOut = map[string]bool{engine: true}
+			b.engineConfigMu.Unlock()
+			worker, codec := newTestRPCWorkerPipe(t)
+			b.setEngineMgr(worker)
+			// The delayed full caller and the refresh can both reach the
+			// replacement generation. Exercise both orders with a wire fence.
+			counts := make(chan map[string]int, 1)
+			go func() {
+				restored := map[string]int{}
+				for {
+					msg, err := codec.Read()
+					if err != nil || msg.Method == "fixture:fence" {
+						counts <- restored
+						return
+					}
+					if msg.Method != restoreEnabledEnginesMethod {
+						continue
+					}
+					var restore settings.RestoreEnabled
+					if json.Unmarshal(msg.Params, &restore) != nil {
+						counts <- nil
+						return
+					}
+					for _, name := range managedSettingsEngines {
+						if !slices.Contains(restore.ExcludedEngines, name) {
+							restored[name]++
+						}
+					}
+				}
+			}()
+			if deferredFirst {
+				b.restoreLeftOutEngine(engine)
+				b.requestEngineRestore(worker, nil)
+			} else {
+				b.requestEngineRestore(worker, nil)
+				b.restoreLeftOutEngine(engine)
+			}
+			if worker.Notify("fixture:fence", nil) != nil {
+				t.Fatal("could not send the restore fence")
+			}
+			select {
+			case restored := <-counts:
+				for _, engine := range managedSettingsEngines {
+					if restored[engine] != 1 {
+						t.Fatalf("%s was requested %d times in one generation", engine, restored[engine])
+					}
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the manager did not reach the restore fence")
+			}
+		})
+	}
+}
+
+func TestFailedRestoreReturnsTheCurrentGenerationClaim(t *testing.T) {
+	h := newSettingsHarness(t)
+	b := h.b
+	ready := b.getEngineMgr()
+	failed, _ := newTestRPCWorkerPipe(t)
+	failed.peer.Close()
+	b.setEngineMgr(failed)
+	b.engineConfigMu.Lock()
+	b.restoreLeftOut = map[string]bool{"ollama": true}
+	b.engineConfigMu.Unlock()
+	b.restoreLeftOutEngine("ollama")
+	b.workersMu.Lock()
+	claimed := b.engineRestoreClaims["ollama"]
+	b.workersMu.Unlock()
+	b.engineConfigMu.Lock()
+	pending := b.restoreLeftOut["ollama"]
+	b.engineConfigMu.Unlock()
+	if claimed || !pending {
+		t.Fatal("the unsuccessful send consumed the pending restore")
+	}
+	b.setEngineMgr(ready)
+	b.restoreLeftOutEngine("ollama")
+	if excluded := settingsRestoreNotification(t, h); slices.Contains(excluded, "ollama") || len(excluded) != len(managedSettingsEngines)-1 {
+		t.Fatal("the replacement did not receive the pending restore")
+	}
+}
+
+func TestObsoleteBindFailureDoesNotBlockOrConverge(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		name := "replaced"
+		if shutdown {
+			name = "shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newSettingsHarness(t)
+			b := h.b
+			const engine = "lmstudio"
+			stop := make(chan struct{})
+			b.stopping = stop
+			breakJournal(t, b)
+			// Hold the store until the handler owns port-op. Its read cannot
+			// decide anything before we publish replacement or shutdown.
+			held, err := enginecoord.TryLock(b.clusterManagerConfigDir(), enginecoord.SettingsJournal)
+			if err != nil {
+				t.Fatal("could not hold the journal for the bind decision")
+			}
+			defer held.Close()
+			op := b.portOperation(engine)
+			generation := b.lmstudioProxyGeneration.Load()
+			done := make(chan struct{})
+			go func() { defer close(done); b.recoverProxyBindFailure(engine, generation, 23456) }()
+			eventuallyTrue(t, "bind decision owning port-op", op.active.Load)
+			if shutdown {
+				close(stop)
+			} else {
+				b.lmstudioProxyGeneration.Add(1)
+			}
+			_ = held.Close()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("the obsolete bind handler did not leave its operation")
+			}
+			b.engineConfigMu.Lock()
+			blocked := b.settingsReadBlocked[engine] || b.settingsRecoveryBlocked[engine]
+			b.engineConfigMu.Unlock()
+			if blocked || b.lmstudioProxyStartupPort.Load() != 0 || len(h.recordedPortAttempts()) != 0 {
+				t.Fatal("the obsolete bind handler blocked or converged the engine")
+			}
+		})
+	}
+}
+
+func TestConfirmationDiscardsStatusFromReplacedManager(t *testing.T) {
+	h := newSettingsHarness(t)
+	b := h.b
+	b.ollamaBackendPort.Store(11434)
+	b.ollamaBackendUnconfirmed.Store(true)
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	old := statusWorker(t, func(method string) (any, string) {
+		if method != "engine:status" {
+			return nil, "unexpected fixture method"
+		}
+		close(entered)
+		select {
+		case <-release:
+			return ollamaPortStatus{Port: 11435}, ""
+		case <-time.After(3 * time.Second):
+			return nil, "fixture did not release status"
+		}
+	})
+	b.setEngineMgr(old)
+	go func() { defer close(done); b.confirmOllamaBackend() }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("confirmation did not ask for status")
+	}
+	b.setEngineMgr(statusWorker(t, func(string) (any, string) { return ollamaPortStatus{Port: 11436}, "" }))
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("confirmation did not finish")
+	}
+	if b.ollamaBackendPort.Load() != 11434 || !b.ollamaBackendUnconfirmed.Load() {
+		t.Fatal("a stale status confirmed a port for the replacement manager")
+	}
+}
+
+func TestCommitConfirmedOllamaBackendRequiresCurrentManager(t *testing.T) {
+	h := newSettingsHarness(t)
+	b := h.b
+	old := b.getEngineMgr()
+	current, _ := newTestRPCWorkerPipe(t)
+	b.setEngineMgr(current)
+	b.ollamaBackendPort.Store(11434)
+	b.ollamaBackendUnconfirmed.Store(true)
+	if b.commitConfirmedOllamaBackend(old, 11435) || b.ollamaBackendPort.Load() != 11434 || !b.ollamaBackendUnconfirmed.Load() {
+		t.Fatal("the old manager confirmed a port")
+	}
+	if !b.commitConfirmedOllamaBackend(current, 11436) || b.ollamaBackendPort.Load() != 11436 || b.ollamaBackendUnconfirmed.Load() {
+		t.Fatal("the current manager did not confirm its port")
 	}
 }
 

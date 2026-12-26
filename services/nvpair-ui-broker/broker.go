@@ -323,6 +323,8 @@ type Broker struct {
 	workloadMgr                *workloadManagerProcess
 	errorsProc                 *errorsProcess
 	engineMgr                  *rpcWorker
+	engineRestoreGeneration    uint64          // guarded by workersMu
+	engineRestoreClaims        map[string]bool // guarded by workersMu
 	manualNodes                *rpcWorker
 	settings                   *rpcWorker
 	clusterMgr                 *clusterManagerProcess
@@ -687,6 +689,10 @@ func (b *Broker) setEngineMgr(w *rpcWorker) {
 	}
 	b.downloadMu.Unlock()
 	b.workersMu.Lock()
+	if b.engineMgr != w {
+		b.engineRestoreGeneration++
+		b.engineRestoreClaims = nil
+	}
 	b.engineMgr = w
 	b.workersMu.Unlock()
 	b.wakeEngineRefresh("")
@@ -703,20 +709,45 @@ func (b *Broker) restoreEnabledEngines(w *rpcWorker) {
 }
 
 func (b *Broker) requestEngineRestore(w *rpcWorker, excluded []string) {
-	if w == nil {
+	b.workersMu.Lock()
+	if w == nil || b.engineMgr != w {
+		b.workersMu.Unlock()
 		return
 	}
-	if err := w.Notify(restoreEnabledEnginesMethod, settings.RestoreEnabled{ExcludedEngines: excluded}); err != nil {
-		slog.Warn("failed to request enabled-engine restoration", "err", err)
+	generation := b.engineRestoreGeneration
+	if b.engineRestoreClaims == nil {
+		b.engineRestoreClaims = make(map[string]bool)
+	}
+	var claimed, skip []string
+	for _, engine := range managedSettingsEngines {
+		if slices.Contains(excluded, engine) || b.engineRestoreClaims[engine] {
+			skip = append(skip, engine)
+			continue
+		}
+		b.engineRestoreClaims[engine] = true
+		claimed = append(claimed, engine)
+	}
+	b.workersMu.Unlock()
+	if len(claimed) == 0 && len(excluded) != len(managedSettingsEngines) {
 		return
+	}
+	err := w.Notify(restoreEnabledEnginesMethod, settings.RestoreEnabled{ExcludedEngines: skip})
+	if err != nil {
+		slog.Warn("failed to request enabled-engine restoration")
 	}
 	b.engineConfigMu.Lock()
-	defer b.engineConfigMu.Unlock()
-	for engine := range b.restoreLeftOut {
-		if !slices.Contains(excluded, engine) {
-			delete(b.restoreLeftOut, engine)
+	b.workersMu.Lock()
+	if b.engineRestoreGeneration == generation {
+		for _, engine := range claimed {
+			if err != nil {
+				delete(b.engineRestoreClaims, engine)
+			} else {
+				delete(b.restoreLeftOut, engine)
+			}
 		}
 	}
+	b.workersMu.Unlock()
+	b.engineConfigMu.Unlock()
 }
 
 func (b *Broker) restoreEnabledEnginesAfterPortGate(ctx context.Context) bool {

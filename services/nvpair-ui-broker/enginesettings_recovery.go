@@ -342,9 +342,9 @@ func (b *Broker) restoreLeftOutEngine(engine string) {
 	worker := b.getEngineMgr()
 	b.engineConfigMu.Lock()
 	send := b.restoreLeftOut[engine] && !b.settingsReadBlocked[engine] && worker != nil
-	if send {
-		delete(b.restoreLeftOut, engine)
-		send = !b.settingsRecoveryBlocked[engine] // blocked for another reason now
+	if send && b.settingsRecoveryBlocked[engine] {
+		delete(b.restoreLeftOut, engine) // blocked for another reason now
+		send = false
 	}
 	b.engineConfigMu.Unlock()
 	op.mu.Unlock()

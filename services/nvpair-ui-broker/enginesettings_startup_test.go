@@ -254,10 +254,12 @@ func TestStartupExcludesUnreconciledEngineFromRestoration(t *testing.T) {
 			if len(h.b.regCache.Snapshot()) != 0 {
 				t.Fatal("unreconciled engine was advertised")
 			}
-			// The same caller is used after engine-manager worker respawn.
-			// Once reconciliation succeeds, the next startup can restore it.
+			// Publish a new generation over the same fixture transport. A
+			// respawn can restore all engines that now reconcile successfully.
 			h.fail.Store(false)
-			h.b.restoreEnabledEngines(h.b.getEngineMgr())
+			replacement := &rpcWorker{peer: h.b.getEngineMgr().peer}
+			h.b.setEngineMgr(replacement)
+			h.b.restoreEnabledEngines(replacement)
 			if excluded := settingsRestoreNotification(t, h); len(excluded) != 0 {
 				t.Fatalf("successful startup retry still excludes engines: %v", excluded)
 			}

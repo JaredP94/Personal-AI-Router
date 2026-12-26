@@ -99,28 +99,56 @@ func (b *Broker) proxyGenerationIsCurrent(engine string, generation uint64) bool
 
 // Error readers only enqueue this operation; they never acquire port-op.
 func (b *Broker) recoverProxyBindFailure(engine string, generation uint64, port int) {
-	if b.isStopping() || !b.proxyGenerationIsCurrent(engine, generation) {
+	ended := func() bool {
+		return b.isStopping() || !b.proxyGenerationIsCurrent(engine, generation)
+	}
+	if ended() {
 		return
 	}
-	finish := b.beginPortOperation(engine)
-	defer finish()
+	op := b.portOperation(engine)
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	limit := time.NewTimer(proxyCallTimeout)
+	defer limit.Stop()
+	for !op.mu.TryLock() {
+		select {
+		case <-b.stopping:
+			return
+		case <-limit.C:
+			go b.retryProxyBindFailure(engine, generation, port)
+			return
+		case <-poll.C:
+			if ended() {
+				return
+			}
+		}
+	}
+	if ended() {
+		op.mu.Unlock()
+		return
+	}
+	finish := b.ownPortOperation(engine, op)
+	defer func() {
+		if ended() {
+			// An obsolete handler must not block the replacement engine or
+			// converge a port on its behalf.
+			op.active.Store(false)
+			op.mu.Unlock()
+			return
+		}
+		finish()
+	}()
 	// Without the saved choice no fallback port may be picked. A replaced proxy
 	// ends its own chain, also between two reads.
-	var explicit, over bool
-	ended := func() bool {
-		over = b.isStopping() || !b.proxyGenerationIsCurrent(engine, generation)
-		return over
-	}
+	var explicit bool
 	err := b.retryJournalRead(func() (err error) {
 		if ended() {
 			return nil
 		}
-		if _, explicit, err = b.explicitEngineSettings(engine); err != nil && ended() {
-			return nil
-		}
+		_, explicit, err = b.explicitEngineSettings(engine)
 		return err
 	})
-	if over {
+	if ended() {
 		return
 	}
 	if err != nil {
