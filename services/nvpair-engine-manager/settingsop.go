@@ -50,7 +50,7 @@ func (e *Executor) readIntentGate(engine string) (desiredIntent, func() error, e
 // state or taking the engine operation lock. Zero means no authoritative file.
 func (e *Executor) savedOverridePort(engine string) (int, error) {
 	// Validate the engine before using it to identify a file.
-	if _, err := e.state(engine); err != nil {
+	if _, ok := e.reg.Get(engine); !ok {
 		return 0, errors.New("unknown engine")
 	}
 	if e.overrideDir == "" {
