@@ -89,12 +89,11 @@ func TestRepairIsRepeatedAfterAFailedJournalRead(t *testing.T) {
 	eventuallyTrue(t, "the repeated repair", func() bool {
 		return savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort == 11435
 	})
-	// It succeeded once, so a later difference is left alone.
-	b.engineConfigMu.Lock()
-	delete(b.engineSettings, "ollama")
-	b.engineConfigMu.Unlock()
-	repairJournal(t, path)
-	seedRecord(t, b, "ollama", settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: 12345})
+	// It succeeded once, so a later difference is left alone. The record changes
+	// in one step: a refresh that met an empty journal would save its own first.
+	if back, err := followServerPort(b.clusterManagerConfigDir(), "ollama", 11435, managedOllamaFacadePort); err != nil || !back {
+		t.Fatalf("put the old port back: changed %v failed %v", back, err != nil)
+	}
 	b.wakeEngineRefresh("settings")
 	time.Sleep(300 * time.Millisecond)
 	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != managedOllamaFacadePort {
