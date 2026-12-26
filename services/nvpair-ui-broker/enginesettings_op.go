@@ -752,15 +752,13 @@ func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings
 		proxyReady, proxyPort = proxy.Status()
 	}
 	record := fresh[p.Engine]
-	if record == nil {
-		record, err = seedSettings(parent, b.nodeID, p.Engine, settings.Config{
+	first := record == nil
+	if first {
+		record = firstSettingsRecord(b.nodeID, p.Engine, settings.Config{
 			ServerPort: launch.ServerPort,
 			ProxyPort:  configuredProxyPort(p.Engine),
 			LaunchText: launch.LaunchText,
 		})
-		if err != nil {
-			return settingsReceipt{}, err
-		}
 		fresh[p.Engine] = record
 	}
 	current := projectSettings(record, launch, proxyReady, proxyPort)
@@ -773,6 +771,13 @@ func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings
 	}
 	if err := preview.ValidationError(); err != nil {
 		return settingsReceipt{}, err
+	}
+
+	// A refused candidate saves no first record.
+	if first {
+		if _, err := seedSettings(parent, b.nodeID, p.Engine, record.Snapshot.Settings); err != nil {
+			return settingsReceipt{}, err
+		}
 	}
 
 	// Accept the candidate with a fresh attempt id.
@@ -1318,6 +1323,8 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 	if !isManagedSettingsEngine(engine) {
 		return settings.Snapshot{}, false, fmt.Errorf("this engine does not support settings")
 	}
+	// Decided before the port is read: a move may finish in between.
+	savesFirst := b.firstRepairOver()
 	var launch settings.LaunchState
 	if err := b.settingsWorkerCall(ctx, "engine:get-launch", map[string]string{"engine": engine}, &launch); err != nil {
 		return settings.Snapshot{}, false, err
@@ -1328,14 +1335,18 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 	}
 	record := fresh[engine]
 	if record == nil {
-		var err error
-		record, err = seedSettings(parent, b.nodeID, engine, settings.Config{
+		config := settings.Config{
 			ServerPort: launch.ServerPort,
 			ProxyPort:  configuredProxyPort(engine),
 			LaunchText: launch.LaunchText,
-		})
-		if err != nil {
-			return settings.Snapshot{}, false, err
+		}
+		if savesFirst {
+			var err error
+			if record, err = seedSettings(parent, b.nodeID, engine, config); err != nil {
+				return settings.Snapshot{}, false, err
+			}
+		} else {
+			record = firstSettingsRecord(b.nodeID, engine, config)
 		}
 	}
 	projected := cloneSettingsRecord(record)
@@ -1441,6 +1452,7 @@ func (b *Broker) refreshEngineSettings(ctx context.Context) {
 		}
 	}
 	b.runEngineRefresh(ctx, "settings", func() {
+		b.repeatSavedPortRepair(ctx)
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		changed, read := b.refreshSettingsSnapshots(readCtx, managedSettingsEngines)

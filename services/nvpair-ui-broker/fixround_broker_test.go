@@ -133,7 +133,7 @@ func TestStartRepairsOnlyMirrorRecords(t *testing.T) {
 			b.ollamaPortReady, b.lmstudioPortReady = make(chan struct{}), make(chan struct{})
 			close(b.ollamaPortReady)
 			close(b.lmstudioPortReady)
-			stale := h.launch.ServerPort%60000 + 1
+			stale := managedOllamaFacadePort
 			record := &engineSettingsRecord{Snapshot: settings.Snapshot{NodeID: "target", Engine: "ollama", Revision: 1, AppliedRevision: 1, Phase: "idle",
 				Settings: settings.Config{ServerPort: stale, ProxyPort: configuredProxyPort("ollama")}}, Receipts: map[string]settingsReceipt{}}
 			record.Previous = record.Snapshot.Settings
@@ -159,7 +159,7 @@ func TestStartRepairsStaleRecordBeforeRestore(t *testing.T) {
 	b.ollamaPortReady, b.lmstudioPortReady = make(chan struct{}), make(chan struct{})
 	close(b.ollamaPortReady)
 	close(b.lmstudioPortReady)
-	seedRecord(t, b, "ollama", settings.Config{ServerPort: h.launch.ServerPort + 1, ProxyPort: configuredProxyPort("ollama")})
+	seedRecord(t, b, "ollama", settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: configuredProxyPort("ollama")})
 	b.restoreEnabledEnginesAfterPortGate(context.Background())
 	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != h.launch.ServerPort {
 		t.Fatalf("saved server port = %d, want the configured %d", got, h.launch.ServerPort)
@@ -169,7 +169,7 @@ func TestStartRepairsStaleRecordBeforeRestore(t *testing.T) {
 func TestStartRepairKeepsANewerChoice(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
-	stale, newer := h.launch.ServerPort%60000+1, h.launch.ServerPort%60000+2
+	stale, newer := managedOllamaFacadePort, h.launch.ServerPort%60000+1
 	seedRecord(t, b, "ollama", settings.Config{ServerPort: stale, ProxyPort: configuredProxyPort("ollama")})
 	record := savedRecord(t, b, "ollama")
 	// Another process saves between this repair's read and its write.

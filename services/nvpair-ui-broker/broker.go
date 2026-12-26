@@ -202,7 +202,8 @@ type Broker struct {
 	settingsRecoveryBlocked   map[string]bool    // guarded by engineConfigMu
 	stopping                  <-chan struct{}    // closed at shutdown; set by Serve
 	settingsReadBlocked       map[string]bool    // blocked only by a failed read; guarded by engineConfigMu
-	savedPortsRepaired        chan struct{}      // closed after the repair at start
+	savedPortsRepaired        chan struct{}      // closed after the first repair pass at start
+	savedPortsUnrepaired      map[string]bool    // engines whose repair did not succeed yet; guarded by engineConfigMu
 	testBeforeBackendPush     func(healthy bool) // test barrier between a push decision and the push
 	settingsJournalHook       atomic.Pointer[settingsJournalHook]
 	settingsRelayMu           sync.Mutex

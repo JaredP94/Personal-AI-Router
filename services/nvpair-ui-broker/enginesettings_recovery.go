@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"maps"
 	settings "nvpair-shared/enginesettings"
 	serviceerrors "nvpair-shared/errors"
 	"time"
@@ -117,44 +118,98 @@ func (b *Broker) beforeBackendPush(healthy bool) {
 	}
 }
 
-// followManagedMove saves a port that PAIR moved and the manager confirmed.
-func (b *Broker) followManagedMove(engine string, from, to int) {
+// followManagedMove saves a port that PAIR moved and the manager confirmed. It
+// reports whether the record needs nothing more.
+func (b *Broker) followManagedMove(engine string, from, to int) bool {
 	parent, err := b.engineSettingsJournalDir()
 	followed := false
 	if err == nil {
 		followed, err = followServerPort(parent, engine, from, to)
 	}
 	if err != nil {
-		slog.Warn("failed to save the port of a managed move; the next start repairs it", "engine", engine)
+		slog.Warn("failed to save the port of a managed move", "engine", engine)
 	}
 	if followed {
 		b.wakeEngineRefresh("settings")
 	}
+	return err == nil
 }
 
-// repairSavedPorts is the one repair at start of records a managed move left behind.
+// managedSourcePorts are the ports a managed move takes an engine away from.
+var managedSourcePorts = map[string]int{"ollama": managedOllamaFacadePort, "lmstudio": managedLMStudioFacadePort}
+
+// repairSavedPorts is the first repair pass over records a managed move left
+// behind. An engine it could not check stays due for repeatSavedPortRepair.
 func (b *Broker) repairSavedPorts(ctx context.Context) {
+	b.engineConfigMu.Lock()
+	b.savedPortsUnrepaired = make(map[string]bool, len(managedSourcePorts))
+	for engine := range managedSourcePorts {
+		b.savedPortsUnrepaired[engine] = true
+	}
+	b.engineConfigMu.Unlock()
+	b.repeatSavedPortRepair(ctx)
+}
+
+// repeatSavedPortRepair repairs the engines that are still due, once each.
+func (b *Broker) repeatSavedPortRepair(ctx context.Context) {
+	b.engineConfigMu.Lock()
+	due := maps.Clone(b.savedPortsUnrepaired)
+	b.engineConfigMu.Unlock()
+	if len(due) == 0 {
+		return
+	}
 	parent, err := b.engineSettingsJournalDir()
+	var fresh map[string]*engineSettingsRecord
+	if err == nil {
+		fresh, err = readSettingsJournal(parent)
+	}
 	if err != nil {
+		slog.Warn("could not check the saved engine ports; the next refresh repeats it")
 		return
 	}
-	fresh, err := readSettingsJournal(parent)
-	if err != nil {
-		return
+	for engine := range due {
+		if fresh[engine] == nil {
+			// Another PAIR process may still save a first record with the port it
+			// knew before the move.
+			continue
+		}
+		if !b.repairSavedPort(ctx, engine, fresh[engine]) {
+			slog.Warn("could not check the saved port of an engine; the next refresh repeats it", "engine", engine)
+			continue
+		}
+		b.engineConfigMu.Lock()
+		delete(b.savedPortsUnrepaired, engine)
+		b.engineConfigMu.Unlock()
 	}
-	for _, engine := range managedSettingsEngines {
-		record := fresh[engine]
-		if !mirrorsConfiguration(record) {
-			continue
-		}
-		var launch settings.LaunchState
-		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := b.settingsWorkerCall(callCtx, "engine:get-launch", map[string]string{"engine": engine}, &launch)
-		cancel()
-		if err != nil {
-			continue
-		}
-		b.followManagedMove(engine, record.Snapshot.Settings.ServerPort, launch.ServerPort)
+}
+
+// repairSavedPort follows a move only away from the managed source port. Any
+// other difference may be the newer save of another PAIR process.
+func (b *Broker) repairSavedPort(ctx context.Context, engine string, record *engineSettingsRecord) bool {
+	source := managedSourcePorts[engine]
+	if !mirrorsConfiguration(record) || record.Snapshot.Settings.ServerPort != source {
+		return true
+	}
+	var launch settings.LaunchState
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := b.settingsWorkerCall(callCtx, "engine:get-launch", map[string]string{"engine": engine}, &launch); err != nil {
+		return false
+	}
+	return b.followManagedMove(engine, source, launch.ServerPort)
+}
+
+// firstRepairOver reports whether a port read now may become a first record.
+// Before that, a managed move may still be under way.
+func (b *Broker) firstRepairOver() bool {
+	if b.savedPortsRepaired == nil {
+		return true
+	}
+	select {
+	case <-b.savedPortsRepaired:
+		return true
+	default:
+		return false
 	}
 }
 

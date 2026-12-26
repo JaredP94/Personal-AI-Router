@@ -21,9 +21,14 @@ func seedSettings(parent, node, engine string, config settings.Config) (*engineS
 		if current != nil {
 			return nil, nil
 		}
-		return &engineSettingsRecord{Snapshot: settings.Snapshot{NodeID: node, Engine: engine, Revision: 1, AppliedRevision: 1, Phase: "idle", Settings: config},
-			Receipts: map[string]settingsReceipt{}}, nil
+		return firstSettingsRecord(node, engine, config), nil
 	})
+}
+
+// firstSettingsRecord mirrors the configuration of an engine nobody changed.
+func firstSettingsRecord(node, engine string, config settings.Config) *engineSettingsRecord {
+	return &engineSettingsRecord{Snapshot: settings.Snapshot{NodeID: node, Engine: engine, Revision: 1, AppliedRevision: 1, Phase: "idle", Settings: config},
+		Receipts: map[string]settingsReceipt{}}
 }
 
 // acceptSettings applies the rules of an apply after its preview. A known
