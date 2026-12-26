@@ -64,6 +64,7 @@ type settingsHarness struct {
 	pushMu          sync.Mutex
 	pushes          []proxyLocalBackend
 	onGetLaunch     atomic.Pointer[func()] // runs before the fixture answers
+	onPreviewLaunch atomic.Pointer[func()] // runs before the fixture answers
 	b               *Broker
 	notifications   chan *Message
 	applies         atomic.Int32
@@ -270,6 +271,9 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 				}
 				_ = codec.Respond(msg.ID, map[string]any{"engines": []any{map[string]any{"engine": other, "port": h.otherEnginePort.Load()}}})
 			case "engine:preview-launch":
+				if hook := h.onPreviewLaunch.Load(); hook != nil {
+					(*hook)()
+				}
 				var p settings.Request
 				_ = json.Unmarshal(msg.Params, &p)
 				h.launchMu.Lock()

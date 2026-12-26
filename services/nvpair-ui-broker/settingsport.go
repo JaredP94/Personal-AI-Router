@@ -11,6 +11,8 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
+const portSetupInProgress = "Engine port setup is still running; try again shortly."
+
 // handleSettingsPortRPC serves the port-only RPCs — engine:set-port,
 // proxy:set-port, and lmstudio-proxy:set-port — which nvpair-tui calls to move
 // a single port without rendering the full launch settings form. They keep
@@ -44,6 +46,10 @@ func (b *Broker) handleSettingsPortRPC(msg *Message, proxyEngine string) {
 	}
 	target := settings.Request{Engine: p.Engine}
 	snapshot, err := b.getEngineSettings(context.Background(), target, "")
+	if err == nil && snapshot.Revision == 0 {
+		_ = b.codec.RespondError(msg.ID, -32000, portSetupInProgress)
+		return
+	}
 	if err == nil {
 		target.Settings = snapshot.Settings
 		target.ExpectedRevision = snapshot.Revision

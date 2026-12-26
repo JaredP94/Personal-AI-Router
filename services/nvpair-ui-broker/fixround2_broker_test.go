@@ -133,7 +133,7 @@ func TestNoFirstRecordBeforeTheFirstRepairPass(t *testing.T) {
 	b := h.b
 	b.savedPortsRepaired = make(chan struct{})
 	setLaunchPort(h, managedOllamaFacadePort)
-	if got := cutoverGet(t, h); got.Settings.ServerPort != managedOllamaFacadePort || got.Revision != 1 {
+	if got := cutoverGet(t, h); got.Settings.ServerPort != managedOllamaFacadePort || got.Revision != 0 {
 		t.Fatalf("answer before the pass: port %d revision %d", got.Settings.ServerPort, got.Revision)
 	}
 	if hasRecord(t, b, "ollama") {

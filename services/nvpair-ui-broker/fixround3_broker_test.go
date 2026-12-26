@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	settings "nvpair-shared/enginesettings"
+)
+
+func TestProvisionalSettingsCannotSupplyAnApplyBaseline(t *testing.T) {
+	for _, engine := range []string{"ollama", "lmstudio"} {
+		for _, tc := range []struct {
+			name string
+			fail bool
+		}{{"success", false}, {"failure", true}} {
+			t.Run(engine+"/"+tc.name, func(t *testing.T) {
+				h := newSettingsHarness(t)
+				gate := make(chan struct{})
+				h.b.savedPortsRepaired = gate
+				ctx := context.Background()
+				base, err := h.b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
+				if err != nil || base.Settings.ServerPort == 0 || hasRecord(t, h.b, engine) {
+					t.Fatal("did not get the provisional settings")
+				}
+				setLaunchPort(h, reserveLoopbackPort(t))
+				close(gate)
+				ready, err := h.b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
+				if err != nil || !ready.Editable || ready.Revision != 1 || ready.Sequence <= base.Sequence || ready.Settings == base.Settings {
+					t.Fatal("the completed pass did not replace the provisional configuration")
+				}
+				before := savedRecord(t, h.b, engine)
+				req := settings.Request{Engine: engine, ExpectedRevision: base.Revision, RequestID: "stale-baseline", Settings: base.Settings}
+				req.Settings.ProxyPort = reserveLoopbackPort(t)
+				preview, previewErr := h.b.previewEngineSettings(ctx, req, "")
+				h.failBeforeStop.Store(tc.fail)
+				_, applyErr := h.b.applyEngineSettings(ctx, req, "")
+				if previewErr == nil || previewErr.Error() != settingsRevisionChanged || applyErr == nil || applyErr.Error() != settingsRevisionChanged ||
+					h.applies.Load() != 0 || !sameDurableRecord(before, savedRecord(t, h.b, engine)) {
+					t.Fatalf("the provisional baseline reached settings work: preview valid=%t apply rejected=%t configure calls=%d", previewErr == nil && preview.ValidationError() == nil, applyErr != nil, h.applies.Load())
+				}
+				if base.Editable || base.Reason == "" || base.Revision != 0 || base.AppliedRevision != 0 {
+					t.Fatal("the provisional answer was not marked read-only at revision zero")
+				}
+			})
+		}
+	}
+}
+
+func TestApplyRejectsDifferentFirstRecordSeededDuringPreview(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{{"success", false}, {"failure", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSettingsHarness(t)
+			const engine = "ollama"
+			if hasRecord(t, h.b, engine) {
+				t.Fatal("record existed before the preview")
+			}
+			other := settings.Config{ServerPort: reserveLoopbackPort(t), ProxyPort: configuredProxyPort(engine)}
+			seeded := make(chan error, 1)
+			hook := func() {
+				_, err := seedSettings(h.b.clusterManagerConfigDir(), h.b.nodeID, engine, other)
+				seeded <- err
+			}
+			h.onPreviewLaunch.Store(&hook)
+			h.failBeforeStop.Store(tc.fail)
+			req := settings.Request{Engine: engine, ExpectedRevision: 1, RequestID: "different-winner", Settings: settings.Config{
+				ServerPort: h.launch.ServerPort, ProxyPort: other.ProxyPort, LaunchText: "--fixture-change",
+			}}
+			_, err := h.b.applyEngineSettings(context.Background(), req, "")
+			select {
+			case seedErr := <-seeded:
+				if seedErr != nil {
+					t.Fatal("the competing first seed failed")
+				}
+			default:
+				t.Fatal("the apply did not reach preview")
+			}
+			saved := savedRecord(t, h.b, engine)
+			if !errors.Is(err, errSettingsConflict) || h.applies.Load() != 0 || !sameDurableRecord(saved, firstSettingsRecord(h.b.nodeID, engine, other)) {
+				t.Fatalf("the competing baseline was used: conflict=%t configure calls=%d", errors.Is(err, errSettingsConflict), h.applies.Load())
+			}
+		})
+	}
+}
+
+func TestPortRPCDoesNotApplyProvisionalSettings(t *testing.T) {
+	for _, proxy := range []string{"", "ollama"} {
+		name := "engine"
+		if proxy != "" {
+			name = "proxy"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newSettingsHarness(t)
+			gate := make(chan struct{})
+			h.b.savedPortsRepaired = gate
+			var wire lockedBuffer
+			h.b.codec = NewCodec(writeOnlyReadWriter{&wire})
+			port := reserveLoopbackPort(t)
+			call := func() Message {
+				t.Helper()
+				params := settingsJSON(map[string]any{"engine": "ollama", "port": port})
+				id := json.RawMessage(`1`)
+				h.b.handleSettingsPortRPC(&Message{ID: &id, Params: params}, proxy)
+				dec := json.NewDecoder(bytes.NewReader(wire.Bytes()))
+				wire.Reset()
+				for {
+					var reply Message
+					if dec.Decode(&reply) != nil {
+						t.Fatal("missing port response")
+					}
+					if reply.ID != nil {
+						return reply
+					}
+				}
+			}
+			if reply := call(); reply.Error == nil || reply.Error.Message != portSetupInProgress || h.applies.Load() != 0 || hasRecord(t, h.b, "ollama") {
+				t.Fatal("the port call used provisional settings")
+			}
+			close(gate)
+			if reply := call(); reply.Error != nil {
+				t.Fatal("the completed setup still refused a port edit")
+			}
+			saved := savedRecord(t, h.b, "ollama").Snapshot.Settings
+			if (proxy == "" && saved.ServerPort != port) || (proxy != "" && saved.ProxyPort != port) {
+				t.Fatal("the requested port was not saved after setup")
+			}
+		})
+	}
+}

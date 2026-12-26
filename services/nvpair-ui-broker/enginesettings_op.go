@@ -613,7 +613,12 @@ func (b *Broker) checkSettingsCandidate(ctx context.Context, p settings.Request,
 	return preview, nil
 }
 
+const settingsRevisionChanged = "settings changed on this device; reload before applying"
+
 func (b *Broker) previewEngineSettings(ctx context.Context, p settings.Request, caller string) (settings.Preview, error) {
+	if p.ExpectedRevision == 0 {
+		return settings.Preview{}, errors.New(settingsRevisionChanged)
+	}
 	ctx, cancel := context.WithTimeout(ctx, settings.CallBudget)
 	defer cancel()
 	b.engineConfigMu.Lock()
@@ -651,12 +656,15 @@ func (b *Broker) previewEngineSettings(ctx context.Context, p settings.Request, 
 	}
 	current := projectSettings(record, launch, proxyReady, proxyPort)
 	if current.Revision != p.ExpectedRevision {
-		return settings.Preview{}, fmt.Errorf("settings changed on this device; reload before applying")
+		return settings.Preview{}, errors.New(settingsRevisionChanged)
 	}
 	return b.checkSettingsCandidate(ctx, p, current, fresh)
 }
 
 func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings.Request, caller string, timing settingsApplyTiming) (receipt settingsReceipt, resultErr error) {
+	if p.ExpectedRevision == 0 {
+		return settingsReceipt{}, errors.New(settingsRevisionChanged)
+	}
 	deadline := time.Now().Add(timing.total)
 	admissionCtx, cancel := context.WithDeadline(ctx, deadline.Add(-timing.execution-timing.cleanup))
 	defer cancel()
@@ -763,7 +771,7 @@ func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings
 	}
 	current := projectSettings(record, launch, proxyReady, proxyPort)
 	if current.Revision != p.ExpectedRevision {
-		return settingsReceipt{}, fmt.Errorf("settings changed on this device; reload before applying")
+		return settingsReceipt{}, errors.New(settingsRevisionChanged)
 	}
 	preview, err := b.checkSettingsCandidate(admissionCtx, p, current, fresh)
 	if err != nil {
@@ -775,8 +783,12 @@ func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings
 
 	// A refused candidate saves no first record.
 	if first {
-		if _, err := seedSettings(parent, b.nodeID, p.Engine, record.Snapshot.Settings); err != nil {
+		seeded, err := seedSettings(parent, b.nodeID, p.Engine, current.Settings)
+		if err != nil {
 			return settingsReceipt{}, err
+		}
+		if seeded == nil || seeded.Snapshot.Settings != current.Settings {
+			return settingsReceipt{}, errSettingsConflict
 		}
 	}
 
@@ -1341,6 +1353,7 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 		proxyReady, proxyPort = proxy.Status()
 	}
 	record := fresh[engine]
+	provisional := record == nil && !savesFirst && (engine == "ollama" || engine == "lmstudio")
 	if record == nil {
 		config := settings.Config{
 			ServerPort: launch.ServerPort,
@@ -1358,6 +1371,11 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 	}
 	projected := cloneSettingsRecord(record)
 	projected.Snapshot = projectSettings(record, launch, proxyReady, proxyPort)
+	if provisional {
+		projected.Snapshot.Revision, projected.Snapshot.AppliedRevision = 0, 0
+		projected.Snapshot.Editable = false
+		projected.Snapshot.Reason = portSetupInProgress
+	}
 
 	b.engineConfigMu.Lock()
 	existing := b.engineSettings[engine]
