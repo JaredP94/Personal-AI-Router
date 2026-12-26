@@ -274,7 +274,7 @@ func (b *Broker) prepareManagedLMStudioFacadeWithPortCheck(portAvailable func(in
 	}
 	if plan.BackendPort != 0 {
 		var fenced bool
-		result, rpcErr, err, fenced = b.moveManagedLMStudioPort(context.Background(), em, plan.BackendPort)
+		result, rpcErr, err, fenced = b.moveManagedLMStudioPort(context.Background(), em, plan.BackendPort, st.Port)
 		if !fenced {
 			// Do not probe/reuse an uncertain backend or open its ownership gate.
 			_, _ = b.blockManagedLMStudioFacade("the backend move could not be canceled", nil, st.Port, plan.BackendPort)

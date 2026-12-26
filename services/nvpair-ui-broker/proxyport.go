@@ -417,7 +417,7 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 				err = fmt.Errorf("engine manager unavailable")
 			} else {
 				current := call(func() {
-					rpcErr, err, fenced = b.moveManagedOllamaPort(context.Background(), em, backend, state)
+					rpcErr, err, fenced = b.moveManagedOllamaPort(context.Background(), em, backend, sourcePort, state)
 					if err == nil && rpcErr == nil {
 						b.followManagedMove("ollama", sourcePort, backend)
 					}
@@ -461,7 +461,7 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 					var callErr error
 					state = b.ollamaPortReconcileStateLocked()
 					current := call(func() {
-						rollbackErr, callErr, fenced = b.moveManagedOllamaPort(context.Background(), em, sourcePort, state)
+						rollbackErr, callErr, fenced = b.moveManagedOllamaPort(context.Background(), em, sourcePort, backend, state)
 					})
 					if !fenced {
 						retry, releaseMove = false, false

@@ -3,16 +3,11 @@
 
 package main
 
-import "context"
+import (
+	"context"
 
-// Managed port moves have a broker-chosen correlation ID. Cancellation is a
-// join, not a fire-and-forget hint: after its response no write from that move
-// can occur, including one queued on opMu or a slow prepare-start relay.
-type managedPortParam struct {
-	Engine      string `json:"engine"`
-	Port        int    `json:"port"`
-	OperationID string `json:"operationId"`
-}
+	settings "nvpair-shared/enginesettings"
+)
 
 type managedPortOperationKey struct{}
 
@@ -21,13 +16,15 @@ type managedPortMove struct {
 	done   chan struct{}
 }
 
+// Managed moves use a broker correlation ID. Cancellation joins the move,
+// including one queued on opMu or waiting for the prepare-start relay.
 func (m *Manager) startManagedPort(ctx context.Context, msg *Message) {
-	var p managedPortParam
+	var p settings.ManagedPortMove
 	if !m.parse(msg, &p) {
 		return
 	}
-	if p.Engine == "" || p.Port < 1 || p.Port > 65535 || p.OperationID == "" {
-		_ = m.codec.RespondError(msg.ID, -32602, "engine, port and operationId are required")
+	if p.Engine == "" || p.Port < 1 || p.Port > 65535 || p.ExpectedSourcePort < 1 || p.ExpectedSourcePort > 65535 || p.OperationID == "" {
+		_ = m.codec.RespondError(msg.ID, -32602, "engine, destination port, source port and operationId are required")
 		return
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(ctx, managedPortOperationKey{}, p.OperationID))
@@ -46,7 +43,7 @@ func (m *Manager) startManagedPort(ctx context.Context, msg *Message) {
 	m.managedPorts[p.OperationID] = move
 	m.managedPortsMu.Unlock()
 	go func() {
-		st, err := m.exec.SetPort(ctx, p.Engine, p.Port)
+		st, err := m.exec.setPort(ctx, p.Engine, p.Port, p.ExpectedSourcePort)
 		cancel()
 		m.managedPortsMu.Lock()
 		delete(m.managedPorts, p.OperationID)

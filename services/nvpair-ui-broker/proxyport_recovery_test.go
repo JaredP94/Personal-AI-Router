@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"nvpair-shared/appdir"
 	settings "nvpair-shared/enginesettings"
 )
 
@@ -49,6 +50,12 @@ func recoveryWorker(t *testing.T, intercept func(string, json.RawMessage) bool) 
 	b.managedOllamaFacade.Store(true)
 	b.managedOllamaBackend.Store(11436)
 	b.ollamaBackendPort.Store(11435)
+	// The planned source must match what the real manager loaded.
+	overrides, err := appdir.Path("engines")
+	if err != nil || os.MkdirAll(overrides, 0o700) != nil ||
+		os.WriteFile(filepath.Join(overrides, "ollama.json"), []byte(`{"engine":"ollama","runtime":{"port":11435}}`), 0o600) != nil {
+		t.Fatal("initialize the manager's synthetic saved port")
+	}
 	worker, err := startRPCWorker("engine-manager", binary, []string{"--loaded-poll-interval=0"}, func(method string, raw json.RawMessage) {
 		if intercept != nil && intercept(method, raw) {
 			return
@@ -70,7 +77,7 @@ func workerServerPort(t *testing.T, worker *rpcWorker) int {
 	raw, rpcErr, err := worker.Call(context.Background(), "engine:get-launch", settingsJSON(map[string]string{"engine": "ollama"}))
 	var launch settings.LaunchState
 	if err != nil || rpcErr != nil || json.Unmarshal(raw, &launch) != nil {
-		t.Fatalf("worker launch: %s, %v, %v", raw, rpcErr, err)
+		t.Fatal("could not read the worker's launch port")
 	}
 	return launch.ServerPort
 }
@@ -138,6 +145,48 @@ func TestManagedOllamaRecoveryRelay(t *testing.T) {
 	}
 	if port := workerServerPort(t, worker); port != 11436 {
 		t.Fatalf("worker port = %d", port)
+	}
+}
+
+func TestManagedOllamaRefusalFinishesOwnershipGate(t *testing.T) {
+	authorize := make(chan json.RawMessage, 1)
+	var first atomic.Bool
+	h, worker := recoveryWorker(t, func(method string, raw json.RawMessage) bool {
+		var relay settings.Relay
+		if method == "engine:settings-request" && json.Unmarshal(raw, &relay) == nil && relay.Method == "authorize-start" && first.CompareAndSwap(false, true) {
+			authorize <- raw
+			return true
+		}
+		return false
+	})
+	b := h.b
+	parent := b.clusterManagerConfigDir()
+	baseline := settings.Config{ServerPort: 11435, ProxyPort: 11434}
+	seedRecord(t, b, "ollama", baseline)
+	done := make(chan struct{})
+	go func() { defer close(done); b.reconcileProxyPortOnReady(11434) }()
+	var delayed json.RawMessage
+	select {
+	case delayed = <-authorize:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the move did not request authorization under the engine lock")
+	}
+	// A peer's settled record with the same server port cannot be detected
+	// by comparing the expected source to the manager's saved port.
+	baseline.LaunchText = "--explicit-choice"
+	if _, err := acceptSettings(parent, "ollama", "peer", "peer-hash", 1, baseline, false, "peer-attempt"); err != nil {
+		t.Fatal("could not accept the peer's choice")
+	}
+	if _, err := settleAttempt(parent, "ollama", "peer-attempt", ""); err != nil {
+		t.Fatal("could not settle the peer's choice")
+	}
+	b.forwardEngineNotification("engine:settings-request", delayed)
+	waitPortReconcile(t, done)
+	if !isClosed(b.ollamaPortReady) || b.ollamaMoveIsPending() {
+		t.Fatal("a refused move left port ownership pending")
+	}
+	if workerServerPort(t, worker) != 11435 {
+		t.Fatal("the refused move changed the engine port")
 	}
 }
 

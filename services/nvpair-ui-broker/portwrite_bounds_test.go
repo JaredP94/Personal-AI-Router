@@ -114,10 +114,10 @@ func TestManagedMoveCancellationAcknowledgementIsBounded(t *testing.T) {
 			b.engineConfigMu.Unlock()
 			go func() {
 				if engine == "ollama" {
-					_, _, fenced := b.moveManagedOllamaPort(ctx, worker, 11436, expected)
+					_, _, fenced := b.moveManagedOllamaPort(ctx, worker, 11436, 11434, expected)
 					done <- fenced
 				} else {
-					_, _, _, fenced := b.moveManagedLMStudioPort(ctx, worker, 1235)
+					_, _, _, fenced := b.moveManagedLMStudioPort(ctx, worker, 1235, 1234)
 					done <- fenced
 				}
 			}()

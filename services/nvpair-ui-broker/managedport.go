@@ -14,28 +14,19 @@ import (
 // A timed-out RPC is not evidence that the worker abandoned its operation.
 // Join cancellation on the captured worker before taking fallback/rollback.
 // If fencing cannot be confirmed, keep ownership gated rather than guessing.
-func (b *Broker) moveManagedOllamaPort(ctx context.Context, worker *rpcWorker, port int, expected ollamaPortReconcileState) (*RPCError, error, bool) {
+func (b *Broker) moveManagedOllamaPort(ctx context.Context, worker *rpcWorker, port, source int, expected ollamaPortReconcileState) (*RPCError, error, bool) {
 	id := settingsID()
 	b.engineConfigMu.Lock()
 	if expected != b.ollamaPortReconcileStateLocked() {
 		b.engineConfigMu.Unlock()
 		return &RPCError{Code: -32000, Message: "managed port state changed"}, nil, true
 	}
-	if b.managedPortOperations == nil {
-		b.managedPortOperations = make(map[string]managedPortAuthorization)
-	}
-	b.managedPortOperations[id] = managedPortAuthorization{Engine: "ollama", State: expected}
+	finish := b.registerManagedPortOperation(id, managedPortAuthorization{Engine: "ollama", Worker: worker, State: expected})
 	b.engineConfigMu.Unlock()
-	defer func() {
-		b.engineConfigMu.Lock()
-		delete(b.managedPortOperations, id)
-		b.engineConfigMu.Unlock()
-	}()
-	_, rpcErr, err := worker.Call(ctx, "internal:set-port", settingsJSON(struct {
-		Engine      string `json:"engine"`
-		Port        int    `json:"port"`
-		OperationID string `json:"operationId"`
-	}{"ollama", port, id}))
+	defer finish()
+	_, rpcErr, err := worker.Call(ctx, "internal:set-port", settingsJSON(settings.ManagedPortMove{
+		Engine: "ollama", Port: port, ExpectedSourcePort: source, OperationID: id,
+	}))
 	if err == nil {
 		return rpcErr, nil, true
 	}
@@ -45,24 +36,12 @@ func (b *Broker) moveManagedOllamaPort(ctx context.Context, worker *rpcWorker, p
 // LM Studio's startup move uses the same worker-owned cancellation join as
 // Ollama. It already owns LM Studio port-op, so only this captured worker may
 // authorize its prepare-start callback; it must never recursively recover.
-func (b *Broker) moveManagedLMStudioPort(ctx context.Context, worker *rpcWorker, port int) (json.RawMessage, *RPCError, error, bool) {
+func (b *Broker) moveManagedLMStudioPort(ctx context.Context, worker *rpcWorker, port, source int) (json.RawMessage, *RPCError, error, bool) {
 	id := settingsID()
-	b.engineConfigMu.Lock()
-	if b.managedPortOperations == nil {
-		b.managedPortOperations = make(map[string]managedPortAuthorization)
-	}
-	b.managedPortOperations[id] = managedPortAuthorization{Engine: "lmstudio", Worker: worker}
-	b.engineConfigMu.Unlock()
-	defer func() {
-		b.engineConfigMu.Lock()
-		delete(b.managedPortOperations, id)
-		b.engineConfigMu.Unlock()
-	}()
-	result, rpcErr, err := worker.Call(ctx, "internal:set-port", settingsJSON(struct {
-		Engine      string `json:"engine"`
-		Port        int    `json:"port"`
-		OperationID string `json:"operationId"`
-	}{"lmstudio", port, id}))
+	defer b.registerManagedPortOperation(id, managedPortAuthorization{Engine: "lmstudio", Worker: worker})()
+	result, rpcErr, err := worker.Call(ctx, "internal:set-port", settingsJSON(settings.ManagedPortMove{
+		Engine: "lmstudio", Port: port, ExpectedSourcePort: source, OperationID: id,
+	}))
 	if err == nil {
 		return result, rpcErr, nil, true
 	}
@@ -91,11 +70,27 @@ type managedPortAuthorization struct {
 	State  ollamaPortReconcileState
 }
 
+func (b *Broker) registerManagedPortOperation(id string, operation managedPortAuthorization) func() {
+	b.settingsRelayMu.Lock()
+	if b.managedPortOperations == nil {
+		b.managedPortOperations = make(map[string]managedPortAuthorization)
+	}
+	b.managedPortOperations[id] = operation
+	b.settingsRelayMu.Unlock()
+	return func() {
+		b.settingsRelayMu.Lock()
+		delete(b.managedPortOperations, id)
+		b.settingsRelayMu.Unlock()
+	}
+}
+
 func (b *Broker) managedPortAuthorizedLocked(engine, id string) bool {
 	if id == "" {
 		return true
 	}
+	b.settingsRelayMu.Lock()
 	operation, ok := b.managedPortOperations[id]
+	b.settingsRelayMu.Unlock()
 	if !ok || operation.Engine != engine {
 		return false
 	}

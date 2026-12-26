@@ -210,6 +210,10 @@ func failureText(err error) string {
 // SetPort persists and applies an engine's server port under both the
 // operation lock and the engine lock, without writing desired intent.
 func (e *Executor) SetPort(ctx context.Context, engine string, port int) (EngineStatus, error) {
+	return e.setPort(ctx, engine, port, 0)
+}
+
+func (e *Executor) setPort(ctx context.Context, engine string, port, expectedSourcePort int) (EngineStatus, error) {
 	if engine == "omlx" {
 		return EngineStatus{}, fmt.Errorf("oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed")
 	}
@@ -239,10 +243,13 @@ func (e *Executor) SetPort(ctx context.Context, engine string, port int) (Engine
 		if err := e.syncOverrideForChange(ctx, st, engine); err != nil {
 			return err
 		}
-		installOpPoint("saving")
 		st.mu.Lock()
 		configured := st.plat.Runtime.Port
 		st.mu.Unlock()
+		if expectedSourcePort != 0 && configured != expectedSourcePort {
+			return errors.New("managed engine port changed; try again")
+		}
+		installOpPoint("saving")
 		saved := false
 		status, err = e.setPortLocked(ctx, st, engine, port, allowStart, func() { saved = true })
 		if !saved {

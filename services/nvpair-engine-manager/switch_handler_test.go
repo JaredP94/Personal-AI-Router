@@ -569,7 +569,7 @@ func TestSwitchCancelAnswersAfterTheMove(t *testing.T) {
 	}
 	moved := strconv.Itoa(fixturePort(t))
 	port, _ := strconv.Atoi(moved)
-	a.post("internal:set-port", map[string]any{"engine": "ollama", "port": port, "operationId": "move"})
+	a.post("internal:set-port", map[string]any{"engine": "ollama", "port": port, "expectedSourcePort": f.ports["ollama"], "operationId": "move"})
 	f.awaitGate(moved, "up")
 	canceled := a.post("internal:cancel-set-port", map[string]any{"operationId": "move"})
 	// The canceled move now waits for its engine, which does not end yet.

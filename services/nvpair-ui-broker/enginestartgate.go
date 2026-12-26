@@ -14,10 +14,35 @@ import (
 // Active configure tokens authorize both its candidate and rollback restart.
 func (b *Broker) authorizeEngineStart(p settings.Request) error {
 	b.settingsRelayMu.Lock()
-	defer b.settingsRelayMu.Unlock()
 	operation, active := b.activeSettings[p.RequestID]
-	if p.RequestID != "" && ((active && !operation.Sealed && operation.Engine == p.Engine) || b.settingsStartGrants[p.Engine] == p.RequestID) {
+	ordinary := (active && !operation.Sealed && operation.Engine == p.Engine) || b.settingsStartGrants[p.Engine] == p.RequestID
+	managed, moving := b.managedPortOperations[p.RequestID]
+	b.settingsRelayMu.Unlock()
+	if p.RequestID == "" {
+		return fmt.Errorf("%s", settingsRecoveryError)
+	}
+	if ordinary {
 		return nil
 	}
-	return fmt.Errorf("%s", settingsRecoveryError)
+	if !moving || managed.Engine != p.Engine {
+		return fmt.Errorf("%s", settingsRecoveryError)
+	}
+
+	// The worker owns the engine lock. Another PAIR may have applied a
+	// choice after prepare-start, including one that kept the source port.
+	parent, err := b.engineSettingsJournalDir()
+	if err != nil {
+		return fmt.Errorf("%s", settingsRecoveryError)
+	}
+	fresh, err := readSettingsJournal(parent)
+	if record := fresh[p.Engine]; err != nil || (record != nil && !mirrorsConfiguration(record)) {
+		return fmt.Errorf("%s", settingsRecoveryError)
+	}
+	b.settingsRelayMu.Lock()
+	current, moving := b.managedPortOperations[p.RequestID]
+	b.settingsRelayMu.Unlock()
+	if !moving || current != managed || managed.Worker != b.getEngineMgr() {
+		return fmt.Errorf("%s", settingsRecoveryError)
+	}
+	return nil
 }

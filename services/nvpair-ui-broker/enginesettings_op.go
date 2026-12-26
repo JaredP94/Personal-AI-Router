@@ -1326,6 +1326,14 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 
 	b.settingsRelayMu.Lock()
 	defer b.settingsRelayMu.Unlock()
+	if operationID != "" {
+		if b.managedPortOperations[operationID].Engine != engine {
+			return "", errors.New(settingsRecoveryError)
+		}
+		// Keep the managed grant separate from ordinary starts. It expires
+		// with the managed operation and requires another journal read.
+		return operationID, nil
+	}
 	if b.settingsStartGrants == nil {
 		b.settingsStartGrants = make(map[string]string)
 	}

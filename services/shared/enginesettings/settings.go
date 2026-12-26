@@ -12,6 +12,15 @@ type RestoreEnabled struct {
 	ExcludedEngines []string `json:"excludedEngines,omitempty"`
 }
 
+// ManagedPortMove is the internal broker-to-manager port change. The source
+// must still match under the engine lock before the manager saves the move.
+type ManagedPortMove struct {
+	Engine             string `json:"engine"`
+	Port               int    `json:"port"`
+	ExpectedSourcePort int    `json:"expectedSourcePort"`
+	OperationID        string `json:"operationId"`
+}
+
 type Config struct {
 	ServerPort int `json:"serverPort"`
 	ProxyPort  int `json:"proxyPort"`

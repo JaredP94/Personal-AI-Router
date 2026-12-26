@@ -17,6 +17,80 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
+func TestManagedPortDoesNotOverwritePeerApply(t *testing.T) {
+	for _, engine := range []string{"ollama", "lmstudio"} {
+		for _, peerApplies := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/peer-applies=%t", engine, peerApplies), func(t *testing.T) {
+				dir := t.TempDir()
+				e := newBundledExecutor(t, dir)
+				peer := newBundledExecutor(t, dir)
+				peer.baseDir = e.baseDir
+				state, err := e.state(engine)
+				if err != nil {
+					t.Fatal("could not find the test engine")
+				}
+				base, err := peer.LaunchSettings(engine)
+				if err != nil || !base.Editable {
+					t.Fatal("the test engine is not editable")
+				}
+				client, server := net.Pipe()
+				defer client.Close()
+				defer server.Close()
+				m := NewManager(NewCodec(server), e, nil)
+				prepared := make(chan struct{})
+				e.settingsParent = func(_ context.Context, method string, _ settings.Request, _ string) (json.RawMessage, error) {
+					if method == "prepare-start" {
+						close(prepared)
+						return json.RawMessage(`"managed-grant"`), nil
+					}
+					return json.RawMessage(`null`), nil
+				}
+				state.lockOperation()
+				locked := true
+				defer func() {
+					if locked {
+						state.unlockOperation()
+					}
+				}()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				id := json.RawMessage(`1`)
+				destination := fixturePort(t)
+				params, _ := json.Marshal(map[string]any{"engine": engine, "port": destination, "expectedSourcePort": base.ServerPort, "operationId": "move"})
+				m.handleMessage(ctx, &Message{JSONRPC: "2.0", ID: &id, Method: "internal:set-port", Params: params})
+				select {
+				case <-prepared:
+				case <-ctx.Done():
+					t.Fatal("the move did not reach the start grant")
+				}
+				want := destination
+				if peerApplies {
+					want = fixturePort(t)
+					cfg := settings.Configure{Engine: engine, OperationID: "peer-apply", Settings: settings.Config{ServerPort: want, ProxyPort: 12345, LaunchText: base.LaunchText}}
+					if _, err := peer.ConfigureLaunch(ctx, cfg, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
+						t.Fatal("the peer could not apply its port before the move locked the engine")
+					}
+				}
+				// Give up the operation lock without depending on scheduling or a delay.
+				state.unlockOperation()
+				locked = false
+				_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+				msg, err := NewCodec(client).Read()
+				if err != nil || msg == nil || msg.ID == nil {
+					t.Fatal("could not read the managed move result")
+				}
+				if (msg.Error != nil) != peerApplies {
+					t.Fatal("the managed move did not honor the changed saved source")
+				}
+				rt, found, err := e.reg.resolveOverride(dir, engine)
+				if err != nil || !found || rt.Port != want {
+					t.Fatal("the saved override has the wrong port after the move")
+				}
+			})
+		}
+	}
+}
+
 func TestManagedPortCancelJoinsQueuedMove(t *testing.T) {
 	e := newBundledExecutor(t, t.TempDir())
 	client, server := net.Pipe()
@@ -44,8 +118,13 @@ func TestManagedPortCancelJoinsQueuedMove(t *testing.T) {
 		}
 	}()
 	id, cancelID := json.RawMessage(`1`), json.RawMessage(`2`)
-	m.handleMessage(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "internal:set-port", Params: json.RawMessage(`{"engine":"ollama","port":11439,"operationId":"queued"}`)})
-	<-prepared
+	params, _ := json.Marshal(settings.ManagedPortMove{Engine: "ollama", Port: 11439, ExpectedSourcePort: before, OperationID: "queued"})
+	m.handleMessage(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "internal:set-port", Params: params})
+	select {
+	case <-prepared:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the move did not prepare")
+	}
 	m.handleMessage(context.Background(), &Message{JSONRPC: "2.0", ID: &cancelID, Method: "internal:cancel-set-port", Params: json.RawMessage(`{"operationId":"queued"}`)})
 	responses := make(chan *Message, 2)
 	go func() {
