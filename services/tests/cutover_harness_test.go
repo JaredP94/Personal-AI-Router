@@ -5,6 +5,7 @@ package tests
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -276,11 +277,20 @@ func (h *cutoverHome) running(ctx context.Context) (names []string) {
 	} else {
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		data, err := exec.CommandContext(ctx, "/bin/ps", "-axww", "-o", "pid=,command=").Output()
+		cmd := testCommandInDir(h.t, h.home, "/bin/ps", "-axww", "-o", "pid=,command=")
+		var output bytes.Buffer
+		cmd.Stdout = &output
+		cmd.WaitDelay = 100 * time.Millisecond
+		if ctx.Err() != nil || cmd.Start() != nil {
+			return []string{"process list unavailable"}
+		}
+		stop := context.AfterFunc(ctx, func() { _ = cmd.Process.Kill() })
+		err := cmd.Wait()
+		stop()
 		if err != nil {
 			return []string{"process list unavailable"}
 		}
-		for _, line := range strings.Split(string(data), "\n") {
+		for _, line := range strings.Split(output.String(), "\n") {
 			pid, command, _ := strings.Cut(strings.TrimSpace(line), " ")
 			if pid != strconv.Itoa(os.Getpid()) {
 				commands = append(commands, strings.TrimSpace(command))
