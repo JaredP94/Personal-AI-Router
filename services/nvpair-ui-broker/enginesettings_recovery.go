@@ -9,6 +9,7 @@ import (
 	"maps"
 	settings "nvpair-shared/enginesettings"
 	serviceerrors "nvpair-shared/errors"
+	"slices"
 	"time"
 )
 
@@ -32,6 +33,13 @@ func (b *Broker) explicitEngineSettings(engine string) (settings.Config, bool, e
 func (b *Broker) prepareExplicitEngineSettings(engine string) bool {
 	config, ok, err := b.explicitEngineSettings(engine)
 	if err != nil {
+		if engine == "ollama" && persistedProxyPort(engine) == 0 {
+			// Without a saved port the proxy would take its own default, which is
+			// the managed port of the engine. A saved port may be an explicit
+			// choice that cannot be read now, so nothing may stand in for it.
+			b.cacheOllamaPortStatus()
+			b.setOllamaProxyFallback(int(b.ollamaBackendPort.Load()))
+		}
 		return true // preserve component stores; recovery reports the journal error
 	}
 	if !ok {
@@ -288,7 +296,51 @@ func (b *Broker) recoverReadBlockedEngines() {
 	b.engineConfigMu.Lock()
 	defer b.engineConfigMu.Unlock()
 	for engine := range b.settingsReadBlocked {
-		go b.tryRecoverEngineSettingsForStart(engine)
+		go func() {
+			if b.tryRecoverEngineSettingsForStart(engine) {
+				b.restoreLeftOutEngine(engine)
+			}
+		}()
+	}
+	for engine := range b.restoreLeftOut {
+		if !b.settingsReadBlocked[engine] {
+			go b.restoreLeftOutEngine(engine)
+		}
+	}
+}
+
+// noteLeftOutOfRestore remembers the engines that the restore at start leaves
+// out only because the journal could not be read.
+func (b *Broker) noteLeftOutOfRestore(excluded []string) {
+	b.engineConfigMu.Lock()
+	defer b.engineConfigMu.Unlock()
+	b.restoreLeftOut = make(map[string]bool)
+	for _, engine := range excluded {
+		if b.settingsReadBlocked[engine] {
+			b.restoreLeftOut[engine] = true
+		}
+	}
+}
+
+// restoreLeftOutEngine makes up the restore at start for one engine, once. The
+// manager starts it only if it is saved as on. The port operation is free again
+// before the request, because the manager asks this broker for the start.
+func (b *Broker) restoreLeftOutEngine(engine string) {
+	op := b.portOperation(engine)
+	if !op.mu.TryLock() {
+		return // the next refresh decides
+	}
+	worker := b.getEngineMgr()
+	b.engineConfigMu.Lock()
+	send := b.restoreLeftOut[engine] && !b.settingsReadBlocked[engine] && worker != nil
+	if send {
+		delete(b.restoreLeftOut, engine)
+		send = !b.settingsRecoveryBlocked[engine] // blocked for another reason now
+	}
+	b.engineConfigMu.Unlock()
+	op.mu.Unlock()
+	if send {
+		b.requestEngineRestore(worker, slices.DeleteFunc(slices.Clone(managedSettingsEngines), func(other string) bool { return other == engine }))
 	}
 }
 

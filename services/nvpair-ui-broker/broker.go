@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -204,6 +205,7 @@ type Broker struct {
 	settingsReadBlocked       map[string]bool    // blocked only by a failed read; guarded by engineConfigMu
 	savedPortsRepaired        chan struct{}      // closed after the first repair pass at start
 	savedPortsUnrepaired      map[string]bool    // engines whose repair did not succeed yet; guarded by engineConfigMu
+	restoreLeftOut            map[string]bool    // left out of the restore at start by a failed read; guarded by engineConfigMu
 	testBeforeBackendPush     func(healthy bool) // test barrier between a push decision and the push
 	settingsJournalHook       atomic.Pointer[settingsJournalHook]
 	settingsRelayMu           sync.Mutex
@@ -697,12 +699,23 @@ func (b *Broker) getEngineMgr() *rpcWorker {
 }
 
 func (b *Broker) restoreEnabledEngines(w *rpcWorker) {
-	excluded := b.recoverEngineSettings()
+	b.requestEngineRestore(w, b.recoverEngineSettings())
+}
+
+func (b *Broker) requestEngineRestore(w *rpcWorker, excluded []string) {
 	if w == nil {
 		return
 	}
 	if err := w.Notify(restoreEnabledEnginesMethod, settings.RestoreEnabled{ExcludedEngines: excluded}); err != nil {
 		slog.Warn("failed to request enabled-engine restoration", "err", err)
+		return
+	}
+	b.engineConfigMu.Lock()
+	defer b.engineConfigMu.Unlock()
+	for engine := range b.restoreLeftOut {
+		if !slices.Contains(excluded, engine) {
+			delete(b.restoreLeftOut, engine)
+		}
 	}
 }
 
@@ -710,7 +723,9 @@ func (b *Broker) restoreEnabledEnginesAfterPortGate(ctx context.Context) bool {
 	if !b.waitForManagedPortOwnership(ctx) {
 		return false
 	}
-	b.restoreEnabledEngines(b.getEngineMgr())
+	excluded := b.recoverEngineSettings()
+	b.noteLeftOutOfRestore(excluded)
+	b.requestEngineRestore(b.getEngineMgr(), excluded)
 	b.repairSavedPorts(ctx)
 	if b.savedPortsRepaired != nil {
 		close(b.savedPortsRepaired)

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -278,6 +279,11 @@ func (h *cutoverHome) running() (names []string) {
 		}
 	}
 	return names
+}
+
+// engineRuns looks for the process, because a proxy may listen on the port.
+func (h *cutoverHome) engineRuns() bool {
+	return slices.Contains(h.running(), "fake engine")
 }
 
 // cutoverList writes ports and process names without paths.
@@ -661,6 +667,16 @@ func (h *cutoverHome) hasOverride(engine string) bool {
 		h.t.Fatal("resolve override folder")
 	}
 	_, err = os.Stat(filepath.Join(dir, engine+".json"))
+	return err == nil
+}
+
+// hasSavedProxyPort says whether Ollama's proxy saved a port of its own.
+func (h *cutoverHome) hasSavedProxyPort() bool {
+	path, err := appdir.Path("proxy-port.json")
+	if err != nil {
+		h.t.Fatal("resolve proxy settings")
+	}
+	_, err = os.Stat(path)
 	return err == nil
 }
 

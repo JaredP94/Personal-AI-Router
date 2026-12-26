@@ -6,11 +6,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
+	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"nvpair-shared/appdir"
 	settings "nvpair-shared/enginesettings"
 )
 
@@ -277,6 +281,107 @@ func TestLateFirstRecordOfAnotherProcessIsRepaired(t *testing.T) {
 					t.Fatalf("an explicit choice was changed to %d", got)
 				}
 				time.Sleep(50 * time.Millisecond)
+			}
+		})
+	}
+}
+
+func noRestoreRequest(t *testing.T, h *settingsHarness) {
+	t.Helper()
+	for quiet := time.After(500 * time.Millisecond); ; {
+		select {
+		case msg := <-h.notifications:
+			if msg.Method == restoreEnabledEnginesMethod {
+				t.Fatal("an unexpected restore request reached the manager")
+			}
+		case <-quiet:
+			return
+		}
+	}
+}
+
+func TestEnginesLeftOutAtStartAreRestoredOnce(t *testing.T) {
+	h := newSettingsHarness(t)
+	b := h.b
+	openPortGates(b)
+	path := breakJournal(t, b)
+	b.restoreEnabledEnginesAfterPortGate(context.Background())
+	if excluded := settingsRestoreNotification(t, h); len(excluded) != len(managedSettingsEngines) {
+		t.Fatalf("%d engines left out at start", len(excluded))
+	}
+	repairJournal(t, path)
+	runRefresh(t, b)
+	restored := map[string]bool{}
+	for range managedSettingsEngines {
+		excluded := settingsRestoreNotification(t, h)
+		if len(excluded) != len(managedSettingsEngines)-1 {
+			t.Fatalf("a later request leaves out %d engines", len(excluded))
+		}
+		for _, engine := range managedSettingsEngines {
+			if !slices.Contains(excluded, engine) {
+				restored[engine] = true
+			}
+		}
+	}
+	if len(restored) != len(managedSettingsEngines) {
+		t.Fatalf("%d different engines restored", len(restored))
+	}
+	noRestoreRequest(t, h)
+
+	// A block during the session starts nothing.
+	breakJournal(t, b)
+	_ = b.finishPortOperationWithin(context.Background(), "ollama", portFenceTimeout)
+	if !blockedEngine(b, "ollama") {
+		t.Fatal("an unreadable journal did not block the engine")
+	}
+	repairJournal(t, path)
+	eventuallyTrue(t, "the end of the later block", func() bool {
+		b.wakeEngineRefresh("settings")
+		return !blockedEngine(b, "ollama")
+	})
+	noRestoreRequest(t, h)
+}
+
+// With an unreadable journal a saved proxy port may be an explicit choice, so
+// the proxy keeps it, busy or not. Without one the engine's port is avoided.
+func TestUnreadableJournalAtStartKeepsASavedProxyPort(t *testing.T) {
+	for name, tc := range map[string]struct{ saved, busy bool }{
+		"saved":          {saved: true},
+		"saved and busy": {saved: true, busy: true},
+		"not saved":      {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newSettingsHarness(t)
+			b := h.b
+			b.ollamaPortReady = make(chan struct{})
+			breakJournal(t, b)
+			saved := persistedProxyPort("ollama")
+			if saved == 0 {
+				t.Fatal("the fixture has no saved proxy port")
+			}
+			if tc.busy {
+				ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(saved)))
+				if err != nil {
+					t.Fatal("hold the saved port")
+				}
+				defer ln.Close()
+			}
+			if !tc.saved {
+				path, err := appdir.Path("proxy-port.json")
+				if err != nil || os.Remove(path) != nil {
+					t.Fatal("remove the saved port")
+				}
+			}
+			b.prepareManagedOllamaFacade()
+			if !isClosed(b.ollamaPortReady) {
+				t.Fatal("the ownership gate stayed closed")
+			}
+			chosen := int(b.ollamaProxyStartupPort.Load())
+			if tc.saved && chosen != 0 {
+				t.Fatalf("port %d stands in for the saved port", chosen)
+			}
+			if !tc.saved && chosen <= managedOllamaBackendStart {
+				t.Fatalf("startup port without a saved port = %d", chosen)
 			}
 		})
 	}

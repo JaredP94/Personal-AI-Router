@@ -439,3 +439,76 @@ func TestCutoverSecondBrokerStartsOnlyAfterTheFirst(t *testing.T) {
 	one.stop()
 	two.startsEventually("ollama")
 }
+
+// An engine that a broker left out of the restore at start, because it could
+// not read the journal, comes back with the journal, if it was saved as on.
+func TestCutoverEngineLeftOutAtStart(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		t.Run(fmt.Sprintf("saved on %v", on), func(t *testing.T) {
+			h := newCutoverHome(t)
+			engine := map[string]string{"engine": "ollama"}
+			one := h.start("one")
+			before := one.configured()
+			one.ok("engine:start", engine, nil)
+			one.eventually("the engine serving", h.engineRuns)
+			if !on {
+				one.ok("engine:stop", engine, nil)
+			}
+			one.stop()
+			one.eventually("the end of the engine", func() bool { return !h.engineRuns() })
+			if h.desired("ollama") != on {
+				t.Fatal("the saved choice changed at exit")
+			}
+			if h.hasSavedProxyPort() {
+				t.Fatal("the proxy saved a port nobody chose")
+			}
+
+			journal := filepath.Join(h.base, "engine-settings-operations.json")
+			saved, err := os.ReadFile(journal)
+			if err != nil || os.WriteFile(journal, []byte("{broken"), 0o600) != nil {
+				t.Fatal("break the settings journal")
+			}
+			one = h.start("one-again")
+			// This request is held back until the broker is done with the ports.
+			one.ok("engine:status", engine, nil)
+			time.Sleep(3 * time.Second)
+			if h.engineRuns() {
+				t.Fatal("an engine started without readable settings")
+			}
+			if os.WriteFile(journal, saved, 0o600) != nil {
+				t.Fatal("put the settings journal back")
+			}
+			one.editable("ollama")
+			if on {
+				one.eventually("the engine serving again", h.engineRuns)
+				one.eventually("the engine on its saved port", func() bool {
+					now, failure := one.snapshot("ollama")
+					return failure == "" && now.Running && now.EffectiveServerPort == now.Settings.ServerPort &&
+						now.EffectiveProxyPort != now.EffectiveServerPort
+				})
+			} else {
+				time.Sleep(5 * time.Second)
+				if h.engineRuns() {
+					t.Fatal("an engine that was saved off started")
+				}
+			}
+			if h.desired("ollama") != on {
+				t.Fatal("the saved choice changed")
+			}
+
+			// The way around the broken journal ends with that broker.
+			one.stop()
+			one.eventually("the end of the engine", func() bool { return !h.engineRuns() })
+			if h.hasSavedProxyPort() {
+				t.Fatal("the proxy saved the port it was given for one session")
+			}
+			one = h.start("one-later")
+			one.configured()
+			one.eventually("the usual ports", func() bool {
+				now, failure := one.snapshot("ollama")
+				return failure == "" && now.Running == on && now.Settings.ServerPort == before.Settings.ServerPort &&
+					now.EffectiveServerPort == before.Settings.ServerPort && now.EffectiveProxyPort == 11434
+			})
+		})
+	}
+}
