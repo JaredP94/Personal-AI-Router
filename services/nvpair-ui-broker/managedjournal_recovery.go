@@ -218,7 +218,8 @@ func (b *Broker) refreshManagedJournalRecoveries(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if handled, recovered := b.recoverManagedJournal(ctx, engine); handled && recovered && b.managedPortOwnershipReady() {
+		b.recoverManagedJournal(ctx, engine)
+		if ctx.Err() == nil && b.managedPortOwnershipReady() {
 			b.restoreLeftOutEngine(engine)
 		}
 	}

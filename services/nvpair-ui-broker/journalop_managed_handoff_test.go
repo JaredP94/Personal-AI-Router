@@ -41,6 +41,55 @@ func TestJournalOpManagedRecoveryHandsOffPeerRecord(t *testing.T) {
 	}
 }
 
+func TestJournalOpManagedRefreshRetriesLateRestore(t *testing.T) {
+	parent, ok := opStore(t)
+	if !ok {
+		return
+	}
+	writeJournalDocument(t, parent, managedDocument)
+	fm := newFakeBrokerManager(t, parent, 11002)
+	b := fm.broker
+	b.ollamaPortReady = make(chan struct{})
+	b.lmstudioPortReady = make(chan struct{})
+	ctx := context.Background()
+	b.engineConfigMu.Lock()
+	b.blockManagedJournalLocked("ollama")
+	b.engineConfigMu.Unlock()
+	// Simulate settlement by another broker, followed by this broker's
+	// recovery in a different entry point, before startup records exclusions.
+	writeJournalDocument(t, parent, `{}`)
+	if !b.tryRecoverEngineSettingsForStart("ollama") {
+		t.Fatal("prepare-start recovery did not complete")
+	}
+	b.noteLeftOutOfRestore([]string{"ollama"})
+	assertPending := func(want bool) {
+		t.Helper()
+		b.engineConfigMu.Lock()
+		pending := b.restoreLeftOut["ollama"]
+		b.engineConfigMu.Unlock()
+		if pending != want {
+			t.Errorf("late restore still pending = %v, want %v", pending, want)
+		}
+	}
+	b.markOllamaPortReady()
+	b.refreshManagedJournalRecoveries(ctx)
+	assertPending(true)
+	b.markLMStudioPortReady()
+	op := b.portOperation("ollama")
+	op.mu.Lock()
+	b.refreshManagedJournalRecoveries(ctx)
+	op.mu.Unlock()
+	assertPending(true)
+	b.refreshManagedJournalRecoveries(ctx)
+	assertPending(false)
+	b.workersMu.Lock()
+	claimed := b.engineRestoreClaims["ollama"]
+	b.workersMu.Unlock()
+	if !claimed {
+		t.Error("the next ready refresh did not claim the left-out engine")
+	}
+}
+
 func untaggedManagedDocument(phase string) string {
 	doc := strings.Replace(managedDocument, `,"managed":{"from":11001,"to":11003}`, "", 1)
 	return strings.Replace(doc, `"phase":"applying"`, `"phase":"`+phase+`"`, 1)
