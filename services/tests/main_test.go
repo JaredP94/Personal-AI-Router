@@ -37,6 +37,12 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("PAIR_CUTOVER_LMS_CLI") == "1" {
+		if err := cutoverLMStudioCLI(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if dir := os.Getenv(cutoverRelayEnv); dir != "" {
 		cutoverRelay(dir)
 		return

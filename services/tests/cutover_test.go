@@ -7,8 +7,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -444,6 +451,130 @@ func TestCutoverManagedMoveKeepsTheSavedRecordCurrent(t *testing.T) {
 	if got := two.editable("ollama").Settings.ServerPort; got != moved || h.savedPort("ollama") != moved {
 		t.Fatalf("server port after the changes = %d saved %d, want %d", got, h.savedPort("ollama"), moved)
 	}
+}
+
+func cutoverLMStudioCLI() error {
+	if len(os.Args) < 3 || os.Args[1] != "server" {
+		return nil
+	}
+	action := os.Args[2]
+	for i := 3; i+1 < len(os.Args); i++ {
+		if os.Args[i] == "--port" {
+			action += "/" + os.Args[i+1]
+			break
+		}
+	}
+	client := http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Post(os.Getenv("PAIR_CUTOVER_LMS_CONTROL")+"/"+action, "", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("synthetic LM Studio command returned %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func TestCutoverJournaledStartupMovesAdoptedLMStudio(t *testing.T) {
+	const engine, source, target = "lmstudio", 1234, 1235
+	h := newCutoverHome(t)
+	cli := filepath.Join(h.home, ".lmstudio", "bin", "lms")
+	self, err := os.Executable()
+	if err != nil || os.MkdirAll(filepath.Dir(cli), 0o700) != nil || os.WriteFile(cli,
+		[]byte("#!/bin/sh\nPAIR_CUTOVER_LMS_CLI=1 exec \"$PAIR_CUTOVER_LMS_TEST\" \"$@\"\n"), 0o700) != nil {
+		t.Fatal("install synthetic LM Studio CLI")
+	}
+	var current atomic.Pointer[http.Server]
+	var starts, stops atomic.Int32
+	stop := func() {
+		if old := current.Swap(nil); old != nil {
+			_ = old.Close()
+		}
+	}
+	start := func(port int) bool {
+		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			return false
+		}
+		s := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/api/v1/models" {
+				_, _ = io.WriteString(w, `{"models":[]}`)
+			} else {
+				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"adopted-fixture","object":"model"}]}`)
+			}
+		})}
+		current.Store(s)
+		go func() { _ = s.Serve(ln) }()
+		return true
+	}
+	if !start(source) {
+		t.Fatal("bind adopted listener")
+	}
+	t.Cleanup(stop)
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stop" {
+			stops.Add(1)
+			stop()
+		} else {
+			port, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/start/"))
+			if err != nil || !start(port) {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			starts.Add(1)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(control.Close)
+	t.Setenv("PAIR_CUTOVER_LMS_TEST", self)
+	t.Setenv("PAIR_CUTOVER_LMS_CONTROL", control.URL)
+	broker := h.start("adopted-lmstudio")
+	if starts.Load() != 1 || stops.Load() != 1 {
+		t.Fatalf("startup did not move the adopted LM Studio listener: starts %d stops %d", starts.Load(), stops.Load())
+	}
+	var proxy struct {
+		Ready bool `json:"ready"`
+		Port  int  `json:"port"`
+	}
+	broker.eventually("LM Studio proxy owns the compatibility port", func() bool {
+		broker.ok("lmstudio-proxy:get-status", nil, &proxy)
+		return proxy.Ready && proxy.Port == source
+	})
+	data, err := enginecoord.Read(h.base, enginecoord.SettingsJournal)
+	var records map[string]struct {
+		cutoverRecord
+		Managed json.RawMessage `json:"managed"`
+	}
+	if err != nil || json.Unmarshal(data, &records) != nil {
+		t.Fatal("read the settled LM Studio journal")
+	}
+	r := records[engine]
+	if r.Attempt != "" || r.Managed != nil || r.Snapshot.Phase != "idle" || r.Snapshot.Revision != 2 || r.Snapshot.AppliedRevision != 2 || r.Snapshot.Settings.ServerPort != target {
+		t.Fatal("startup did not settle a new mirror matching the bundled port")
+	}
+	overridePath, err := appdir.Path("engines", "lmstudio.json")
+	if err != nil {
+		t.Fatal("resolve LM Studio override path")
+	}
+	if _, err := os.Stat(overridePath); !os.IsNotExist(err) {
+		t.Fatal("saving the bundled port did not leave the override unpinned")
+	}
+	client := http.Client{Timeout: time.Second}
+	models := func(port int) bool {
+		res, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/v1/models", port))
+		if err != nil {
+			return false
+		}
+		defer res.Body.Close()
+		data, err := io.ReadAll(res.Body)
+		return err == nil && res.StatusCode == http.StatusOK && strings.Contains(string(data), "adopted-fixture")
+	}
+	if !models(target) {
+		t.Fatal("LM Studio is not listening on its saved port")
+	}
+	broker.eventually("proxy reaches the moved LM Studio listener", func() bool { return models(source) })
 }
 
 func TestCutoverSecondBrokerStartsAroundForeignApply(t *testing.T) {
