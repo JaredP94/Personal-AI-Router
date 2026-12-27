@@ -527,6 +527,27 @@ func TestLMStudioPlannerChecksForManagedBeginAgainUnderPortOperation(t *testing.
 	}
 }
 
+// Poll by connecting, not binding: a bind probe can steal the port as the
+// restoring engine tries to listen on it.
+func waitForRecoveredEnginePort(ctx context.Context, port int) bool {
+	address := fmt.Sprintf("127.0.0.1:%d", port)
+	dialer := net.Dialer{}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		conn, err := dialer.DialContext(ctx, "tcp4", address)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
 func TestLMStudioPlannerRecoversAfterManagerExit(t *testing.T) {
 	binary := managedMoveManagerBinary(t)
 	for _, afterSave := range []bool{false, true} {
@@ -628,14 +649,8 @@ func TestLMStudioPlannerRecoversAfterManagerExit(t *testing.T) {
 					t.Fatal("broker did not offer its deferred restore to the replacement manager")
 				}
 				if on {
-					ticker := time.NewTicker(20 * time.Millisecond)
-					defer ticker.Stop()
-					for tcpPortAvailable(want) {
-						select {
-						case <-ticker.C:
-						case <-ctx.Done():
-							t.Fatal("saved ON engine did not restore at the recovered port")
-						}
+					if !waitForRecoveredEnginePort(ctx, want) {
+						t.Fatal("saved ON engine did not restore at the recovered port")
 					}
 					if restores.Load() != 1 || fixture.starts.Load() != 1 {
 						t.Fatal("restored more than once")

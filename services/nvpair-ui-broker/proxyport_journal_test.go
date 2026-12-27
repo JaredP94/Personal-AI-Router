@@ -553,14 +553,8 @@ func TestOllamaJournaledReadyUnresolved(t *testing.T) {
 				t.Fatal("recovery did not hand off the deferred restore")
 			}
 			if tc.on {
-				ticker := time.NewTicker(20 * time.Millisecond)
-				defer ticker.Stop()
-				for tcpPortAvailable(tc.wantPort) {
-					select {
-					case <-ticker.C:
-					case <-ctx.Done():
-						t.Fatal("saved ON engine did not restore on the recovered port")
-					}
+				if !waitForRecoveredEnginePort(ctx, tc.wantPort) {
+					t.Fatal("saved ON engine did not restore on the recovered port")
 				}
 				raw, err := os.ReadFile(startLog)
 				if err != nil || strings.Count(string(raw), "\n") != 1 || prepares.Load() != 1 {
