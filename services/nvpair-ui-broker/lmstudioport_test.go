@@ -12,6 +12,7 @@ import (
 	"net"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -334,6 +335,23 @@ func TestManagedLMStudioRequestsWaitForPortGate(t *testing.T) {
 	}
 }
 
+func TestManagedMoveWarningUsesOnlyKnownCauses(t *testing.T) {
+	for _, tc := range []struct{ reason, want string }{
+		{"engine-changing", "another PAIR process"},
+		{"engine-recovery-pending", "did not finish"},
+		{"engine-folder-link", "symbolic link"},
+		{"engine-folder-access", "private permissions"},
+		{"engine-folder-unsafe", "check its folder by hand"},
+		{"engine-storage-unsupported", "local APFS"},
+		{"unrecognized worker diagnostic", ""},
+	} {
+		got := managedMoveWarning("the engine could not be moved", managedJournalOutcome{reason: tc.reason})
+		if tc.want == "" && got != "the engine could not be moved" || tc.want != "" && !strings.Contains(got, tc.want) {
+			t.Error("managed move omitted a recognized cause or exposed an unrecognized one")
+		}
+	}
+}
+
 func TestManagedLMStudioPortGateRequestMatcher(t *testing.T) {
 	for _, tc := range []struct {
 		method string
@@ -347,6 +365,9 @@ func TestManagedLMStudioPortGateRequestMatcher(t *testing.T) {
 		{"engine:install", `{"engine":"lmstudio"}`, false},
 		{"engine:status", `{"engine":"ollama"}`, false},
 		{"engine:models", `{"engine":"lmstudio"}`, false},
+		{"engine:repair", `{"engine":"lmstudio"}`, false},
+		{"engine:intent-status", `{}`, false},
+		{"engine:reset-intent", `{}`, false},
 		{"engine:status", `{`, false},
 	} {
 		if got := needsLMStudioPortGate(tc.method, json.RawMessage(tc.params)); got != tc.want {

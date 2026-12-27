@@ -529,7 +529,7 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 	}
 }
 
-const stoppedOllamaMoveFailed = "the stopped Ollama backend could not be moved"
+const stoppedOllamaMoveFailed = "the stopped Ollama engine could not be moved"
 
 // Caller owns the port operation, not engineConfigMu. Begin compares the
 // durable baseline independently of cache refreshes.
@@ -554,7 +554,7 @@ func (b *Broker) moveReadyOllamaBackend(p *proxyProcess, em *rpcWorker, parent s
 			record := fresh[engine]
 			if !errors.Is(err, enginecoord.ErrUncertain) || readErr != nil || !mirrorsConfiguration(record) ||
 				record.Snapshot.Settings.ServerPort != saved.Port || record.Snapshot.Revision != baseline.Snapshot.Revision+1 {
-				b.finishRefusedOllamaMove(p, record, readErr, saved.Port, backend)
+				b.finishRefusedOllamaMove(p, record, readErr, stoppedOllamaMoveFailed, saved.Port, backend)
 				return
 			}
 			updated = record
@@ -573,7 +573,7 @@ func (b *Broker) moveReadyOllamaBackend(p *proxyProcess, em *rpcWorker, parent s
 		if out.savedPort != backend || out.failure != "" {
 			reason := stoppedOllamaMoveFailed
 			if out.failure == settings.ManagedPortRestartFailed {
-				reason = "the Ollama backend could not be restarted"
+				reason = "the Ollama engine could not be restarted"
 			}
 			b.finishUnmovedOllamaFacade(p, reason, saved.Port, backend, out.savedPort)
 			return
@@ -586,7 +586,7 @@ func (b *Broker) moveReadyOllamaBackend(p *proxyProcess, em *rpcWorker, parent s
 		b.ollamaBackendPort.Store(int32(out.savedPort))
 	case managedJournalRefused:
 		fresh, err := readSettingsJournal(parent)
-		b.finishRefusedOllamaMove(p, fresh[engine], err, saved.Port, backend)
+		b.finishRefusedOllamaMove(p, fresh[engine], err, managedMoveWarning(stoppedOllamaMoveFailed, out), saved.Port, backend)
 		return
 	case managedJournalUnresolved:
 		if !out.joined {
@@ -606,7 +606,7 @@ func (b *Broker) moveReadyOllamaBackend(p *proxyProcess, em *rpcWorker, parent s
 	b.markOllamaPortReady()
 }
 
-func (b *Broker) finishRefusedOllamaMove(p *proxyProcess, record *engineSettingsRecord, err error, source, target int) {
+func (b *Broker) finishRefusedOllamaMove(p *proxyProcess, record *engineSettingsRecord, err error, reason string, source, target int) {
 	switch {
 	case err != nil:
 		b.finishUnmovedOllamaFacade(p, unreadableSettingsReason, source, target)
@@ -625,7 +625,7 @@ func (b *Broker) finishRefusedOllamaMove(p *proxyProcess, record *engineSettings
 		b.finishUnmovedOllamaFacade(p, portSetupInProgress, source, target, record.Managed.From, record.Managed.To)
 		b.wakeEngineRefresh("ollama")
 	default:
-		b.finishUnmovedOllamaFacade(p, stoppedOllamaMoveFailed, source, target)
+		b.finishUnmovedOllamaFacade(p, reason, source, target)
 	}
 }
 

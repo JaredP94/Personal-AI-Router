@@ -111,6 +111,11 @@ func prepareSettingsFolder(dir string) error {
 		refused = errOwnSettingsFolder
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		if refused == errOwnSettingsFolder {
+			if folderErr := enginecoord.MakePrivate(dir); folderErr != nil {
+				return settingsFolderFailure(folderErr)
+			}
+		}
 		return refused
 	}
 	info, err := os.Stat(dir)
@@ -119,9 +124,8 @@ func prepareSettingsFolder(dir string) error {
 	}
 	if ownErr == nil {
 		if ownInfo, err := os.Stat(own); err == nil && os.SameFile(info, ownInfo) {
-			// Unsupported platforms refuse at the store, with their own reason.
-			if err := enginecoord.MakePrivate(dir); err != nil && !errors.Is(err, enginecoord.ErrUnsupported) {
-				return errOwnSettingsFolder
+			if err := enginecoord.MakePrivate(dir); err != nil {
+				return settingsFolderFailure(err)
 			}
 			return nil
 		}
@@ -130,6 +134,26 @@ func prepareSettingsFolder(dir string) error {
 		return refused
 	}
 	return nil
+}
+
+func settingsFolderFailure(err error) error {
+	if errors.Is(err, enginecoord.ErrUnsupported) {
+		return fmt.Errorf("engine settings require Apple silicon with local APFS and ownership enabled, or Linux with an EXT filesystem: %w", enginecoord.ErrUnsupported)
+	}
+	switch enginecoord.ClassifyUnsafe(err) {
+	case enginecoord.UnsafeSymlink:
+		return fmt.Errorf("PAIR’s data folder or a folder above it (including the home or configuration folder) is a symbolic link; use a real folder: %w", enginecoord.ErrUnsafe)
+	case enginecoord.UnsafeDanglingLink:
+		return fmt.Errorf("a symbolic link in the home or configuration folder has no target; fix the link by hand: %w", enginecoord.ErrUnsafe)
+	case enginecoord.UnsafeUserDir:
+		return fmt.Errorf("PAIR cannot make a folder used for other user data private; use a separate folder for PAIR: %w", enginecoord.ErrUnsafe)
+	case enginecoord.UnsafePermissions:
+		return fmt.Errorf("PAIR’s data folder needs private permissions (mode 0700): %w", enginecoord.ErrUnsafe)
+	case enginecoord.UnsafeOwner:
+		return fmt.Errorf("PAIR’s data folder must belong to the current user: %w", enginecoord.ErrUnsafe)
+	default:
+		return errOwnSettingsFolder
+	}
 }
 
 func (b *Broker) engineSettingsGenLocked(engine string) uint64 {
@@ -188,7 +212,7 @@ func sameCachedEntry(a, b *engineSettingsRecord) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if !sameDurableRecord(a, b) {
+	if a.unobserved != b.unobserved || !sameDurableRecord(a, b) {
 		return false
 	}
 	sa, sb := a.Snapshot, b.Snapshot
@@ -203,6 +227,10 @@ func sameCachedEntry(a, b *engineSettingsRecord) bool {
 // and request, bumps the change counter only when the entry really changes, and
 // reports whether the record was accepted.
 func (b *Broker) storeCachedSettingsLocked(engine string, record *engineSettingsRecord) bool {
+	return b.storeSettingsEntryLocked(engine, record, false)
+}
+
+func (b *Broker) storeSettingsEntryLocked(engine string, record *engineSettingsRecord, unobserved bool) bool {
 	if record == nil {
 		return false
 	}
@@ -217,6 +245,7 @@ func (b *Broker) storeCachedSettingsLocked(engine string, record *engineSettings
 		return false
 	}
 	copied := cloneSettingsRecord(record)
+	copied.unobserved = unobserved
 	copied.Snapshot.Epoch = b.engineSettingsEpoch
 	if existing != nil {
 		copied.Snapshot.Sequence = existing.Snapshot.Sequence
@@ -252,13 +281,12 @@ func (b *Broker) storeJournalRecordLocked(engine string, record *engineSettingsR
 		return false
 	}
 	existing := b.engineSettings[engine]
-	if existing == nil {
-		b.storeCachedSettingsLocked(engine, record)
-		return false
-	}
+	unobserved := existing == nil || existing.unobserved
 	copied := cloneSettingsRecord(record)
-	copyObservedFacts(&copied.Snapshot, existing.Snapshot)
-	return b.storeCachedSettingsLocked(engine, copied) &&
+	if existing != nil {
+		copyObservedFacts(&copied.Snapshot, existing.Snapshot)
+	}
+	return b.storeSettingsEntryLocked(engine, copied, unobserved) && !unobserved &&
 		!reflect.DeepEqual(existing.Snapshot, b.engineSettings[engine].Snapshot)
 }
 
@@ -1448,6 +1476,7 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 		}
 	}
 	projected := cloneSettingsRecord(record)
+	projected.unobserved = false
 	projected.Snapshot = projectSettings(record, launch, proxyReady, proxyPort)
 	if provisional {
 		projected.Snapshot.Revision, projected.Snapshot.AppliedRevision = 0, 0

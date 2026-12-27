@@ -576,6 +576,9 @@ func TestNeedsOllamaPortGate(t *testing.T) {
 		{"engine:restart", `{"engine":"ollama"}`, true},
 		{"engine:status", `{"engine":"lmstudio"}`, false},
 		{"engine:models", `{"engine":"ollama"}`, false},
+		{"engine:repair", `{"engine":"ollama"}`, false},
+		{"engine:intent-status", `{}`, false},
+		{"engine:reset-intent", `{}`, false},
 		{"engine:status", `{`, false},
 	} {
 		if got := needsOllamaPortGate(tc.method, []byte(tc.params)); got != tc.want {

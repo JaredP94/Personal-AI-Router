@@ -374,9 +374,9 @@ func TestLMStudioPlannerDoesNotUndoSettledMove(t *testing.T) {
 			if fault == "newer-OFF" && (!changedIntent.Load() || fixture.starts.Load() != 0) {
 				t.Fatal("newer OFF did not prevent a restart")
 			}
-			want := "the LM Studio backend could not be restarted"
+			want := "the LM Studio engine could not be restarted"
 			if fault == "stop" {
-				want = "the LM Studio backend could not be moved"
+				want = "the LM Studio engine could not be moved"
 			} else if fault == "compatibility-busy" {
 				want = "the compatibility port is already in use"
 			}

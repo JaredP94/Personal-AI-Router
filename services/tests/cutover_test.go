@@ -25,6 +25,171 @@ import (
 	"nvpair-shared/jsonrpc"
 )
 
+const cutoverPriorBoot = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+
+func (h *cutoverHome) engineParent() string {
+	return filepath.Dir(h.install["ollama"])
+}
+
+func (h *cutoverHome) recoveryRecord(engine, boot, phase string) {
+	h.t.Helper()
+	data := fmt.Sprintf(`{"version":1,"engine":%q,"operation":"000102030405060708090a0b0c0d0e0f","kind":"install","boot":%q,"phase":%q}`, engine, boot, phase)
+	if err := os.WriteFile(filepath.Join(h.engineParent(), "engine-operation-"+engine+".json"), []byte(data), 0o600); err != nil {
+		h.t.Fatal("write engine recovery fixture")
+	}
+}
+
+func TestCutoverRecoveryStatusAndRepair(t *testing.T) {
+	h := newCutoverHome(t)
+	b := h.start("recovery")
+	b.configured()
+	boot, err := enginecoord.BootID()
+	if err != nil || boot == cutoverPriorBoot {
+		t.Fatal("missing independent boot identity")
+	}
+	type recoveryStatus struct {
+		Blocked bool   `json:"blocked"`
+		Action  string `json:"recovery_action"`
+		Reason  string `json:"block_reason"`
+		Running bool   `json:"running"`
+	}
+	repair := func(engine, outcome string, restartFirst bool) recoveryStatus {
+		t.Helper()
+		var reply struct {
+			Engine       string         `json:"engine"`
+			Outcome      string         `json:"outcome"`
+			RestartFirst bool           `json:"restart_first"`
+			Message      string         `json:"message"`
+			Status       recoveryStatus `json:"status"`
+		}
+		b.ok("engine:repair", map[string]string{"engine": engine}, &reply)
+		if reply.Engine != engine || reply.Outcome != outcome || reply.RestartFirst != restartFirst || reply.Message == "" {
+			t.Fatal("wrong repair result")
+		}
+		return reply.Status
+	}
+	params := map[string]string{"engine": "lmstudio"}
+	h.recoveryRecord("lmstudio", boot, "effects")
+	var status recoveryStatus
+	b.ok("engine:status", params, &status)
+	if !status.Blocked || status.Action != "repair" || status.Reason == "" || status.Running {
+		t.Error("unfinished engine did not report blocked repair guidance")
+	}
+	if status := repair("lmstudio", "restart_needed", false); !status.Blocked || status.Action != "restart_computer" {
+		t.Error("repair did not report the required computer restart")
+	}
+	h.recoveryRecord("lmstudio", cutoverPriorBoot, "repair")
+	if status := repair("lmstudio", "done", false); status.Blocked || status.Running || h.desired("lmstudio") {
+		t.Error("repaired engine was not cleared and kept off")
+	}
+	engines := []string{"ollama"}
+	if hasLlama() {
+		engines = append(engines, "llamacpp")
+	}
+	for _, engine := range engines {
+		h.recoveryRecord(engine, boot, "effects")
+		if status := repair(engine, "reinstall", true); status.Action != "restart_computer" {
+			t.Error("same boot reinstall did not require a restart")
+		}
+		h.recoveryRecord(engine, cutoverPriorBoot, "effects")
+		if status := repair(engine, "reinstall", false); !status.Blocked || status.Action != "reinstall" {
+			t.Error("prior boot effects record did not offer reinstall")
+		}
+	}
+}
+
+func TestCutoverResetDamagedIntentAfterStop(t *testing.T) {
+	h := newCutoverHome(t)
+	b := h.start("intent")
+	b.configured()
+	empty := map[string]string{}
+	verify := func(state string, canReset bool) {
+		t.Helper()
+		var reply struct {
+			State    string `json:"state"`
+			CanReset bool   `json:"can_reset"`
+			Message  string `json:"message"`
+		}
+		b.ok("engine:intent-status", empty, &reply)
+		if reply.State != state || reply.CanReset != canReset || (state == "unsafe" && !strings.Contains(reply.Message, "by hand")) {
+			t.Fatal("wrong intent status or reset guidance")
+		}
+	}
+	verify("ok", false)
+	b.startsEventually("ollama")
+	store := filepath.Join(h.engineParent(), "engine-state.json")
+	if err := os.WriteFile(store, []byte("bad"), 0o600); err != nil {
+		t.Fatal("write damaged intent fixture")
+	}
+	verify("damaged", true)
+	params := map[string]string{"engine": "ollama"}
+	if msg := b.call("engine:stop", params); msg.Error == nil || !strings.Contains(msg.Error.Message, "OFF") || !strings.Contains(msg.Error.Message, "stopped") {
+		t.Error("stop did not report its result and unsaved OFF choice")
+	}
+	status := struct {
+		Running bool `json:"running"`
+	}{Running: true}
+	b.ok("engine:status", params, &status)
+	if status.Running {
+		t.Error("status did not report that the engine stopped")
+	}
+	var reset struct {
+		Reset   bool   `json:"reset"`
+		Message string `json:"message"`
+	}
+	b.ok("engine:reset-intent", empty, &reset)
+	data, err := os.ReadFile(store)
+	var saved struct{ Engines map[string]bool }
+	if !reset.Reset || reset.Message == "" || err != nil || json.Unmarshal(data, &saved) != nil || saved.Engines == nil || len(saved.Engines) != 0 || h.engineRuns() {
+		t.Error("damaged intent was not replaced by empty choices without starting the engine")
+	}
+	verify("ok", false)
+	if os.Remove(store) != nil || os.Symlink("missing", store) != nil {
+		t.Fatal("write unsafe intent fixture")
+	}
+	verify("unsafe", false)
+	if msg := b.call("engine:reset-intent", empty); msg.Error == nil || !strings.Contains(msg.Error.Message, "by hand") {
+		t.Error("unsafe intent reset did not explain the manual fix")
+	}
+	if info, err := os.Lstat(store); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Error("unsafe intent entry was replaced")
+	}
+}
+
+func TestCutoverReportsCompletedRepairsAtStartup(t *testing.T) {
+	h := newCutoverHome(t)
+	if err := enginecoord.Update(h.engineParent(), enginecoord.DesiredState, func([]byte) ([]byte, error) {
+		return []byte(`{"engines":{"ollama":true}}`), nil
+	}); err != nil {
+		t.Fatal("prepare startup intent fixture")
+	}
+	h.recoveryRecord("ollama", cutoverPriorBoot, "repair")
+	if err := os.Symlink("missing", filepath.Join(h.engineParent(), "engine-operation-lmstudio.json")); err != nil {
+		t.Fatal("prepare unsafe recovery fixture")
+	}
+	b := h.start("startup-repair")
+	b.eventually("startup repair notices", func() bool {
+		msg := b.call("errors:get-initial", map[string]string{})
+		var rows []struct{ ID, Message, Severity string }
+		if msg.Error != nil || json.Unmarshal(msg.Result, &rows) != nil {
+			return false
+		}
+		var cleared, failed bool
+		for _, row := range rows {
+			switch row.ID {
+			case "engine-manager:repair-completed:ollama":
+				cleared = row.Severity == "warning" && strings.Contains(row.Message, "stays off") && strings.Contains(row.Message, "uninstall and reinstall")
+			case "engine-manager:complete-repairs-failed":
+				failed = row.Severity == "error" && strings.Contains(row.Message, "may be off") && strings.Contains(row.Message, "by hand")
+			}
+		}
+		return cleared && failed
+	})
+	if h.desired("ollama") || h.engineRuns() {
+		t.Error("startup repair left the engine on")
+	}
+}
+
 func TestCutoverOtherBrokerBuildsOnAnApply(t *testing.T) {
 	h := newCutoverHome(t)
 	one := h.start("one")

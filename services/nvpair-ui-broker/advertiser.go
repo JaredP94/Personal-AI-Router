@@ -95,37 +95,21 @@ func (b *Broker) runAutoAdvertise(ctx context.Context) {
 // /v1/models endpoint (registered separately), which peers fetch during
 // enrichment.
 func (b *Broker) reconcileAdvertise(client *http.Client) {
-	b.engineConfigMu.Lock()
-	defer b.engineConfigMu.Unlock()
-	if b.settingsAvailabilityBlockedLocked("ollama") {
-		return
-	}
-	if r := b.engineSettings["ollama"]; r != nil && r.Snapshot.Phase == "applying" {
-		return
-	}
-	// During the managed bind -> backend-move transition, engine:status would
-	// probe :11434 and could mistake the proxy (or a remote response forwarded
-	// through it) for an externally started Ollama. Do not query liveness until
-	// the backend has moved or managed setup has safely fallen back.
-	if b.ollamaFacadeIsPendingBackend() {
-		b.unregisterService(noderec.ServiceOllama)
-		b.setProxyLocalBackend(b.getProxy(), "ollama", 0, false)
-		return
-	}
-	enginePort, probe := b.localEnginePort("ollama", defaultOllamaPort)
-	proxyPort := b.proxyListenPort()
-	// Advertise only when the engine is healthy AND the proxy is up AND the two
-	// ports differ. Equal ports mean we can't tell the engine from the proxy
-	// (or there is no separate engine), and setting the local backend to the
-	// proxy's own port would make the ingress forward to itself.
-	up := probe && proxyPort != 0 && enginePort != proxyPort && checkOllamaHealth(client, enginePort)
-	if up {
-		b.registerService(noderec.RegisterParams{Service: noderec.ServiceOllama, Port: proxyPort})
-		b.setProxyLocalBackend(b.getProxy(), "ollama", enginePort, true)
-	} else {
-		b.unregisterService(noderec.ServiceOllama)
-		b.setProxyLocalBackend(b.getProxy(), "ollama", enginePort, false)
-	}
+	b.reconcileEngineAdvertisement("ollama", func() proxyEngineUpdate {
+		// During the managed bind -> backend-move transition, engine:status would
+		// probe :11434 and could mistake the proxy (or a remote response forwarded
+		// through it) for an externally started Ollama. Do not query liveness until
+		// the backend has moved or managed setup has safely fallen back.
+		if b.ollamaFacadeIsPendingBackend() {
+			return b.stageEngineAdvertisementLocked(noderec.ServiceOllama, b.getProxy(), 0, 0, false)
+		}
+		enginePort, probe := b.localEnginePort("ollama", defaultOllamaPort)
+		proxyPort := b.proxyListenPort()
+		// Equal ports don't identify a separate engine and must never send
+		// the proxy's ingress back to its own listener.
+		up := probe && proxyPort != 0 && enginePort != proxyPort && checkOllamaHealth(client, enginePort)
+		return b.stageEngineAdvertisementLocked(noderec.ServiceOllama, b.getProxy(), proxyPort, enginePort, up)
+	})
 }
 
 func (b *Broker) ollamaFacadeIsPendingBackend() bool {
@@ -151,42 +135,59 @@ func (b *Broker) runAutoAdvertiseLMStudio(ctx context.Context) {
 // promoted proxy port (never the engine) and hands the engine's loopback port to
 // the LM Studio proxy via node/set-local-backend.
 func (b *Broker) reconcileAdvertiseLMStudio(client *http.Client) {
+	b.reconcileEngineAdvertisement("lmstudio", func() proxyEngineUpdate {
+		enginePort, probe := b.localEnginePort("lmstudio", defaultLMStudioPort)
+		proxyPort := b.lmstudioProxyListenPort()
+		if proxyPort != 0 && enginePort == proxyPort {
+			// engine-manager may be temporarily unavailable after managed setup.
+			// Prefer the last confirmed port, but never hand the proxy its own
+			// listener as a local destination.
+			if cached := int(b.lmstudioBackendPort.Load()); cached > 0 && cached != proxyPort {
+				enginePort = cached
+			} else {
+				enginePort = 0
+				probe = false
+			}
+		}
+		// enginePort may be a stock-port fallback, indistinguishable from a
+		// real status. Use it this tick only; never promote it into the cache.
+		up := probe && proxyPort != 0 && enginePort != proxyPort && checkLMStudioHealth(client, enginePort)
+		return b.stageEngineAdvertisementLocked(noderec.ServiceLMStudio, b.getLMStudioProxy(), proxyPort, enginePort, up)
+	})
+}
+
+type proxyEngineUpdate struct {
+	proxy   *proxyProcess
+	seq     uint64
+	port    int
+	healthy bool
+}
+
+func (b *Broker) stageEngineAdvertisementLocked(service noderec.ServiceKey, proxy *proxyProcess, proxyPort, enginePort int, healthy bool) proxyEngineUpdate {
+	if healthy {
+		b.registerService(noderec.RegisterParams{Service: service, Port: proxyPort})
+	} else if service != "" {
+		b.unregisterService(service)
+	}
+	if proxy == nil {
+		return proxyEngineUpdate{}
+	}
+	return proxyEngineUpdate{proxy: proxy, seq: proxy.backendSeq.Add(1), port: enginePort, healthy: healthy}
+}
+
+func (b *Broker) reconcileEngineAdvertisement(engine string, decide func() proxyEngineUpdate) {
 	b.engineConfigMu.Lock()
-	defer b.engineConfigMu.Unlock()
-	if b.settingsAvailabilityBlockedLocked("lmstudio") {
-		return
-	}
-	if r := b.engineSettings["lmstudio"]; r != nil && r.Snapshot.Phase == "applying" {
-		return
-	}
-	enginePort, probe := b.localEnginePort("lmstudio", defaultLMStudioPort)
-	proxyPort := b.lmstudioProxyListenPort()
-	if proxyPort != 0 && enginePort == proxyPort {
-		// engine-manager may be temporarily unavailable after managed setup.
-		// Prefer the last confirmed backend, but never hand the proxy its own
-		// listener as a local destination.
-		if cached := int(b.lmstudioBackendPort.Load()); cached > 0 && cached != proxyPort {
-			enginePort = cached
-		} else {
-			enginePort = 0
-			probe = false
+	update, blocked := b.settingsAvailabilityBlockedLocked(engine)
+	if !blocked {
+		if r := b.engineSettings[engine]; r == nil || r.Snapshot.Phase != "applying" {
+			update = decide()
 		}
 	}
-	// enginePort may be a stock-port fallback: localEnginePort returns one when
-	// engine-manager is unavailable, and it is indistinguishable from a real
-	// status here. Use it to advertise this tick only; never write it to
-	// lmstudioBackendPort. That cache's authoritative owners are the managed
-	// facade setup and live engine:status. Promoting the fallback poisons the
-	// cache while the proxy and engine restart together (as on the first invite),
-	// which later makes the compatibility proxy on the facade port look like the
-	// backend and wrongly disables managed mode.
-	up := probe && proxyPort != 0 && enginePort != proxyPort && checkLMStudioHealth(client, enginePort)
-	if up {
-		b.registerService(noderec.RegisterParams{Service: noderec.ServiceLMStudio, Port: proxyPort})
-		b.setProxyLocalBackend(b.getLMStudioProxy(), "lmstudio", enginePort, true)
-	} else {
-		b.unregisterService(noderec.ServiceLMStudio)
-		b.setProxyLocalBackend(b.getLMStudioProxy(), "lmstudio", enginePort, false)
+	b.engineConfigMu.Unlock()
+	// The sequence was reserved with the decision, not with the RPC. A
+	// newer concurrent decision may reach the proxy first; never undo it.
+	if update.proxy != nil {
+		b.pushProxyLocalBackend(update.proxy, engine, update.port, update.healthy, update.seq)
 	}
 }
 
@@ -320,28 +321,15 @@ func (b *Broker) runAutoAdvertiseOMLX(ctx context.Context) {
 // the local oMLX server: it advertises the promoted proxy port (never the engine)
 // and hands the engine's loopback port to the oMLX proxy via node/set-local-backend.
 func (b *Broker) reconcileAdvertiseOMLX(client *http.Client) {
-	b.engineConfigMu.Lock()
-	defer b.engineConfigMu.Unlock()
-	if b.settingsAvailabilityBlockedLocked("omlx") {
-		return
-	}
-	if r := b.engineSettings["omlx"]; r != nil && r.Snapshot.Phase == "applying" {
-		return
-	}
-	enginePort, probe := b.localEnginePort("omlx", defaultOMLXPort)
-	proxyPort := b.omlxProxyListenPort()
-	if proxyPort != 0 && enginePort == proxyPort {
-		enginePort = 0
-		probe = false
-	}
-	up := probe && proxyPort != 0 && enginePort != proxyPort && checkOMLXHealth(client, enginePort)
-	if up {
-		b.registerService(noderec.RegisterParams{Service: noderec.ServiceOMLX, Port: proxyPort})
-		b.setProxyLocalBackend(b.getOMLXProxy(), "omlx", enginePort, true)
-	} else {
-		b.unregisterService(noderec.ServiceOMLX)
-		b.setProxyLocalBackend(b.getOMLXProxy(), "omlx", enginePort, false)
-	}
+	b.reconcileEngineAdvertisement("omlx", func() proxyEngineUpdate {
+		enginePort, probe := b.localEnginePort("omlx", defaultOMLXPort)
+		proxyPort := b.omlxProxyListenPort()
+		if proxyPort != 0 && enginePort == proxyPort {
+			enginePort, probe = 0, false
+		}
+		up := probe && proxyPort != 0 && enginePort != proxyPort && checkOMLXHealth(client, enginePort)
+		return b.stageEngineAdvertisementLocked(noderec.ServiceOMLX, b.getOMLXProxy(), proxyPort, enginePort, up)
+	})
 }
 
 func (b *Broker) runAutoAdvertiseLlamaCPP(ctx context.Context) {
@@ -353,28 +341,15 @@ func (b *Broker) runAutoAdvertiseLlamaCPP(ctx context.Context) {
 // the local llama.cpp server: it advertises the promoted proxy port (never the engine)
 // and hands the engine's loopback port to the llama.cpp proxy via node/set-local-backend.
 func (b *Broker) reconcileAdvertiseLlamaCPP(client *http.Client) {
-	b.engineConfigMu.Lock()
-	defer b.engineConfigMu.Unlock()
-	if b.settingsAvailabilityBlockedLocked("llamacpp") {
-		return
-	}
-	if r := b.engineSettings["llamacpp"]; r != nil && r.Snapshot.Phase == "applying" {
-		return
-	}
-	enginePort, probe := b.localEnginePort("llamacpp", defaultLlamaCPPPort)
-	proxyPort := b.llamacppProxyListenPort()
-	if proxyPort != 0 && enginePort == proxyPort {
-		enginePort = 0
-		probe = false
-	}
-	up := probe && proxyPort != 0 && enginePort != proxyPort && checkLMStudioHealth(client, enginePort)
-	if up {
-		b.registerService(noderec.RegisterParams{Service: noderec.ServiceLlamaCPP, Port: proxyPort})
-		b.setProxyLocalBackend(b.getLlamaCPPProxy(), "llamacpp", enginePort, true)
-	} else {
-		b.unregisterService(noderec.ServiceLlamaCPP)
-		b.setProxyLocalBackend(b.getLlamaCPPProxy(), "llamacpp", enginePort, false)
-	}
+	b.reconcileEngineAdvertisement("llamacpp", func() proxyEngineUpdate {
+		enginePort, probe := b.localEnginePort("llamacpp", defaultLlamaCPPPort)
+		proxyPort := b.llamacppProxyListenPort()
+		if proxyPort != 0 && enginePort == proxyPort {
+			enginePort, probe = 0, false
+		}
+		up := probe && proxyPort != 0 && enginePort != proxyPort && checkLMStudioHealth(client, enginePort)
+		return b.stageEngineAdvertisementLocked(noderec.ServiceLlamaCPP, b.getLlamaCPPProxy(), proxyPort, enginePort, up)
+	})
 }
 
 // checkOMLXHealth reports whether a local oMLX server is answering on

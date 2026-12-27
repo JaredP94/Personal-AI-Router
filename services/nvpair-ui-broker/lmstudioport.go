@@ -294,7 +294,7 @@ func (b *Broker) prepareManagedLMStudioFacadeInOperation(portAvailable func(int)
 	}
 	excluded := []int{st.Port}
 	if plan.BackendPort != 0 {
-		const moveFailed = "the LM Studio backend could not be moved"
+		const moveFailed = "the LM Studio engine could not be moved"
 		ctx, cancel := context.WithTimeout(context.Background(), rpcWorkerCallTimeout)
 		raw, rpcErr, err := em.Call(ctx, "engine:saved-port", settingsJSON(map[string]string{"engine": engine}))
 		cancel()
@@ -333,7 +333,7 @@ func (b *Broker) prepareManagedLMStudioFacadeInOperation(portAvailable func(int)
 			if out.savedPort != plan.BackendPort || out.failure != "" {
 				reason := moveFailed
 				if out.failure == settings.ManagedPortRestartFailed {
-					reason = "the LM Studio backend could not be restarted"
+					reason = "the LM Studio engine could not be restarted"
 				} else {
 					b.cacheLMStudioPortStatus()
 				}
@@ -349,7 +349,7 @@ func (b *Broker) prepareManagedLMStudioFacadeInOperation(portAvailable func(int)
 			b.lmstudioBackendPort.Store(int32(out.savedPort))
 		case managedJournalRefused:
 			fresh, err := readSettingsJournal(parent)
-			b.finishRefusedLMStudioMove(fresh[engine], err, moveFailed, ports...)
+			b.finishRefusedLMStudioMove(fresh[engine], err, managedMoveWarning(moveFailed, out), ports...)
 			return
 		case managedJournalUnresolved:
 			b.blockLMStudioForManagedJournal(ports...)

@@ -55,6 +55,33 @@ type managedJournalOutcome struct {
 	mayHaveBegun bool
 }
 
+// Only recognized, path-free manager refusals reach the warning. Do not copy
+// arbitrary worker diagnostics into errors or logs.
+func managedMoveWarning(fallback string, out managedJournalOutcome) string {
+	var cause string
+	switch out.reason {
+	case "engine-changing":
+		cause = "another PAIR process is changing the engine; wait for it to finish and retry"
+	case "engine-recovery-pending":
+		cause = "a previous engine change did not finish; check the engine’s recovery instructions"
+	case "engine-folder-link":
+		cause = "the engine’s data folder or a folder above it uses a symbolic link; use a real folder"
+	case "engine-folder-access":
+		cause = "the engine’s data needs private permissions and must belong to the current user"
+	case "engine-folder-unsafe":
+		cause = "PAIR cannot safely use the engine’s data; check its folder by hand"
+	case "engine-storage-unsupported":
+		cause = "engine changes require Apple silicon with local APFS and ownership enabled, or Linux with an EXT filesystem"
+	}
+	if cause == "" && out.failure == settings.ManagedPortBusy {
+		cause = "another PAIR process is changing the engine; wait for it to finish and retry"
+	}
+	if cause == "" {
+		return fallback
+	}
+	return fallback + ": " + cause
+}
+
 // The manager caps each callback at 15s, including detached settlement.
 // Allow begin, authorize and settle on top of ConfigureBudget (the longest
 // readiness probe plus stop headroom); resolve only uses reclaim and settle.

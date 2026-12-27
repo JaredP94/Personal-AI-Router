@@ -85,17 +85,13 @@ func (b *Broker) finishSettingsRecoveryLocked(engine string, recovered bool) {
 	})
 }
 
-// Advertisers hold engineConfigMu. Suppress even a healthy external listener
-// when its settings could not be reconciled; do not claim ownership or stop it.
-func (b *Broker) settingsAvailabilityBlockedLocked(engine string) bool {
+// Advertisers hold engineConfigMu only while making the decision. Suppress
+// even a healthy external listener when its settings could not be reconciled.
+func (b *Broker) settingsAvailabilityBlockedLocked(engine string) (proxyEngineUpdate, bool) {
 	if !b.engineSettingsBlockedLocked(engine) {
-		return false
+		return proxyEngineUpdate{}, false
 	}
-	if service := engineSettingsService(engine); service != "" {
-		b.unregisterService(service)
-	}
-	b.setProxyLocalBackend(b.settingsProxy(engine), engine, 0, false)
-	return true
+	return b.stageEngineAdvertisementLocked(engineSettingsService(engine), b.settingsProxy(engine), 0, 0, false), true
 }
 
 // withdrawAvailabilityLocked blocks like settingsAvailabilityBlockedLocked, but

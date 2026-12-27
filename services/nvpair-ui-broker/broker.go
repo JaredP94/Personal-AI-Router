@@ -3788,6 +3788,8 @@ func (b *Broker) relayToEngine(msg *Message) {
 }
 
 func (b *Broker) relayToEngineNow(msg *Message) {
+	// Repair and intent RPCs do not probe a listener. The gate predicates
+	// cover only methods that can mistake the proxy for the engine.
 	if needsOllamaPortGate(msg.Method, msg.Params) && b.ollamaFacadeIsPendingBackend() {
 		go func() {
 			select {
@@ -3822,7 +3824,7 @@ func (b *Broker) relayToEngineNow(msg *Message) {
 		finish := b.beginPortOperation(requestedEngine)
 		defer finish()
 	}
-	if isEnginePortAssignment || msg.Method == "engine:stop" || msg.Method == "engine:start" || msg.Method == "engine:restart" {
+	if isEnginePortAssignment || msg.Method == "engine:stop" || msg.Method == "engine:start" || msg.Method == "engine:restart" || msg.Method == "engine:repair" {
 		// The worker retries recovery before its engine lock and checks the
 		// broker's grant at doStart. Do not hold settings locks across worker
 		// lifecycle calls: their recovery callback needs those same locks.

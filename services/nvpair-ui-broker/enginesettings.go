@@ -33,6 +33,8 @@ type engineSettingsRecord struct {
 	Receipts map[string]settingsReceipt `json:"receipts"`
 	Attempt  string                     `json:"attempt,omitempty"`
 	Managed  *managedSettingsMove       `json:"managed,omitempty"`
+
+	unobserved bool // cache only: no projection has filled in observed facts yet
 }
 
 // A journal transaction copies the record shallowly; replace Managed, never
@@ -124,7 +126,7 @@ type settingsPublication struct {
 func (b *Broker) queueSettingsPublicationLocked(changed bool) {
 	all := make([]settings.Snapshot, 0, len(b.engineSettings))
 	for _, engine := range []string{"ollama", "lmstudio", "omlx", "llamacpp"} {
-		if record := b.engineSettings[engine]; record != nil {
+		if record := b.engineSettings[engine]; record != nil && !record.unobserved {
 			if changed {
 				record.Snapshot.Sequence++
 			}

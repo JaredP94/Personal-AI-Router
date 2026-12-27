@@ -164,6 +164,7 @@ func strictObject(data []byte, required []string, optional ...string) (map[strin
 // durableRecord drops the local and observed facts, which never cause a conflict.
 func durableRecord(r *engineSettingsRecord) engineSettingsRecord {
 	d, s := *r, r.Snapshot
+	d.unobserved = false
 	d.Snapshot = settings.Snapshot{NodeID: s.NodeID, Engine: s.Engine, Revision: s.Revision, AppliedRevision: s.AppliedRevision,
 		Settings: s.Settings, Phase: s.Phase, Error: s.Error, RequestID: s.RequestID}
 	if len(d.Receipts) == 0 {

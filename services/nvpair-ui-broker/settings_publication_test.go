@@ -28,6 +28,32 @@ func (s *blockedSettingsSink) Write(frame []byte) (int, error) {
 	return len(frame), nil
 }
 
+func TestSettingsPublicationWaitsForFirstObservation(t *testing.T) {
+	b := &Broker{settingsPublishing: true} // capture the queue without starting its sender
+	b.engineConfigMu.Lock()
+	defer b.engineConfigMu.Unlock()
+	journal := &engineSettingsRecord{Snapshot: settings.Snapshot{Engine: "ollama", Revision: 1, Phase: "applied"}}
+	if b.storeJournalRecordLocked("ollama", journal, 0) {
+		t.Fatal("first journal entry requested publication")
+	}
+	journal.Snapshot.Revision++
+	b.storeJournalRecordLocked("ollama", journal, b.engineSettingsGenLocked("ollama"))
+	if !b.storeCachedSettingsLocked("lmstudio", &engineSettingsRecord{Snapshot: settings.Snapshot{Engine: "lmstudio", Revision: 1}}) {
+		t.Fatal("other projection not accepted")
+	}
+	b.queueSettingsPublicationLocked(true)
+	if got := b.settingsPublication.all; len(got) != 1 || got[0].Engine != "lmstudio" {
+		t.Error("another engine published an unobserved journal entry")
+	}
+	if !b.storeCachedSettingsLocked("ollama", journal) {
+		t.Fatal("first observation not accepted")
+	}
+	b.queueSettingsPublicationLocked(true)
+	if got := b.settingsPublication.all; len(got) != 2 || got[0].Engine != "ollama" || got[0].Sequence != 1 {
+		t.Error("first observed entry was not published at sequence one")
+	}
+}
+
 func TestEngineManagerReplacementDuringSettingsPublication(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
