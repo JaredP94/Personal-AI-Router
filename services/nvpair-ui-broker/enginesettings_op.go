@@ -1122,10 +1122,34 @@ func (b *Broker) tryRecoverEngineSettingsForStart(engine string) (recovered bool
 	return recovered
 }
 
+// A managed handoff already transferred the block to configure recovery.
+// Wait for this engine's port operation rather than dropping the handoff.
+func (b *Broker) recoverEngineSettingsWithin(ctx context.Context, engine string) bool {
+	op := b.portOperation(engine)
+	if err := lockSettingsWithin(ctx, &op.mu); err != nil {
+		return false
+	}
+	op.active.Store(true)
+	defer op.mu.Unlock()
+	defer op.active.Store(false)
+
+	recovered, _ := b.recoverEngineSettingsInOperationContext(ctx, engine)
+	err := b.finishPortOperationWithin(ctx, engine, portFenceTimeout)
+	b.engineConfigMu.Lock()
+	defer b.engineConfigMu.Unlock()
+	return recovered && err == nil && !b.engineSettingsBlockedLocked(engine)
+}
+
+func (b *Broker) recoverEngineSettingsInOperation(engine string) (bool, bool) {
+	return b.recoverEngineSettingsInOperationContext(context.Background(), engine)
+}
+
 // Returns (recovered, admitted). When not admitted, it writes nothing and
 // performs no proxy port write; the engine stays blocked.
-func (b *Broker) recoverEngineSettingsInOperation(engine string) (bool, bool) {
-	b.settingsApplyMu.Lock()
+func (b *Broker) recoverEngineSettingsInOperationContext(ctx context.Context, engine string) (bool, bool) {
+	if err := lockSettingsWithin(ctx, &b.settingsApplyMu); err != nil {
+		return false, false
+	}
 	defer b.settingsApplyMu.Unlock()
 
 	if proxy := b.settingsProxy(engine); proxy != nil {
@@ -1190,7 +1214,7 @@ func (b *Broker) recoverEngineSettingsInOperation(engine string) (bool, bool) {
 
 	attempt := settingsID()
 	baseline := cloneSettingsRecord(record)
-	ctx, cancel := context.WithTimeout(context.Background(), settings.ArbitratedOperationBudget)
+	ctx, cancel := context.WithTimeout(ctx, settings.ArbitratedOperationBudget)
 	defer cancel()
 
 	id := settingsID()
@@ -1372,8 +1396,9 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 		b.engineConfigMu.Unlock()
 		return "", fmt.Errorf("%s", settingsRecoveryError)
 	}
-	b.engineConfigMu.Unlock()
+	defer b.engineConfigMu.Unlock()
 
+	// Publish the grant before a concurrent block can revoke it.
 	b.settingsRelayMu.Lock()
 	defer b.settingsRelayMu.Unlock()
 	if b.liveManagedMoveLocked(engine) {

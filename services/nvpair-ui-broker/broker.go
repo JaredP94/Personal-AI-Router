@@ -204,12 +204,14 @@ type Broker struct {
 	settingsManagedBlocked    map[string]bool    // separate from read, configure and bind blocks; guarded by engineConfigMu
 	settingsManagedSeen       map[string]bool    // for an initial restore exclusion racing resolution; guarded by engineConfigMu
 	managedRecoveryActive     map[string]bool    // guarded by engineConfigMu
+	managedHandoffWork        sync.WaitGroup     // joined after the managed refresh loop exits
 	stopping                  <-chan struct{}    // closed at shutdown; set by Serve
 	settingsReadBlocked       map[string]bool    // blocked only by a failed read; guarded by engineConfigMu
 	savedPortMigrationPending atomic.Uint32      // pending per-engine bits; read within admission without a lock
 	savedPortCheckActive      map[string]bool    // guarded by engineConfigMu
 	restoreLeftOut            map[string]bool    // left out of the restore at start by a failed read; guarded by engineConfigMu
 	testBeforeBackendPush     func(healthy bool) // test barrier between a push decision and the push
+	testBeforeManagedHandoff  func(string)       // test barrier before acquiring the port operation
 	settingsJournalHook       atomic.Pointer[settingsJournalHook]
 	settingsRelayMu           sync.Mutex
 	settingsCancels           map[string]context.CancelFunc
@@ -2184,7 +2186,11 @@ func (b *Broker) Serve(ctx context.Context) error {
 	defer func() {
 		cancel()
 		done := make(chan struct{})
-		go func() { settingsWork.Wait(); close(done) }()
+		go func() {
+			settingsWork.Wait() // no more managed handoffs may be launched
+			b.managedHandoffWork.Wait()
+			close(done)
+		}()
 		timer := time.NewTimer(teardownWait(portFenceTimeout))
 		defer timer.Stop()
 		select {

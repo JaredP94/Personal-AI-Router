@@ -89,6 +89,80 @@ func TestJournalOpManagedRelay(t *testing.T) {
 	}
 }
 
+func TestManagedJournalRevokesOrdinaryStartGrant(t *testing.T) {
+	for _, mode := range []string{"peer-block", "already-blocked", "local-move", "configure-handoff"} {
+		t.Run(mode, func(t *testing.T) {
+			const engine = "ollama"
+			parent, ok := opStore(t)
+			if !ok {
+				return
+			}
+			fm := newFakeBrokerManager(t, parent, 11002)
+			b := fm.broker
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			grant, err := b.prepareEngineStart(ctx, engine, "")
+			if err != nil || grant == "" {
+				t.Fatal("could not prepare an ordinary start")
+			}
+			request := settings.Request{Engine: engine, RequestID: grant}
+			if b.authorizeEngineStartFrom(fm.worker, request) != nil {
+				t.Fatal("ordinary start was invalid before the transition")
+			}
+			switch mode {
+			case "peer-block", "already-blocked":
+				writeJournalDocument(t, parent, managedDocument)
+				b.engineConfigMu.Lock()
+				if mode == "already-blocked" {
+					// Model a grant left in the map on repeat observation.
+					b.settingsManagedBlocked = map[string]bool{engine: true}
+				}
+				b.blockManagedJournalLocked(engine)
+				b.engineConfigMu.Unlock()
+			case "local-move":
+				fm.setHandler(func(_ context.Context, method string, raw json.RawMessage) (any, *RPCError) {
+					if method != "internal:set-port" {
+						t.Errorf("unexpected worker call %s", method)
+						return nil, &RPCError{Code: -32000}
+					}
+					if b.authorizeEngineStartFrom(fm.worker, request) == nil {
+						t.Error("ordinary start was allowed during a managed move")
+					}
+					var move settings.ManagedPortMove
+					if err := json.Unmarshal(raw, &move); err != nil {
+						t.Error("invalid managed move")
+						return nil, &RPCError{Code: -32000}
+					}
+					req := settings.Request{Engine: engine, RequestID: move.OperationID, SourcePort: managedSource,
+						Settings: settings.Config{ServerPort: managedTarget}}
+					if _, err := fm.relay(settings.BeginManagedMove, req, ""); err != "" {
+						t.Error("managed begin refused")
+					}
+					return settings.ManagedPortResult{Begun: true}, nil
+				})
+				if out := b.journaledManagedMove(ctx, fm.worker, nil, settings.ManagedPortMove{Engine: engine, ExpectedSourcePort: managedSource, Port: managedTarget}); out.disposition != managedJournalUnresolved {
+					t.Fatal("local move did not seal unresolved")
+				}
+			case "configure-handoff":
+				writeJournalDocument(t, parent, untaggedManagedDocument("applying"))
+				b.engineConfigMu.Lock()
+				b.settingsManagedBlocked = map[string]bool{engine: true}
+				gen := b.engineSettingsGenLocked(engine)
+				b.engineConfigMu.Unlock()
+				if handled, recovered := b.finishManagedJournalRecovery(ctx, parent, engine, gen); handled || recovered {
+					t.Fatal("managed recovery did not transfer to configure recovery")
+				}
+			}
+			if b.liveManagedMove(engine) {
+				t.Fatal("live move would mask a surviving ordinary grant")
+			}
+			if b.authorizeEngineStartFrom(fm.worker, request) == nil {
+				t.Error("pre-existing ordinary grant survived the transition")
+			}
+		})
+	}
+}
+
 func TestJournalOpPortMigrationIsPerEngine(t *testing.T) {
 	parent, ok := opStore(t, journalRecord("ollama", managedSource, 11002), journalRecord("lmstudio", 12001, 12002))
 	if !ok {
@@ -483,6 +557,94 @@ func TestJournalOpManagedRelayLostWorkerReply(t *testing.T) {
 				t.Error("unresolved local move did not wake managed refresh")
 			}
 		})
+	}
+}
+
+func TestSealedManagedResolveCallbackWakesRefresh(t *testing.T) {
+	const engine = "ollama"
+	parent, ok := opStore(t)
+	if !ok {
+		return
+	}
+	writeJournalDocument(t, parent, managedDocument)
+	baseline := readJournal(t, parent)[engine]
+	fm := newFakeBrokerManager(t, parent, 11002)
+	b := fm.broker
+	wake := make(chan struct{}, 1)
+	b.engineRefreshWakes.Store("managed-settings", wake)
+	ctx, end := context.WithTimeout(t.Context(), 8*time.Second)
+	defer end()
+	callCtx, seal := context.WithCancel(ctx)
+	defer seal()
+	settled, release := make(chan struct{}), make(chan struct{})
+	setSettingsJournalHook(b, func(method, _ string, run func() (*engineSettingsRecord, error)) (*engineSettingsRecord, error) {
+		r, err := run()
+		if method == settings.SettleManagedMove {
+			close(settled)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+		return r, err
+	})
+	callback := make(chan error, 1)
+	fm.setHandler(func(_ context.Context, method string, raw json.RawMessage) (any, *RPCError) {
+		switch method {
+		case "internal:cancel-set-port":
+			return nil, nil
+		case "internal:resolve-managed-port":
+			var resolution settings.ManagedPortResolution
+			if err := json.Unmarshal(raw, &resolution); err != nil {
+				t.Error("invalid resolution request")
+				return nil, &RPCError{Code: -32000}
+			}
+			req := settings.Request{Engine: engine, RequestID: resolution.OperationID}
+			if err := b.handleManagedJournalRelay(ctx, fm.worker, settings.Relay{Method: settings.ReclaimManagedMove, Request: req}); err != nil {
+				t.Error("reclaim refused")
+				return nil, &RPCError{Code: -32000}
+			}
+			req.Settings.ServerPort = managedTarget
+			go func() {
+				callback <- b.handleManagedJournalRelay(ctx, fm.worker, settings.Relay{Method: settings.SettleManagedMove, Request: req})
+			}()
+			<-callCtx.Done()
+			return nil, nil
+		default:
+			t.Errorf("unexpected worker call %s", method)
+			return nil, &RPCError{Code: -32000}
+		}
+	})
+	done := make(chan managedJournalOutcome, 1)
+	go func() { done <- b.journaledManagedResolve(callCtx, fm.worker, baseline) }()
+	select {
+	case <-settled:
+	case <-ctx.Done():
+		t.Fatal("resolve did not reach settlement")
+	}
+	seal()
+	select {
+	case out := <-done:
+		if out.disposition != managedJournalUnresolved {
+			t.Fatal("resolve did not seal with the callback in flight")
+		}
+	case <-ctx.Done():
+		t.Fatal("resolve did not seal")
+	}
+	if len(wake) != 0 {
+		t.Fatal("refresh woke before the sealed callback completed")
+	}
+	close(release)
+	select {
+	case err := <-callback:
+		if err != errManagedJournalRelay {
+			t.Fatal("late settlement did not finish as a sealed callback")
+		}
+	case <-ctx.Done():
+		t.Fatal("late settlement did not return")
+	}
+	if len(wake) != 1 {
+		t.Error("sealed resolve completion did not wake managed refresh")
 	}
 }
 

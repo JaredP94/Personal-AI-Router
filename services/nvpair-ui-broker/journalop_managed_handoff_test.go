@@ -131,14 +131,18 @@ func TestJournalOpManagedRefreshRecoversHandoff(t *testing.T) {
 		for _, on := range []bool{true, false} {
 			for _, succeeds := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%s/on=%t/recovered=%t", phase, on, succeeds), func(t *testing.T) {
-					checkManagedRefreshHandoff(t, phase, on, succeeds)
+					checkManagedRefreshHandoff(t, phase, on, succeeds, false)
 				})
 			}
 		}
 	}
 }
 
-func checkManagedRefreshHandoff(t *testing.T, phase string, on, succeeds bool) {
+func TestManagedJournalHandoffWaitsForContestedPortOperation(t *testing.T) {
+	checkManagedRefreshHandoff(t, "applying", true, true, true)
+}
+
+func checkManagedRefreshHandoff(t *testing.T, phase string, on, succeeds, contend bool) {
 	const engine, ordinaryBlocked, other = "ollama", "llamacpp", "lmstudio"
 	peerRecord := recordIn(phase)
 	bystander := recordIn("failed")
@@ -170,6 +174,17 @@ func checkManagedRefreshHandoff(t *testing.T, phase string, on, succeeds bool) {
 	defer cancel()
 	entered, allow := make(chan struct{}, 1), make(chan struct{})
 	otherRestored := make(chan struct{}, 1)
+	var contended, proceed chan struct{}
+	if contend {
+		contended, proceed = make(chan struct{}), make(chan struct{})
+		b.testBeforeManagedHandoff = func(string) {
+			close(contended)
+			select {
+			case <-proceed:
+			case <-ctx.Done():
+			}
+		}
+	}
 	var restored, starts, bystanderCalls atomic.Int32
 	fm.mu.Lock()
 	fm.onNotify = func(method string, raw json.RawMessage) {
@@ -258,15 +273,45 @@ func checkManagedRefreshHandoff(t *testing.T, phase string, on, succeeds bool) {
 			t.Error("refresh did not exit")
 		}
 	}()
+	if contend {
+		select {
+		case <-contended:
+		case <-ctx.Done():
+			t.Fatal("managed recovery did not hand off")
+		}
+		op := b.portOperation(engine)
+		op.mu.Lock()
+		close(proceed)
+		joined := make(chan struct{})
+		go func() { b.managedHandoffWork.Wait(); close(joined) }()
+		select {
+		case <-otherRestored:
+		case <-ctx.Done():
+			op.mu.Unlock()
+			t.Fatal("waiting for the port operation prevented refresh of the other engine")
+		}
+		select {
+		case <-joined:
+			op.mu.Unlock()
+			t.Fatal("handoff dropped configure recovery with the port operation held")
+		case <-entered:
+			op.mu.Unlock()
+			t.Fatal("configure ran without owning the port operation")
+		case <-time.After(100 * time.Millisecond):
+			op.mu.Unlock()
+		}
+	}
 	select {
 	case <-entered:
 	case <-ctx.Done():
 		t.Fatal("refresh did not try configure recovery after handoff")
 	}
-	select {
-	case <-otherRestored:
-	case <-ctx.Done():
-		t.Fatal("handoff recovery prevented refresh of the other engine")
+	if !contend {
+		select {
+		case <-otherRestored:
+		case <-ctx.Done():
+			t.Fatal("handoff recovery prevented refresh of the other engine")
+		}
 	}
 	close(allow)
 	// Both successful dispatch and a failed recovery's final refusal clear
@@ -317,6 +362,59 @@ func checkManagedRefreshHandoff(t *testing.T, phase string, on, succeeds bool) {
 	requireWorld(t, parent, settledFrom(phase, failure), bystander)
 	if after, err := enginecoord.Read(parent, enginecoord.DesiredState); err != nil || string(after) != string(desired) {
 		t.Error("recovery changed the saved on/off choice")
+	}
+}
+
+func TestManagedJournalHandoffJoinsOnShutdown(t *testing.T) {
+	const engine = "ollama"
+	parent, ok := opStore(t, recordIn("applying"))
+	if !ok {
+		return
+	}
+	fm := newFakeBrokerManager(t, parent, 11002)
+	b := fm.broker
+	stop := make(chan struct{})
+	b.stopping = stop
+	b.ollamaPortReady, b.lmstudioPortReady = make(chan struct{}), make(chan struct{})
+	b.markOllamaPortReady()
+	b.markLMStudioPortReady()
+	b.engineConfigMu.Lock()
+	b.blockManagedJournalLocked(engine)
+	b.restoreLeftOut = map[string]bool{engine: true}
+	b.engineConfigMu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	op := b.portOperation(engine)
+	held := make(chan struct{})
+	b.testBeforeManagedHandoff = func(string) {
+		op.mu.Lock()
+		close(held)
+	}
+	b.refreshManagedJournalRecoveries(ctx)
+	select {
+	case <-held:
+		defer op.mu.Unlock()
+	case <-ctx.Done():
+		t.Fatal("handoff did not reach the contended operation")
+	}
+	joined := make(chan struct{})
+	go func() { b.managedHandoffWork.Wait(); close(joined) }()
+	select {
+	case <-joined:
+		t.Fatal("handoff did not wait for the contended operation")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(stop)
+	select {
+	case <-joined:
+	case <-ctx.Done():
+		t.Fatal("shutdown did not join the waiting handoff")
+	}
+	b.engineConfigMu.Lock()
+	active, pending := b.managedRecoveryActive[engine], b.restoreLeftOut[engine]
+	b.engineConfigMu.Unlock()
+	if active || !pending || fm.configureCalls.Load() != 0 {
+		t.Error("canceled handoff did not release ownership or touched the pending restore")
 	}
 }
 

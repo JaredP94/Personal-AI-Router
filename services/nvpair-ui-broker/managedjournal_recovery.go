@@ -16,6 +16,9 @@ func (b *Broker) engineSettingsBlockedLocked(engine string) bool {
 }
 
 func (b *Broker) blockManagedJournalLocked(engine string) {
+	b.settingsRelayMu.Lock()
+	delete(b.settingsStartGrants, engine)
+	b.settingsRelayMu.Unlock()
 	if b.settingsManagedBlocked[engine] {
 		return
 	}
@@ -111,15 +114,33 @@ func (b *Broker) recoverManagedJournalWithHandoff(ctx context.Context, engine st
 		// ends, but don't hold up the next engine or keep the port lock.
 		done := release
 		release = nil
-		go func() {
-			if ctx.Err() == nil {
-				b.tryRecoverEngineSettingsForStart(engine)
+		b.managedHandoffWork.Go(func() {
+			handoffCtx, cancel := context.WithCancel(ctx)
+			if b.isStopping() {
+				cancel()
 			}
+			stopperDone := make(chan struct{})
+			go func() {
+				defer close(stopperDone)
+				select {
+				case <-b.stopping:
+					cancel()
+				case <-handoffCtx.Done():
+				}
+			}()
+			defer func() {
+				cancel()
+				<-stopperDone
+			}()
+			if b.testBeforeManagedHandoff != nil {
+				b.testBeforeManagedHandoff(engine)
+			}
+			b.recoverEngineSettingsWithin(handoffCtx, engine)
 			done()
-			if ctx.Err() == nil && b.managedPortOwnershipReady() {
+			if handoffCtx.Err() == nil && !b.isStopping() && b.managedPortOwnershipReady() {
 				b.restoreLeftOutEngine(engine)
 			}
-		}()
+		})
 	}
 	return handled, recovered
 }
@@ -200,6 +221,9 @@ func (b *Broker) finishManagedJournalRecovery(ctx context.Context, parent, engin
 			if b.settingsRecoveryBlocked == nil {
 				b.settingsRecoveryBlocked = make(map[string]bool)
 			}
+			b.settingsRelayMu.Lock()
+			delete(b.settingsStartGrants, engine)
+			b.settingsRelayMu.Unlock()
 			b.settingsRecoveryBlocked[engine] = true
 			delete(b.settingsManagedBlocked, engine)
 			b.engineConfigMu.Unlock()

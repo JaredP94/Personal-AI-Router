@@ -381,14 +381,30 @@ func TestManagedRecoveryWithRealEngineLockContention(t *testing.T) {
 
 func TestRunningJournaledMoveWithRealManager(t *testing.T) {
 	binary := managedMoveManagerBinary(t)
-	for _, tc := range []string{"success", "peer-before-begin", "peer-after-begin", "lost-after-save", "lost-after-restart"} {
+	for _, tc := range []string{"success", "peer-before-begin", "peer-between-begin-and-save", "peer-after-begin", "lost-after-save", "lost-after-restart"} {
 		t.Run(tc, func(t *testing.T) {
 			const engine = runningManagedEngine
 			a, peer := newSettingsHarness(t), newSettingsHarness(t)
 			b := a.b
 			peer.b.clusterDir = b.clusterDir
 			source, target := reserveLoopbackPort(t), reserveLoopbackPort(t)
-			fixture := managedMoveCLI(t, source, true)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			barrier := make(chan settings.Relay, 1)
+			resume := make(chan struct{})
+			var beforeStop func() bool
+			if tc == "peer-between-begin-and-save" {
+				beforeStop = func() bool {
+					barrier <- settings.Relay{} // the CLI, not a relay, holds this move
+					select {
+					case <-resume:
+						return true
+					case <-ctx.Done():
+						return false
+					}
+				}
+			}
+			fixture := managedMoveCLIWithStop(t, source, true, beforeStop)
 			path := managedMoveOverride(t, engine)
 			if err := writeManagedMoveOverride(path, engine, source); err != nil {
 				t.Fatal(err)
@@ -398,9 +414,6 @@ func TestRunningJournaledMoveWithRealManager(t *testing.T) {
 				t.Fatal(err)
 			}
 			b.setSettings(statusWorker(t, func(string) (any, string) { return map[string]bool{"value": false}, "" }))
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-			defer cancel()
-			barrier := make(chan settings.Relay, 1)
 			aw := managedMoveRealManager(t, binary, b, func(relay settings.Relay) bool {
 				if tc == "peer-before-begin" && relay.Method == settings.BeginManagedMove ||
 					(tc == "peer-after-begin" || tc == "lost-after-save") && relay.Method == "authorize-start" ||
@@ -439,7 +452,7 @@ func TestRunningJournaledMoveWithRealManager(t *testing.T) {
 				select {
 				case callback = <-barrier:
 				case <-ctx.Done():
-					t.Fatal("managed move did not reach the expected callback")
+					t.Fatal("managed move did not reach the expected barrier")
 				}
 				if strings.HasPrefix(tc, "peer-") {
 					p := settings.Request{Engine: engine, RequestID: "peer-apply", ExpectedRevision: baseline.Snapshot.Revision, Settings: config}
@@ -448,6 +461,20 @@ func TestRunningJournaledMoveWithRealManager(t *testing.T) {
 						t.Fatal(err)
 					}
 					atBarrier := journalOpBytes(t, dir)
+					overrideAtBarrier, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc == "peer-between-begin-and-save" {
+						p.Settings.ProxyPort = reserveLoopbackPort(t)
+						active := savedRecord(t, b, engine)
+						var saved struct{ Port int }
+						if active.Managed == nil || active.Managed.From != source || active.Managed.To != target ||
+							fixture.stops.Load() != 1 || fixture.starts.Load() != 0 || !bytes.Equal(before, overrideAtBarrier) ||
+							b.settingsWorkerCall(ctx, "engine:saved-port", query, &saved) != nil || saved.Port != source {
+							t.Fatal("peer did not reach the barrier after durable begin and before saving")
+						}
+					}
 					if tc == "peer-after-begin" {
 						p.Settings.ProxyPort = reserveLoopbackPort(t)
 						var saved struct{ Port int }
@@ -465,8 +492,15 @@ func TestRunningJournaledMoveWithRealManager(t *testing.T) {
 							t.Fatal("peer apply after begin was not refused")
 						}
 						requireUnchanged(t, dir, atBarrier)
+						if overrideAfter, err := os.ReadFile(path); err != nil || !bytes.Equal(overrideAtBarrier, overrideAfter) {
+							t.Fatal("refused peer apply changed the override")
+						}
 					}
-					b.forwardEngineNotification("engine:settings-request", settingsJSON(callback))
+					if tc == "peer-between-begin-and-save" {
+						close(resume)
+					} else {
+						b.forwardEngineNotification("engine:settings-request", settingsJSON(callback))
+					}
 				} else {
 					var saved struct{ Port int }
 					if b.settingsWorkerCall(ctx, "engine:saved-port", query, &saved) != nil || saved.Port != target || fixture.stops.Load() != 1 ||
@@ -511,6 +545,10 @@ func TestRunningJournaledMoveWithRealManager(t *testing.T) {
 				assertManagedResolveDidNotWrite(t, path, saved, stat)
 			default:
 				r := savedRecord(t, b, engine)
+				var saved struct{ Port int }
+				if b.settingsWorkerCall(ctx, "engine:saved-port", query, &saved) != nil || saved.Port != target {
+					t.Fatal("completed move did not save the target port")
+				}
 				if out.disposition != managedJournalSettled || out.failure != "" || r.Managed != nil || r.Snapshot.Settings.ServerPort != target ||
 					!tcpPortAvailable(source) || tcpPortAvailable(target) || fixture.stops.Load() != 1 || fixture.starts.Load() != 1 {
 					t.Errorf("running engine did not move and settle: disposition %d, effect %q, starts %d, stops %d", out.disposition, out.failure, fixture.starts.Load(), fixture.stops.Load())

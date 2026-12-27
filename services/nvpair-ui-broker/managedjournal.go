@@ -111,6 +111,9 @@ func (b *Broker) runManagedJournalOperation(ctx context.Context, op *managedJour
 		b.managedJournalOperations = make(map[string]*managedJournalOperation)
 	}
 	b.managedJournalOperations[op.attempt] = op
+	if op.kind == managedJournalMove {
+		delete(b.settingsStartGrants, op.engine)
+	}
 	b.settingsRelayMu.Unlock()
 
 	callCtx, cancel := context.WithTimeout(ctx, budget)
@@ -233,8 +236,8 @@ func (b *Broker) handleManagedJournalRelay(ctx context.Context, w *rpcWorker, re
 	op.inflight = false
 	sealed := op.sealed
 	b.settingsRelayMu.Unlock()
-	if sealed && op.kind == managedJournalMove {
-		// A callback already in the store can finish after the first wake.
+	if sealed {
+		// A callback already in the store can finish after the operation returns.
 		b.wakeEngineRefresh(op.engine)
 	}
 	if txErr != nil {
