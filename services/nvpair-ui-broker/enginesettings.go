@@ -32,7 +32,16 @@ type engineSettingsRecord struct {
 	Explicit bool                       `json:"explicit"`
 	Receipts map[string]settingsReceipt `json:"receipts"`
 	Attempt  string                     `json:"attempt,omitempty"`
+	Managed  *managedSettingsMove       `json:"managed,omitempty"`
 }
+
+// A journal transaction copies the record shallowly; replace Managed, never
+// mutate its value through the pointer.
+type managedSettingsMove struct {
+	From int `json:"from"`
+	To   int `json:"to"`
+}
+
 type activeSettingsOperation struct {
 	Engine       string
 	Port         int

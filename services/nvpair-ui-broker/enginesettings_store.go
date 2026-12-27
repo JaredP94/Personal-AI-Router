@@ -51,7 +51,7 @@ func decodeSettingsJournal(current []byte) (map[string]*engineSettingsRecord, er
 		if record == nil || record.Snapshot.Engine != engine {
 			return nil, errInvalidSettingsJournal
 		}
-		if !journalPhase(record.Snapshot.Phase) {
+		if !journalPhase(record.Snapshot.Phase) || !validManagedRecord(record) {
 			return nil, errInvalidSettingsJournal
 		}
 		for _, receipt := range record.Receipts {
@@ -66,6 +66,20 @@ func decodeSettingsJournal(current []byte) (map[string]*engineSettingsRecord, er
 	return records, nil
 }
 
+func validManagedPort(port int) bool { return port >= 1 && port <= 65535 }
+
+func validManagedRecord(record *engineSettingsRecord) bool {
+	move := record.Managed
+	if move == nil {
+		return true
+	}
+	previous := record.Snapshot.Settings
+	previous.ServerPort = move.From
+	return record.Snapshot.Phase == "applying" && !record.Explicit && !record.Resume && record.Attempt != "" &&
+		validManagedPort(move.From) && validManagedPort(move.To) &&
+		record.Snapshot.Settings.ServerPort == move.To && record.Previous == previous
+}
+
 func journalPhase(phase string) bool {
 	return phase == "idle" || phase == "applying" || phase == "succeeded" || phase == "failed"
 }
@@ -78,9 +92,14 @@ func strictRecords(current []byte) error {
 	}
 	configFields := []string{"serverPort", "proxyPort", "launchText"}
 	for _, data := range document {
-		record, err := strictObject(data, []string{"snapshot", "previous", "resume", "explicit"}, "receipts", "attempt")
+		record, err := strictObject(data, []string{"snapshot", "previous", "resume", "explicit"}, "receipts", "attempt", "managed")
 		if err != nil {
 			return err
+		}
+		if managed, present := record["managed"]; present {
+			if _, err := strictObject(managed, []string{"from", "to"}); err != nil {
+				return err
+			}
 		}
 		snapshot, err := strictObject(record["snapshot"], []string{"nodeId", "engine", "revision", "appliedRevision", "settings", "phase"},
 			"sequence", "epoch", "effectiveServerPort", "effectiveProxyPort", "running", "adopted", "editable", "reason", "format", "error", "requestId")

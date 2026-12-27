@@ -39,6 +39,9 @@ func acceptSettings(parent, engine, requestID, hash string, expected uint64, con
 	}
 	return updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
 		if record != nil {
+			if record.Managed != nil {
+				return nil, errSettingsConflict
+			}
 			if receipt, exists := record.Receipts[requestID]; exists {
 				if receipt.Hash != hash {
 					return nil, requestReusedError{}
@@ -79,7 +82,7 @@ func admitAttempt(parent, engine, attempt string) (*engineSettingsRecord, error)
 		return nil, err
 	}
 	record := records[engine]
-	if record == nil || attempt == "" || record.Attempt != attempt || record.Snapshot.Phase != "applying" {
+	if record == nil || record.Managed != nil || attempt == "" || record.Attempt != attempt || record.Snapshot.Phase != "applying" {
 		return nil, errSettingsConflict
 	}
 	return record, nil
@@ -95,7 +98,7 @@ func reclaimAttempt(parent, engine string, baseline *engineSettingsRecord, attem
 		return nil, errInvalidSettingsCandidate
 	}
 	return updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
-		if record == nil || !sameDurableRecord(baseline, record) || record.Snapshot.Phase != "applying" && record.Snapshot.Phase != "failed" {
+		if record == nil || record.Managed != nil || !sameDurableRecord(baseline, record) || record.Snapshot.Phase != "applying" && record.Snapshot.Phase != "failed" {
 			return nil, errSettingsConflict
 		}
 		record.Attempt, record.Resume = attempt, false
@@ -108,7 +111,7 @@ const settingsRestoredError = "Settings could not be applied; previous settings 
 // settleAttempt records the outcome of an attempt; an empty failure is success.
 func settleAttempt(parent, engine, attempt, failure string) (*engineSettingsRecord, error) {
 	return updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
-		if record == nil || attempt == "" || record.Attempt != attempt || record.Snapshot.Phase != "applying" && record.Snapshot.Phase != "failed" {
+		if record == nil || record.Managed != nil || attempt == "" || record.Attempt != attempt || record.Snapshot.Phase != "applying" && record.Snapshot.Phase != "failed" {
 			return nil, errSettingsConflict
 		}
 		record.Attempt, record.Resume = "", false
@@ -165,6 +168,9 @@ func mirrorsConfiguration(record *engineSettingsRecord) bool {
 func followServerPort(parent, engine string, from, to int) (bool, error) {
 	followed := false
 	_, err := updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+		if record != nil && record.Managed != nil {
+			return nil, errSettingsConflict
+		}
 		if !mirrorsConfiguration(record) || record.Snapshot.Settings.ServerPort != from || from == to || to <= 0 {
 			return nil, nil
 		}
