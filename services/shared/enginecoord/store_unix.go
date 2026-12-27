@@ -194,6 +194,10 @@ func openReadStoreEntryOnce(dir int, name string, verifyName, retryUnlinked bool
 		}
 		return nil, namespaceError("stat store entry", err)
 	}
+	// Fstatat can also pin the old inode just before an atomic replacement.
+	if retryUnlinked && named.Nlink == 0 {
+		return openReadStoreEntryOnce(dir, name, false, false)
+	}
 	if err := lockFile.validate(&named); err != nil {
 		return nil, err
 	}
