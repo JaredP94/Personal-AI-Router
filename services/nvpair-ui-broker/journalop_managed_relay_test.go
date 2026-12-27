@@ -39,8 +39,31 @@ func TestJournalOpManagedRelay(t *testing.T) {
 		if _, err := fm.relay("authorize-start", auth, ""); err == "" {
 			t.Error("start authorized before begin")
 		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := fm.broker.prepareEngineStart(probeCtx, req.Engine, ""); err == nil {
+			t.Error("ordinary start was granted during the local move before begin")
+		}
+		edit := settings.Request{Engine: req.Engine, RequestID: "local-overlap", ExpectedRevision: 1, Settings: req.Settings}
+		if _, err := fm.broker.previewEngineSettings(probeCtx, edit, ""); err == nil || err.Error() != portSetupInProgress {
+			t.Error("preview did not refuse the live move")
+		}
+		if _, err := fm.broker.applyEngineSettings(probeCtx, edit, ""); err == nil || err.Error() != portSetupInProgress {
+			t.Error("apply did not refuse the live move")
+		}
 		if _, err := fm.relay(settings.BeginManagedMove, req, ""); err != "" {
 			t.Error("matching begin was refused")
+		}
+		fm.broker.refreshManagedJournalRecoveries(probeCtx)
+		if _, err := fm.broker.prepareEngineStart(probeCtx, req.Engine, ""); err == nil {
+			t.Error("ordinary start was granted during the local move after begin")
+		}
+		fm.broker.reconcileProxyPortOnReadyInOperation(11002)
+		fm.broker.engineConfigMu.Lock()
+		blocked := fm.broker.settingsManagedBlocked[req.Engine]
+		fm.broker.engineConfigMu.Unlock()
+		if blocked {
+			t.Error("a reader blocked its own live managed move")
 		}
 		doc := journalOpBytes(t, parent)
 		writeJournalDocument(t, parent, `{`)
@@ -379,6 +402,8 @@ func TestJournalOpManagedRelayLostWorkerReply(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			defer cancel()
 			joined := make(chan struct{})
+			wake := make(chan struct{}, 1)
+			fm.broker.engineRefreshWakes.Store("managed-settings", wake)
 			fm.setHandler(func(fixture context.Context, method string, raw json.RawMessage) (any, *RPCError) {
 				if method == "internal:cancel-set-port" {
 					close(joined)
@@ -419,6 +444,9 @@ func TestJournalOpManagedRelayLostWorkerReply(t *testing.T) {
 			case <-joined:
 			default:
 				t.Error("returned before cancellation joined")
+			}
+			if !settle && len(wake) == 0 {
+				t.Error("unresolved local move did not wake managed refresh")
 			}
 		})
 	}

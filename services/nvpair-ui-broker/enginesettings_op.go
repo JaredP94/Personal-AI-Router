@@ -616,7 +616,7 @@ func (b *Broker) checkSettingsCandidate(ctx context.Context, p settings.Request,
 const settingsRevisionChanged = "settings changed on this device; reload before applying"
 
 func (b *Broker) previewEngineSettings(ctx context.Context, p settings.Request, caller string) (settings.Preview, error) {
-	if !b.portMigrationOver(p.Engine) {
+	if !b.portMigrationOver(p.Engine) || b.liveManagedMove(p.Engine) {
 		return settings.Preview{}, errors.New(portSetupInProgress)
 	}
 	if p.ExpectedRevision == 0 {
@@ -644,7 +644,7 @@ func (b *Broker) previewEngineSettings(ctx context.Context, p settings.Request, 
 	if err != nil {
 		return settings.Preview{}, err
 	}
-	if record := fresh[p.Engine]; record != nil && record.Managed != nil {
+	if record := fresh[p.Engine]; b.liveManagedMove(p.Engine) || record != nil && record.Managed != nil {
 		return settings.Preview{}, errors.New(portSetupInProgress)
 	}
 	var launch settings.LaunchState
@@ -668,7 +668,7 @@ func (b *Broker) previewEngineSettings(ctx context.Context, p settings.Request, 
 }
 
 func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings.Request, caller string, timing settingsApplyTiming) (receipt settingsReceipt, resultErr error) {
-	if !b.portMigrationOver(p.Engine) {
+	if !b.portMigrationOver(p.Engine) || b.liveManagedMove(p.Engine) {
 		return settingsReceipt{}, errors.New(portSetupInProgress)
 	}
 	if p.ExpectedRevision == 0 {
@@ -737,7 +737,7 @@ func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings
 	if err != nil {
 		return settingsReceipt{}, err
 	}
-	if record := fresh[p.Engine]; record != nil && record.Managed != nil {
+	if record := fresh[p.Engine]; b.liveManagedMove(p.Engine) || record != nil && record.Managed != nil {
 		journalAdmitted = false // leave proxy convergence to managed recovery
 		return settingsReceipt{}, errors.New(portSetupInProgress)
 	}
@@ -1052,6 +1052,9 @@ func (b *Broker) recoverEngineSettings() []string {
 	changed := false
 	for _, engine := range managedSettingsEngines {
 		record := fresh[engine]
+		if b.liveManagedMove(engine) {
+			continue
+		}
 		if err != nil {
 			b.blockUnreadableSettingsLocked(engine)
 		} else if record != nil && record.Managed != nil {
@@ -1139,10 +1142,16 @@ func (b *Broker) recoverEngineSettingsInOperation(engine string) (bool, bool) {
 	b.engineConfigMu.Lock()
 	readGen := b.engineSettingsGenLocked(engine)
 	b.engineConfigMu.Unlock()
+	if b.liveManagedMove(engine) {
+		return false, false
+	}
 	parent, err := b.engineSettingsJournalDir()
 	var fresh map[string]*engineSettingsRecord
 	if err == nil {
 		fresh, err = readSettingsJournal(parent)
+	}
+	if b.liveManagedMove(engine) {
+		return false, false
 	}
 	if err != nil {
 		b.engineConfigMu.Lock()
@@ -1292,7 +1301,7 @@ func (b *Broker) recoverEngineSettingsInOperation(engine string) (bool, bool) {
 // as a separate operation when needed (never when an operation id is given), and
 // grants only after a second fresh read passes. Managed moves keep today's rule.
 func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID string) (string, error) {
-	if b.hasManagedJournalOperation(operationID) {
+	if b.hasManagedJournalOperation(operationID) || b.liveManagedMove(engine) {
 		return "", errors.New(settingsRecoveryError) // journaled moves use authorize-start only
 	}
 	b.engineConfigMu.Lock()
@@ -1310,6 +1319,9 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 			fresh, err = readSettingsJournal(parent)
 		}
 		record := fresh[engine]
+		if b.liveManagedMove(engine) {
+			return "", errors.New(settingsRecoveryError)
+		}
 		needsRecovery := err != nil || blocked || (record != nil && (record.Snapshot.Phase == "failed" || record.Snapshot.Phase == "applying"))
 		var recovered bool
 		if needsRecovery {
@@ -1367,6 +1379,9 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 
 	b.settingsRelayMu.Lock()
 	defer b.settingsRelayMu.Unlock()
+	if b.liveManagedMoveLocked(engine) {
+		return "", errors.New(settingsRecoveryError)
+	}
 	if operationID != "" {
 		if b.managedPortOperations[operationID].Engine != engine {
 			return "", errors.New(settingsRecoveryError)

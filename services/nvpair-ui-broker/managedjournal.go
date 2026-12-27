@@ -120,7 +120,25 @@ func (b *Broker) runManagedJournalOperation(ctx context.Context, op *managedJour
 		result.disposition = managedJournalRefused
 	}
 	b.settingsRelayMu.Unlock()
+	if op.kind == managedJournalMove && result.disposition == managedJournalUnresolved {
+		b.wakeEngineRefresh(op.engine)
+	}
 	return result
+}
+
+func (b *Broker) liveManagedMove(engine string) bool {
+	b.settingsRelayMu.Lock()
+	defer b.settingsRelayMu.Unlock()
+	return b.liveManagedMoveLocked(engine)
+}
+
+func (b *Broker) liveManagedMoveLocked(engine string) bool {
+	for _, op := range b.managedJournalOperations {
+		if op.engine == engine && op.kind == managedJournalMove && !op.sealed {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Broker) hasManagedJournalOperation(id string) bool {
@@ -196,6 +214,10 @@ func (b *Broker) handleManagedJournalRelay(ctx context.Context, w *rpcWorker, re
 	op.inflight = false
 	sealed := op.sealed
 	b.settingsRelayMu.Unlock()
+	if sealed && op.kind == managedJournalMove {
+		// A callback already in the store can finish after the first wake.
+		b.wakeEngineRefresh(op.engine)
+	}
 	if txErr != nil {
 		return txErr
 	}

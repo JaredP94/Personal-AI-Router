@@ -27,7 +27,8 @@ func (b *Broker) authorizeEngineStartFrom(worker *rpcWorker, p settings.Request)
 		return nil
 	}
 	operation, active := b.activeSettings[p.RequestID]
-	ordinary := (active && !operation.Sealed && operation.Engine == p.Engine) || b.settingsStartGrants[p.Engine] == p.RequestID
+	ordinary := (active && !operation.Sealed && operation.Engine == p.Engine) ||
+		(b.settingsStartGrants[p.Engine] == p.RequestID && !b.liveManagedMoveLocked(p.Engine))
 	managed, moving := b.managedPortOperations[p.RequestID]
 	b.settingsRelayMu.Unlock()
 	if p.RequestID == "" {

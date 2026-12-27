@@ -345,9 +345,20 @@ func (b *Broker) reconcileProxyPortOnReady(boundPort int) {
 
 func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 	defer b.wakeEngineRefresh("ollama")
-	if move := b.managedJournalForEngine("ollama"); move != nil {
+	if b.liveManagedMove("ollama") {
+		return
+	}
+	move := b.managedJournalForEngine("ollama")
+	if b.liveManagedMove("ollama") {
+		return
+	}
+	if move != nil {
 		// Recovery uses the independent refresh owner, never this port lock.
 		b.engineConfigMu.Lock()
+		if b.liveManagedMove("ollama") {
+			b.engineConfigMu.Unlock()
+			return
+		}
 		b.blockManagedJournalLocked("ollama")
 		b.engineConfigMu.Unlock()
 		b.blockManagedOllamaFacade(portSetupInProgress, move.From, move.To)

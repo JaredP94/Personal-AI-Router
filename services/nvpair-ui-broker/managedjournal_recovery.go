@@ -45,6 +45,9 @@ func (b *Broker) managedJournalForEngine(engine string) *managedSettingsMove {
 // managed recovery path, and if so whether it is now safe to use. Neither
 // the initial read nor the manager operation waits on the proxy or port gate.
 func (b *Broker) recoverManagedJournal(ctx context.Context, engine string) (handled, recovered bool) {
+	if b.liveManagedMove(engine) {
+		return true, false
+	}
 	parent, err := b.engineSettingsJournalDir()
 	var fresh map[string]*engineSettingsRecord
 	if err == nil {
@@ -52,6 +55,10 @@ func (b *Broker) recoverManagedJournal(ctx context.Context, engine string) (hand
 	}
 	record := fresh[engine]
 	b.engineConfigMu.Lock()
+	if b.liveManagedMove(engine) {
+		b.engineConfigMu.Unlock()
+		return true, false
+	}
 	blocked := b.settingsManagedBlocked[engine]
 	if record != nil && record.Managed != nil {
 		b.blockManagedJournalLocked(engine)
@@ -198,6 +205,14 @@ func (b *Broker) finishManagedJournalRecovery(ctx context.Context, parent, engin
 func (b *Broker) skipPlannerForManagedJournal(engine string) bool {
 	if managed, recovered := b.recoverManagedJournal(context.Background(), engine); !managed || recovered {
 		return false
+	}
+	// A local move is handled but not blocked; leave the planner out
+	// without changing its facade while the move owns the engine.
+	b.engineConfigMu.Lock()
+	blocked := b.settingsManagedBlocked[engine]
+	b.engineConfigMu.Unlock()
+	if !blocked || b.liveManagedMove(engine) {
+		return true
 	}
 	var excluded []int
 	if move := b.managedJournalForEngine(engine); move != nil {
