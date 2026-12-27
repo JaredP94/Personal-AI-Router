@@ -197,6 +197,7 @@ type Broker struct {
 	settingsApplyMu           sync.Mutex
 	engineConfigMu            sync.Mutex
 	managedPortOperations     map[string]managedPortAuthorization // guarded by settingsRelayMu
+	managedJournalOperations  map[string]*managedJournalOperation // guarded by settingsRelayMu
 	engineSettingsEpoch       string
 	engineSettings            map[string]*engineSettingsRecord
 	engineSettingsGen         map[string]uint64  // per-engine cache change counter, guarded by engineConfigMu

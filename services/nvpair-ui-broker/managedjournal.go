@@ -1,0 +1,206 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"nvpair-shared/enginecoord"
+	settings "nvpair-shared/enginesettings"
+)
+
+type managedJournalKind uint8
+
+const (
+	managedJournalMove managedJournalKind = iota
+	managedJournalResolve
+)
+
+type managedJournalOperation struct {
+	engine    string
+	worker    *rpcWorker
+	kind      managedJournalKind
+	baseline  *engineSettingsRecord
+	from, to  int
+	attempt   string
+	proxyPort int
+	revision  uint64
+
+	// Mutable only under settingsRelayMu. inflight reserves the next
+	// transition so a duplicate callback cannot race the journal operation.
+	inflight                             bool
+	mayHaveBegun, begun, settled, sealed bool
+	savedPort                            int
+}
+
+type managedJournalDisposition uint8
+
+const (
+	managedJournalRefused managedJournalDisposition = iota
+	managedJournalNoop
+	managedJournalSettled
+	managedJournalUnresolved
+)
+
+type managedJournalOutcome struct {
+	disposition managedJournalDisposition
+	savedPort   int
+	failure     settings.ManagedPortFailure
+	reason      string
+}
+
+// The manager caps each callback at 15s, including detached settlement.
+// Allow begin, authorize and settle on top of ConfigureBudget (the longest
+// readiness probe plus stop headroom); resolve only uses reclaim and settle.
+// Each call reserves an additional portFenceTimeout for cancellation/join.
+const (
+	managedJournalCallbackLimit = 15 * time.Second
+	managedJournalMoveBudget    = settings.ConfigureBudget + 3*managedJournalCallbackLimit
+	managedJournalResolveBudget = 2 * managedJournalCallbackLimit
+)
+
+func (b *Broker) journaledManagedMove(ctx context.Context, w *rpcWorker, baseline *engineSettingsRecord, move settings.ManagedPortMove) managedJournalOutcome {
+	move.OperationID, move.Journaled = settingsID(), true
+	op := &managedJournalOperation{engine: move.Engine, worker: w, baseline: cloneSettingsRecord(baseline),
+		from: move.ExpectedSourcePort, to: move.Port, attempt: move.OperationID, proxyPort: configuredProxyPort(move.Engine), revision: 2}
+	if baseline != nil {
+		op.revision = baseline.Snapshot.Revision + 1
+	}
+	return b.runManagedJournalOperation(ctx, op, "internal:set-port", move, managedJournalMoveBudget)
+}
+
+func (b *Broker) journaledManagedResolve(ctx context.Context, w *rpcWorker, baseline *engineSettingsRecord) managedJournalOutcome {
+	if baseline == nil || baseline.Managed == nil {
+		return managedJournalOutcome{disposition: managedJournalRefused}
+	}
+	id := settingsID()
+	op := &managedJournalOperation{engine: baseline.Snapshot.Engine, worker: w, kind: managedJournalResolve,
+		baseline: cloneSettingsRecord(baseline), from: baseline.Managed.From, to: baseline.Managed.To,
+		attempt: id, revision: baseline.Snapshot.Revision}
+	return b.runManagedJournalOperation(ctx, op, "internal:resolve-managed-port", settings.ManagedPortResolution{Engine: op.engine, OperationID: id}, managedJournalResolveBudget)
+}
+
+func (b *Broker) runManagedJournalOperation(ctx context.Context, op *managedJournalOperation, method string, params any, budget time.Duration) managedJournalOutcome {
+	if op.worker == nil || op.worker != b.getEngineMgr() || ctx.Err() != nil {
+		return managedJournalOutcome{disposition: managedJournalRefused}
+	}
+	b.settingsRelayMu.Lock()
+	if b.managedJournalOperations == nil {
+		b.managedJournalOperations = make(map[string]*managedJournalOperation)
+	}
+	b.managedJournalOperations[op.attempt] = op
+	b.settingsRelayMu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, budget)
+	raw, rpcErr, err := op.worker.CallNoTimeout(callCtx, method, settingsJSON(params))
+	cancel()
+	var reply settings.ManagedPortResult
+	answered := err == nil && rpcErr == nil && json.Unmarshal(raw, &reply) == nil
+	joined := answered || cancelManagedPortWrite(op.worker, op.attempt)
+
+	b.settingsRelayMu.Lock()
+	op.sealed = true
+	// No new callback can enter after sealing. A callback already doing
+	// journal I/O remains unresolved until it records its durable result.
+	pending := op.inflight
+	delete(b.managedJournalOperations, op.attempt)
+	result := managedJournalOutcome{failure: reply.Failure, reason: reply.Reason}
+	switch {
+	case op.settled:
+		result.disposition, result.savedPort = managedJournalSettled, op.savedPort
+	case op.begun || op.mayHaveBegun || pending || !joined:
+		result.disposition = managedJournalUnresolved
+	case answered && !reply.Begun && reply.Reason == "" && op.kind == managedJournalMove:
+		result.disposition, result.savedPort = managedJournalNoop, reply.SavedPort
+	default:
+		result.disposition = managedJournalRefused
+	}
+	b.settingsRelayMu.Unlock()
+	return result
+}
+
+func (b *Broker) hasManagedJournalOperation(id string) bool {
+	b.settingsRelayMu.Lock()
+	defer b.settingsRelayMu.Unlock()
+	return b.managedJournalOperations[id] != nil
+}
+
+var errManagedJournalRelay = errors.New("managed port journal operation is not authorized")
+
+func (b *Broker) handleManagedJournalRelay(ctx context.Context, w *rpcWorker, relay settings.Relay) error {
+	req := relay.Request
+	parent, err := b.engineSettingsJournalDir()
+	if err != nil {
+		return err
+	}
+	settling := relay.Method == settings.SettleManagedMove
+	b.settingsRelayMu.Lock()
+	op := b.managedJournalOperations[req.RequestID]
+	if ctx.Err() != nil || op == nil || op.sealed || op.inflight || op.engine != req.Engine || op.worker != w || w == nil || w != b.getEngineMgr() || op.settled {
+		b.settingsRelayMu.Unlock()
+		return errManagedJournalRelay
+	}
+	port := req.Settings.ServerPort
+	valid := false
+	switch relay.Method {
+	case settings.BeginManagedMove:
+		valid = op.kind == managedJournalMove && !op.begun && !op.mayHaveBegun && req.SourcePort == op.from && port == op.to
+	case settings.ReclaimManagedMove:
+		valid = op.kind == managedJournalResolve && !op.begun && !op.mayHaveBegun && req.SourcePort == 0 && port == 0
+	case settings.SettleManagedMove:
+		valid = op.begun && req.SourcePort == 0 && (port == op.from || port == op.to)
+	}
+	if !valid {
+		b.settingsRelayMu.Unlock()
+		return errManagedJournalRelay
+	}
+	op.inflight = true
+	b.settingsRelayMu.Unlock()
+
+	_, txErr := b.callSettingsJournal(relay.Method, req.Engine, func() (*engineSettingsRecord, error) {
+		b.settingsRelayMu.Lock()
+		active := !op.sealed && b.managedJournalOperations[req.RequestID] == op && w == b.getEngineMgr()
+		b.settingsRelayMu.Unlock()
+		if !active || ctx.Err() != nil {
+			return nil, errManagedJournalRelay
+		}
+		switch relay.Method {
+		case settings.BeginManagedMove:
+			saved := settings.Config{ServerPort: op.from, ProxyPort: op.proxyPort, LaunchText: req.Settings.LaunchText}
+			return beginManagedMove(parent, b.nodeID, op.engine, op.baseline, saved, op.from, op.to, op.attempt)
+		case settings.ReclaimManagedMove:
+			return reclaimManagedMove(parent, op.engine, op.baseline, op.attempt)
+		default:
+			return settleManagedMove(parent, op.engine, op.attempt, op.revision, port)
+		}
+	})
+	uncertain := errors.Is(txErr, enginecoord.ErrUncertain)
+	if uncertain {
+		if fresh, err := readSettingsJournal(parent); err == nil {
+			if settling && managedSettleConfirmed(fresh[op.engine], op.revision, req.Settings.ServerPort) ||
+				!settling && managedBeginConfirmed(fresh[op.engine], op.attempt, op.revision, op.from, op.to) {
+				txErr = nil
+			}
+		}
+	}
+	b.settingsRelayMu.Lock()
+	if settling && txErr == nil {
+		op.settled, op.savedPort = true, req.Settings.ServerPort
+	} else if !settling {
+		op.mayHaveBegun, op.begun = uncertain || txErr == nil, txErr == nil
+	}
+	op.inflight = false
+	sealed := op.sealed
+	b.settingsRelayMu.Unlock()
+	if txErr != nil {
+		return txErr
+	}
+	if sealed || ctx.Err() != nil || w != b.getEngineMgr() {
+		return errManagedJournalRelay
+	}
+	return nil
+}

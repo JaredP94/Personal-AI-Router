@@ -15,11 +15,20 @@ import (
 // handleEngineSettingsRead demultiplexes the live bind-permission read and
 // engine settings operations through one captured worker and reply path.
 func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
+	b.handleEngineSettingsReadFrom(b.getEngineMgr(), raw)
+}
+
+func (b *Broker) handleEngineSettingsReadFrom(worker *rpcWorker, raw json.RawMessage) {
 	var relay settings.Relay
 	if json.Unmarshal(raw, &relay) != nil || relay.ID == "" {
 		return
 	}
-	worker := b.getEngineMgr()
+	managed := relay.Method == settings.BeginManagedMove || relay.Method == settings.ReclaimManagedMove || relay.Method == settings.SettleManagedMove
+	if !managed && !((relay.Method == "authorize-start" || relay.Method == "prepare-start") && b.hasManagedJournalOperation(relay.Request.RequestID)) {
+		// Leave legacy callbacks (including bind permission) on the existing
+		// worker selection path. Journaled callbacks use the actual sender.
+		worker = b.getEngineMgr()
+	}
 	if worker == nil {
 		return
 	}
@@ -59,7 +68,9 @@ func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
 		} else if relay.Method == "prepare-start" {
 			result, err = b.prepareEngineStart(ctx, relay.Request.Engine, relay.Request.RequestID)
 		} else if relay.Method == "authorize-start" {
-			err = b.authorizeEngineStart(relay.Request)
+			err = b.authorizeEngineStartFrom(worker, relay.Request)
+		} else if managed {
+			err = b.handleManagedJournalRelay(ctx, worker, relay)
 		} else if relay.Method == "admit-attempt" || relay.Method == "settle-attempt" {
 			err = b.handleSettingsRelayOp(ctx, cancel, relay)
 		} else if relay.Method == "rebind" || relay.Method == "rollback" {

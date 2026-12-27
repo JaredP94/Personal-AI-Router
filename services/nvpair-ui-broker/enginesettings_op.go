@@ -1262,6 +1262,9 @@ func (b *Broker) recoverEngineSettingsInOperation(engine string) (bool, bool) {
 // as a separate operation when needed (never when an operation id is given), and
 // grants only after a second fresh read passes. Managed moves keep today's rule.
 func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID string) (string, error) {
+	if b.hasManagedJournalOperation(operationID) {
+		return "", errors.New(settingsRecoveryError) // journaled moves use authorize-start only
+	}
 	b.engineConfigMu.Lock()
 	if ctx.Err() != nil || !b.managedPortAuthorizedLocked(engine, operationID) {
 		b.engineConfigMu.Unlock()

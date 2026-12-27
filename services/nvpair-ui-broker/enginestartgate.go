@@ -13,7 +13,19 @@ import (
 // or perform worker I/O here: an apply may own those locks and wait for opMu.
 // Active configure tokens authorize both its candidate and rollback restart.
 func (b *Broker) authorizeEngineStart(p settings.Request) error {
+	return b.authorizeEngineStartFrom(b.getEngineMgr(), p)
+}
+
+func (b *Broker) authorizeEngineStartFrom(worker *rpcWorker, p settings.Request) error {
 	b.settingsRelayMu.Lock()
+	if op := b.managedJournalOperations[p.RequestID]; op != nil {
+		allowed := !op.sealed && op.begun && !op.settled && op.kind == managedJournalMove && op.engine == p.Engine && op.worker == worker && worker != nil && worker == b.getEngineMgr()
+		b.settingsRelayMu.Unlock()
+		if !allowed {
+			return fmt.Errorf("%s", settingsRecoveryError)
+		}
+		return nil
+	}
 	operation, active := b.activeSettings[p.RequestID]
 	ordinary := (active && !operation.Sealed && operation.Engine == p.Engine) || b.settingsStartGrants[p.Engine] == p.RequestID
 	managed, moving := b.managedPortOperations[p.RequestID]

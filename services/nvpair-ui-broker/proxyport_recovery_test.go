@@ -72,6 +72,77 @@ func recoveryWorker(t *testing.T, intercept func(string, json.RawMessage) bool) 
 	return h, worker
 }
 
+func TestJournaledMoveAndResolveWithManager(t *testing.T) {
+	for _, killAfterBegin := range []bool{false, true} {
+		name := "stopped"
+		if killAfterBegin {
+			name = "manager-lost-after-begin"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, worker := recoveryWorker(t, nil)
+			b := h.b
+			const engine, source, target = "ollama", 11435, 11436
+			folder, err := appdir.Path("engines")
+			if err != nil {
+				t.Fatal(err)
+			}
+			override := filepath.Join(folder, engine+".json")
+			before, err := os.ReadFile(override)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if killAfterBegin {
+				setSettingsJournalHook(b, func(op, _ string, run func() (*engineSettingsRecord, error)) (*engineSettingsRecord, error) {
+					r, err := run()
+					if op == settings.BeginManagedMove && err == nil {
+						if err := worker.cmd.Process.Kill(); err != nil {
+							t.Error("could not stop manager before acknowledging begin")
+						}
+						select {
+						case <-worker.Done():
+						case <-time.After(5 * time.Second):
+							t.Error("manager did not exit")
+						}
+					}
+					return r, err
+				})
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			out := b.journaledManagedMove(ctx, worker, nil, settings.ManagedPortMove{Engine: engine, ExpectedSourcePort: source, Port: target})
+			if !killAfterBegin {
+				if out.disposition != managedJournalSettled || out.savedPort != target || out.failure != "" || workerServerPort(t, worker) != target {
+					t.Fatal("the stopped manager did not save and settle the target")
+				}
+				return
+			}
+			if out.disposition != managedJournalUnresolved {
+				t.Fatalf("lost manager outcome = %d, want unresolved", out.disposition)
+			}
+			left := savedRecord(t, b, engine)
+			if left.Managed == nil {
+				t.Fatal("manager loss removed the begun record")
+			}
+			setSettingsJournalHook(b, nil)
+			replacement, err := b.launchEngineManager(func(notify func(string, json.RawMessage)) (*rpcWorker, error) {
+				return startRPCWorker("engine-manager", worker.cmd.Path, []string{"--loaded-poll-interval=0"}, notify)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(replacement.Stop)
+			resolved := b.journaledManagedResolve(ctx, replacement, left)
+			r := savedRecord(t, b, engine)
+			if resolved.disposition != managedJournalSettled || resolved.savedPort != source || r.Managed != nil || r.Snapshot.Settings.ServerPort != source || workerServerPort(t, replacement) != source {
+				t.Fatal("replacement did not settle the saved source")
+			}
+			if after, err := os.ReadFile(override); err != nil || string(after) != string(before) {
+				t.Error("resolve changed the override file")
+			}
+		})
+	}
+}
+
 func TestRepairMissingOverrideUsesBundledPortOnlyForMirror(t *testing.T) {
 	h, _ := recoveryWorker(t, nil)
 	b := h.b
