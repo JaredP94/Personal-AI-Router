@@ -241,8 +241,42 @@ func TestJournalOpManagedRecordPausesApplyReceiptReplay(t *testing.T) {
 	}
 	fm.broker.ollamaProxyStartupPort.Store(11009)
 	before := journalOpBytes(t, parent)
-	if _, err := fm.broker.applyEngineSettings(context.Background(), p, ""); err == nil || err.Error() != portSetupInProgress {
-		t.Error("managed record did not refuse receipt replay")
+	fm.proxy.proc.readyMu.Lock()
+	fm.proxy.proc.ready = false
+	fm.proxy.proc.readyMu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	b := fm.broker
+	op := b.portOperation(p.Engine)
+	done := make(chan error, 1)
+	b.engineConfigMu.Lock()
+	go func() {
+		_, err := b.applyEngineSettings(ctx, p, "")
+		done <- err
+	}()
+	// The apply owns the port operation but can't read the journal until
+	// we release engineConfigMu. Deliver ready while it owns that operation.
+	wait := time.NewTicker(time.Millisecond)
+	defer wait.Stop()
+	for !op.active.Load() && ctx.Err() == nil {
+		select {
+		case <-wait.C:
+		case <-ctx.Done():
+		}
+	}
+	if ctx.Err() != nil {
+		b.engineConfigMu.Unlock()
+		t.Fatal("apply did not acquire the port operation")
+	}
+	fm.proxy.proc.handleNotify("ready", json.RawMessage(`{"port":11002}`))
+	b.engineConfigMu.Unlock()
+	select {
+	case err := <-done:
+		if err == nil || err.Error() != portSetupInProgress {
+			t.Error("managed record did not refuse receipt replay")
+		}
+	case <-ctx.Done():
+		t.Fatal("apply did not finish")
 	}
 	requireUnchanged(t, parent, before)
 	if fm.proxy.portWrites.Load() != 0 {

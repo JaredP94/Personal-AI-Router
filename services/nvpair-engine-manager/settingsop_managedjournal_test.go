@@ -209,6 +209,47 @@ func TestSettingsOpManagedJournalResolveBusyOnlyForEngineLock(t *testing.T) {
 	}
 }
 
+func TestSettingsOpRestoreAfterManagedResolveUsesSavedIntent(t *testing.T) {
+	for _, intent := range []string{"on", "off", "absent"} {
+		t.Run(intent, func(t *testing.T) {
+			const engine = "ollama"
+			f := newSettingsFix(t)
+			f.installOllamaWrapper()
+			target := fixturePort(t)
+			f.writeOverride("ollama.json", fmt.Sprintf(`"port":%d`, target))
+			t.Cleanup(func() { f.stopEnginesOnPorts(engine, target) })
+			if err := enginecoord.Update(f.base, enginecoord.DesiredState, func([]byte) ([]byte, error) {
+				switch intent {
+				case "on":
+					return []byte(`{"engines":{"ollama":true}}`), nil
+				case "off":
+					return []byte(`{"engines":{"ollama":false}}`), nil
+				default:
+					return []byte(`{"engines":{}}`), nil
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			r := f.e.resolveManagedPort(ctx, settings.ManagedPortResolution{Engine: engine, OperationID: "left-out"}, func(context.Context, string, settings.Request) error { return nil })
+			if !r.Settled || r.SavedPort != target || f.seen() != "" {
+				t.Fatal("resolve did not leave the engine stopped at the saved port")
+			}
+			if err := f.e.RestoreEnabled(ctx, "lmstudio", "llamacpp", "omlx"); err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if intent == "on" {
+				want = 1
+			}
+			if got := strings.Count(f.seen(), "ollama-args:"); got != want || f.portOpen(engine, target) != (want == 1) {
+				t.Errorf("restore for saved %s made %d starts, want %d", intent, got, want)
+			}
+		})
+	}
+}
+
 func TestSettingsOpManagedJournalAllowsUnformattableLaunch(t *testing.T) {
 	const engine = "lmstudio"
 	f := newSettingsFix(t)

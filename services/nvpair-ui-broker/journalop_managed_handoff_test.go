@@ -5,9 +5,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	settings "nvpair-shared/enginesettings"
 )
 
 func TestJournalOpManagedRecoveryHandsOffPeerRecord(t *testing.T) {
@@ -51,7 +57,26 @@ func TestJournalOpManagedRefreshRetriesLateRestore(t *testing.T) {
 	b := fm.broker
 	b.ollamaPortReady = make(chan struct{})
 	b.lmstudioPortReady = make(chan struct{})
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	var restores atomic.Int32
+	fm.mu.Lock()
+	fm.onNotify = func(method string, raw json.RawMessage) {
+		if method == restoreEnabledEnginesMethod {
+			var r settings.RestoreEnabled
+			if json.Unmarshal(raw, &r) != nil || slices.Contains(r.ExcludedEngines, "ollama") || len(r.ExcludedEngines) != len(managedSettingsEngines)-1 {
+				t.Error("late restore did not target only Ollama")
+			}
+			restores.Add(1)
+		}
+	}
+	fm.mu.Unlock()
+	fm.setHandler(func(_ context.Context, method string, _ json.RawMessage) (any, *RPCError) {
+		if method != "worker/health" {
+			t.Errorf("unexpected fixture RPC %s", method)
+		}
+		return nil, nil
+	})
 	b.engineConfigMu.Lock()
 	b.blockManagedJournalLocked("ollama")
 	b.engineConfigMu.Unlock()
@@ -87,6 +112,15 @@ func TestJournalOpManagedRefreshRetriesLateRestore(t *testing.T) {
 	b.workersMu.Unlock()
 	if !claimed {
 		t.Error("the next ready refresh did not claim the left-out engine")
+	}
+	b.refreshManagedJournalRecoveries(ctx)
+	// The fixture reads the pipe in order. This reply fences both refreshes'
+	// notifications before counting them.
+	if _, rpcErr, err := fm.worker.Call(ctx, "worker/health", nil); rpcErr != nil || err != nil {
+		t.Fatal("could not fence the restore notifications")
+	}
+	if restores.Load() != 1 {
+		t.Errorf("refreshes sent %d restore requests, want 1", restores.Load())
 	}
 }
 
