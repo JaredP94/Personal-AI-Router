@@ -228,7 +228,11 @@ func (s *controlServer) streamOp(w http.ResponseWriter, r *http.Request, opID, e
 			}
 			frame := res.frame
 			if res.err != nil {
-				frame = streamFrame{Type: "error", OpID: opID, Engine: engine, Op: op, Message: res.err.Error()}
+				message := res.err.Error()
+				if op == "install" {
+					message = s.exec.lifecycleMessage(engine, res.err)
+				}
+				frame = streamFrame{Type: "error", OpID: opID, Engine: engine, Op: op, Message: message}
 				var te *toolError
 				if errors.As(res.err, &te) {
 					frame.Code = te.Code

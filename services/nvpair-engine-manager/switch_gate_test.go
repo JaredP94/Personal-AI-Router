@@ -98,8 +98,9 @@ func TestSwitchActionRefusedWhileEngineIsHeld(t *testing.T) {
 				changes := &atomic.Int32{}
 				if tc.engine != "llamacpp" { // its models are deleted while it is off
 					changes = f.outsideEngine(tc.engine)
-					if status, _ := b.call("engine:status", tc.engine); !status.Running {
-						t.Fatal("the second manager does not see the engine")
+					status, message := b.call("engine:status", tc.engine)
+					if message != "" || status.Running != (state == "busy") || status.Blocked != (state == "unfinished") {
+						t.Fatal("status did not distinguish a held engine from an unfinished installation")
 					}
 				}
 				message := b.action(tc.engine, tc.action, tc.params)

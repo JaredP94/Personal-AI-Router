@@ -31,13 +31,16 @@ const defaultEngineActionTimeout = 30 * time.Minute
 // EngineStatus is the snapshot returned by engine:status and
 // engine:get-installed.
 type EngineStatus struct {
-	Engine       string       `json:"engine"`
-	DisplayName  string       `json:"display_name"`
-	Installed    bool         `json:"installed"`
-	Running      bool         `json:"running"`
-	Healthy      bool         `json:"healthy"`
-	Port         int          `json:"port,omitempty"`
-	Capabilities Capabilities `json:"capabilities"`
+	Engine         string       `json:"engine"`
+	DisplayName    string       `json:"display_name"`
+	Installed      bool         `json:"installed"`
+	Running        bool         `json:"running"`
+	Healthy        bool         `json:"healthy"`
+	Port           int          `json:"port,omitempty"`
+	Capabilities   Capabilities `json:"capabilities"`
+	Blocked        bool         `json:"blocked,omitempty"`
+	BlockReason    string       `json:"block_reason,omitempty"`
+	RecoveryAction string       `json:"recovery_action,omitempty"`
 }
 
 // engineState is the per-engine runtime state.
@@ -252,7 +255,7 @@ func (e *Executor) SetReservedPort(port int) error {
 
 func (e *Executor) reservedPortError(port int) error {
 	if port > 0 && int(e.reservedPort.Load()) == port {
-		return fmt.Errorf("port %d is reserved by the inherited OLLAMA_HOST proxy alias", port)
+		return reservedAliasError(port)
 	}
 	return nil
 }
@@ -309,7 +312,7 @@ func (e *Executor) state(engine string) (*engineState, error) {
 	}
 	m, ok := e.reg.Get(engine)
 	if !ok {
-		return nil, fmt.Errorf("unknown engine %q", engine)
+		return nil, errUnknownEngine
 	}
 	plat, ok := m.HostPlatform()
 	if !ok {

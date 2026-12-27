@@ -79,8 +79,9 @@ func errNotRunning(engine string) error {
 // action may take minutes, and Stop must stay possible meanwhile. It waits for
 // this process's own operation, so two actions here do not refuse each other.
 func (e *Executor) checkEngineFree(ctx context.Context, st *engineState, engine string, act Action) error {
-	// dispatchAction would refuse this one anyway; it need not wait for that.
-	if act.RemovePath == nil && len(act.Cmd) == 0 && !st.isRunning() {
+	// A passive read deliberately does not adopt an unfinished engine.
+	// Prefer the authoritative recovery refusal to the default offline error.
+	if act.RemovePath == nil && len(act.Cmd) == 0 && !st.isRunning() && !recoveryPending(engineRecord(e.baseDir, engine)) {
 		return errNotRunning(engine)
 	}
 	ctx, cancel := context.WithTimeout(ctx, min(e.actionTimeout, actionLockWait))

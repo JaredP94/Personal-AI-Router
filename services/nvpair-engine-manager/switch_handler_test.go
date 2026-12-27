@@ -337,7 +337,7 @@ func portListening(port int) bool {
 
 func wantBusy(t *testing.T, what, message string) {
 	t.Helper()
-	if !strings.Contains(message, enginecoord.ErrBusy.Error()) {
+	if !strings.Contains(message, "Another PAIR process is changing this engine") || !strings.Contains(message, "Try again") {
 		t.Errorf("%s was not refused as busy (refused: %v)", what, message != "")
 	}
 }

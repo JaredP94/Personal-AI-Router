@@ -101,7 +101,7 @@ func (e *Executor) statusWithContext(ctx context.Context, engine string, probePo
 		// (matching get-installed) rather than erroring, so status is
 		// consistent for the same engine across methods.
 		if m, ok := e.reg.Get(engine); ok {
-			return EngineStatus{Engine: engine, DisplayName: m.DisplayName}, nil
+			return e.withRecovery(EngineStatus{Engine: engine, DisplayName: m.DisplayName}), nil
 		}
 		return EngineStatus{}, err
 	}
@@ -221,9 +221,10 @@ func (e *Executor) snapshot(engine string, st *engineState) EngineStatus {
 func (e *Executor) withCapabilities(result EngineStatus, st *engineState, adopted bool) EngineStatus {
 	plat, installDir := st.platformSnapshot()
 	result.Capabilities = capabilitiesForPlatform(st.manifest, plat, runtime.GOOS, adopted, installDir)
-	return result
+	return e.withRecovery(result)
 }
 
+// statusLocked copies runtime facts only. Recovery inspection runs outside mu.
 func statusLocked(engine string, st *engineState) EngineStatus {
 	return EngineStatus{
 		Engine:      engine,
@@ -250,6 +251,12 @@ func (e *Executor) refreshPassiveStatus(engine string, st *engineState, key stat
 	}()
 	defer run.cancel()
 	ctx := run.ctx
+
+	// Pending recovery makes install markers and external listeners unfit
+	// for adoption. Leave the already-known running state untouched.
+	if recoveryPending(engineRecord(e.baseDir, engine)) {
+		return
+	}
 
 	st.mu.Lock()
 	if st.opDone != nil || st.revision != key.revision {
@@ -286,6 +293,10 @@ func (e *Executor) refreshPassiveStatus(engine string, st *engineState, key stat
 	}
 	if ctx.Err() != nil {
 		run.err = ctx.Err()
+		return
+	}
+	// Another PAIR process can change the record while the probe is in flight.
+	if recoveryPending(engineRecord(e.baseDir, engine)) {
 		return
 	}
 

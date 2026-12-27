@@ -50,7 +50,7 @@ func blocked(held *enginecoord.EngineLock, err error) error {
 
 func (e *Executor) saveIntent(engine string, enabled bool) error {
 	if err := writeDesiredIntent(e.baseDir, engine, enabled); err != nil {
-		return fmt.Errorf("persist %s desired state: %w", engine, err)
+		return &intentSaveError{cause: err, enabled: enabled}
 	}
 	return nil
 }
@@ -105,10 +105,22 @@ func (e *Executor) Stop(engine string) error {
 		// An adopted engine is not ours to stop unless the user's OFF is saved.
 		if why != nil || saveErr != nil && adopted {
 			e.stopOwned(st, engine)
-			return errors.Join(saveErr, why)
+			return stopWithIntentResult(st, saveErr, why)
 		}
-		return errors.Join(saveErr, e.doStop(st, engine))
+		return stopWithIntentResult(st, saveErr, e.doStop(st, engine))
 	})
+}
+
+// Attach the outcome while the lifecycle operation is still fenced. Status
+// requests and later operations must not race with the error formatter.
+func stopWithIntentResult(st *engineState, saveErr, stopErr error) error {
+	var failed *intentSaveError
+	if errors.As(saveErr, &failed) {
+		st.mu.Lock()
+		failed.stopped = !st.running
+		st.mu.Unlock()
+	}
+	return errors.Join(saveErr, stopErr)
 }
 
 func (e *Executor) intentUnreadable(engine string) bool {

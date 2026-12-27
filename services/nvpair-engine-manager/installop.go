@@ -43,7 +43,7 @@ func engineResource(engine string) (enginecoord.Resource, error) {
 	case "omlx":
 		return enginecoord.OMLX, nil
 	default:
-		return 0, fmt.Errorf("unknown engine %q: PAIR manages only Ollama, LM Studio, oMLX and llama.cpp", engine)
+		return 0, errUnsupportedEngineName
 	}
 }
 
@@ -502,7 +502,7 @@ func (e *Executor) uninstallLocked(ctx context.Context, held *enginecoord.Engine
 	action := "none"
 	defer func() {
 		if err != nil {
-			e.reporter.report(serviceError{ID: uninstallFailedID(engine), Message: err.Error(), Severity: "error", Action: action, EngineType: engine, Operation: "uninstall"})
+			e.reporter.report(serviceError{ID: uninstallFailedID(engine), Message: e.lifecycleMessage(engine, err), Severity: "error", Action: action, EngineType: engine, Operation: "uninstall"})
 		}
 	}()
 	op, err := held.Begin(enginecoord.Uninstall)

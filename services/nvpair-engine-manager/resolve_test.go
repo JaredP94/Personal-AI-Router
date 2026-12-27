@@ -55,7 +55,7 @@ func resolutionRegistry(t *testing.T, manifest string) *Registry {
 }
 
 const resolutionManifest = `{
-  "engine":"test-engine", "display_name":"Test Engine", "manifest_version":1,
+  "engine":"ollama", "display_name":"Test Engine", "manifest_version":1,
   "detect":["{install_dir}/first", "{install_dir}/second"],
   "runtime":{"bin":"{install_dir}/not-the-detected-binary", "port":11435,
     "bind":"0.0.0.0", "env":{"OLLAMA_HOST":"{host}:{port}"}},
@@ -64,20 +64,20 @@ const resolutionManifest = `{
 
 func TestResolveEngineProcessUsesFirstDetectionAndRuntimeEnv(t *testing.T) {
 	base := resolutionRoot(t)
-	first := filepath.Join(base, "test-engine") + "/first"
+	first := filepath.Join(base, "ollama") + "/first"
 	resolutionFile(t, first)
-	resolutionFile(t, filepath.Join(base, "test-engine", "second"))
+	resolutionFile(t, filepath.Join(base, "ollama", "second"))
 	reg := resolutionRegistry(t, resolutionManifest)
 	t.Setenv("OLLAMA_HOST", "127.0.0.1:11434")
-	got, err := resolveEngine(reg, "test-engine", "linux", "amd64")
+	got, err := resolveEngine(reg, "ollama", "linux", "amd64")
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantEnv := map[string]string{
 		"OLLAMA_HOST":     "127.0.0.1:11435",
-		"LD_LIBRARY_PATH": filepath.Join(base, "test-engine") + "/lib/ollama",
+		"LD_LIBRARY_PATH": filepath.Join(base, "ollama") + "/lib/ollama",
 	}
-	if got.Engine != "test-engine" || got.Path != first || !reflect.DeepEqual(got.Env, wantEnv) {
+	if got.Engine != "ollama" || got.Path != first || !reflect.DeepEqual(got.Env, wantEnv) {
 		t.Fatalf("resolution = %+v, want path %q and env %v", got, first, wantEnv)
 	}
 	if os.Getenv("OLLAMA_HOST") != "127.0.0.1:11434" {
@@ -94,17 +94,17 @@ func TestResolveEngineHonorsPersistedPortAndCustomPathOverride(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(map[string]any{"engine": "test-engine", "detect": []string{custom}, "runtime": map[string]int{"port": 23456}})
+	data, err := json.Marshal(map[string]any{"engine": "ollama", "detect": []string{custom}, "runtime": map[string]int{"port": 23456}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "test-engine.json"), data, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "ollama.json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.LoadOverrideDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	got, err := resolveEngine(reg, "test-engine", "linux", "amd64")
+	got, err := resolveEngine(reg, "ollama", "linux", "amd64")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,26 +116,26 @@ func TestResolveEngineHonorsPersistedPortAndCustomPathOverride(t *testing.T) {
 func TestResolveEngineCommandUsesRuntimeCLIAndRequiresItOnDisk(t *testing.T) {
 	base := resolutionRoot(t)
 	reg := resolutionRegistry(t, `{
-	  "engine":"test-engine", "display_name":"Test Engine", "manifest_version":1,
+	  "engine":"ollama", "display_name":"Test Engine", "manifest_version":1,
 	  "detect":["{install_dir}/alternate"],
 	  "runtime":{"mode":"command", "cli":"~/control-cli", "port":1235,
 	    "start":[["{cli}","start"]]}, "platforms":{"linux/amd64":{}}
 	}`)
-	resolutionFile(t, filepath.Join(base, "test-engine", "alternate"))
+	resolutionFile(t, filepath.Join(base, "ollama", "alternate"))
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cli := filepath.Join(home, "control-cli")
 	resolutionFile(t, cli)
-	got, err := resolveEngine(reg, "test-engine", "linux", "amd64")
+	got, err := resolveEngine(reg, "ollama", "linux", "amd64")
 	if err != nil || got.Path != cli || got.Env == nil || len(got.Env) != 0 {
 		t.Fatalf("command resolution = %+v, %v", got, err)
 	}
 	if err := os.Remove(cli); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveEngine(reg, "test-engine", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), "is not installed") {
+	if _, err := resolveEngine(reg, "ollama", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), "is not installed") {
 		t.Fatalf("missing CLI must not fall back to detect path: %v", err)
 	}
 }
@@ -145,14 +145,26 @@ func TestResolveEngineErrors(t *testing.T) {
 	reg := resolutionRegistry(t, resolutionManifest)
 	for _, tc := range []struct{ engine, goos, want string }{
 		{"missing", "linux", "unknown engine"},
-		{"test-engine", "windows", "is not supported on windows/amd64"},
-		{"test-engine", "linux", "is not installed"},
+		{"ollama", "windows", "is not supported on windows/amd64"},
+		{"ollama", "linux", "is not installed"},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			if _, err := resolveEngine(reg, tc.engine, tc.goos, "amd64"); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestResolveRefusesCustomEngineName(t *testing.T) {
+	base := resolutionRoot(t)
+	reg := resolutionRegistry(t, strings.ReplaceAll(resolutionManifest, `"ollama"`, `"custom-engine"`))
+	resolutionFile(t, filepath.Join(base, "custom-engine", "first"))
+	if _, err := resolveEngine(reg, "custom-engine", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), "engines with other names are not supported") {
+		t.Fatal("custom-named engine was not refused clearly")
+	}
+	if entries := listEngines(reg, "linux", "amd64"); len(entries) != 1 || entries[0].Installed || entries[0].Supported {
+		t.Fatal("custom-named engine was listed as available")
 	}
 }
 
@@ -163,7 +175,7 @@ func externalResolutionRegistry(t *testing.T, address, mode string) *Registry {
 		t.Fatal(err)
 	}
 	return resolutionRegistry(t, fmt.Sprintf(`{
-	 "engine":"external", "display_name":"External", "manifest_version":1,
+	 "engine":"lmstudio", "display_name":"External", "manifest_version":1,
 	 "detect":["{install_dir}/missing"],
 	 "runtime":{"mode":%q,"bin":"{install_dir}/missing","cli":"{install_dir}/missing",
 	   "start":[["{cli}","start"]], "port":%s,
@@ -182,12 +194,12 @@ func TestResolveEngineExternalServiceWithoutBinary(t *testing.T) {
 	}))
 	defer srv.Close()
 	reg := externalResolutionRegistry(t, srv.Listener.Addr().String(), "process")
-	_, err := resolveEngine(reg, "external", "linux", "amd64")
-	if err == nil || err.Error() != "external is running as an external service; PAIR has no executable for it" {
+	_, err := resolveEngine(reg, "lmstudio", "linux", "amd64")
+	if err == nil || err.Error() != "lmstudio is running as an external service; PAIR has no executable for it" {
 		t.Fatalf("external error = %v", err)
 	}
 	reg = externalResolutionRegistry(t, srv.Listener.Addr().String(), "command")
-	if _, err := resolveEngine(reg, "external", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), "is not installed") {
+	if _, err := resolveEngine(reg, "lmstudio", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), "is not installed") {
 		t.Fatalf("command mode must not adopt HTTP-only service: %v", err)
 	}
 }
@@ -214,7 +226,7 @@ func TestResolveEngineExternalProbeIsBoundedAndDoesNotFollowRedirects(t *testing
 			defer srv.Close()
 			reg := externalResolutionRegistry(t, srv.Listener.Addr().String(), "process")
 			start := time.Now()
-			_, err := resolveEngine(reg, "external", "linux", "amd64")
+			_, err := resolveEngine(reg, "lmstudio", "linux", "amd64")
 			if err == nil || !strings.Contains(err.Error(), "is not installed") {
 				t.Fatalf("indeterminate service must not be adopted: %v", err)
 			}
@@ -229,7 +241,7 @@ func TestResolveEngineDoesNotProbeNonLoopback(t *testing.T) {
 	resolutionRoot(t)
 	reg := externalResolutionRegistry(t, "192.0.2.1:54321", "process")
 	start := time.Now()
-	if _, err := resolveEngine(reg, "external", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), "is not installed") {
+	if _, err := resolveEngine(reg, "lmstudio", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), "is not installed") {
 		t.Fatalf("non-loopback service error = %v", err)
 	}
 	if time.Since(start) > 250*time.Millisecond {
@@ -254,14 +266,14 @@ func TestListEnginesIncludesUnsupportedMissingAndExternal(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []listedEngine{
-		{Engine: "external", DisplayName: "External", Installed: true, Supported: true},
-		{Engine: "test-engine", DisplayName: "Test Engine", Installed: false, Supported: true},
+		{Engine: "lmstudio", DisplayName: "External", Installed: true, Supported: true},
+		{Engine: "ollama", DisplayName: "Test Engine", Installed: false, Supported: true},
 		{Engine: "unsupported", DisplayName: "Unsupported", Installed: false, Supported: false},
 	}
 	if got := listEngines(reg, "linux", "amd64"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("list = %+v, want %+v", got, want)
 	}
-	resolutionFile(t, filepath.Join(base, "test-engine", "first"))
+	resolutionFile(t, filepath.Join(base, "ollama", "first"))
 	want[1].Installed = true
 	if got := listEngines(reg, "linux", "amd64"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("filesystem installation not reflected: %+v", got)
@@ -285,10 +297,12 @@ func TestOneShotCLI(t *testing.T) {
 	if err := os.MkdirAll(manifestDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	binary := filepath.Join(base, "test-engine") + "/first"
+	binary := filepath.Join(base, "ollama") + "/first"
 	resolutionFile(t, binary)
 	manifest := strings.ReplaceAll(resolutionManifest, "linux/amd64", runtime.GOOS+"/"+runtime.GOARCH)
-	if err := os.WriteFile(filepath.Join(manifestDir, "test-engine.json"), []byte(manifest), 0o600); err != nil {
+	// Override the host block as well as the generic detection paths.
+	manifest = strings.Replace(manifest, `{"runtime":{"env":{"LD_LIBRARY_PATH"`, `{"detect":["{install_dir}/first"],"runtime":{"env":{"LD_LIBRARY_PATH"`, 1)
+	if err := os.WriteFile(filepath.Join(manifestDir, "ollama.json"), []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	before := resolutionTree(t, filepath.Dir(base))
@@ -324,7 +338,7 @@ func TestOneShotCLI(t *testing.T) {
 			if len(entry) != 4 || entry["engine"] == nil || entry["display_name"] == nil || entry["installed"] == nil || entry["supported"] == nil {
 				t.Fatalf("wrong list contract: %s", out)
 			}
-			if string(entry["engine"]) == `"test-engine"` {
+			if string(entry["engine"]) == `"ollama"` {
 				found = true
 				if string(entry["installed"]) != "true" || string(entry["supported"]) != "true" || string(entry["display_name"]) != `"Test Engine"` {
 					t.Fatalf("wrong custom engine entry: %v", entry)
@@ -332,27 +346,27 @@ func TestOneShotCLI(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Fatal("custom engine missing from list")
+			t.Fatal("customized Ollama missing from list")
 		}
 	})
 	t.Run("resolve JSON", func(t *testing.T) {
-		out, stderr, code := run("--resolve", "test-engine", "--log-level=warn")
+		out, stderr, code := run("--resolve", "ollama", "--log-level=warn")
 		var result struct {
 			Engine string            `json:"engine"`
 			Path   string            `json:"path"`
 			Env    map[string]string `json:"env"`
 		}
-		if err := json.Unmarshal([]byte(out), &result); code != 0 || err != nil || result.Engine != "test-engine" || result.Path != binary || result.Env["OLLAMA_HOST"] != "127.0.0.1:11435" {
+		if err := json.Unmarshal([]byte(out), &result); code != 0 || err != nil || result.Engine != "ollama" || result.Path != binary || result.Env["OLLAMA_HOST"] != "127.0.0.1:11435" {
 			t.Fatalf("resolve: code=%d stdout=%q stderr=%q error=%v", code, out, stderr, err)
 		}
 	})
 	for _, args := range [][]string{
 		{"--resolve", "missing"}, {"--resolve"}, {"--resolve="},
-		{"--resolve", "test-engine", "--list-engines"},
+		{"--resolve", "ollama", "--list-engines"},
 		{"--list-engines", "--ipc", "unused"}, {"--list-engines", "--http-port", "12345"},
-		{"--resolve", "test-engine", "--cluster-dir", "unused"},
+		{"--resolve", "ollama", "--cluster-dir", "unused"},
 		{"--list-engines", "--version"}, {"--list-engines", "extra"},
-		{"--ipc", "unused", "--resolve", "test-engine"},
+		{"--ipc", "unused", "--resolve", "ollama"},
 		{"--list-engines", "--control-port=12345"}, {"--list-engines", "--reserved-port=12345"},
 		{"--list-engines", "--loaded-poll-interval=1"}, {"--list-engines=false"},
 	} {
@@ -364,8 +378,8 @@ func TestOneShotCLI(t *testing.T) {
 		})
 	}
 	t.Run("malformed override diagnostics", func(t *testing.T) {
-		broken := filepath.Join(manifestDir, "ollama.json")
-		if err := os.WriteFile(broken, []byte(`{"engine":"ollama",`), 0o600); err != nil {
+		broken := filepath.Join(manifestDir, "llamacpp.json")
+		if err := os.WriteFile(broken, []byte(`{"engine":"llamacpp",`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		defer os.Remove(broken)
@@ -374,7 +388,7 @@ func TestOneShotCLI(t *testing.T) {
 			t.Setenv("NVPAIR_LOG_LEVEL", "debug")
 			for _, arg := range []string{"--log-level=", "--log-level=invalid"} {
 				for _, mode := range [][]string{
-					{"--resolve", "test-engine"}, {"--list-engines"}, {"--resolve", "missing"},
+					{"--resolve", "ollama"}, {"--list-engines"}, {"--resolve", "missing"},
 				} {
 					t.Run(strings.Join(mode, " ")+" "+arg, func(t *testing.T) {
 						out, stderr, code := run(append(mode, arg)...)
@@ -404,7 +418,7 @@ func TestOneShotCLI(t *testing.T) {
 					args []string
 					code int
 				}{
-					{name: "resolve", args: []string{"--resolve", "test-engine"}},
+					{name: "resolve", args: []string{"--resolve", "ollama"}},
 					{name: "list", args: []string{"--list-engines"}},
 					{name: "unknown", args: []string{"--resolve", "missing"}, code: 2},
 				} {

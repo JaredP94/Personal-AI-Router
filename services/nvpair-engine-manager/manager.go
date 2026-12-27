@@ -226,15 +226,12 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 			return
 		}
 		go func() {
-			cleared, err := m.exec.completeRepairs()
-			if err != nil {
-				slog.Warn("one or more unfinished engine changes could not be cleared", "err", err)
-			}
-			if len(cleared) != 0 {
-				slog.Info("cleared unfinished engine changes after the computer restarted", "engines", cleared)
-			}
+			m.exec.reportCompletedRepairs()
 			if err := m.exec.RestoreEnabled(ctx, p.ExcludedEngines...); err != nil {
-				slog.Warn("one or more enabled engines could not be restored", "err", err)
+				if m.exec.inspectIntent().CanReset {
+					m.exec.reportDamagedIntent()
+				}
+				slog.Warn("one or more enabled engines could not be restored")
 			}
 		}()
 		return
@@ -336,6 +333,20 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 	case "engine:install", "engine:uninstall", "engine:start", "engine:stop", "engine:restart":
 		go m.runOp(ctx, msg)
 
+	case "engine:repair":
+		go m.runRepair(msg)
+
+	case "engine:intent-status", "engine:reset-intent":
+		if !validInspectionParams(msg.Params) {
+			m.codec.RespondError(msg.ID, -32602, "expected empty object")
+			return
+		}
+		if msg.Method == "engine:intent-status" {
+			go func() { m.codec.Respond(msg.ID, m.exec.inspectIntent()) }()
+		} else {
+			go m.runResetIntent(msg)
+		}
+
 	case "engine:install-tool":
 		go m.runInstallTool(ctx, msg)
 
@@ -414,6 +425,14 @@ func (m *Manager) runOp(ctx context.Context, msg *Message) {
 			return
 		}
 	}
+	if _, exists := m.exec.reg.Get(p.Engine); !exists {
+		m.codec.RespondError(msg.ID, -32000, errUnknownEngine.Error())
+		return
+	}
+	if _, err := engineResource(p.Engine); err != nil {
+		m.codec.RespondError(msg.ID, -32000, err.Error())
+		return
+	}
 	opts := startOpts{Port: p.Port, Bind: p.Bind}
 	var err error
 	switch msg.Method {
@@ -429,7 +448,7 @@ func (m *Manager) runOp(ctx context.Context, msg *Message) {
 		err = m.exec.Restart(ctx, p.Engine)
 	}
 	if err != nil {
-		m.codec.RespondError(msg.ID, -32000, err.Error())
+		m.codec.RespondError(msg.ID, -32000, m.exec.lifecycleMessage(p.Engine, err))
 		return
 	}
 	st, err := m.exec.Status(p.Engine)
@@ -452,7 +471,11 @@ func (m *Manager) runSetPort(ctx context.Context, msg *Message) {
 		return
 	}
 	st, err := m.exec.SetPort(ctx, p.Engine, p.Port)
-	m.respondOrErr(msg, st, err)
+	if err != nil {
+		m.codec.RespondError(msg.ID, -32000, m.exec.lifecycleMessage(p.Engine, err))
+		return
+	}
+	m.codec.Respond(msg.ID, st)
 }
 
 // runModels answers engine:models with the union of running engines' model
@@ -492,7 +515,11 @@ func (m *Manager) runAction(ctx context.Context, msg *Message) {
 		res, err = m.exec.Action(ctx, p.Engine, p.Action, p.Params)
 	}
 	if err != nil {
-		m.codec.RespondError(msg.ID, -32000, err.Error())
+		message := m.exec.coordinationMessage(p.Engine, err)
+		if message == "" {
+			message = err.Error()
+		}
+		m.codec.RespondError(msg.ID, -32000, message)
 		return
 	}
 	// An action may have changed what's resident (load/unload/pull/delete/run, or

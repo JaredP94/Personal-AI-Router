@@ -100,7 +100,7 @@ func (e *Executor) moveManagedPort(ctx context.Context, p settings.ManagedPortMo
 		return nil
 	})
 	if err != nil {
-		result.Reason = failureText(err)
+		result.Reason = managedMoveRefusal(err)
 	}
 	return result
 }
@@ -180,7 +180,7 @@ func (e *Executor) resolveManagedPort(ctx context.Context, p settings.ManagedPor
 		return nil
 	})
 	if err != nil {
-		result.Reason = failureText(err)
+		result.Reason = managedMoveRefusal(err)
 	}
 	return result
 }

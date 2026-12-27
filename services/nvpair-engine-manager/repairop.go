@@ -24,6 +24,9 @@ func (e *Executor) repairEngine(engine string) (enginecoord.RepairResult, error)
 	}
 	st.lockOperation()
 	defer st.unlockOperation()
+	if intent := enginecoord.InspectDesiredState(e.baseDir, rejectsIntent); intent.State == enginecoord.IntentUnsafe {
+		return result, enginecoord.ErrUnsafe
+	}
 	result, err = enginecoord.Repair(e.baseDir, resource, e.savesOff(engine))
 	if err == nil && result.Outcome == enginecoord.RepairDone {
 		e.refreshRepaired(engine)

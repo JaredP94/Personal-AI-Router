@@ -1007,7 +1007,7 @@ func (e *Executor) probeAnswer(ctx context.Context, p *Probe, port int) (identif
 
 func (e *Executor) reportStartFailed(engine string, err error) {
 	e.reporter.report(serviceError{
-		ID: startFailedID(engine), Message: err.Error(),
+		ID: startFailedID(engine), Message: e.lifecycleMessage(engine, err),
 		Severity: "error", Action: "retry", EngineType: engine, Operation: "start",
 	})
 }

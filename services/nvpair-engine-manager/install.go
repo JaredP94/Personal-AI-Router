@@ -182,9 +182,10 @@ func (e *Executor) runCommandTail(ctx context.Context, argv []string, maxLines, 
 }
 
 func (e *Executor) reportInstallFailed(engine string, err error) {
-	e.emitInstallFrame(engine, "failed", -1, err.Error())
+	message := e.lifecycleMessage(engine, err)
+	e.emitInstallFrame(engine, "failed", -1, message)
 	e.reporter.report(serviceError{
-		ID: installFailedID(engine), Message: err.Error(),
+		ID: installFailedID(engine), Message: message,
 		Severity: "error", Action: "retry", EngineType: engine, Operation: "install",
 	})
 }

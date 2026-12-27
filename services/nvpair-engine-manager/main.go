@@ -97,7 +97,12 @@ func main() {
 
 	reporter := NewReporter(codec)
 	emit := func(method string, params any) { _ = codec.Notify(method, params) }
-	makeFoldersPrivate(installBase)
+	if err := makeFoldersPrivate(installBase); err != nil {
+		reporter.report(serviceError{
+			ID: folderPrivateFailedID, Severity: "warning", Action: "none",
+			Message: "PAIR could not make its engine folders private. " + folderFailureMessage(err),
+		})
+	}
 	exec := NewExecutor(reg, reporter, emit, installBase)
 	if err := exec.SetReservedPort(*reservedPort); err != nil {
 		log.Fatalf("invalid --reserved-port: %v", err)
@@ -177,7 +182,7 @@ func runOneShot(args []string) int {
 	engine := flags.String("resolve", "", "engine to resolve")
 	logLevel := flags.String("log-level", "", "log level: debug|info|warn|error")
 	if err := flags.Parse(args); err != nil {
-		return fail(err)
+		return fail(fmt.Errorf("invalid command-line flags"))
 	}
 	listSet, resolveSet, logLevelSet := false, false, false
 	flags.Visit(func(f *flag.Flag) {
@@ -240,20 +245,23 @@ func userPaths() (manifestDir, installBase string) {
 // before anything locks in them: the engine locks and stores refuse an open
 // folder, which earlier releases created. Only a folder the current user owns
 // is changed.
-func makeFoldersPrivate(installBase string) {
+func makeFoldersPrivate(installBase string) error {
 	if installBase == "" {
-		return
+		return enginecoord.ErrUnsafe
 	}
 	for _, dir := range []string{filepath.Dir(installBase), installBase} {
-		err := os.MkdirAll(dir, 0o700)
-		if err == nil {
-			err = enginecoord.MakePrivate(dir)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			// Prefer the no-follow classification over MkdirAll's path error.
+			if unsafe := enginecoord.MakePrivate(dir); unsafe != nil {
+				return unsafe
+			}
+			return err
 		}
-		if err != nil {
-			// The error holds a user path.
-			slog.Warn("a PAIR folder could not be made private; engine changes will be refused")
+		if err := enginecoord.MakePrivate(dir); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 // buildRegistry loads the embedded manifests then overlays user

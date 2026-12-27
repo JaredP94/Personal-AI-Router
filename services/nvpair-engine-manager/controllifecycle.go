@@ -57,7 +57,7 @@ func (s *controlServer) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.exec.StartWith(r.Context(), req.Engine, startOpts{Port: req.Port, Bind: "127.0.0.1"}); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, s.exec.lifecycleMessage(req.Engine, err), http.StatusInternalServerError)
 		return
 	}
 	s.writeStatus(w, req.Engine)
@@ -79,7 +79,7 @@ func (s *controlServer) handleStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.exec.Stop(req.Engine); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, s.exec.lifecycleMessage(req.Engine, err), http.StatusInternalServerError)
 		return
 	}
 	s.writeStatus(w, req.Engine)
@@ -89,7 +89,7 @@ func (s *controlServer) handleStop(w http.ResponseWriter, r *http.Request) {
 func (s *controlServer) writeStatus(w http.ResponseWriter, engine string) {
 	st, err := s.exec.Status(engine)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, s.exec.lifecycleMessage(engine, err), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
