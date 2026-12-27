@@ -12,6 +12,7 @@ import (
 	"log"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -231,7 +232,7 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 				if m.exec.inspectIntent().CanReset {
 					m.exec.reportDamagedIntent()
 				}
-				slog.Warn("one or more enabled engines could not be restored")
+				slog.Warn("one or more enabled engines could not be restored", "cause", m.exec.lifecycleMessage("", err))
 			}
 		}()
 		return
@@ -516,6 +517,10 @@ func (m *Manager) runAction(ctx context.Context, msg *Message) {
 	}
 	if err != nil {
 		message := m.exec.coordinationMessage(p.Engine, err)
+		if i := strings.Index(err.Error(), "failed to restart: "); message != "" && i >= 0 {
+			// The action itself ran: keep saying so before the safe cause.
+			message = err.Error()[:i] + "failed to restart: " + message
+		}
 		if message == "" {
 			message = err.Error()
 		}

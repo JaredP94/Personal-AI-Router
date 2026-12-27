@@ -7,6 +7,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -249,19 +250,19 @@ func makeFoldersPrivate(installBase string) error {
 	if installBase == "" {
 		return enginecoord.ErrUnsafe
 	}
+	var failures []error
 	for _, dir := range []string{filepath.Dir(installBase), installBase} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			// Prefer the no-follow classification over MkdirAll's path error.
 			if unsafe := enginecoord.MakePrivate(dir); unsafe != nil {
-				return unsafe
+				err = unsafe
 			}
-			return err
+			failures = append(failures, err)
+			continue
 		}
-		if err := enginecoord.MakePrivate(dir); err != nil {
-			return err
-		}
+		failures = append(failures, enginecoord.MakePrivate(dir))
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 // buildRegistry loads the embedded manifests then overlays user

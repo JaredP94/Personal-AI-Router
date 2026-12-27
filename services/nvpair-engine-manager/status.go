@@ -101,7 +101,7 @@ func (e *Executor) statusWithContext(ctx context.Context, engine string, probePo
 		// (matching get-installed) rather than erroring, so status is
 		// consistent for the same engine across methods.
 		if m, ok := e.reg.Get(engine); ok {
-			return e.withRecovery(EngineStatus{Engine: engine, DisplayName: m.DisplayName}), nil
+			return e.withRecovery(EngineStatus{Engine: engine, DisplayName: m.DisplayName}, false), nil
 		}
 		return EngineStatus{}, err
 	}
@@ -128,7 +128,7 @@ func (e *Executor) statusWithContext(ctx context.Context, engine string, probePo
 			result := statusLocked(engine, st)
 			adopted := st.adopted
 			st.mu.Unlock()
-			return e.withCapabilities(result, st, adopted), nil
+			return e.withCapabilities(result, st, adopted, true), nil
 		}
 		key := statusProbeKey{revision: st.revision, port: port, explicit: probePort > 0}
 		if st.statusRuns == nil {
@@ -178,7 +178,7 @@ func (e *Executor) statusWithContext(ctx context.Context, engine string, probePo
 			result := statusLocked(engine, st)
 			adopted := st.adopted
 			st.mu.Unlock()
-			return e.withCapabilities(result, st, adopted), nil
+			return e.withCapabilities(result, st, adopted, false), nil
 		}
 		return e.snapshot(engine, st), nil
 	}
@@ -211,17 +211,17 @@ func (e *Executor) Errors() []serviceError {
 func (e *Executor) snapshot(engine string, st *engineState) EngineStatus {
 	st.mu.Lock()
 	result := statusLocked(engine, st)
-	adopted := st.adopted
+	adopted, inProgress := st.adopted, st.opDone != nil
 	st.mu.Unlock()
-	return e.withCapabilities(result, st, adopted)
+	return e.withCapabilities(result, st, adopted, inProgress)
 }
 
 // Capability derivation may probe installation markers and executable paths.
 // Keep that I/O outside mu and use the live platform, not the registry original.
-func (e *Executor) withCapabilities(result EngineStatus, st *engineState, adopted bool) EngineStatus {
+func (e *Executor) withCapabilities(result EngineStatus, st *engineState, adopted, inProgress bool) EngineStatus {
 	plat, installDir := st.platformSnapshot()
 	result.Capabilities = capabilitiesForPlatform(st.manifest, plat, runtime.GOOS, adopted, installDir)
-	return e.withRecovery(result)
+	return e.withRecovery(result, inProgress)
 }
 
 // statusLocked copies runtime facts only. Recovery inspection runs outside mu.

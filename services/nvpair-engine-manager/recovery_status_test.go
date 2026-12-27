@@ -95,13 +95,13 @@ func TestRecoveryDoesNotResolvePartialInstall(t *testing.T) {
 	reg := resolutionRegistry(t, resolutionManifest)
 	resolutionFile(t, filepath.Join(base, "ollama", "first"))
 	markUnfinished(t, base, enginecoord.Ollama)
-	if _, err := resolveEngine(reg, "ollama", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), "Restart the computer") {
+	if _, err := resolveEngine(reg, "ollama", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), "restart the computer") {
 		t.Error("resolution did not refuse the partial installation")
 	}
 	if got := listEngines(reg, "linux", "amd64"); len(got) != 1 || got[0].Installed || !got[0].Supported {
 		t.Error("engine listing promoted a partial installation")
 	}
-	e := NewExecutor(reg, NewReporter(nil), nil, base)
+	e := NewExecutor(buildRegistry(""), NewReporter(nil), nil, base)
 	row := e.inspectEngine(context.Background(), "ollama", false)
 	if row.State != "blocked" || row.Reason != "recovery-pending" {
 		t.Error("inspection did not report pending recovery")

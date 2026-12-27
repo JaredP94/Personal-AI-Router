@@ -29,12 +29,12 @@ func recoveryBlock(engine string, record enginecoord.RecordStatus) (reason, acti
 	switch record.State {
 	case enginecoord.RecordUnfinishedSameBoot:
 		if processInstall {
-			return "A previous engine change did not finish. Restart the computer, then reinstall the engine.", "restart_computer"
+			return "An engine install or uninstall is in progress in another PAIR process, or an earlier change did not finish. Wait if another PAIR window is active; otherwise restart the computer, then install or uninstall the engine again.", "restart_computer"
 		}
-		return "A previous engine change did not finish. Use Repair before starting it again.", "repair"
+		return "An engine install or uninstall is in progress in another PAIR process, or an earlier change did not finish. Wait if another PAIR window is active; otherwise use Repair before starting it again.", "repair"
 	case enginecoord.RecordUnfinishedPriorBoot:
 		if processInstall {
-			return "A previous engine change did not finish. Reinstall the engine before starting it again.", "reinstall"
+			return "A previous engine change did not finish. Install or uninstall the engine again before starting it.", "reinstall"
 		}
 		return "A previous engine change did not finish. Use Repair before starting it again.", "repair"
 	case enginecoord.RecordRepairSameBoot:
@@ -52,12 +52,17 @@ func recoveryBlock(engine string, record enginecoord.RecordStatus) (reason, acti
 	}
 }
 
-func (e *Executor) withRecovery(status EngineStatus) EngineStatus {
+// inProgress means this process holds the operation: its own unfinished record
+// is not a block.
+func (e *Executor) withRecovery(status EngineStatus, inProgress bool) EngineStatus {
 	if _, err := engineResource(status.Engine); err != nil {
 		status.Blocked, status.BlockReason, status.RecoveryAction = true, err.Error(), "unsupported"
 		return status
 	}
 	record := engineRecord(e.baseDir, status.Engine)
+	if inProgress && record.State == enginecoord.RecordUnfinishedSameBoot {
+		return status
+	}
 	status.BlockReason, status.RecoveryAction = recoveryBlock(status.Engine, record)
 	status.Blocked = status.RecoveryAction != ""
 	if recoveryPending(record) {

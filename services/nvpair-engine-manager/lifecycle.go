@@ -96,7 +96,7 @@ func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, 
 		return err
 	}
 	if engine == "omlx" && opts.Port > 0 && opts.Port != st.plat.Runtime.Port {
-		return fmt.Errorf("oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed")
+		return userFail(fmt.Errorf("oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed"), "oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed.")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	st.mu.Lock()
@@ -145,7 +145,7 @@ func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, 
 	presence := e.reconcilePresence(ctx, engine, st, pathInstalled, port, true)
 	if presence.Identified {
 		if opts.RequireOwned {
-			return fmt.Errorf("cannot apply launch settings: another process already owns the server port")
+			return userFail(fmt.Errorf("cannot apply launch settings: another process already owns the server port"), "PAIR could not apply the launch settings to %s: the port is occupied by another process. Stop it, then try again.", st.manifest.DisplayName)
 		}
 		slog.Info("adopting already-running external engine", "engine", engine, "port", port)
 		st.mu.Lock()
@@ -168,10 +168,10 @@ func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, 
 		return nil
 	}
 	if presence.Occupied && rt.modeOrDefault() == "process" {
-		return fmt.Errorf("cannot start engine %q on port %d: the port is occupied by a service that did not identify as %s", engine, port, st.manifest.DisplayName)
+		return userFail(fmt.Errorf("cannot start engine %q on port %d: the port is occupied by a service that did not identify as %s", engine, port, st.manifest.DisplayName), "PAIR could not start %s on port %d: the port is occupied by another service. Stop it or choose another port.", st.manifest.DisplayName, port)
 	}
 	if !pathInstalled {
-		return fmt.Errorf("engine %q is not installed", engine)
+		return userFail(fmt.Errorf("engine %q is not installed", engine), "%s is not installed. Install it first.", st.manifest.DisplayName)
 	}
 	vars := map[string]string{
 		"host":        effectiveBind(rt.Bind, opts.Bind),
@@ -266,7 +266,7 @@ func (e *Executor) bringUpProcess(ctx context.Context, st *engineState, engine s
 		}
 	})
 	if err != nil {
-		werr := fmt.Errorf("start %s: %w", engine, err)
+		werr := userFail(fmt.Errorf("start %s: %w", engine, err), "PAIR could not start %s. Check its installation and launch options, then try again.", st.manifest.DisplayName)
 		e.reportStartFailedUnlessShuttingDown(ctx, engine, werr)
 		return werr
 	}
@@ -286,7 +286,7 @@ func (e *Executor) bringUpProcess(ctx context.Context, st *engineState, engine s
 	readyErr := e.waitReady(readyCtx, rt.Ready, port)
 	select {
 	case <-proc.done:
-		readyErr = fmt.Errorf("process exited before readiness; check the launch options")
+		readyErr = userFail(fmt.Errorf("process exited before readiness; check the launch options"), "%s exited before it was ready. Check its launch options, then try again.", st.manifest.DisplayName)
 	default:
 	}
 	if err := readyErr; err != nil {
@@ -304,7 +304,7 @@ func (e *Executor) bringUpProcess(ctx context.Context, st *engineState, engine s
 		if !rt.hasCustomLaunch() {
 			failure = diagnostics.failure(err)
 		}
-		werr := fmt.Errorf("engine %q did not become ready: %w", engine, failure)
+		werr := userFail(fmt.Errorf("engine %q did not become ready: %w", engine, failure), "%s did not become ready. Check its launch options and that the port is free, then try again.", st.manifest.DisplayName)
 		e.reportStartFailedUnlessShuttingDown(ctx, engine, werr)
 		e.emitState(engine)
 		return werr
@@ -364,7 +364,7 @@ func (e *Executor) bringUpCommand(ctx context.Context, st *engineState, engine s
 			if errors.As(err, &exitErr) {
 				started = true
 			}
-			werr := fmt.Errorf("start command failed: %w", err)
+			werr := userFail(fmt.Errorf("start command failed: %w", err), "PAIR could not start %s. Check its installation and launch options, then try again.", st.manifest.DisplayName)
 			e.reportStartFailedUnlessShuttingDown(ctx, engine, werr)
 			return cleanup(werr)
 		}
@@ -374,7 +374,7 @@ func (e *Executor) bringUpCommand(ctx context.Context, st *engineState, engine s
 		started = true
 	}
 	if err := e.waitReady(ctx, rt.Ready, port); err != nil {
-		werr := fmt.Errorf("engine %q did not become ready: %w", engine, err)
+		werr := userFail(fmt.Errorf("engine %q did not become ready: %w", engine, err), "%s did not become ready. Check its launch options and that the port is free, then try again.", st.manifest.DisplayName)
 		e.reportStartFailedUnlessShuttingDown(ctx, engine, werr)
 		e.emitState(engine)
 		return cleanup(werr)
@@ -399,7 +399,7 @@ func runPrivateLaunchCommand(ctx context.Context, argv []string, environment map
 	}
 	configureSysProcAttr(cmd)
 	if err := runOwnedCommandMode(cmd, isControlCommand(ctx)); err != nil {
-		failure := fmt.Errorf("launch command failed: %w", err)
+		failure := userFail(fmt.Errorf("launch command failed: %w", err), "PAIR could not run the launch command. Check the launch options, then try again.")
 		if len(privateArgs) > 0 || len(environment) > 0 {
 			return failure
 		}
@@ -494,12 +494,12 @@ func (e *Executor) doStop(st *engineState, engine string) error {
 			}
 			e.emitState(engine)
 			if ok {
-				return fmt.Errorf("cannot stop engine %q: it is running under external management (pid %d, %s); stop it in its own application, then retry", engine, pid, image)
+				return userFail(fmt.Errorf("cannot stop engine %q: it is running under external management (pid %d, %s); stop it in its own application, then retry", engine, pid, image), "%s is running under external management. Stop it in its own application, then try again.", st.manifest.DisplayName)
 			}
-			return fmt.Errorf("cannot stop engine %q: it is running under external management; stop it in its own application, then retry", engine)
+			return userFail(fmt.Errorf("cannot stop engine %q: it is running under external management; stop it in its own application, then retry", engine), "%s is running under external management. Stop it in its own application, then try again.", st.manifest.DisplayName)
 		}
 		e.emitState(engine)
-		return fmt.Errorf("cannot stop engine %q: no NVPAIR-owned process is available to stop", engine)
+		return userFail(fmt.Errorf("cannot stop engine %q: no NVPAIR-owned process is available to stop", engine), "PAIR did not start the running %s, so it cannot stop it. Stop it in its own application.", st.manifest.DisplayName)
 	}
 	st.stopping = true
 	if st.healthStop != nil {

@@ -69,11 +69,11 @@ func (e *Executor) download(ctx context.Context, engine string, f *Fetch) (strin
 	}
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("download %s: %w", f.URL, err)
+		return "", userFail(fmt.Errorf("download %s: %w", f.URL, err), "PAIR could not download %s. Check the network connection, then try again.", e.engineDisplayName(engine))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download %s: HTTP %d", f.URL, resp.StatusCode)
+		return "", userFail(fmt.Errorf("download %s: HTTP %d", f.URL, resp.StatusCode), "The %s download failed with HTTP %d. Try again later.", e.engineDisplayName(engine), resp.StatusCode)
 	}
 
 	// Preserve the URL suffix so tools that require one (notably PowerShell's
@@ -92,18 +92,18 @@ func (e *Executor) download(ctx context.Context, engine string, f *Fetch) (strin
 	tmp.Close()
 	if err != nil {
 		os.Remove(tmp.Name())
-		return "", fmt.Errorf("download %s: %w", f.URL, err)
+		return "", userFail(fmt.Errorf("download %s: %w", f.URL, err), "PAIR could not download %s. Check the network connection, then try again.", e.engineDisplayName(engine))
 	}
 	if n > maxDownloadBytes {
 		os.Remove(tmp.Name())
-		return "", fmt.Errorf("download %s exceeds the %d-byte limit", f.URL, int64(maxDownloadBytes))
+		return "", userFail(fmt.Errorf("download %s exceeds the %d-byte limit", f.URL, int64(maxDownloadBytes)), "The %s download is larger than PAIR allows.", e.engineDisplayName(engine))
 	}
 
 	sum := hex.EncodeToString(h.Sum(nil))
 	if want := strings.TrimSpace(f.SHA256); want != "" {
 		if !strings.EqualFold(sum, want) {
 			os.Remove(tmp.Name())
-			return "", fmt.Errorf("checksum mismatch for %s: got %s, want %s", f.URL, sum, want)
+			return "", userFail(fmt.Errorf("checksum mismatch for %s: got %s, want %s", f.URL, sum, want), "The %s download failed: checksum mismatch. The file was not used. Try again.", e.engineDisplayName(engine))
 		}
 	} else {
 		// Unpinned download: bytes are not integrity-checked, only

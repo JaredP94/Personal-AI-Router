@@ -78,9 +78,6 @@ func (e *Executor) sampleInspection(ctx context.Context, busy inspectionMask) in
 
 func (e *Executor) inspectEngine(ctx context.Context, engine string, forceBusy bool) inspectionEntry {
 	row := inspectionEntry{Engine: engine}
-	if recoveryPending(engineRecord(e.baseDir, engine)) {
-		return row.decision("blocked", "recovery-pending")
-	}
 	shipped, _ := e.inspection.bundled.Get(engine)
 	if shipped == nil {
 		return row.decision("blocked", "unsupported")
@@ -109,6 +106,9 @@ func (e *Executor) inspectEngine(ctx context.Context, engine string, forceBusy b
 	}
 	if forceBusy || busy {
 		return row.decision("blocked", "busy")
+	}
+	if recoveryPending(engineRecord(e.baseDir, engine)) {
+		return row.decision("blocked", "recovery-pending")
 	}
 	return inspectInstallation(ctx, row, platform, root, adopted, installed, selected, runtime.GOOS)
 }

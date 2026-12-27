@@ -1085,3 +1085,21 @@ func TestCutoverEngineLeftOutAtStart(t *testing.T) {
 		})
 	}
 }
+
+func TestCutoverUnsafeRecordAsksForTheFolderToBeFixed(t *testing.T) {
+	h := newCutoverHome(t)
+	b := h.start("unsafe-record")
+	b.configured()
+	record := filepath.Join(h.engineParent(), "engine-operation-ollama.json")
+	if err := os.WriteFile(record, []byte("{}"), 0o644); err != nil || os.Chmod(record, 0o644) != nil {
+		t.Fatal("write unsafe record fixture")
+	}
+	var status struct {
+		Blocked bool   `json:"blocked"`
+		Action  string `json:"recovery_action"`
+	}
+	b.ok("engine:status", map[string]string{"engine": "ollama"}, &status)
+	if !status.Blocked || status.Action != "fix_folder" {
+		t.Error("unsafe record did not ask for the folder to be fixed")
+	}
+}

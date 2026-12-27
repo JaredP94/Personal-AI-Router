@@ -55,7 +55,8 @@ func (e *Executor) saveIntent(engine string, enabled bool) error {
 	return nil
 }
 
-func (e *Executor) StartWith(ctx context.Context, engine string, opts startOpts) error {
+func (e *Executor) StartWith(ctx context.Context, engine string, opts startOpts) (err error) {
+	defer e.clearRepaired(engine, &err)
 	st, err := e.state(engine)
 	if err != nil {
 		return err
@@ -149,7 +150,8 @@ func (e *Executor) stopOwned(st *engineState, engine string) {
 }
 
 // Restart never saves OFF, so a failed start leaves the intent as it was.
-func (e *Executor) Restart(ctx context.Context, engine string) error {
+func (e *Executor) Restart(ctx context.Context, engine string) (err error) {
+	defer e.clearRepaired(engine, &err)
 	st, err := e.state(engine)
 	if err != nil {
 		return err
@@ -231,7 +233,8 @@ func (e *Executor) RestoreEnabled(ctx context.Context, excluded ...string) error
 }
 
 // Install installs and, if asked, starts under one hold of both locks.
-func (e *Executor) Install(ctx context.Context, engine string, start bool, opts startOpts) error {
+func (e *Executor) Install(ctx context.Context, engine string, start bool, opts startOpts) (err error) {
+	defer e.clearRepaired(engine, &err)
 	st, err := e.state(engine)
 	if err != nil {
 		return err
@@ -256,13 +259,15 @@ func (e *Executor) Install(ctx context.Context, engine string, start bool, opts 
 			err = e.doStart(ctx, st, engine, opts)
 		}
 		if err != nil {
-			return fmt.Errorf("engine %q was installed, but its start did not complete: %w", engine, err)
+			msg := e.engineDisplayName(engine) + " was installed, but its start did not complete. " + e.lifecycleMessage(engine, err)
+			return &userError{msg: msg, cause: fmt.Errorf("engine %q was installed, but its start did not complete: %w", engine, err), partial: true}
 		}
 		return e.saveIntent(engine, true)
 	})
 }
 
-func (e *Executor) Uninstall(ctx context.Context, engine string) error {
+func (e *Executor) Uninstall(ctx context.Context, engine string) (err error) {
+	defer e.clearRepaired(engine, &err)
 	st, err := e.state(engine)
 	if err != nil {
 		return err

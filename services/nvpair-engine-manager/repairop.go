@@ -30,6 +30,7 @@ func (e *Executor) repairEngine(engine string) (enginecoord.RepairResult, error)
 	result, err = enginecoord.Repair(e.baseDir, resource, e.savesOff(engine))
 	if err == nil && result.Outcome == enginecoord.RepairDone {
 		e.refreshRepaired(engine)
+		e.clearRepairFailure()
 	}
 	return result, err
 }
@@ -52,8 +53,9 @@ func (e *Executor) completeRepairs() ([]string, error) {
 		}
 		// Taking the lock refuses a change another process is making, so take
 		// it only for a waiting repair, or for a record that must be reported.
-		if waiting, err := enginecoord.RepairWaiting(e.baseDir, resource); err == nil && !waiting {
-			continue
+		waiting, err := enginecoord.RepairWaiting(e.baseDir, resource)
+		if errors.Is(err, enginecoord.ErrUnsupported) || (err == nil && !waiting) {
+			continue // storage without engine records has nothing to complete
 		}
 		failures = append(failures, e.withEngine(st, engine, func(held *enginecoord.EngineLock, err error) error {
 			if err != nil {

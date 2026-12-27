@@ -39,7 +39,7 @@ func (e *Executor) readIntentGate(engine string) (desiredIntent, func() error, e
 			return fmt.Errorf("read %s desired state: %w", engine, err)
 		}
 		if laterKnown && !laterEnabled && !(first.known && !first.enabled) {
-			return fmt.Errorf("cannot start %s: desired state changed to off", engine)
+			return userFail(fmt.Errorf("cannot start %s: desired state changed to off", engine), "%s was turned off, so PAIR did not start it.", e.engineDisplayName(engine))
 		}
 		return nil
 	}
@@ -216,7 +216,7 @@ func (e *Executor) SetPort(ctx context.Context, engine string, port int) (Engine
 
 func (e *Executor) setPort(ctx context.Context, engine string, port, expectedSourcePort int) (EngineStatus, error) {
 	if engine == "omlx" {
-		return EngineStatus{}, fmt.Errorf("oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed")
+		return EngineStatus{}, userFail(fmt.Errorf("oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed"), "oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed.")
 	}
 	if port < 1 || port > 65535 {
 		return EngineStatus{}, fmt.Errorf("port must be between 1 and 65535")

@@ -8,6 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
+	"net"
+	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 
@@ -153,8 +157,16 @@ func (e *Executor) lifecycleMessage(engine string, err error) string {
 		}
 		return outcome
 	}
+	var known *userError
+	isKnown := errors.As(err, &known)
+	if isKnown && known.partial {
+		return known.msg
+	}
 	if msg := e.coordinationMessage(engine, err); msg != "" {
 		return msg
+	}
+	if isKnown {
+		return known.msg
 	}
 	var reserved reservedAliasError
 	switch {
@@ -171,6 +183,7 @@ func (e *Executor) lifecycleMessage(engine string, err error) string {
 	case err.Error() == settingsRecoveryError:
 		return settingsRecoveryError
 	default:
+		slog.Warn("engine operation failed", "category", failureCategory(err))
 		return "PAIR could not complete the engine operation. Check the engine’s status before trying again."
 	}
 }
@@ -197,4 +210,41 @@ func managedMoveRefusal(err error) string {
 	default:
 		return "the engine port could not be changed safely"
 	}
+}
+
+// userError carries the path-free text shown to people. Error keeps the
+// internal text for logs and tests.
+type userError struct {
+	msg     string
+	cause   error
+	partial bool // msg also reports what was done, so it outranks the cause
+}
+
+func (err *userError) Error() string { return err.cause.Error() }
+
+func (err *userError) Unwrap() error { return err.cause }
+
+// userFail attaches user text to cause. Cancellation keeps its own message.
+func userFail(cause error, format string, args ...any) error {
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return cause
+	}
+	return &userError{msg: fmt.Sprintf(format, args...), cause: cause}
+}
+
+// failureCategory names a failure for logs without its paths or text.
+func failureCategory(err error) string {
+	var path *os.PathError
+	var link *os.LinkError
+	var network net.Error
+	var command *exec.ExitError
+	switch {
+	case errors.As(err, &path), errors.As(err, &link):
+		return "filesystem"
+	case errors.As(err, &network):
+		return "network"
+	case errors.As(err, &command):
+		return "command"
+	}
+	return "other"
 }

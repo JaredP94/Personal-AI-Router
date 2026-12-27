@@ -43,7 +43,7 @@ func (e *Executor) setPortLocked(ctx context.Context, st *engineState, engine st
 	// stop command remain externally managed. Refuse rather than killing an
 	// unknown process or spawning a duplicate listener on the new port.
 	if wasRunning && adopted && !canMoveAdoptedEngine(st.plat.Runtime) {
-		return EngineStatus{}, fmt.Errorf("cannot change %s's port: it is running under external management (NVPAIR adopted it rather than starting it), so NVPAIR cannot move it — stop it in its own app first, then set the port", engine)
+		return EngineStatus{}, userFail(fmt.Errorf("cannot change %s's port: it is running under external management (NVPAIR adopted it rather than starting it), so NVPAIR cannot move it — stop it in its own app first, then set the port", engine), "%s is running under external management. Stop it in its own application, then try again.", e.engineDisplayName(engine))
 	}
 
 	// Stop on the old port before switching, so a port-dependent stop (e.g.
@@ -86,7 +86,11 @@ func (e *Executor) setPortLocked(ctx context.Context, st *engineState, engine st
 		// doStart re-reads st.port and emits engine:state-changed itself.
 		if err := allowStart(); err != nil {
 			e.emitState(engine)
-			return EngineStatus{}, fmt.Errorf("port %d was saved, but the engine was left stopped: %w", port, err)
+			msg := fmt.Sprintf("The port %d was saved, but the engine was left stopped.", port)
+			if why := e.coordinationMessage(engine, err); why != "" {
+				msg += " " + why
+			}
+			return EngineStatus{}, &userError{msg: msg, cause: fmt.Errorf("port %d was saved, but the engine was left stopped: %w", port, err), partial: true}
 		}
 		if err := e.doStart(ctx, st, engine, startOpts{}); err != nil {
 			return EngineStatus{}, err

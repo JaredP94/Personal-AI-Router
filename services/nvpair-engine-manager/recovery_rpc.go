@@ -154,5 +154,25 @@ func (e *Executor) reportCompletedRepairs() {
 			message += " " + why
 		}
 		e.reporter.report(serviceError{ID: completeRepairsFailedID, Severity: "error", Action: "none", Message: message})
+		return
+	}
+	e.clearRepairFailure()
+}
+
+// clearRepairFailure withdraws the startup report once no engine is left blocked.
+func (e *Executor) clearRepairFailure() {
+	for _, engine := range e.reg.Names() {
+		record := engineRecord(e.baseDir, engine)
+		if recoveryPending(record) || record.State == enginecoord.RecordUnsafe {
+			return
+		}
+	}
+	e.reporter.clear(completeRepairsFailedID)
+}
+
+// clearRepaired withdraws an engine's repair warning once it works again.
+func (e *Executor) clearRepaired(engine string, err *error) {
+	if *err == nil {
+		e.reporter.clear("engine-manager:repair-completed:" + engine)
 	}
 }

@@ -107,7 +107,7 @@ func (e *Executor) installLocked(ctx context.Context, held *enginecoord.EngineLo
 			return err
 		}
 		if e.portInUse(ctx, st) {
-			return fmt.Errorf("stop %s before installing it again; its server port must be available", st.manifest.DisplayName)
+			return userFail(fmt.Errorf("stop %s before installing it again; its server port must be available", st.manifest.DisplayName), "Stop %s before installing or updating it; its server port must be available.", st.manifest.DisplayName)
 		}
 		fromOutside = e.copyOutside(st)
 	} else if done, err := r.precheck(ctx); done || err != nil {
@@ -198,7 +198,7 @@ func (r *installRun) command(fromOutside bool, download string) (err error) {
 	}
 	inst := r.inst
 	if inst == nil {
-		return fmt.Errorf("engine %q has no install block for this platform", r.engine)
+		return userFail(fmt.Errorf("engine %q has no install block for this platform", r.engine), "PAIR cannot install %s on this computer.", r.st.manifest.DisplayName)
 	}
 	declared := inst.Run
 	if len(inst.Script) > 0 {
@@ -239,7 +239,7 @@ func (r *installRun) precheck(ctx context.Context) (done bool, err error) {
 	if r.archive {
 		if detected {
 			if !installedByPAIR(st.installDir, st.installDir) {
-				return false, fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", engine)
+				return false, userFail(fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", engine), "PAIR has no record of installing this copy of %s, so it was left unchanged.", r.st.manifest.DisplayName)
 			}
 			data, readErr := os.ReadFile(installMarkerPath(st.installDir))
 			var marker installMarker
@@ -252,7 +252,7 @@ func (r *installRun) precheck(ctx context.Context) (done bool, err error) {
 		}
 		presence := e.reconcilePresence(ctx, engine, st, fileExists(filepath.Join(st.installDir, inst.Archive.Codesign)), port, false)
 		if running || presence.Occupied {
-			return false, fmt.Errorf("stop %s before installing or updating it; its server port must be available", st.manifest.DisplayName)
+			return false, userFail(fmt.Errorf("stop %s before installing or updating it; its server port must be available", st.manifest.DisplayName), "Stop %s before installing or updating it; its server port must be available.", st.manifest.DisplayName)
 		}
 	} else {
 		if detected {
@@ -263,7 +263,7 @@ func (r *installRun) precheck(ctx context.Context) (done bool, err error) {
 			return already()
 		}
 		if presence.Occupied && st.plat.Runtime.modeOrDefault() == "process" {
-			return false, fmt.Errorf("cannot install engine %q for port %d: the port is occupied by a service that did not identify as %s; use the existing service or choose another port", engine, port, st.manifest.DisplayName)
+			return false, userFail(fmt.Errorf("cannot install engine %q for port %d: the port is occupied by a service that did not identify as %s; use the existing service or choose another port", engine, port, st.manifest.DisplayName), "PAIR could not install %s on port %d: the port is occupied by another service. Use that service or choose another port.", r.st.manifest.DisplayName, port)
 		}
 	}
 	return false, r.allowed()
@@ -272,10 +272,10 @@ func (r *installRun) precheck(ctx context.Context) (done bool, err error) {
 // allowed refuses a manifest that must not be installed, first attempt or retry.
 func (r *installRun) allowed() error {
 	if r.inst == nil {
-		return fmt.Errorf("engine %q has no install block for this platform", r.engine)
+		return userFail(fmt.Errorf("engine %q has no install block for this platform", r.engine), "PAIR cannot install %s on this computer.", r.st.manifest.DisplayName)
 	}
 	if r.inst.ModeOrDefault() == "admin" {
-		return fmt.Errorf("engine %q declares an admin install, which is refused (engine-manager is user-mode only)", r.engine)
+		return userFail(fmt.Errorf("engine %q declares an admin install, which is refused (engine-manager is user-mode only)", r.engine), "%s needs an administrator install, which PAIR does not do. Install it yourself.", r.st.manifest.DisplayName)
 	}
 	return nil
 }
@@ -283,14 +283,14 @@ func (r *installRun) allowed() error {
 func (r *installRun) fetch(ctx context.Context) error {
 	inst := r.inst
 	if inst == nil {
-		return fmt.Errorf("engine %q has no install block for this platform", r.engine)
+		return userFail(fmt.Errorf("engine %q has no install block for this platform", r.engine), "PAIR cannot install %s on this computer.", r.st.manifest.DisplayName)
 	}
 	if len(inst.Script) > 0 || (len(inst.FetchVariants) == 0 && inst.Fetch == nil) {
 		return nil
 	}
 	fetch := inst.fetchFor(hostOSMajorVersion())
 	if fetch == nil {
-		return fmt.Errorf("%s has no build for this version of the operating system", r.st.manifest.DisplayName)
+		return userFail(fmt.Errorf("%s has no build for this version of the operating system", r.st.manifest.DisplayName), "%s has no build for this version of the operating system.", r.st.manifest.DisplayName)
 	}
 	r.e.emitInstallProgress(r.engine, "downloading", 0)
 	path, err := r.e.download(ctx, r.engine, fetch)
@@ -354,7 +354,7 @@ func (r *installRun) applyArchive(ctx context.Context) error {
 func (r *installRun) applyCommand(ctx context.Context) error {
 	e, st, engine, inst := r.e, r.st, r.engine, r.inst
 	if inst == nil {
-		return fmt.Errorf("engine %q has no install block for this platform", engine)
+		return userFail(fmt.Errorf("engine %q has no install block for this platform", engine), "PAIR cannot install %s on this computer.", r.st.manifest.DisplayName)
 	}
 	if err := os.MkdirAll(st.installDir, 0o755); err != nil {
 		return fmt.Errorf("create install dir: %w", err)
@@ -371,18 +371,18 @@ func (r *installRun) applyCommand(ctx context.Context) error {
 	if len(inst.Script) > 0 {
 		slog.Warn("running UNPINNED script install (no checksum verification)", "engine", engine)
 		if err := e.runCommand(ctx, r.argv); err != nil {
-			return fmt.Errorf("script install failed: %w", err)
+			return userFail(fmt.Errorf("script install failed: %w", err), "The %s installer failed. Check free disk space, then try again.", r.st.manifest.DisplayName)
 		}
 	} else {
 		if inst.DiskImage != nil {
 			id, err := installOpDiskImage(ctx, r.download, inst.DiskImage)
 			if err != nil {
-				return fmt.Errorf("install from disk image failed: %w", err)
+				return userFail(fmt.Errorf("install from disk image failed: %w", err), "PAIR could not install %s from its disk image. Check free disk space, then try again.", r.st.manifest.DisplayName)
 			}
 			createdID = id
 		}
 		if err := e.runCommand(ctx, r.argv); err != nil {
-			return fmt.Errorf("install command failed: %w", err)
+			return userFail(fmt.Errorf("install command failed: %w", err), "The %s installer failed. Check free disk space, then try again.", r.st.manifest.DisplayName)
 		}
 	}
 	installOpPoint("child")
@@ -398,7 +398,7 @@ func (r *installRun) applyCommand(ctx context.Context) error {
 		}
 	}
 	if !e.waitDetect(engine, true, e.detectTimeout) {
-		return fmt.Errorf("engine %q was not detected after install", engine)
+		return userFail(fmt.Errorf("engine %q was not detected after install", engine), "%s was not found after installing. Try installing it again.", r.st.manifest.DisplayName)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -524,7 +524,7 @@ func (e *Executor) uninstallLocked(ctx context.Context, held *enginecoord.Engine
 			return err
 		}
 		if e.portInUse(ctx, st) {
-			return fmt.Errorf("cannot uninstall engine %q: stop it first; its server port must be available", engine)
+			return userFail(fmt.Errorf("cannot uninstall engine %q: stop it first; its server port must be available", engine), "Stop %s before uninstalling it; its server port must be available.", st.manifest.DisplayName)
 		}
 	} else {
 		installed, _ := e.Detect(engine)
@@ -603,7 +603,11 @@ func (e *Executor) uninstallLocked(ctx context.Context, held *enginecoord.Engine
 		}
 	}
 	if err := errors.Join(checkAllRemoved(paths, st.modelsDir), runErr); err != nil {
-		return fmt.Errorf("%s: %w", failed, err)
+		msg := "%s was not completely removed. Close it, then uninstall it again."
+		if runErr != nil && !op.Retry() {
+			msg = "%s could not be uninstalled after several attempts. Close it, then try again."
+		}
+		return userFail(fmt.Errorf("%s: %w", failed, err), msg, st.manifest.DisplayName)
 	}
 	installOpPoint("removed")
 	clearInstallMarker(st.installDir)
@@ -648,7 +652,7 @@ func claimsInstalled(st *engineState, targets []string) bool {
 func (e *Executor) refuseUninstall(ctx context.Context, st *engineState, engine string, installed bool) error {
 	un := st.plat.Uninstall
 	if un == nil || (len(un.Run) == 0 && len(un.Remove) == 0) {
-		return fmt.Errorf("engine %q has no uninstall defined for this platform", engine)
+		return userFail(fmt.Errorf("engine %q has no uninstall defined for this platform", engine), "PAIR cannot uninstall %s on this computer.", st.manifest.DisplayName)
 	}
 	st.mu.Lock()
 	binPath, port := st.binPath, st.port
@@ -656,17 +660,17 @@ func (e *Executor) refuseUninstall(ctx context.Context, st *engineState, engine 
 	mode := st.plat.Runtime.modeOrDefault()
 	if installed {
 		if mode == "command" && !uninstallerCoversCLI(un, binPath, st.installDir, runtime.GOOS) {
-			return fmt.Errorf("cannot uninstall engine %q: declared uninstaller does not cover the resolved CLI (%s); remove this installation using its original package manager or installer", engine, binPath)
+			return userFail(fmt.Errorf("cannot uninstall engine %q: declared uninstaller does not cover the resolved CLI (%s); remove this installation using its original package manager or installer", engine, binPath), "This copy of %s is not managed by PAIR. Remove it with the tool that installed it.", st.manifest.DisplayName)
 		}
 		if mode == "process" && !isOwnedInstallPath(binPath, st.installDir) {
-			return fmt.Errorf("cannot uninstall engine %q: its executable is outside NVPAIR's managed install directory (%s)", engine, binPath)
+			return userFail(fmt.Errorf("cannot uninstall engine %q: its executable is outside NVPAIR's managed install directory (%s)", engine, binPath), "This copy of %s is not managed by PAIR. Remove it with the tool that installed it.", st.manifest.DisplayName)
 		}
 	}
 	if mode == "command" && !installedByPAIR(st.installDir, installCreates(st.plat)) {
-		return fmt.Errorf("cannot uninstall engine %q: NVIDIA PAIR has no record of installing it, so it may be your own installation; remove it with %s's own uninstaller", engine, st.manifest.DisplayName)
+		return userFail(fmt.Errorf("cannot uninstall engine %q: NVIDIA PAIR has no record of installing it, so it may be your own installation; remove it with %s's own uninstaller", engine, st.manifest.DisplayName), "PAIR has no record of installing this copy of %s. Remove it with its own uninstaller.", st.manifest.DisplayName)
 	}
 	if st.plat.Install != nil && st.plat.Install.Archive != nil && !installedByPAIR(st.installDir, st.installDir) {
-		return fmt.Errorf("cannot uninstall %s: PAIR has no identity-bound record of installing it", engine)
+		return userFail(fmt.Errorf("cannot uninstall %s: PAIR has no identity-bound record of installing it", engine), "PAIR has no record of installing this copy of %s. Remove it with its own uninstaller.", st.manifest.DisplayName)
 	}
 	presence := e.reconcilePresence(ctx, engine, st, true, port, false)
 	st.mu.Lock()
@@ -675,7 +679,7 @@ func (e *Executor) refuseUninstall(ctx context.Context, st *engineState, engine 
 	port = st.port
 	st.mu.Unlock()
 	if presence.Occupied && !presence.Identified && !owned {
-		return fmt.Errorf("cannot uninstall engine %q: port %d is occupied by an unidentified service", engine, port)
+		return userFail(fmt.Errorf("cannot uninstall engine %q: port %d is occupied by an unidentified service", engine, port), "PAIR cannot uninstall %s: port %d is occupied by another service. Stop it, then try again.", st.manifest.DisplayName, port)
 	}
 	if external && presence.Occupied {
 		listener, ok := findLegacyListener(port)
@@ -683,7 +687,7 @@ func (e *Executor) refuseUninstall(ctx context.Context, st *engineState, engine 
 			defer listener.close()
 		}
 		if !ok || !isOwnedInstallPath(binPath, st.installDir) || !isOurEngineImage(listener.imagePath(), binPath) {
-			return fmt.Errorf("cannot uninstall engine %q: it is running under external management", engine)
+			return userFail(fmt.Errorf("cannot uninstall engine %q: it is running under external management", engine), "%s is running under external management. Stop it in its own application, then try again.", st.manifest.DisplayName)
 		}
 	}
 	return nil
