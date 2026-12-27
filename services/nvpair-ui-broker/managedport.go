@@ -11,28 +11,6 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
-// A timed-out RPC is not evidence that the worker abandoned its operation.
-// Join cancellation on the captured worker before taking fallback/rollback.
-// If fencing cannot be confirmed, keep ownership gated rather than guessing.
-func (b *Broker) moveManagedOllamaPort(ctx context.Context, worker *rpcWorker, port, source int, expected ollamaPortReconcileState) (*RPCError, error, bool) {
-	id := settingsID()
-	b.engineConfigMu.Lock()
-	if expected != b.ollamaPortReconcileStateLocked() {
-		b.engineConfigMu.Unlock()
-		return &RPCError{Code: -32000, Message: "managed port state changed"}, nil, true
-	}
-	finish := b.registerManagedPortOperation(id, managedPortAuthorization{Engine: "ollama", Worker: worker, State: expected})
-	b.engineConfigMu.Unlock()
-	defer finish()
-	_, rpcErr, err := worker.Call(ctx, "internal:set-port", settingsJSON(settings.ManagedPortMove{
-		Engine: "ollama", Port: port, ExpectedSourcePort: source, OperationID: id,
-	}))
-	if err == nil {
-		return rpcErr, nil, true
-	}
-	return rpcErr, err, cancelManagedPortWrite(worker, id)
-}
-
 func cancelManagedPortWrite(worker *rpcWorker, id string) bool {
 	fenceCtx, cancel := context.WithTimeout(context.Background(), portFenceTimeout)
 	defer cancel()
@@ -133,7 +111,13 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 		}
 		b.engineConfigMu.Lock()
 		// Another PAIR process may have saved a choice since the last read.
-		b.storeCachedSettingsIfUnchangedLocked("ollama", fresh["ollama"], readGen)
+		record := fresh["ollama"]
+		b.storeCachedSettingsIfUnchangedLocked("ollama", record, readGen)
+		if record != nil && (record.Managed != nil || !record.Explicit && !mirrorsConfiguration(record)) {
+			b.engineConfigMu.Unlock()
+			b.reconcileProxyPortOnReadyInOperation(boundPort)
+			return
+		}
 		state := b.ollamaPortReconcileStateLocked()
 		if state.explicit || !state.managed {
 			b.engineConfigMu.Unlock()
@@ -217,9 +201,9 @@ func (b *Broker) enginePortStatusWithRetry(worker *rpcWorker, engine string, pro
 	}
 }
 
-// Caller owns engineConfigMu, but never lends it to a worker round trip. Even
-// set-port's rollback can prepare-start back into this broker. Revalidate after
-// every call, and let a fresh pass use current state instead of stale results.
+// Caller owns engineConfigMu, but never lends it to a worker round trip.
+// Revalidate observational reads and proxy writes; do not wrap journaled moves,
+// which can advance the settings revision as part of their own operation.
 func (b *Broker) ollamaPortIOUnlockedLocked(call func()) bool {
 	before := b.ollamaPortReconcileStateLocked()
 	b.engineConfigMu.Unlock()

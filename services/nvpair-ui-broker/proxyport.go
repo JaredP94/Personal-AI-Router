@@ -6,12 +6,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
 	"time"
 
-	"nvpair-shared/errors"
+	"nvpair-shared/enginecoord"
+	settings "nvpair-shared/enginesettings"
+	serviceerrors "nvpair-shared/errors"
 	"nvpair-shared/listen"
 )
 
@@ -105,7 +108,7 @@ func tcpPortAvailable(port int) bool {
 }
 
 func (b *Broker) reportPortOwnershipBlocked(reason string) {
-	b.forwardErrorsReport(errors.ServiceError{
+	b.forwardErrorsReport(serviceerrors.ServiceError{
 		ID:        portOwnershipBlockedID,
 		Message:   fmt.Sprintf("NVPAIR could not safely reserve port %d: %s. No running or unknown process was stopped.", managedOllamaFacadePort, reason),
 		Timestamp: nowMillis(),
@@ -125,8 +128,8 @@ func (b *Broker) blockManagedOllamaFacade(reason string, excludedPorts ...int) i
 	return fallback
 }
 
-// The live move owner releases the gate only after cancellation and rollback
-// have joined. Other startup failures can use blockManagedOllamaFacade above.
+// The live move owner releases the gate only after the move has joined or
+// the manager has exited. Other startup failures can open the gate directly.
 func (b *Broker) blockManagedOllamaFacadePending(reason string, excludedPorts ...int) int {
 	if backend := int(b.ollamaBackendPort.Load()); backend > 0 {
 		excludedPorts = append(excludedPorts, backend)
@@ -172,9 +175,37 @@ func (b *Broker) prepareManagedOllamaFacadeWithPortCheck(portAvailable func(int)
 	}
 	finish := b.beginPortOperation("ollama")
 	defer finish()
-	if b.prepareExplicitEngineSettings("ollama") {
+	b.prepareManagedOllamaFacadeInOperation(portAvailable)
+}
+
+func (b *Broker) prepareManagedOllamaFacadeInOperation(portAvailable func(int) bool) {
+	parent, err := b.engineSettingsJournalDir()
+	var fresh map[string]*engineSettingsRecord
+	if err == nil {
+		fresh, err = readSettingsJournal(parent)
+	}
+	baseline := fresh["ollama"]
+	if err != nil {
+		b.prepareExplicitEngineSettingsFrom("ollama", settings.Config{}, false, err)
 		b.markOllamaPortReady()
 		return
+	}
+	if baseline != nil {
+		switch {
+		case baseline.Explicit:
+			b.prepareExplicitEngineSettingsFrom("ollama", baseline.Snapshot.Settings, true, nil)
+			b.markOllamaPortReady()
+			return
+		case baseline.Managed != nil:
+			b.blockOllamaManagedJournal()
+			b.blockManagedOllamaFacade(portSetupInProgress, baseline.Managed.From, baseline.Managed.To)
+			b.wakeEngineRefresh("ollama")
+			return
+		case !mirrorsConfiguration(baseline):
+			b.cacheOllamaPortStatus()
+			b.blockManagedOllamaFacade(settingsRecoveryError, baseline.Snapshot.Settings.ServerPort, baseline.Previous.ServerPort)
+			return
+		}
 	}
 	b.setOllamaHostAlias(ollamaHostAlias{})
 	// Resolve the worker inside the deferred method: engine-manager can respawn
@@ -345,7 +376,7 @@ func (b *Broker) reconcileProxyPortOnReady(boundPort int) {
 
 func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 	defer b.wakeEngineRefresh("ollama")
-	if b.liveManagedMove("ollama") {
+	if b.liveManagedMove("ollama") || b.ollamaMoveInFlight.Load() {
 		return
 	}
 	move := b.managedJournalForEngine("ollama")
@@ -353,20 +384,18 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 		return
 	}
 	if move != nil {
-		// Recovery uses the independent refresh owner, never this port lock.
-		b.engineConfigMu.Lock()
-		if b.liveManagedMove("ollama") {
-			b.engineConfigMu.Unlock()
-			return
-		}
-		b.blockManagedJournalLocked("ollama")
-		b.engineConfigMu.Unlock()
-		b.blockManagedOllamaFacade(portSetupInProgress, move.From, move.To)
+		b.blockOllamaForLeftoverMove(boundPort, move)
 		return
 	}
-	var explicit bool
+	var parent string
+	var baseline *engineSettingsRecord
 	journalErr := b.retryJournalRead(func() (err error) {
-		_, explicit, err = b.explicitEngineSettings("ollama")
+		parent, err = b.engineSettingsJournalDir()
+		if err != nil {
+			return err
+		}
+		fresh, err := readSettingsJournal(parent)
+		baseline = fresh["ollama"]
 		return err
 	})
 	if journalErr != nil {
@@ -374,6 +403,29 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 			b.endUnreadableOllamaSetup(boundPort)
 		}
 		return
+	}
+	if baseline != nil {
+		switch {
+		case baseline.Explicit:
+			b.disableManagedSettingsFacade("ollama")
+			b.markOllamaPortReady()
+			return
+		case baseline.Managed != nil:
+			b.blockOllamaForLeftoverMove(boundPort, baseline.Managed)
+			return
+		case !mirrorsConfiguration(baseline):
+			if b.managedOllamaBackend.Load() != 0 || b.ollamaBackendPort.Load() == managedOllamaFacadePort {
+				ports := []int{baseline.Snapshot.Settings.ServerPort, baseline.Previous.ServerPort}
+				if boundPort == managedOllamaFacadePort {
+					b.vacateOllamaFacade(b.getProxy(), ports...)
+				} else {
+					b.setOllamaProxyFallback(append(ports, managedOllamaFacadePort)...)
+				}
+				b.recordBlockedOllamaFacade(settingsRecoveryError)
+			}
+			b.markOllamaPortReady()
+			return
+		}
 	}
 	b.engineConfigMu.Lock()
 	retry := false
@@ -395,11 +447,6 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 		}
 		retry = true
 		return false
-	}
-	if explicit {
-		b.disableManagedSettingsFacade("ollama")
-		b.markOllamaPortReady()
-		return
 	}
 	if b.managedOllamaFacade.Load() {
 		p := b.getProxy()
@@ -424,91 +471,14 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 			return
 		}
 
-		// Commit the pending stopped-engine move only after :11434 is ours.
+		// Commit only after the proxy acquired :11434. Our callbacks can
+		// advance the settings revision; that is not a stale plan.
 		if backend := b.takePendingManagedOllamaBackend(boundPort); backend != 0 {
-			releaseMove := true
-			defer func() {
-				if releaseMove {
-					b.ollamaMoveInFlight.Store(false)
-				}
-			}()
-			em := b.getEngineMgr()
-			sourcePort := b.ollamaBackendSourcePort()
-			var rpcErr *RPCError
-			var err error
-			fenced := true
-			state := b.ollamaPortReconcileStateLocked()
-			if em == nil {
-				err = fmt.Errorf("engine manager unavailable")
-			} else {
-				current := call(func() {
-					rpcErr, err, fenced = b.moveManagedOllamaPort(context.Background(), em, backend, sourcePort, state)
-					if err == nil && rpcErr == nil {
-						b.followManagedMove("ollama", sourcePort, backend)
-					}
-				})
-				if !fenced {
-					retry, releaseMove = false, false
-					b.engineConfigMu.Unlock()
-					b.settleUncanceledOllamaMove(em, true, sourcePort, backend)
-					b.engineConfigMu.Lock()
-					return
-				}
-				if !current {
-					return
-				}
-			}
-			if err != nil || rpcErr != nil {
-				// The RPC may have applied and then lost its response. Keep the
-				// fallback off both candidate ports, vacate :11434 first, then
-				// best-effort restore the original stopped-engine configuration.
-				var fallback int
-				if !call(func() { fallback = b.setOllamaProxyFallback(backend, int(b.ollamaBackendPort.Load())) }) {
-					return
-				}
-				b.recordBlockedOllamaFacade("the stopped Ollama backend could not be moved")
-				vacated := false
-				if fallback != 0 {
-					body, _ := json.Marshal(map[string]int{"port": fallback})
-					var moveErr *RPCError
-					var callErr error
-					if !call(func() { _, moveErr, callErr = writeProxyPort(context.Background(), p, body) }) {
-						return
-					}
-					if callErr != nil || moveErr != nil {
-						slog.Warn("failed to vacate managed Ollama facade", "err", callErr, "rpcErr", moveErr)
-					} else {
-						vacated = true
-					}
-				}
-				if vacated && em != nil {
-					var rollbackErr *RPCError
-					var callErr error
-					state = b.ollamaPortReconcileStateLocked()
-					current := call(func() {
-						rollbackErr, callErr, fenced = b.moveManagedOllamaPort(context.Background(), em, sourcePort, backend, state)
-					})
-					if !fenced {
-						retry, releaseMove = false, false
-						b.engineConfigMu.Unlock()
-						b.settleUncanceledOllamaMove(em, false, sourcePort, backend)
-						b.engineConfigMu.Lock()
-						return
-					}
-					if !current {
-						return
-					}
-					if callErr != nil || rollbackErr != nil {
-						slog.Warn("failed to restore original Ollama backend port", "err", callErr, "rpcErr", rollbackErr)
-					}
-				}
-				b.markOllamaPortReady()
-				return
-			}
-			b.managedOllamaBackend.Store(0)
-			b.ollamaBackendPort.Store(int32(backend))
-			slog.Info("configured managed Ollama backend port", "port", backend)
-			b.ollamaMoveInFlight.Store(false)
+			em, sourcePort := b.getEngineMgr(), b.ollamaBackendSourcePort()
+			b.engineConfigMu.Unlock()
+			b.moveReadyOllamaBackend(p, em, parent, baseline, sourcePort, backend)
+			b.engineConfigMu.Lock()
+			return
 		}
 		if b.ollamaMoveInFlight.Load() {
 			return
@@ -535,7 +505,7 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 	if p == nil {
 		return
 	}
-	b.forwardErrorsReport(errors.ServiceError{
+	b.forwardErrorsReport(serviceerrors.ServiceError{
 		ID:        proxyPortBumpedID,
 		Message:   fmt.Sprintf("Port %d is in use by a running engine; the proxy was moved to %d.", boundPort, effective),
 		Timestamp: nowMillis(),
@@ -559,12 +529,149 @@ func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 	}
 }
 
+const stoppedOllamaMoveFailed = "the stopped Ollama backend could not be moved"
+
+// Caller owns the port operation, not engineConfigMu. Begin compares the
+// durable baseline independently of cache refreshes.
+func (b *Broker) moveReadyOllamaBackend(p *proxyProcess, em *rpcWorker, parent string, baseline *engineSettingsRecord, source, backend int) {
+	const engine = "ollama"
+	if em == nil {
+		b.finishUnmovedOllamaFacade(p, stoppedOllamaMoveFailed, source, backend)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), rpcWorkerCallTimeout)
+	raw, rpcErr, err := em.Call(ctx, "engine:saved-port", settingsJSON(map[string]string{"engine": engine}))
+	cancel()
+	var saved struct{ Port int }
+	if err != nil || rpcErr != nil || json.Unmarshal(raw, &saved) != nil || !validManagedPort(saved.Port) {
+		b.finishUnmovedOllamaFacade(p, stoppedOllamaMoveFailed, source, backend)
+		return
+	}
+	if baseline != nil && baseline.Snapshot.Settings.ServerPort != saved.Port {
+		updated, err := b.syncManagedMoveBaseline(parent, engine, baseline, saved.Port)
+		if err != nil {
+			fresh, readErr := readSettingsJournal(parent)
+			record := fresh[engine]
+			if !errors.Is(err, enginecoord.ErrUncertain) || readErr != nil || !mirrorsConfiguration(record) ||
+				record.Snapshot.Settings.ServerPort != saved.Port || record.Snapshot.Revision != baseline.Snapshot.Revision+1 {
+				b.finishRefusedOllamaMove(p, record, readErr, saved.Port, backend)
+				return
+			}
+			updated = record
+		}
+		baseline = updated
+	}
+	out := b.journaledManagedMove(context.Background(), em, baseline, settings.ManagedPortMove{
+		Engine: engine, Port: backend, ExpectedSourcePort: saved.Port,
+	})
+	switch out.disposition {
+	case managedJournalSettled:
+		if out.savedPort > 0 {
+			b.ollamaBackendPort.Store(int32(out.savedPort))
+			b.wakeEngineRefresh("settings")
+		}
+		if out.savedPort != backend || out.failure != "" {
+			reason := stoppedOllamaMoveFailed
+			if out.failure == settings.ManagedPortRestartFailed {
+				reason = "the Ollama backend could not be restarted"
+			}
+			b.finishUnmovedOllamaFacade(p, reason, saved.Port, backend, out.savedPort)
+			return
+		}
+	case managedJournalNoop:
+		if out.savedPort != backend {
+			b.finishUnmovedOllamaFacade(p, stoppedOllamaMoveFailed, saved.Port, backend, out.savedPort)
+			return
+		}
+		b.ollamaBackendPort.Store(int32(out.savedPort))
+	case managedJournalRefused:
+		fresh, err := readSettingsJournal(parent)
+		b.finishRefusedOllamaMove(p, fresh[engine], err, saved.Port, backend)
+		return
+	case managedJournalUnresolved:
+		if !out.joined {
+			// Keep the ownership gate closed until the captured manager exits.
+			b.settleUncanceledOllamaMove(em, saved.Port, backend, out.mayHaveBegun)
+			return
+		}
+		b.blockOllamaManagedJournal()
+		b.ollamaBackendUnconfirmed.Store(true)
+		b.finishUnmovedOllamaFacade(p, portSetupInProgress, saved.Port, backend)
+		b.wakeEngineRefresh(engine)
+		return
+	}
+	b.managedOllamaBackend.Store(0)
+	b.ollamaMoveInFlight.Store(false)
+	b.forwardErrorsClear(portOwnershipBlockedID)
+	b.markOllamaPortReady()
+}
+
+func (b *Broker) finishRefusedOllamaMove(p *proxyProcess, record *engineSettingsRecord, err error, source, target int) {
+	switch {
+	case err != nil:
+		b.finishUnmovedOllamaFacade(p, unreadableSettingsReason, source, target)
+	case record != nil && record.Explicit:
+		config := record.Snapshot.Settings
+		b.prepareExplicitEngineSettingsFrom("ollama", config, true, nil)
+		if (record.Snapshot.Phase == "applying" || record.Attempt != "") && config.ProxyPort != managedOllamaFacadePort {
+			// Port-operation exit cannot converge while the peer owns the apply.
+			b.vacateOllamaFacade(p, source, target, config.ServerPort, record.Previous.ServerPort)
+		}
+		b.ollamaMoveInFlight.Store(false)
+		b.markOllamaPortReady()
+	case record != nil && record.Managed != nil:
+		b.blockOllamaManagedJournal()
+		b.ollamaBackendUnconfirmed.Store(true)
+		b.finishUnmovedOllamaFacade(p, portSetupInProgress, source, target, record.Managed.From, record.Managed.To)
+		b.wakeEngineRefresh("ollama")
+	default:
+		b.finishUnmovedOllamaFacade(p, stoppedOllamaMoveFailed, source, target)
+	}
+}
+
+func (b *Broker) finishUnmovedOllamaFacade(p *proxyProcess, reason string, ports ...int) {
+	b.vacateOllamaFacade(p, ports...)
+	b.recordBlockedOllamaFacade(reason)
+	b.ollamaMoveInFlight.Store(false)
+	b.markOllamaPortReady()
+}
+
+func (b *Broker) vacateOllamaFacade(p *proxyProcess, excluded ...int) {
+	fallback := b.setOllamaProxyFallback(append(excluded, managedOllamaFacadePort)...)
+	b.rebindVacatedOllamaProxy(p, fallback)
+}
+
+func (b *Broker) rebindVacatedOllamaProxy(p *proxyProcess, fallback int) {
+	if p != nil && fallback != 0 {
+		body := settingsJSON(map[string]int{"port": fallback})
+		if _, rpcErr, err := writeProxyPort(context.Background(), p, body); err != nil || rpcErr != nil {
+			slog.Warn("failed to vacate managed Ollama facade", "err", err, "rpcErr", rpcErr)
+		}
+	}
+}
+
+func (b *Broker) blockOllamaManagedJournal() {
+	b.engineConfigMu.Lock()
+	b.blockManagedJournalLocked("ollama")
+	b.engineConfigMu.Unlock()
+}
+
+func (b *Broker) blockOllamaForLeftoverMove(boundPort int, move *managedSettingsMove) {
+	// Recovery uses the independent refresh owner, never this port lock.
+	b.blockOllamaManagedJournal()
+	fallback := b.blockManagedOllamaFacadePending(portSetupInProgress, move.From, move.To, managedOllamaFacadePort)
+	if boundPort == managedOllamaFacadePort {
+		b.rebindVacatedOllamaProxy(b.getProxy(), fallback)
+	}
+	b.markOllamaPortReady()
+}
+
 // settleUncanceledOllamaMove gives up a move that could not be canceled. Only
 // the manager's exit proves that it writes nothing late, so the gate waits for it.
-func (b *Broker) settleUncanceledOllamaMove(worker *rpcWorker, vacate bool, source, backend int) {
+func (b *Broker) settleUncanceledOllamaMove(worker *rpcWorker, source, backend int, mayHaveBegun bool) {
 	select {
 	case <-worker.Done():
-		b.abandonOllamaMove(worker, vacate, source, backend)
+		b.abandonOllamaMove(worker, source, backend, mayHaveBegun)
 		return
 	case <-b.stopping:
 		return
@@ -579,29 +686,21 @@ func (b *Broker) settleUncanceledOllamaMove(worker *rpcWorker, vacate bool, sour
 		}
 		finish := b.beginPortOperation("ollama")
 		defer finish()
-		b.abandonOllamaMove(worker, vacate, source, backend)
+		b.abandonOllamaMove(worker, source, backend, mayHaveBegun)
 	}()
 }
 
 // abandonOllamaMove turns managed mode off after the moving manager is gone.
-func (b *Broker) abandonOllamaMove(gone *rpcWorker, vacate bool, source, backend int) {
+func (b *Broker) abandonOllamaMove(gone *rpcWorker, source, backend int, mayHaveBegun bool) {
 	if b.isStopping() {
 		return
 	}
-	b.recordBlockedOllamaFacade("the backend move could not be canceled")
+	if mayHaveBegun || b.managedJournalForEngine("ollama") != nil {
+		b.blockOllamaManagedJournal()
+	}
 	// The manager may or may not have saved the move; the next one says.
 	b.ollamaBackendUnconfirmed.Store(true)
-	if vacate {
-		fallback := b.setOllamaProxyFallback(source, backend)
-		if p := b.getProxy(); p != nil && fallback != 0 {
-			body := settingsJSON(map[string]int{"port": fallback})
-			if _, rpcErr, err := writeProxyPort(context.Background(), p, body); err != nil || rpcErr != nil {
-				slog.Warn("failed to vacate managed Ollama facade", "err", err, "rpcErr", rpcErr)
-			}
-		}
-	}
-	b.ollamaMoveInFlight.Store(false)
-	b.markOllamaPortReady()
+	b.finishUnmovedOllamaFacade(b.getProxy(), "the backend move could not be canceled", source, backend)
 	if current := b.getEngineMgr(); current != nil && current != gone {
 		go b.confirmOllamaBackend()
 	}

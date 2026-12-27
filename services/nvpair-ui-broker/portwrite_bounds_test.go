@@ -109,17 +109,9 @@ func TestManagedMoveCancellationAcknowledgementIsBounded(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan bool, 1)
-			b.engineConfigMu.Lock()
-			expected := b.ollamaPortReconcileStateLocked()
-			b.engineConfigMu.Unlock()
 			go func() {
-				if engine == "ollama" {
-					_, _, fenced := b.moveManagedOllamaPort(ctx, worker, 11436, 11434, expected)
-					done <- fenced
-				} else {
-					out := b.journaledManagedMove(ctx, worker, nil, settings.ManagedPortMove{Engine: engine, Port: 1235, ExpectedSourcePort: 1234})
-					done <- out.disposition != managedJournalUnresolved
-				}
+				out := b.journaledManagedMove(ctx, worker, nil, settings.ManagedPortMove{Engine: engine, Port: 1235, ExpectedSourcePort: 1234})
+				done <- out.disposition != managedJournalUnresolved || out.joined
 			}()
 			select {
 			case <-entered:

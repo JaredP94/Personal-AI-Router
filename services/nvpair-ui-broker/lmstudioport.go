@@ -306,7 +306,7 @@ func (b *Broker) prepareManagedLMStudioFacadeInOperation(portAvailable func(int)
 
 		ports := []int{st.Port, saved.Port, plan.BackendPort}
 		if baseline != nil && baseline.Snapshot.Settings.ServerPort != saved.Port {
-			updated, err := b.syncLMStudioMoveBaseline(parent, baseline, saved.Port)
+			updated, err := b.syncManagedMoveBaseline(parent, engine, baseline, saved.Port)
 			if err != nil {
 				fresh, readErr := readSettingsJournal(parent)
 				record := fresh[engine]
@@ -365,22 +365,6 @@ func (b *Broker) prepareManagedLMStudioFacadeInOperation(portAvailable func(int)
 	b.managedLMStudioFacade.Store(plan.Enabled)
 	b.lmstudioProxyStartupPort.Store(managedLMStudioFacadePort)
 	b.forwardErrorsClear(lmstudioPortOwnershipBlockedID)
-}
-
-// Sync only the captured mirror, not an intervening edit or managed begin.
-func (b *Broker) syncLMStudioMoveBaseline(parent string, baseline *engineSettingsRecord, savedPort int) (*engineSettingsRecord, error) {
-	const engine = "lmstudio"
-	return b.callSettingsJournal("migrate-saved-port", engine, func() (*engineSettingsRecord, error) {
-		return updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
-			if !sameDurableRecord(baseline, record) {
-				return nil, errSettingsConflict
-			}
-			record.Snapshot.Settings.ServerPort = savedPort
-			record.Snapshot.Revision++
-			record.Snapshot.AppliedRevision = record.Snapshot.Revision
-			return record, nil
-		})
-	})
 }
 
 func (b *Broker) finishRefusedLMStudioMove(record *engineSettingsRecord, err error, reason string, excluded ...int) {

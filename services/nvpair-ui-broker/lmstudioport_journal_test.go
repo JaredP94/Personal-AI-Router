@@ -43,7 +43,7 @@ func writeLMStudioIntent(t *testing.T, on bool) {
 }
 
 // Fence the error worker so a missing warning does not rely on timing.
-func captureLMStudioPlannerWarnings(t *testing.T, b *Broker) func() []string {
+func capturePlannerWarnings(t *testing.T, b *Broker, warningID string) func() []string {
 	t.Helper()
 	worker, codec := newTestRPCWorkerPipe(t)
 	ep := &errorsProcess{peer: worker.peer}
@@ -58,7 +58,7 @@ func captureLMStudioPlannerWarnings(t *testing.T, b *Broker) func() []string {
 				return
 			}
 			var report struct{ ID, Message string }
-			if msg.Method == methodErrorsReport && json.Unmarshal(msg.Params, &report) == nil && report.ID == lmstudioPortOwnershipBlockedID {
+			if msg.Method == methodErrorsReport && json.Unmarshal(msg.Params, &report) == nil && report.ID == warningID {
 				warnings = append(warnings, report.Message)
 			}
 		}
@@ -236,7 +236,7 @@ func TestLMStudioPlannerVersusPeerApply(t *testing.T) {
 				return peer.b.applyEngineSettings(ctx, settings.Request{Engine: engine, ExpectedRevision: 1, RequestID: "peer-choice", Settings: candidate}, "")
 			}
 			if order == "before-begin" {
-				warnings := captureLMStudioPlannerWarnings(t, b)
+				warnings := capturePlannerWarnings(t, b, lmstudioPortOwnershipBlockedID)
 				var receipt settingsReceipt
 				var applyErr error
 				var applied bool
@@ -319,7 +319,7 @@ func TestLMStudioPlannerDoesNotUndoSettledMove(t *testing.T) {
 		t.Run(fault, func(t *testing.T) {
 			const live, saved = 1234, 1235
 			b := lmstudioFixtureBroker(t).b
-			warnings := captureLMStudioPlannerWarnings(t, b)
+			warnings := capturePlannerWarnings(t, b, lmstudioPortOwnershipBlockedID)
 			writeLMStudioIntent(t, true)
 			var changedIntent atomic.Bool
 			fixture := managedMoveCLIWithStop(t, live, true, func() bool {
@@ -588,7 +588,7 @@ func TestLMStudioPlannerRecoversAfterManagerExit(t *testing.T) {
 				b.engineConfigMu.Unlock()
 				fallback := int(b.lmstudioProxyStartupPort.Load())
 				if !blocked || !seen || b.lmstudioBackendPort.Load() != 0 || b.managedLMStudioFacade.Load() || fallback <= target || !isClosed(b.lmstudioPortReady) {
-					t.Fatal("unresolved planner did not block the engine, vacate possible ports and open the gate")
+					t.Fatalf("unresolved planner state: blocked %t seen %t backend %d managed %t fallback %d gate %t manager exited %t", blocked, seen, b.lmstudioBackendPort.Load(), b.managedLMStudioFacade.Load(), fallback, isClosed(b.lmstudioPortReady), w.exited())
 				}
 				// In the before-save case, finish the external stop after
 				// killing the manager to model a stop with no persisted move.

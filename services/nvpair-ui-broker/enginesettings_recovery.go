@@ -31,6 +31,10 @@ func (b *Broker) explicitEngineSettings(engine string) (settings.Config, bool, e
 
 func (b *Broker) prepareExplicitEngineSettings(engine string) bool {
 	config, ok, err := b.explicitEngineSettings(engine)
+	return b.prepareExplicitEngineSettingsFrom(engine, config, ok, err)
+}
+
+func (b *Broker) prepareExplicitEngineSettingsFrom(engine string, config settings.Config, explicit bool, err error) bool {
 	if err != nil {
 		if engine == "ollama" && persistedProxyPort(engine) == 0 {
 			// Without a saved port the proxy would take its own default, which is
@@ -41,7 +45,7 @@ func (b *Broker) prepareExplicitEngineSettings(engine string) bool {
 		}
 		return true // preserve component stores; recovery reports the journal error
 	}
-	if !ok {
+	if !explicit {
 		return false
 	}
 	b.setExplicitSettings(engine, true)

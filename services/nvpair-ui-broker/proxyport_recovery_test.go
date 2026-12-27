@@ -17,8 +17,8 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
-// Use the actual worker: SetPort must relay prepare-start back through the
-// broker while reconciliation waits for its response, not answer inline.
+// Use the actual worker to exercise settings callbacks while ready-time
+// reconciliation waits for the enclosing manager response.
 func recoveryWorker(t *testing.T, intercept func(string, json.RawMessage) bool) (*settingsHarness, *rpcWorker) {
 	t.Helper()
 	// This is a fresh broker lifetime, independent of earlier Serve tests.
@@ -201,9 +201,7 @@ func TestUnconfirmedManagedPortCancellationKeepsGateClosed(t *testing.T) {
 	b.ollamaPortReady = make(chan struct{})
 	b.managedOllamaFacade.Store(true)
 	b.managedOllamaBackend.Store(11436)
-	worker, _ := newTestRPCWorkerPipe(t)
-	worker.peer.Close()
-	b.setEngineMgr(worker)
+	b.setEngineMgr(droppedOllamaMoveWorker(t, false))
 	b.reconcileProxyPortOnReady(11434)
 	b.reconcileProxyPortOnReady(11434) // a duplicate ready must not release it
 	select {
@@ -214,12 +212,20 @@ func TestUnconfirmedManagedPortCancellationKeepsGateClosed(t *testing.T) {
 }
 
 func TestManagedOllamaRecoveryRelay(t *testing.T) {
-	prepared := make(chan struct{}, 1)
-	h, worker := recoveryWorker(t, func(method string, _ json.RawMessage) bool {
-		if method == "engine:settings-request" {
-			select {
-			case prepared <- struct{}{}:
-			default:
+	begun := make(chan struct{}, 1)
+	var begins, settles, prepares atomic.Int32
+	h, worker := recoveryWorker(t, func(method string, raw json.RawMessage) bool {
+		var relay settings.Relay
+		if method == "engine:settings-request" && json.Unmarshal(raw, &relay) == nil {
+			switch relay.Method {
+			case settings.BeginManagedMove:
+				if begins.Add(1) == 1 {
+					begun <- struct{}{}
+				}
+			case settings.SettleManagedMove:
+				settles.Add(1)
+			case "prepare-start":
+				prepares.Add(1)
 			}
 		}
 		return false
@@ -229,11 +235,14 @@ func TestManagedOllamaRecoveryRelay(t *testing.T) {
 	started := time.Now()
 	go func() { defer close(done); b.reconcileProxyPortOnReady(11434) }()
 	select {
-	case <-prepared:
+	case <-begun:
 	case <-time.After(3 * time.Second):
-		t.Fatal("worker did not request reverse recovery")
+		t.Fatal("worker did not request journal admission")
 	}
 	waitPortReconcile(t, done)
+	if begins.Load() != 1 || settles.Load() != 1 || prepares.Load() != 0 {
+		t.Fatalf("begin %d, settle %d, prepare %d", begins.Load(), settles.Load(), prepares.Load())
+	}
 	elapsed := time.Since(started)
 	t.Logf("reverse recovery completed in %v (excluding worker build)", elapsed)
 	if elapsed > 3*time.Second {
@@ -253,16 +262,8 @@ func TestManagedOllamaRecoveryRelay(t *testing.T) {
 }
 
 func TestManagedOllamaRefusalFinishesOwnershipGate(t *testing.T) {
-	authorize := make(chan json.RawMessage, 1)
-	var first atomic.Bool
-	h, worker := recoveryWorker(t, func(method string, raw json.RawMessage) bool {
-		var relay settings.Relay
-		if method == "engine:settings-request" && json.Unmarshal(raw, &relay) == nil && relay.Method == "authorize-start" && first.CompareAndSwap(false, true) {
-			authorize <- raw
-			return true
-		}
-		return false
-	})
+	intercept, held := holdFirstOllamaBegin(t)
+	h, worker := recoveryWorker(t, intercept)
 	b := h.b
 	parent := b.clusterManagerConfigDir()
 	baseline := settings.Config{ServerPort: 11435, ProxyPort: 11434}
@@ -271,13 +272,14 @@ func TestManagedOllamaRefusalFinishesOwnershipGate(t *testing.T) {
 	go func() { defer close(done); b.reconcileProxyPortOnReady(11434) }()
 	var delayed json.RawMessage
 	select {
-	case delayed = <-authorize:
+	case delayed = <-held:
 	case <-time.After(3 * time.Second):
-		t.Fatal("the move did not request authorization under the engine lock")
+		t.Fatal("the move did not request begin under the engine lock")
 	}
 	// A peer's settled record with the same server port cannot be detected
 	// by comparing the expected source to the manager's saved port.
 	baseline.LaunchText = "--explicit-choice"
+	baseline.ProxyPort = reserveLoopbackPort(t)
 	if _, err := acceptSettings(parent, "ollama", "peer", "peer-hash", 1, baseline, false, "peer-attempt"); err != nil {
 		t.Fatal("could not accept the peer's choice")
 	}
@@ -292,14 +294,27 @@ func TestManagedOllamaRefusalFinishesOwnershipGate(t *testing.T) {
 	if workerServerPort(t, worker) != 11435 {
 		t.Fatal("the refused move changed the engine port")
 	}
+	if _, port := b.getProxy().Status(); port != baseline.ProxyPort || !b.ollamaExplicitSettings.Load() {
+		t.Fatal("the refused move did not adopt the peer's explicit proxy")
+	}
 }
 
-func holdFirstPrepare() (func(string, json.RawMessage) bool, <-chan json.RawMessage) {
+func holdFirstOllamaBegin(t *testing.T) (func(string, json.RawMessage) bool, <-chan json.RawMessage) {
 	held := make(chan json.RawMessage, 1)
 	var seen atomic.Bool
 	return func(method string, raw json.RawMessage) bool {
 		var relay settings.Relay
-		if method == "engine:settings-request" && json.Unmarshal(raw, &relay) == nil && relay.Method == "prepare-start" && seen.CompareAndSwap(false, true) {
+		if method != "engine:settings-request" || json.Unmarshal(raw, &relay) != nil {
+			return false
+		}
+		if relay.Method == "prepare-start" {
+			t.Error("managed move used legacy prepare-start")
+		}
+		if relay.Method == settings.BeginManagedMove {
+			if !seen.CompareAndSwap(false, true) {
+				t.Error("managed move tried another begin")
+				return false
+			}
 			held <- raw
 			return true
 		}
@@ -308,30 +323,31 @@ func holdFirstPrepare() (func(string, json.RawMessage) bool, <-chan json.RawMess
 }
 
 func TestManagedOllamaTimeoutFencesLatePortMove(t *testing.T) {
-	intercept, held := holdFirstPrepare()
+	intercept, held := holdFirstOllamaBegin(t)
 	h, worker := recoveryWorker(t, intercept)
+	defer func(budget time.Duration) { managedJournalMoveBudget = budget }(managedJournalMoveBudget)
+	managedJournalMoveBudget = 2 * time.Second
 	done := make(chan struct{})
 	go func() { defer close(done); h.b.reconcileProxyPortOnReady(11434) }()
 	var delayed json.RawMessage
 	select {
 	case delayed = <-held:
 	case <-time.After(3 * time.Second):
-		t.Fatal("no prepare-start")
+		t.Fatal("no begin-managed-move")
 	}
-	// The actual five-second worker deadline must expire, cancellation must be
-	// joined, and rollback must complete through the same reverse recovery relay.
+	// The move must time out and join cancellation without effects or an inverse.
 	waitPortReconcile(t, done)
 	if h.b.managedOllamaFacade.Load() {
 		t.Fatal("timed-out move did not take safe fallback")
 	}
 	if port := workerServerPort(t, worker); port != 11435 {
-		t.Fatalf("rollback port = %d", port)
+		t.Fatalf("saved port after timeout = %d", port)
 	}
 	h.b.forwardEngineNotification("engine:settings-request", delayed)
-	// The old prepare reply can arrive after the broker has abandoned the move;
+	// The old begin request can arrive after the broker has abandoned the move;
 	// the cancellation join guarantees it cannot persist 11436 afterwards.
 	if port := workerServerPort(t, worker); port != 11435 {
-		t.Fatalf("late move overwrote rollback: %d", port)
+		t.Fatalf("late move changed the saved port: %d", port)
 	}
 	select {
 	case <-h.b.ollamaPortReady:
@@ -341,8 +357,10 @@ func TestManagedOllamaTimeoutFencesLatePortMove(t *testing.T) {
 }
 
 func TestManagedOllamaMoveRevalidatesNewSettings(t *testing.T) {
-	intercept, held := holdFirstPrepare()
+	intercept, held := holdFirstOllamaBegin(t)
 	h, worker := recoveryWorker(t, intercept)
+	defer func(budget time.Duration) { managedJournalMoveBudget = budget }(managedJournalMoveBudget)
+	managedJournalMoveBudget = 2 * time.Second
 	// Saved before the move starts, so the refused apply changes nothing under it.
 	request := h.request(t)
 	request.Settings.ServerPort = reserveLoopbackPort(t)
@@ -353,9 +371,9 @@ func TestManagedOllamaMoveRevalidatesNewSettings(t *testing.T) {
 	select {
 	case delayed = <-held:
 	case <-time.After(3 * time.Second):
-		t.Fatal("no prepare-start")
+		t.Fatal("no begin-managed-move")
 	}
-	if _, err := h.b.applyEngineSettings(context.Background(), request, ""); err == nil || err.Error() != ollamaPendingRefusal {
+	if _, err := h.b.applyEngineSettings(context.Background(), request, ""); err == nil || err.Error() != portSetupInProgress {
 		t.Fatalf("apply during the move was not refused: %v", err != nil)
 	}
 	if now := savedRecord(t, h.b, "ollama").Snapshot; now.Revision != saved.Revision || now.Settings != saved.Settings {

@@ -47,10 +47,12 @@ const (
 )
 
 type managedJournalOutcome struct {
-	disposition managedJournalDisposition
-	savedPort   int
-	failure     settings.ManagedPortFailure
-	reason      string
+	disposition  managedJournalDisposition
+	savedPort    int
+	failure      settings.ManagedPortFailure
+	reason       string
+	joined       bool
+	mayHaveBegun bool
 }
 
 // The manager caps each callback at 15s, including detached settlement.
@@ -59,9 +61,25 @@ type managedJournalOutcome struct {
 // Each call reserves an additional portFenceTimeout for cancellation/join.
 const (
 	managedJournalCallbackLimit = 15 * time.Second
-	managedJournalMoveBudget    = settings.ConfigureBudget + 3*managedJournalCallbackLimit
 	managedJournalResolveBudget = 2 * managedJournalCallbackLimit
 )
+
+var managedJournalMoveBudget = settings.ConfigureBudget + 3*managedJournalCallbackLimit
+
+// Sync only an eligible captured mirror, not an intervening edit or managed begin.
+func (b *Broker) syncManagedMoveBaseline(parent, engine string, baseline *engineSettingsRecord, savedPort int) (*engineSettingsRecord, error) {
+	return b.callSettingsJournal("migrate-saved-port", engine, func() (*engineSettingsRecord, error) {
+		return updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+			if !mirrorsConfiguration(record) || !sameDurableRecord(baseline, record) {
+				return nil, errSettingsConflict
+			}
+			record.Snapshot.Settings.ServerPort = savedPort
+			record.Snapshot.Revision++
+			record.Snapshot.AppliedRevision = record.Snapshot.Revision
+			return record, nil
+		})
+	})
+}
 
 func (b *Broker) journaledManagedMove(ctx context.Context, w *rpcWorker, baseline *engineSettingsRecord, move settings.ManagedPortMove) managedJournalOutcome {
 	move.OperationID, move.Journaled = settingsID(), true
@@ -108,11 +126,12 @@ func (b *Broker) runManagedJournalOperation(ctx context.Context, op *managedJour
 	// journal I/O remains unresolved until it records its durable result.
 	pending := op.inflight
 	delete(b.managedJournalOperations, op.attempt)
-	result := managedJournalOutcome{failure: reply.Failure, reason: reply.Reason}
+	result := managedJournalOutcome{failure: reply.Failure, reason: reply.Reason, joined: joined,
+		mayHaveBegun: op.begun || op.mayHaveBegun || pending}
 	switch {
 	case op.settled:
 		result.disposition, result.savedPort = managedJournalSettled, op.savedPort
-	case op.begun || op.mayHaveBegun || pending || !joined:
+	case result.mayHaveBegun || !joined:
 		result.disposition = managedJournalUnresolved
 	case answered && !reply.Begun && reply.Reason == "" && op.kind == managedJournalMove:
 		result.disposition, result.savedPort = managedJournalNoop, reply.SavedPort

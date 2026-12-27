@@ -162,7 +162,7 @@ func TestNoFirstRecordBeforeTheFirstRepairPass(t *testing.T) {
 
 // lateLaunchManager answers the first get-launch with the port of that moment,
 // but only once release is closed.
-func lateLaunchManager(t *testing.T, port int) (worker *rpcWorker, asked, release chan struct{}) {
+func lateLaunchManager(t *testing.T, b *Broker, port int) (worker *rpcWorker, asked, release chan struct{}) {
 	t.Helper()
 	worker, codec := newTestRPCWorkerPipe(t)
 	worker.done = make(chan struct{})
@@ -201,7 +201,12 @@ func lateLaunchManager(t *testing.T, port int) (worker *rpcWorker, asked, releas
 				}()
 				continue
 			case "internal:set-port":
-				port = params.Port
+				out := fixtureOllamaJournaledMove(t, b, worker, port, msg.Params)
+				if out.Settled {
+					port = out.SavedPort
+				}
+				_ = codec.Respond(msg.ID, out)
+				continue
 			}
 			_ = codec.Respond(msg.ID, map[string]any{"running": false, "port": port})
 		}
@@ -218,7 +223,7 @@ func TestLateFirstReadDoesNotSaveTheOldPort(t *testing.T) {
 	b.lmstudioPortReady = make(chan struct{})
 	close(b.lmstudioPortReady)
 	b.initSavedPortMigration()
-	worker, asked, release := lateLaunchManager(t, managedOllamaFacadePort)
+	worker, asked, release := lateLaunchManager(t, b, managedOllamaFacadePort)
 	b.setEngineMgr(worker)
 	released := false
 	defer func() {
@@ -254,8 +259,11 @@ func TestLateFirstReadDoesNotSaveTheOldPort(t *testing.T) {
 	released = true
 	select {
 	case reply := <-answered:
-		if reply.err != nil || reply.snapshot.Editable || reply.snapshot.Revision != 0 || reply.snapshot.Settings.ServerPort != managedOllamaFacadePort {
-			t.Fatal("the held answer was not a provisional view of the old port")
+		// Startup recovery now sees the move's durable record even before
+		// the first read returns. The generation check must prefer it to
+		// the held provisional answer; the old answer can never seed.
+		if reply.err != nil || reply.snapshot.Revision != 2 || reply.snapshot.Settings.ServerPort != 11436 {
+			t.Fatalf("the held read did not return the settled revision: revision %d, port %d", reply.snapshot.Revision, reply.snapshot.Settings.ServerPort)
 		}
 	case <-ctx.Done():
 		t.Fatal("the first get did not return")
@@ -497,10 +505,7 @@ func givenUpOllamaMove(t *testing.T) *Broker {
 	h, _ := pendingOllama(t)
 	b := h.b
 	b.ollamaBackendPort.Store(11435)
-	gone := statusWorker(t, func(string) (any, string) { return nil, "" })
-	gone.peer.Close()
-	close(gone.done)
-	b.setEngineMgr(gone)
+	b.setEngineMgr(droppedOllamaMoveWorker(t, true))
 	b.reconcileProxyPortOnReady(managedOllamaFacadePort)
 	if !b.ollamaBackendUnconfirmed.Load() {
 		t.Fatal("the given-up move left a confirmed port")

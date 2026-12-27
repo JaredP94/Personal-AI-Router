@@ -207,8 +207,14 @@ func (b *Broker) finishManagedJournalRecovery(ctx context.Context, parent, engin
 		}
 		if converged {
 			changed := b.storeJournalRecordLocked(engine, record, gen)
-			if engine == "lmstudio" && record.Snapshot.Settings.ServerPort > 0 {
-				b.lmstudioBackendPort.Store(int32(record.Snapshot.Settings.ServerPort))
+			if port := record.Snapshot.Settings.ServerPort; port > 0 {
+				switch engine {
+				case "lmstudio":
+					b.lmstudioBackendPort.Store(int32(port))
+				case "ollama":
+					b.ollamaBackendPort.Store(int32(port))
+					b.ollamaBackendUnconfirmed.Store(false)
+				}
 			}
 			delete(b.settingsManagedBlocked, engine)
 			if changed {
