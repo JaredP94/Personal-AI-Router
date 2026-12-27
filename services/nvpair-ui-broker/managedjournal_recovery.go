@@ -44,6 +44,10 @@ func (b *Broker) managedJournalForEngine(engine string) *managedSettingsMove {
 // managed recovery path, and if so whether it is now safe to use. Neither
 // the initial read nor the manager operation waits on the proxy or port gate.
 func (b *Broker) recoverManagedJournal(ctx context.Context, engine string) (handled, recovered bool) {
+	return b.recoverManagedJournalWithHandoff(ctx, engine, false)
+}
+
+func (b *Broker) recoverManagedJournalWithHandoff(ctx context.Context, engine string, completeHandoff bool) (handled, recovered bool) {
 	if b.liveManagedMove(engine) {
 		return true, false
 	}
@@ -73,29 +77,51 @@ func (b *Broker) recoverManagedJournal(ctx context.Context, engine string) (hand
 	b.managedRecoveryActive[engine] = true
 	gen := b.engineSettingsGenLocked(engine)
 	b.engineConfigMu.Unlock()
-	defer func() {
+	release := func() {
 		b.engineConfigMu.Lock()
 		delete(b.managedRecoveryActive, engine)
 		b.engineConfigMu.Unlock()
+	}
+	defer func() {
+		if release != nil {
+			release()
+		}
 	}()
 
 	// The total allows both resolve callbacks, the advisory file read,
 	// the existing busy delays (3.1s), and a bounded join.
-	ctx, cancel := context.WithTimeout(ctx, managedJournalResolveBudget+rpcWorkerCallTimeout+portFenceTimeout+4*time.Second)
+	managedCtx, cancel := context.WithTimeout(ctx, managedJournalResolveBudget+rpcWorkerCallTimeout+portFenceTimeout+4*time.Second)
 	defer cancel()
 	go func() {
 		select {
 		case <-b.stopping:
 			cancel()
-		case <-ctx.Done():
+		case <-managedCtx.Done():
 		}
 	}()
 	if record != nil && record.Managed != nil {
-		if !b.resolveManagedJournalWithRetry(ctx, parent, engine, record) {
+		if !b.resolveManagedJournalWithRetry(managedCtx, parent, engine, record) {
 			return true, false
 		}
 	}
-	return b.finishManagedJournalRecovery(ctx, parent, engine, gen)
+	handled, recovered = b.finishManagedJournalRecovery(managedCtx, parent, engine, gen)
+	if !handled && completeHandoff {
+		// Only finish can transfer an existing managed block to configure
+		// recovery. Keep ownership of the pending restore until that try
+		// ends, but don't hold up the next engine or keep the port lock.
+		done := release
+		release = nil
+		go func() {
+			if ctx.Err() == nil {
+				b.tryRecoverEngineSettingsForStart(engine)
+			}
+			done()
+			if ctx.Err() == nil && b.managedPortOwnershipReady() {
+				b.restoreLeftOutEngine(engine)
+			}
+		}()
+	}
+	return handled, recovered
 }
 
 func (b *Broker) resolveManagedJournalWithRetry(ctx context.Context, parent, engine string, record *engineSettingsRecord) bool {
@@ -230,7 +256,7 @@ func (b *Broker) refreshManagedJournalRecoveries(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		b.recoverManagedJournal(ctx, engine)
+		b.recoverManagedJournalWithHandoff(ctx, engine, true)
 		if ctx.Err() == nil && b.managedPortOwnershipReady() {
 			b.restoreLeftOutEngine(engine)
 		}

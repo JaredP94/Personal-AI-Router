@@ -420,7 +420,9 @@ func (b *Broker) restoreLeftOutEngine(engine string) {
 	}
 	worker := b.getEngineMgr()
 	b.engineConfigMu.Lock()
-	send := b.restoreLeftOut[engine] && !b.settingsReadBlocked[engine] && !b.settingsManagedBlocked[engine] && worker != nil
+	// A managed refresh can hand its block to configure recovery. Do not
+	// discard the pending restore while that one recovery try is in flight.
+	send := b.restoreLeftOut[engine] && !b.settingsReadBlocked[engine] && !b.settingsManagedBlocked[engine] && !b.managedRecoveryActive[engine] && worker != nil
 	if send && b.settingsRecoveryBlocked[engine] {
 		delete(b.restoreLeftOut, engine) // blocked for another reason now
 		send = false

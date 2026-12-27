@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"nvpair-shared/enginecoord"
 	settings "nvpair-shared/enginesettings"
 )
 
@@ -121,6 +123,200 @@ func TestJournalOpManagedRefreshRetriesLateRestore(t *testing.T) {
 	}
 	if restores.Load() != 1 {
 		t.Errorf("refreshes sent %d restore requests, want 1", restores.Load())
+	}
+}
+
+func TestJournalOpManagedRefreshRecoversHandoff(t *testing.T) {
+	for _, phase := range []string{"failed", "applying"} {
+		for _, on := range []bool{true, false} {
+			for _, succeeds := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/on=%t/recovered=%t", phase, on, succeeds), func(t *testing.T) {
+					checkManagedRefreshHandoff(t, phase, on, succeeds)
+				})
+			}
+		}
+	}
+}
+
+func checkManagedRefreshHandoff(t *testing.T, phase string, on, succeeds bool) {
+	const engine, ordinaryBlocked, other = "ollama", "llamacpp", "lmstudio"
+	peerRecord := recordIn(phase)
+	bystander := recordIn("failed")
+	bystander.Snapshot.Engine = ordinaryBlocked
+	parent, ok := opStore(t, peerRecord, bystander)
+	if !ok {
+		return
+	}
+	desired := fmt.Appendf(nil, `{"engines":{"ollama":%t}}`, on)
+	if err := enginecoord.Update(parent, enginecoord.DesiredState, func([]byte) ([]byte, error) { return desired, nil }); err != nil {
+		t.Fatal("save the fixture's desired engine state")
+	}
+
+	fm := newFakeBrokerManager(t, parent, 11002)
+	b := fm.broker
+	b.ollamaPortReady = make(chan struct{})
+	b.lmstudioPortReady = make(chan struct{})
+	b.markOllamaPortReady()
+	b.markLMStudioPortReady()
+	b.engineConfigMu.Lock()
+	// This broker left Ollama out while it was managed-blocked. The peer
+	// replaced that journal record with a configure record before this pass.
+	b.blockManagedJournalLocked(engine)
+	b.settingsRecoveryBlocked = map[string]bool{ordinaryBlocked: true}
+	b.restoreLeftOut = map[string]bool{engine: true, other: true}
+	b.engineConfigMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered, allow := make(chan struct{}, 1), make(chan struct{})
+	otherRestored := make(chan struct{}, 1)
+	var restored, starts, bystanderCalls atomic.Int32
+	fm.mu.Lock()
+	fm.onNotify = func(method string, raw json.RawMessage) {
+		if method != restoreEnabledEnginesMethod {
+			return
+		}
+		var req settings.RestoreEnabled
+		if json.Unmarshal(raw, &req) != nil || len(req.ExcludedEngines) != len(managedSettingsEngines)-1 {
+			t.Error("deferred restore did not target exactly one engine")
+			return
+		}
+		switch {
+		case !slices.Contains(req.ExcludedEngines, other):
+			select {
+			case otherRestored <- struct{}{}:
+			default:
+				t.Error("duplicate restore of the other engine")
+			}
+		case !slices.Contains(req.ExcludedEngines, engine):
+			restored.Add(1)
+			// The fixture manager, like the real manager, consults its saved
+			// choice. The broker must not turn a restore into a start request.
+			raw, err := enginecoord.Read(parent, enginecoord.DesiredState)
+			var state struct{ Engines map[string]bool }
+			if err != nil || json.Unmarshal(raw, &state) != nil {
+				t.Error("fixture manager could not read desired state")
+				return
+			}
+			if state.Engines[engine] {
+				starts.Add(1)
+			}
+		default:
+			t.Error("refreshed an engine with no pending restore")
+		}
+	}
+	fm.mu.Unlock()
+
+	failure := ""
+	if !succeeds {
+		failure = "fixture configure failed"
+	}
+	fm.setHandler(func(_ context.Context, method string, raw json.RawMessage) (any, *RPCError) {
+		switch method {
+		case "worker/health":
+			return nil, nil
+		case "engine:configure-launch":
+			var cfg settings.Configure
+			if json.Unmarshal(raw, &cfg) != nil || cfg.Resume {
+				t.Error("recovery did not configure with resume disabled")
+			}
+			if cfg.Engine != engine {
+				bystanderCalls.Add(1)
+				return nil, &RPCError{Code: -32000, Message: "no handoff"}
+			}
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-allow:
+			case <-ctx.Done():
+				return nil, &RPCError{Code: -32000, Message: "fixture timed out"}
+			}
+			req := settings.Request{Engine: engine, RequestID: cfg.OperationID}
+			if _, err := fm.relay("admit-attempt", req, ""); err != "" {
+				t.Errorf("handoff recovery admission: %s", err)
+			} else if _, err := fm.relay("settle-attempt", req, failure); err != "" {
+				t.Errorf("handoff recovery settlement: %s", err)
+			}
+			return fm.defaultLaunch(engine, cfg.Settings.ServerPort, cfg.Settings.LaunchText, true), nil
+		default:
+			t.Errorf("unexpected worker call %s", method)
+			return nil, &RPCError{Code: -32000, Message: "unexpected worker call"}
+		}
+	})
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		b.refreshManagedJournalRecoveries(ctx)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-refreshDone:
+		case <-time.After(5 * time.Second):
+			t.Error("refresh did not exit")
+		}
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("refresh did not try configure recovery after handoff")
+	}
+	select {
+	case <-otherRestored:
+	case <-ctx.Done():
+		t.Fatal("handoff recovery prevented refresh of the other engine")
+	}
+	close(allow)
+	// Both successful dispatch and a failed recovery's final refusal clear
+	// the pending restore. Wait for that observable result, not elapsed time.
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		b.engineConfigMu.Lock()
+		pending := b.restoreLeftOut[engine]
+		b.engineConfigMu.Unlock()
+		if !pending {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("handoff left the original restore pending")
+		case <-tick.C:
+		}
+	}
+	select {
+	case <-refreshDone:
+	case <-ctx.Done():
+		t.Fatal("refresh did not finish after configure recovery")
+	}
+	b.refreshManagedJournalRecoveries(ctx)
+	if _, rpcErr, err := fm.worker.Call(ctx, "worker/health", nil); rpcErr != nil || err != nil {
+		t.Fatal("could not fence deferred restore notifications")
+	}
+	if fm.configureCalls.Load() != 1 || bystanderCalls.Load() != 0 {
+		t.Errorf("configure calls=%d, calls without handoff=%d; want 1 and 0", fm.configureCalls.Load(), bystanderCalls.Load())
+	}
+	b.engineConfigMu.Lock()
+	managed, normal := b.settingsManagedBlocked[engine], b.settingsRecoveryBlocked[engine]
+	b.engineConfigMu.Unlock()
+	if managed || normal == succeeds {
+		t.Errorf("managed block=%v, ordinary block=%v after recovery success=%v", managed, normal, succeeds)
+	}
+	wantRestores, wantStarts := int32(0), int32(0)
+	if succeeds {
+		wantRestores = 1
+		if on {
+			wantStarts = 1
+		}
+	}
+	if restored.Load() != wantRestores || starts.Load() != wantStarts {
+		t.Errorf("restores=%d starts=%d; want %d and %d", restored.Load(), starts.Load(), wantRestores, wantStarts)
+	}
+	requireWorld(t, parent, settledFrom(phase, failure), bystander)
+	if after, err := enginecoord.Read(parent, enginecoord.DesiredState); err != nil || string(after) != string(desired) {
+		t.Error("recovery changed the saved on/off choice")
 	}
 }
 
