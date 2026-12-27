@@ -6,10 +6,9 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"time"
 
-	"nvpair-shared/enginecoord"
+	settings "nvpair-shared/enginesettings"
 )
 
 func (b *Broker) engineSettingsBlockedLocked(engine string) bool {
@@ -128,9 +127,7 @@ func (b *Broker) resolveManagedJournalWithRetry(ctx context.Context, parent, eng
 		if out.disposition == managedJournalSettled {
 			return true
 		}
-		// Older and current manager payloads report the wrapped engine-lock
-		// error as a reason string. Only that definite busy refusal retries.
-		if out.disposition != managedJournalRefused || out.reason != fmt.Sprintf("lock engine %q: %s", engine, enginecoord.ErrBusy) || i == len(journalRetryDelays) {
+		if out.disposition != managedJournalRefused || out.failure != settings.ManagedPortBusy || i == len(journalRetryDelays) {
 			return false
 		}
 		timer := time.NewTimer(journalRetryDelays[i])

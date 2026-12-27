@@ -186,7 +186,7 @@ func TestJournalOpManagedRecoveryRetriesButDoesNotChurnAttempts(t *testing.T) {
 			return map[string]int32{"port": port.Load()}, nil
 		case "internal:resolve-managed-port":
 			if resolves.Add(1) == 1 {
-				return settings.ManagedPortResult{Reason: `lock engine "ollama": resource busy`}, nil
+				return settings.ManagedPortResult{Failure: settings.ManagedPortBusy, Reason: "fixture: lock is held"}, nil
 			}
 			var resolve settings.ManagedPortResolution
 			_ = json.Unmarshal(raw, &resolve)

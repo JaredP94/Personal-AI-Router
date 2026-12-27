@@ -41,6 +41,9 @@ func (e *Executor) moveManagedPort(ctx context.Context, p settings.ManagedPortMo
 	st.beginOperation(true)
 	defer st.unlockOperation()
 	err = e.underEngineLock(p.Engine, func(held *enginecoord.EngineLock, lockErr error) error {
+		if errors.Is(lockErr, enginecoord.ErrBusy) {
+			result.Failure = settings.ManagedPortBusy
+		}
 		if err := blocked(held, lockErr); err != nil {
 			return err
 		}
@@ -161,6 +164,9 @@ func (e *Executor) resolveManagedPort(ctx context.Context, p settings.ManagedPor
 		return result
 	}
 	err := e.underEngineLock(p.Engine, func(held *enginecoord.EngineLock, lockErr error) error {
+		if errors.Is(lockErr, enginecoord.ErrBusy) {
+			result.Failure = settings.ManagedPortBusy
+		}
 		if err := blocked(held, lockErr); err != nil {
 			return err
 		}

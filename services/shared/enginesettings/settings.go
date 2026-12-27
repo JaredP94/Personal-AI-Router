@@ -43,6 +43,7 @@ const (
 	ManagedPortSaveFailed    ManagedPortFailure = "save"
 	ManagedPortRestartFailed ManagedPortFailure = "restart"
 	ManagedPortCanceled      ManagedPortFailure = "canceled"
+	ManagedPortBusy          ManagedPortFailure = "busy"
 )
 
 // ManagedPortResult separates begin/reclaim acknowledgment from the on-disk

@@ -172,6 +172,9 @@ func TestSettingsOpManagedJournalBeginRefusals(t *testing.T) {
 			if !ok || r.Begun || r.Settled || r.Reason == "" || b.methods() != want {
 				t.Errorf("refused move: RPC result=%t begun=%t settled=%t reason=%t methods=%q, want %q", ok, r.Begun, r.Settled, r.Reason != "", b.methods(), want)
 			}
+			if (r.Failure == "busy") != (tc == "blocked") {
+				t.Errorf("move refusal incorrectly classified engine-lock busy: %q", r.Failure)
+			}
 			if f.overrideContent(engine) != before || f.serving(engine) != running || f.portOpen(engine, target) || f.seen() != "" {
 				t.Error("refused move had a lifecycle or file effect")
 			}
@@ -183,6 +186,26 @@ func TestSettingsOpManagedJournalBeginRefusals(t *testing.T) {
 				t.Error("refusal took over a new value in memory")
 			}
 		})
+	}
+}
+
+func TestSettingsOpManagedJournalResolveBusyOnlyForEngineLock(t *testing.T) {
+	const engine = "ollama"
+	f := newSettingsFix(t)
+	b := newFakeBroker(f)
+	b.answer = func(settings.Relay) (bool, string) { return true, "fixture: reclaim refused" }
+	args := map[string]any{"engine": engine, "operationId": "managed-fixture"}
+	held := f.lock(engine)
+	busy, ok := managedJournalCall(t, context.Background(), b.m, "internal:resolve-managed-port", args)
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !ok || busy.Failure != "busy" || busy.Begun || b.methods() != "" {
+		t.Errorf("held engine lock did not return a definite busy refusal: %q, methods %q", busy.Failure, b.methods())
+	}
+	refused, ok := managedJournalCall(t, context.Background(), b.m, "internal:resolve-managed-port", args)
+	if !ok || refused.Failure == "busy" || refused.Begun || b.methods() != "reclaim-managed-move" {
+		t.Errorf("reclaim refusal was not distinguished from a busy lock: %q, methods %q", refused.Failure, b.methods())
 	}
 }
 
