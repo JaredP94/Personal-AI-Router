@@ -325,9 +325,15 @@ func readFramesWithStartAuthority(r io.Reader, out chan<- frame, parent *Codec) 
 		}
 		if parent != nil && f.Method == "engine:settings-request" {
 			var relay settings.Relay
-			if json.Unmarshal(f.Params, &relay) == nil && (relay.Method == "prepare-start" || relay.Method == "authorize-start") {
-				_ = parent.Notify("engine:settings-reply", map[string]any{"id": relay.ID, "result": "reconciled-test-generation"})
-				continue
+			if json.Unmarshal(f.Params, &relay) == nil {
+				switch relay.Method {
+				case "prepare-start", "authorize-start":
+					_ = parent.Notify("engine:settings-reply", map[string]any{"id": relay.ID, "result": "reconciled-test-generation"})
+					continue
+				case settings.BeginManagedMove, settings.SettleManagedMove:
+					_ = parent.Notify("engine:settings-reply", map[string]any{"id": relay.ID, "result": nil})
+					continue
+				}
 			}
 		}
 		out <- f

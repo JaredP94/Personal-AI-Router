@@ -33,17 +33,28 @@ func TestManagedPortDoesNotOverwritePeerApply(t *testing.T) {
 				if err != nil || !base.Editable {
 					t.Fatal("the test engine is not editable")
 				}
+				if err := e.persistPort(engine, base.ServerPort); err != nil {
+					t.Fatal("could not save the source port")
+				}
 				client, server := net.Pipe()
 				defer client.Close()
 				defer server.Close()
 				m := NewManager(NewCodec(server), e, nil)
-				prepared := make(chan struct{})
-				e.settingsParent = func(_ context.Context, method string, _ settings.Request, _ string) (json.RawMessage, error) {
-					if method == "prepare-start" {
-						close(prepared)
-						return json.RawMessage(`"managed-grant"`), nil
+				var callbacks []string
+				m.settingsRelay.send = func(method string, params any) error {
+					relay, ok := params.(settings.Relay)
+					if method != "engine:settings-request" || !ok || relay.Request.Engine != engine || relay.Request.RequestID != "move" {
+						return fmt.Errorf("unexpected managed callback")
 					}
-					return json.RawMessage(`null`), nil
+					switch relay.Method {
+					case settings.BeginManagedMove, settings.SettleManagedMove, "authorize-start":
+						callbacks = append(callbacks, relay.Method)
+						raw, _ := json.Marshal(settingsReply{ID: relay.ID, Result: json.RawMessage(`{}`)})
+						m.settingsRelay.reply(raw)
+						return nil
+					default:
+						return fmt.Errorf("unexpected callback method %s", relay.Method)
+					}
 				}
 				state.lockOperation()
 				locked := true
@@ -56,13 +67,8 @@ func TestManagedPortDoesNotOverwritePeerApply(t *testing.T) {
 				defer cancel()
 				id := json.RawMessage(`1`)
 				destination := fixturePort(t)
-				params, _ := json.Marshal(map[string]any{"engine": engine, "port": destination, "expectedSourcePort": base.ServerPort, "operationId": "move"})
+				params, _ := json.Marshal(settings.ManagedPortMove{Engine: engine, Port: destination, ExpectedSourcePort: base.ServerPort, OperationID: "move", Journaled: true})
 				m.handleMessage(ctx, &Message{JSONRPC: "2.0", ID: &id, Method: "internal:set-port", Params: params})
-				select {
-				case <-prepared:
-				case <-ctx.Done():
-					t.Fatal("the move did not reach the start grant")
-				}
 				want := destination
 				if peerApplies {
 					want = fixturePort(t)
@@ -79,8 +85,17 @@ func TestManagedPortDoesNotOverwritePeerApply(t *testing.T) {
 				if err != nil || msg == nil || msg.ID == nil {
 					t.Fatal("could not read the managed move result")
 				}
-				if (msg.Error != nil) != peerApplies {
-					t.Fatal("the managed move did not honor the changed saved source")
+				var result settings.ManagedPortResult
+				if msg.Error != nil || json.Unmarshal(msg.Result, &result) != nil {
+					t.Fatal("invalid journaled result")
+				}
+				if peerApplies {
+					if result.Reason == "" || result.Begun || len(callbacks) != 0 {
+						t.Fatal("the managed move did not refuse the changed source before begin")
+					}
+				} else if result.Reason != "" || !result.Begun || !result.Settled || result.SavedPort != destination ||
+					len(callbacks) != 2 || callbacks[0] != settings.BeginManagedMove || callbacks[1] != settings.SettleManagedMove {
+					t.Fatal("the unchanged source did not permit a settled move")
 				}
 				rt, found, err := e.reg.resolveOverride(dir, engine)
 				if err != nil || !found || rt.Port != want {
@@ -97,13 +112,9 @@ func TestManagedPortCancelJoinsQueuedMove(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 	m := NewManager(NewCodec(server), e, nil)
-	prepared := make(chan struct{})
-	e.settingsParent = func(_ context.Context, method string, _ settings.Request, _ string) (json.RawMessage, error) {
-		if method == "prepare-start" {
-			close(prepared)
-			return json.RawMessage(`"generation"`), nil
-		}
-		return json.RawMessage(`null`), nil
+	m.settingsRelay.send = func(method string, _ any) error {
+		t.Errorf("queued move called the broker: %s", method)
+		return fmt.Errorf("unexpected queued move callback")
 	}
 	st, err := e.state("ollama")
 	if err != nil {
@@ -111,21 +122,17 @@ func TestManagedPortCancelJoinsQueuedMove(t *testing.T) {
 	}
 	before := e.snapshot("ollama", st).Port
 	st.lockOperation()
-	locked := true
-	defer func() {
-		if locked {
-			st.unlockOperation()
-		}
-	}()
+	defer st.unlockOperation()
 	id, cancelID := json.RawMessage(`1`), json.RawMessage(`2`)
-	params, _ := json.Marshal(settings.ManagedPortMove{Engine: "ollama", Port: 11439, ExpectedSourcePort: before, OperationID: "queued"})
-	m.handleMessage(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "internal:set-port", Params: params})
-	select {
-	case <-prepared:
-	case <-time.After(3 * time.Second):
-		t.Fatal("the move did not prepare")
+	params, _ := json.Marshal(settings.ManagedPortMove{Engine: "ollama", Port: fixturePort(t), ExpectedSourcePort: before, OperationID: "queued", Journaled: true})
+	m.handleMessage(t.Context(), &Message{JSONRPC: "2.0", ID: &id, Method: "internal:set-port", Params: params})
+	m.managedPortsMu.Lock()
+	queued := m.managedPorts["queued"]
+	m.managedPortsMu.Unlock()
+	if queued == nil {
+		t.Fatal("the queued move was not registered")
 	}
-	m.handleMessage(context.Background(), &Message{JSONRPC: "2.0", ID: &cancelID, Method: "internal:cancel-set-port", Params: json.RawMessage(`{"operationId":"queued"}`)})
+	m.handleMessage(t.Context(), &Message{JSONRPC: "2.0", ID: &cancelID, Method: "internal:cancel-set-port", Params: json.RawMessage(`{"operationId":"queued"}`)})
 	responses := make(chan *Message, 2)
 	go func() {
 		codec := NewCodec(client)
@@ -134,28 +141,35 @@ func TestManagedPortCancelJoinsQueuedMove(t *testing.T) {
 			responses <- msg
 		}
 	}()
-	select {
-	case msg := <-responses:
-		t.Fatalf("cancellation acknowledged before queued operation joined: %+v", msg)
-	case <-time.After(50 * time.Millisecond):
-	}
-	st.unlockOperation()
-	locked = false
+	// The journaled path aborts the cancellable lock wait and joins without
+	// waiting for the operation that currently owns the lock to finish.
 	for range 2 {
 		select {
 		case msg := <-responses:
-			if msg == nil {
-				t.Fatal("missing cancellation/result response")
+			if msg == nil || msg.ID == nil || msg.Error != nil {
+				t.Fatal("invalid cancellation or move response")
 			}
-			if string(*msg.ID) == "1" && msg.Error == nil {
-				t.Fatal("canceled move succeeded")
-			}
-			if string(*msg.ID) == "2" && msg.Error != nil {
-				t.Fatal("cancellation failed")
+			switch string(*msg.ID) {
+			case "1":
+				var result settings.ManagedPortResult
+				if json.Unmarshal(msg.Result, &result) != nil || result.Reason != context.Canceled.Error() || result.Begun {
+					t.Fatal("queued move did not cancel before begin")
+				}
+			case "2":
+				select {
+				case <-queued.done:
+				default:
+					t.Fatal("cancellation acknowledged before queued operation joined")
+				}
+			default:
+				t.Fatal("unexpected response")
 			}
 		case <-time.After(3 * time.Second):
-			t.Fatal("cancel did not join")
+			t.Fatal("cancel did not join with the operation lock held")
 		}
+	}
+	if _, err := os.Stat(filepath.Join(e.overrideDir, "ollama.json")); !os.IsNotExist(err) {
+		t.Fatal("canceled move wrote an override")
 	}
 	if got := e.snapshot("ollama", st).Port; got != before {
 		t.Fatalf("canceled move changed port to %d", got)

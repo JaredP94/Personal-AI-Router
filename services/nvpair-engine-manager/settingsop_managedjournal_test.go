@@ -34,6 +34,19 @@ type managedJournalReply struct {
 
 func managedJournalCall(t *testing.T, ctx context.Context, m *Manager, method string, params map[string]any) (managedJournalReply, bool) {
 	t.Helper()
+	reply := managedJournalResponse(t, ctx, m, method, params)
+	var result managedJournalReply
+	if reply.Error != nil {
+		return result, false
+	}
+	if err := json.Unmarshal(reply.Result, &result); err != nil {
+		t.Fatal("invalid result")
+	}
+	return result, true
+}
+
+func managedJournalResponse(t *testing.T, ctx context.Context, m *Manager, method string, params map[string]any) Message {
+	t.Helper()
 	ours, theirs := net.Pipe()
 	defer ours.Close()
 	defer theirs.Close()
@@ -61,14 +74,7 @@ func managedJournalCall(t *testing.T, ctx context.Context, m *Manager, method st
 	case <-time.After(time.Second):
 		t.Fatal("reader did not return")
 	}
-	var result managedJournalReply
-	if reply.Error != nil {
-		return result, false
-	}
-	if err := json.Unmarshal(reply.Result, &result); err != nil {
-		t.Fatal("invalid result")
-	}
-	return result, true
+	return reply
 }
 
 func managedJournalArgs(engine string, source, target, listener int) map[string]any {
@@ -493,18 +499,25 @@ func TestSettingsOpManagedJournalAdoptedLMStudio(t *testing.T) {
 	}
 }
 
-func TestSettingsOpManagedJournalOldPath(t *testing.T) {
+func TestSettingsOpRejectsNonJournaledManagedMove(t *testing.T) {
 	const engine = "ollama"
 	f := newSettingsFix(t)
 	f.ready(engine)
 	b := newFakeBroker(f)
 	old, target := f.ports[engine], fixturePort(t)
+	f.writeOverride("ollama.json", fmt.Sprintf(`"port":%d`, old))
+	memory, file, intent := f.settingsSnapshot(engine), f.overrideContent(engine), f.saved()
 	args := managedJournalArgs(engine, old, target, old)
-	delete(args, "journaled")
-	result, ok := managedJournalCall(t, context.Background(), b.m, "internal:set-port", args)
-	if !ok || result.Begun || result.Port != target || b.methods() != "" ||
-		!strings.Contains(f.seen(), "prepare-start-ollama ") || !strings.Contains(f.seen(), "authorize-start-ollama ") {
-		t.Error("legacy call did not apply its ordinary stopped-engine change")
+	args["journaled"] = false
+	reply := managedJournalResponse(t, t.Context(), b.m, "internal:set-port", args)
+	if reply.Error == nil || reply.Error.Code != -32602 {
+		t.Error("non-journaled move did not return invalid params")
+	}
+	if b.methods() != "" || f.seen() != "" {
+		t.Error("rejected move invoked a callback")
+	}
+	if f.settingsSnapshot(engine) != memory || f.overrideContent(engine) != file || f.saved() != intent || f.portOpen(engine, old) || f.portOpen(engine, target) {
+		t.Error("rejected move changed engine state or the override")
 	}
 }
 

@@ -9,15 +9,13 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
-type managedPortOperationKey struct{}
-
 type managedPortMove struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 }
 
 // Managed moves use a broker correlation ID. Cancellation joins the move,
-// including one queued on opMu or waiting for the prepare-start relay.
+// including one queued on opMu or waiting for a journal callback.
 func (m *Manager) startManagedPort(ctx context.Context, msg *Message) {
 	var p settings.ManagedPortMove
 	if !m.parse(msg, &p) {
@@ -27,15 +25,16 @@ func (m *Manager) startManagedPort(ctx context.Context, msg *Message) {
 		_ = m.codec.RespondError(msg.ID, -32602, "engine, destination port, source port and operationId are required")
 		return
 	}
-	if p.Journaled && (p.ExpectedListenerPort < 0 || p.ExpectedListenerPort > 65535) {
+	if !p.Journaled {
+		_ = m.codec.RespondError(msg.ID, -32602, "journaled managed port move is required")
+		return
+	}
+	if p.ExpectedListenerPort < 0 || p.ExpectedListenerPort > 65535 {
 		_ = m.codec.RespondError(msg.ID, -32602, "expected listener port must be zero or a valid port")
 		return
 	}
 	m.startManagedPortOperation(ctx, msg, p.OperationID, func(ctx context.Context) (any, error) {
-		if p.Journaled {
-			return m.exec.moveManagedPort(ctx, p, m.managedPortCallback), nil
-		}
-		return m.exec.setPort(ctx, p.Engine, p.Port, p.ExpectedSourcePort)
+		return m.exec.moveManagedPort(ctx, p, m.managedPortCallback), nil
 	})
 }
 
@@ -54,7 +53,7 @@ func (m *Manager) startManagedPortResolution(ctx context.Context, msg *Message) 
 }
 
 func (m *Manager) startManagedPortOperation(ctx context.Context, msg *Message, id string, run func(context.Context) (any, error)) {
-	ctx, cancel := context.WithCancel(context.WithValue(ctx, managedPortOperationKey{}, id))
+	ctx, cancel := context.WithCancel(ctx)
 	move := &managedPortMove{cancel: cancel, done: make(chan struct{})}
 	m.managedPortsMu.Lock()
 	if m.managedPorts == nil {
