@@ -718,16 +718,70 @@ func TestCutoverSecondBrokerStartsAroundForeignApply(t *testing.T) {
 			if err != nil {
 				t.Fatal("resolve override file")
 			}
-			read := func(path string) string {
+			read := func(path string) []byte {
 				t.Helper()
 				data, err := os.ReadFile(path)
 				if err != nil || len(data) == 0 {
-					t.Fatal("could not read saved settings")
+					t.Fatalf("could not read %s", filepath.Base(path))
 				}
-				return string(data)
+				return data
 			}
-			settled, saved := read(journal), read(override)
+			readRecords := func() map[string]json.RawMessage {
+				t.Helper()
+				var records map[string]json.RawMessage
+				if json.Unmarshal(read(journal), &records) != nil || records == nil {
+					t.Fatal("could not decode the settings journal")
+				}
+				return records
+			}
+			settled, saved := readRecords(), string(read(override))
+			if settled["ollama"] == nil {
+				t.Fatal("settled Ollama journal entry is missing")
+			}
+			checkSaved := func(stage string) {
+				t.Helper()
+				after := readRecords()
+				if string(after["ollama"]) != string(settled["ollama"]) {
+					t.Errorf("%s: start changed the Ollama journal entry", stage)
+				}
+				if string(read(override)) != saved {
+					t.Errorf("%s: start changed ollama.json", stage)
+				}
+				for engine, raw := range settled {
+					if engine != "ollama" && string(after[engine]) != string(raw) {
+						t.Errorf("%s: existing %s journal entry changed or disappeared", stage, engine)
+					}
+				}
+				// Startup refresh can first-seed another engine in the same
+				// file. It must not change any choice that was already saved.
+				for engine, raw := range after {
+					if _, existed := settled[engine]; existed {
+						continue
+					}
+					switch engine {
+					case "lmstudio", "omlx", "llamacpp":
+					default:
+						t.Errorf("%s: unexpected new journal entry for %s", stage, engine)
+						continue
+					}
+					var seed struct {
+						cutoverRecord
+						Managed  *struct{}                  `json:"managed"`
+						Explicit bool                       `json:"explicit"`
+						Resume   bool                       `json:"resume"`
+						Previous settings.Config            `json:"previous"`
+						Receipts map[string]json.RawMessage `json:"receipts"`
+					}
+					if json.Unmarshal(raw, &seed) != nil || seed.Snapshot.Engine != engine ||
+						seed.Snapshot.Phase != "idle" || seed.Snapshot.Revision != 1 || seed.Snapshot.AppliedRevision != 1 ||
+						seed.Attempt != "" || seed.Managed != nil || seed.Explicit || seed.Resume || seed.Snapshot.RequestID != "" ||
+						seed.Previous != (settings.Config{}) || len(seed.Receipts) != 0 {
+						t.Errorf("%s: new %s journal entry is not a clean first mirror seed", stage, engine)
+					}
+				}
+			}
 			msg := two.call("engine:start", start)
+			checkSaved("at start reply")
 			if msg.Error == nil && !active {
 				t.Fatal("the second broker started despite its earlier recovery block and the first broker's live proxy")
 			}
@@ -766,9 +820,7 @@ func TestCutoverSecondBrokerStartsAroundForeignApply(t *testing.T) {
 					t.Fatalf("broker %s did not see the settled revision", broker.name)
 				}
 			}
-			if read(journal) != settled || read(override) != saved {
-				t.Fatal("start changed the journal or override")
-			}
+			checkSaved("after start and snapshot agreement")
 		})
 	}
 }
