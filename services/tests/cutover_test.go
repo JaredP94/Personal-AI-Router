@@ -501,8 +501,19 @@ func TestCutoverEngineLeftOutAtStart(t *testing.T) {
 					return failure == "" && now.Running && now.EffectiveServerPort == now.Settings.ServerPort &&
 						now.EffectiveProxyPort != now.EffectiveServerPort
 				})
-			} else if h.engineRuns() {
-				t.Fatal("an engine that was saved off started")
+			} else {
+				// The marker above acknowledges dispatch, not handling. Observe
+				// through the async restore window before stopping the broker.
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					if h.engineRuns() {
+						t.Fatal("an engine that was saved off started")
+					}
+					if !time.Now().Before(deadline) {
+						break
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
 			}
 			if h.desired("ollama") != on {
 				t.Fatal("the saved choice changed")

@@ -69,6 +69,7 @@ type settingsHarness struct {
 	savedPort       atomic.Int32
 	b               *Broker
 	notifications   chan *Message
+	restoreRequests atomic.Int32
 	applies         atomic.Int32
 	starts          atomic.Int32
 	fail            atomic.Bool
@@ -221,6 +222,9 @@ func newSettingsHarness(t *testing.T) *settingsHarness {
 				return
 			}
 			if !msg.IsRequest() {
+				if msg.Method == restoreEnabledEnginesMethod {
+					h.restoreRequests.Add(1)
+				}
 				h.notifications <- msg
 				continue
 			}

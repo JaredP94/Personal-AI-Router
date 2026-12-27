@@ -314,12 +314,24 @@ func TestLateFirstRecordOfAnotherProcessIsRepaired(t *testing.T) {
 	}
 }
 
-func noRestorePending(t *testing.T, b *Broker) {
+func noRestorePending(t *testing.T, h *settingsHarness, wantRequests int32) {
 	t.Helper()
+	b := h.b
 	b.engineConfigMu.Lock()
-	defer b.engineConfigMu.Unlock()
-	if len(b.restoreLeftOut) != 0 {
+	pending := len(b.restoreLeftOut)
+	b.engineConfigMu.Unlock()
+	if pending != 0 {
 		t.Fatal("a restore is still pending")
+	}
+	// The fixture reads requests and notifications in order. Wait for a
+	// reply so all preceding restore frames have been counted.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := b.settingsWorkerCall(ctx, "engine:get-launch", map[string]string{"engine": "ollama"}, nil); err != nil {
+		t.Fatal("could not confirm delivery of prior manager requests")
+	}
+	if got := h.restoreRequests.Load(); got != wantRequests {
+		t.Fatalf("sent %d restore requests, want %d", got, wantRequests)
 	}
 }
 
@@ -366,7 +378,7 @@ func TestEnginesLeftOutAtStartAreRestoredOnce(t *testing.T) {
 		b.wakeEngineRefresh("settings")
 		return !blockedEngine(b, "ollama")
 	})
-	noRestorePending(t, b)
+	noRestorePending(t, h, 1+int32(len(managedSettingsEngines)))
 }
 
 func TestReplacedProxyEndsItsBindFailure(t *testing.T) {
