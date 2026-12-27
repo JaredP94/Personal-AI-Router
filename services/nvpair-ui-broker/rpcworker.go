@@ -48,6 +48,20 @@ func (w *rpcWorker) exited() bool {
 	}
 }
 
+// disconnected reports whether the control peer is gone, even if the worker
+// process has not been reaped yet.
+func (w *rpcWorker) disconnected() bool {
+	if w.exited() || w.peer == nil {
+		return true
+	}
+	select {
+	case <-w.peer.Done():
+		return true
+	default:
+		return false
+	}
+}
+
 func (w *rpcWorker) PID() int { return w.cmd.Process.Pid }
 
 func (w *rpcWorker) Health(ctx context.Context) error { return healthCall(ctx, w.peer) }

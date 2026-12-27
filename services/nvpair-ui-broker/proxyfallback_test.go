@@ -5,10 +5,12 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"nvpair-shared/appdir"
 	settings "nvpair-shared/enginesettings"
@@ -208,6 +210,63 @@ func TestProxyFallbackInventoryReleasesSettingsLock(t *testing.T) {
 	finish()
 	if !<-unlocked {
 		t.Fatal("settings lock held during inventory worker call")
+	}
+}
+
+func TestProxyFallbackWhenManagerPeerCloses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"already-closed", 12405},
+		{"closes-during-inventory", 12405},
+		{"live-RPC-error", 0},
+		{"live-timeout", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateOllamaHostTestConfig(t)
+			worker, codec := newTestRPCWorkerPipe(t)
+			worker.done = make(chan struct{}) // The process has not been reaped.
+			b := &Broker{regCache: relay.NewRegistrationCache(), engineSettings: map[string]*engineSettingsRecord{
+				"omlx": {Snapshot: settings.Snapshot{Settings: settings.Config{ServerPort: 12401, ProxyPort: 12402}},
+					Previous: settings.Config{ServerPort: 12403}},
+			}}
+			b.regCache.Register(noderec.RegisterParams{Service: noderec.ServiceNodeInfo, Port: 12404})
+			b.setEngineMgr(worker)
+			ready := make(chan error, 1)
+			if tc.name == "already-closed" {
+				worker.peer.Close()
+				ready <- nil
+			} else {
+				go func() {
+					msg, err := codec.Read()
+					if err == nil && msg.Method != "engine:configured-ports" {
+						err = fmt.Errorf("unexpected manager method %s", msg.Method)
+					}
+					if err == nil {
+						switch tc.name {
+						case "closes-during-inventory":
+							worker.peer.Close()
+						case "live-RPC-error":
+							err = codec.RespondError(msg.ID, -32603, "inventory unavailable")
+						}
+					}
+					ready <- err
+				}()
+			}
+			got := b.nextProxyFallbackPort("lmstudio", 12400, []int{12400}, func(int) bool { return true })
+			select {
+			case err := <-ready:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("manager did not receive the inventory request")
+			}
+			if got != tc.want {
+				t.Fatalf("fallback port = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
 
