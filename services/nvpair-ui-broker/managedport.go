@@ -165,7 +165,7 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 		var status ollamaPortStatus
 		var known bool
 		current := b.ollamaPortIOUnlockedLocked(func() {
-			status, known = b.ollamaPortStatusWithRetry(state.worker)
+			status, known = b.enginePortStatusWithRetry(state.worker, "ollama", 0)
 		})
 		if !current {
 			b.engineConfigMu.Unlock()
@@ -206,16 +206,20 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 // ollamaStatusBudget bounds all attempts together, calls included.
 const ollamaStatusBudget = 15 * time.Second
 
-// ollamaPortStatusWithRetry asks one manager for Ollama's configured port. It
-// gives up early once that manager is replaced. No lock may be held for it.
-func (b *Broker) ollamaPortStatusWithRetry(worker *rpcWorker) (ollamaPortStatus, bool) {
+// enginePortStatusWithRetry uses the same bounded cadence for both engines.
+// It gives up once the captured manager is replaced; probePort preserves
+// LM Studio's separate compatibility-listener probe during planning.
+func (b *Broker) enginePortStatusWithRetry(worker *rpcWorker, engine string, probePort int) (ollamaPortStatus, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), ollamaStatusBudget)
 	defer cancel()
-	params := settingsJSON(map[string]string{"engine": "ollama"})
+	params := settingsJSON(struct {
+		Engine string `json:"engine"`
+		Port   int    `json:"port,omitempty"`
+	}{engine, probePort})
 	for attempt := 0; ; attempt++ {
 		result, rpcErr, err := worker.Call(ctx, "engine:status", params)
 		var status ollamaPortStatus
-		if err == nil && rpcErr == nil && json.Unmarshal(result, &status) == nil && status.Port > 0 {
+		if err == nil && rpcErr == nil && json.Unmarshal(result, &status) == nil && status.Port > 0 && b.getEngineMgr() == worker {
 			return status, true
 		}
 		if attempt == len(journalRetryDelays) || b.getEngineMgr() != worker {

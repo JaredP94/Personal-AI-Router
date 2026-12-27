@@ -77,13 +77,13 @@ func TestRepairIsRepeatedAfterAFailedJournalRead(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
 	openPortGates(b)
-	b.savedPortsRepaired = make(chan struct{})
+	b.initSavedPortMigration()
 	setLaunchPort(h, 11435)
 	h.savedPort.Store(11435)
 	path := breakJournal(t, b)
 	b.restoreEnabledEnginesAfterPortGate(context.Background())
-	if !isClosed(b.savedPortsRepaired) {
-		t.Fatal("the first repair pass did not end")
+	if b.portMigrationOver("ollama") {
+		t.Fatal("an unreadable journal completed migration")
 	}
 	repairJournal(t, path)
 	seedRecord(t, b, "ollama", settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: 12345})
@@ -109,7 +109,7 @@ func TestRepairIsRepeatedAfterAFailedOverrideRead(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
 	openPortGates(b)
-	b.savedPortsRepaired = make(chan struct{})
+	b.initSavedPortMigration()
 	var answers atomic.Bool
 	b.setEngineMgr(statusWorker(t, func(method string) (any, string) {
 		if method != "engine:saved-port" {
@@ -135,7 +135,7 @@ func TestRepairIsRepeatedAfterAFailedOverrideRead(t *testing.T) {
 func TestNoFirstRecordBeforeTheFirstRepairPass(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
-	b.savedPortsRepaired = make(chan struct{})
+	b.initSavedPortMigration()
 	setLaunchPort(h, managedOllamaFacadePort)
 	if got := cutoverGet(t, h); got.Settings.ServerPort != managedOllamaFacadePort || got.Revision != 0 {
 		t.Fatalf("answer before the pass: port %d revision %d", got.Settings.ServerPort, got.Revision)
@@ -144,7 +144,7 @@ func TestNoFirstRecordBeforeTheFirstRepairPass(t *testing.T) {
 		t.Fatal("a first record was saved before the first repair pass was over")
 	}
 	// The pass ends between the read of the port and the save.
-	hook := func() { close(b.savedPortsRepaired) }
+	hook := func() { b.repairSavedPorts(context.Background()) }
 	h.onGetLaunch.Store(&hook)
 	cutoverGet(t, h)
 	h.onGetLaunch.Store(nil)
@@ -217,7 +217,7 @@ func TestLateFirstReadDoesNotSaveTheOldPort(t *testing.T) {
 	saveSettingsHarnessProxyPort(t, "ollama", managedOllamaFacadePort)
 	b.lmstudioPortReady = make(chan struct{})
 	close(b.lmstudioPortReady)
-	b.savedPortsRepaired = make(chan struct{})
+	b.initSavedPortMigration()
 	worker, asked, release := lateLaunchManager(t, managedOllamaFacadePort)
 	b.setEngineMgr(worker)
 	released := false
@@ -247,8 +247,8 @@ func TestLateFirstReadDoesNotSaveTheOldPort(t *testing.T) {
 		t.Fatalf("the managed move did not finish: backend %d", b.ollamaBackendPort.Load())
 	}
 	b.restoreEnabledEnginesAfterPortGate(context.Background())
-	if !isClosed(b.savedPortsRepaired) {
-		t.Fatal("the first repair pass did not end")
+	if !b.portMigrationOver("ollama") {
+		t.Fatal("Ollama migration did not finish")
 	}
 	close(release)
 	released = true
@@ -278,11 +278,11 @@ func TestLateFirstRecordOfAnotherProcessIsRepaired(t *testing.T) {
 			h := newSettingsHarness(t)
 			b := h.b
 			openPortGates(b)
-			b.savedPortsRepaired = make(chan struct{})
+			b.initSavedPortMigration()
 			setLaunchPort(h, 11435)
 			h.savedPort.Store(11435)
 			b.restoreEnabledEnginesAfterPortGate(context.Background())
-			if !isClosed(b.savedPortsRepaired) || hasRecord(t, b, "ollama") {
+			if !b.portMigrationOver("ollama") || hasRecord(t, b, "ollama") {
 				t.Fatal("the first repair pass did not end without a record")
 			}
 			seedRecord(t, b, "ollama", settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: 12345})

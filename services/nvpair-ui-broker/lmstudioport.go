@@ -48,7 +48,10 @@ func planManagedLMStudioPorts(enabled bool, st ollamaPortStatus, available func(
 
 func (b *Broker) markLMStudioPortReady() {
 	if b.lmstudioPortReady != nil {
-		b.lmstudioPortReadyOnce.Do(func() { close(b.lmstudioPortReady) })
+		b.lmstudioPortReadyOnce.Do(func() {
+			close(b.lmstudioPortReady)
+			b.wakeEngineRefresh("lmstudio")
+		})
 	}
 }
 
@@ -167,16 +170,8 @@ func (b *Broker) cacheLMStudioPortStatus() (ollamaPortStatus, bool) {
 	if em == nil {
 		return ollamaPortStatus{}, false
 	}
-	params, _ := json.Marshal(map[string]string{"engine": "lmstudio"})
-	result, rpcErr, err := em.Call(context.Background(), "engine:status", params)
-	if err != nil || rpcErr != nil {
-		return ollamaPortStatus{}, false
-	}
-	var st ollamaPortStatus
-	if json.Unmarshal(result, &st) != nil {
-		return ollamaPortStatus{}, false
-	}
-	if st.Port <= 0 {
+	st, ok := b.enginePortStatusWithRetry(em, "lmstudio", 0)
+	if !ok {
 		return st, false
 	}
 	b.lmstudioBackendPort.Store(int32(st.Port))
@@ -243,23 +238,13 @@ func (b *Broker) prepareManagedLMStudioFacadeWithPortCheck(portAvailable func(in
 		return
 	}
 
-	params, _ := json.Marshal(map[string]any{"engine": "lmstudio", "port": managedLMStudioFacadePort})
-	result, rpcErr, err = em.Call(context.Background(), "engine:status", params)
-	if err != nil || rpcErr != nil {
+	st, ok := b.enginePortStatusWithRetry(em, "lmstudio", managedLMStudioFacadePort)
+	if !ok {
 		if !policy.Value {
 			b.configureUnmanagedLMStudioFacade()
 			return
 		}
 		_, _ = b.blockManagedLMStudioFacade("LM Studio status could not be verified", nil)
-		return
-	}
-	var st ollamaPortStatus
-	if json.Unmarshal(result, &st) != nil {
-		if !policy.Value {
-			b.configureUnmanagedLMStudioFacade()
-			return
-		}
-		_, _ = b.blockManagedLMStudioFacade("LM Studio status could not be decoded", nil)
 		return
 	}
 	if st.Port > 0 {

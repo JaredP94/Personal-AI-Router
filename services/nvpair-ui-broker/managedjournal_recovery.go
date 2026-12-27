@@ -204,6 +204,9 @@ func (b *Broker) skipPlannerForManagedJournal(engine string) bool {
 
 func (b *Broker) refreshManagedJournalRecoveries(ctx context.Context) {
 	for _, engine := range managedSettingsEngines {
+		if ctx.Err() != nil {
+			return
+		}
 		if handled, recovered := b.recoverManagedJournal(ctx, engine); handled && recovered && b.managedPortOwnershipReady() {
 			b.restoreLeftOutEngine(engine)
 		}

@@ -145,7 +145,10 @@ func (b *Broker) recordBlockedOllamaFacade(reason string) {
 
 func (b *Broker) markOllamaPortReady() {
 	if b.ollamaPortReady != nil {
-		b.ollamaPortReadyOnce.Do(func() { close(b.ollamaPortReady) })
+		b.ollamaPortReadyOnce.Do(func() {
+			close(b.ollamaPortReady)
+			b.wakeEngineRefresh("ollama")
+		})
 	}
 }
 
@@ -603,7 +606,7 @@ func (b *Broker) confirmOllamaBackend() {
 	if worker == nil || !b.ollamaBackendUnconfirmed.Load() {
 		return
 	}
-	status, known := b.ollamaPortStatusWithRetry(worker)
+	status, known := b.enginePortStatusWithRetry(worker, "ollama", 0)
 	if known {
 		b.commitConfirmedOllamaBackend(worker, status.Port)
 	}

@@ -616,6 +616,9 @@ func (b *Broker) checkSettingsCandidate(ctx context.Context, p settings.Request,
 const settingsRevisionChanged = "settings changed on this device; reload before applying"
 
 func (b *Broker) previewEngineSettings(ctx context.Context, p settings.Request, caller string) (settings.Preview, error) {
+	if !b.portMigrationOver(p.Engine) {
+		return settings.Preview{}, errors.New(portSetupInProgress)
+	}
 	if p.ExpectedRevision == 0 {
 		return settings.Preview{}, errors.New(settingsRevisionChanged)
 	}
@@ -665,6 +668,9 @@ func (b *Broker) previewEngineSettings(ctx context.Context, p settings.Request, 
 }
 
 func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings.Request, caller string, timing settingsApplyTiming) (receipt settingsReceipt, resultErr error) {
+	if !b.portMigrationOver(p.Engine) {
+		return settingsReceipt{}, errors.New(portSetupInProgress)
+	}
 	if p.ExpectedRevision == 0 {
 		return settingsReceipt{}, errors.New(settingsRevisionChanged)
 	}
@@ -1385,7 +1391,7 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 		return settings.Snapshot{}, false, fmt.Errorf("this engine does not support settings")
 	}
 	// Decided before the port is read: a move may finish in between.
-	savesFirst := b.firstRepairOver()
+	savesFirst := b.portMigrationOver(engine)
 	var launch settings.LaunchState
 	if err := b.settingsWorkerCall(ctx, "engine:get-launch", map[string]string{"engine": engine}, &launch); err != nil {
 		return settings.Snapshot{}, false, err
@@ -1416,7 +1422,7 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 	if provisional {
 		projected.Snapshot.Revision, projected.Snapshot.AppliedRevision = 0, 0
 	}
-	if provisional || record.Managed != nil {
+	if !savesFirst || record.Managed != nil {
 		projected.Snapshot.Editable = false
 		projected.Snapshot.Reason = portSetupInProgress
 	}
@@ -1510,18 +1516,19 @@ func (b *Broker) getEngineSettings(ctx context.Context, p settings.Request, call
 }
 
 func (b *Broker) refreshEngineSettings(ctx context.Context) {
+	// Neither migration waits for the other engine or its proxy gate.
+	// Serve joins this owner, which in turn joins both canceled checks.
+	var migrations sync.WaitGroup
+	defer migrations.Wait()
+	for _, engine := range []string{"ollama", "lmstudio"} {
+		migrations.Go(func() {
+			b.runEngineRefresh(ctx, engine+"-migration", func() { b.checkSavedPort(ctx, engine) })
+		})
+	}
 	if !b.waitForManagedPortOwnership(ctx) {
 		return
 	}
-	if b.savedPortsRepaired != nil {
-		select {
-		case <-ctx.Done():
-			return
-		case <-b.savedPortsRepaired:
-		}
-	}
 	b.runEngineRefresh(ctx, "settings", func() {
-		b.repeatSavedPortRepair(ctx)
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		changed, read := b.refreshSettingsSnapshots(readCtx, managedSettingsEngines)

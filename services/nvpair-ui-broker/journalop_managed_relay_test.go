@@ -66,6 +66,89 @@ func TestJournalOpManagedRelay(t *testing.T) {
 	}
 }
 
+func TestJournalOpPortMigrationIsPerEngine(t *testing.T) {
+	parent, ok := opStore(t, journalRecord("ollama", managedSource, 11002), journalRecord("lmstudio", 12001, 12002))
+	if !ok {
+		return
+	}
+	fm := newFakeBrokerManager(t, parent, 11002)
+	b := fm.broker
+	b.initSavedPortMigration()
+	b.ollamaPortReady = make(chan struct{})
+	b.lmstudioPortReady = make(chan struct{})
+	var restores, launchCalls atomic.Int32
+	migrationProjection := make(chan struct{}, 1)
+	fm.setHandler(func(_ context.Context, method string, raw json.RawMessage) (any, *RPCError) {
+		var req settings.Request
+		_ = json.Unmarshal(raw, &req)
+		switch method {
+		case "engine:get-launch":
+			launchCalls.Add(1)
+			if req.Engine == "ollama" && b.portMigrationOver(req.Engine) {
+				select {
+				case migrationProjection <- struct{}{}:
+				default:
+				}
+			}
+			return fm.defaultLaunch(req.Engine, managedSource, "one", true), nil
+		case "engine:saved-port":
+			if req.Engine == "ollama" {
+				return map[string]int{"port": managedSource}, nil
+			}
+			return nil, &RPCError{Code: -32000, Message: "fixture could not read LM Studio port"}
+		case "engine:restore-enabled":
+			restores.Add(1)
+			return nil, nil
+		default:
+			return nil, &RPCError{Code: -32000, Message: "unexpected worker call"}
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	get := func(engine string) settings.Snapshot {
+		t.Helper()
+		s, err := b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	before := get("ollama")
+	if before.Editable || before.Reason != portSetupInProgress || before.Revision != 1 {
+		t.Error("an existing record was editable before its first migration")
+	}
+	p := settings.Request{Engine: "ollama", RequestID: "too-soon", ExpectedRevision: 1, Settings: before.Settings}
+	calls := launchCalls.Load()
+	if _, err := b.previewEngineSettings(ctx, p, ""); err == nil || err.Error() != portSetupInProgress {
+		t.Error("preview did not refuse pending migration")
+	}
+	if _, err := b.applyEngineSettings(ctx, p, ""); err == nil || err.Error() != portSetupInProgress {
+		t.Error("apply did not refuse pending migration")
+	}
+	if launchCalls.Load() != calls {
+		t.Error("pending migration reached settings worker calls")
+	}
+	// Exercise the live refresh path while the shared startup gate remains
+	// closed: only the Ollama gate opens, and no restore is requested.
+	go b.refreshEngineSettings(ctx)
+	b.markOllamaPortReady()
+	select {
+	case <-migrationProjection:
+	case <-ctx.Done():
+		t.Fatal("Ollama migration did not publish without LM Studio")
+	}
+	after := get("ollama")
+	if !after.Editable || after.Revision != before.Revision || after.Sequence <= before.Sequence {
+		t.Error("Ollama did not publish its editable state at the same revision")
+	}
+	b.markLMStudioPortReady()
+	b.repeatSavedPortRepair(ctx)
+	lm := get("lmstudio")
+	if lm.Editable || lm.Reason != portSetupInProgress || lm.Revision != 1 || restores.Load() != 0 || !get("ollama").Editable {
+		t.Error("failed LM Studio migration became editable or affected the other engine")
+	}
+}
+
 func TestJournalOpManagedRecoveryRetriesButDoesNotChurnAttempts(t *testing.T) {
 	parent, ok := opStore(t)
 	if !ok {

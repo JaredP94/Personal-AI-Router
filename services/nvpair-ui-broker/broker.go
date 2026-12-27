@@ -207,7 +207,8 @@ type Broker struct {
 	managedRecoveryActive     map[string]bool    // guarded by engineConfigMu
 	stopping                  <-chan struct{}    // closed at shutdown; set by Serve
 	settingsReadBlocked       map[string]bool    // blocked only by a failed read; guarded by engineConfigMu
-	savedPortsRepaired        chan struct{}      // closed after the first repair pass at start
+	savedPortMigrationPending atomic.Uint32      // pending per-engine bits; read within admission without a lock
+	savedPortCheckActive      map[string]bool    // guarded by engineConfigMu
 	savedPortsUnrepaired      map[string]bool    // engines whose repair did not succeed yet; guarded by engineConfigMu
 	restoreLeftOut            map[string]bool    // left out of the restore at start by a failed read; guarded by engineConfigMu
 	testBeforeBackendPush     func(healthy bool) // test barrier between a push decision and the push
@@ -582,9 +583,9 @@ func NewBroker(codec *Codec, paths workerPaths) *Broker {
 		metricsWake:             make(chan struct{}, 1),
 		nodeMetricsPushInterval: nodeMetricsPushIntervalDefault,
 		ollamaPortReady:         make(chan struct{}),
-		savedPortsRepaired:      make(chan struct{}),
 		lmstudioPortReady:       make(chan struct{}),
 	}
+	b.initSavedPortMigration()
 	b.relayDir.Authorize = b.authorizedDirectoryNode
 	b.initWorkerRegistry()
 	return b
@@ -755,16 +756,13 @@ func (b *Broker) requestEngineRestore(w *rpcWorker, excluded []string) {
 }
 
 func (b *Broker) restoreEnabledEnginesAfterPortGate(ctx context.Context) bool {
-	if !b.waitForManagedPortOwnership(ctx) {
+	if !b.waitForManagedPortOwnership(ctx) || ctx.Err() != nil {
 		return false
 	}
 	excluded := b.recoverEngineSettings()
 	b.noteLeftOutOfRestore(excluded)
 	b.requestEngineRestore(b.getEngineMgr(), excluded)
 	b.repairSavedPorts(ctx)
-	if b.savedPortsRepaired != nil {
-		close(b.savedPortsRepaired)
-	}
 	return true
 }
 
@@ -2181,8 +2179,25 @@ func (b *Broker) Serve(ctx context.Context) error {
 	// Bound how long a lost terminal event can keep a remote workload displaying
 	// as in-flight. Independent of persistence above: it guards the live set.
 	go b.runStaleWorkloadSweep(ctx)
-	go b.refreshEngineSettings(ctx)
-	go b.runEngineRefresh(ctx, "managed-settings", func() { b.refreshManagedJournalRecoveries(ctx) })
+	// The settings loops can open the journal even on an empty home. Join
+	// them before Serve returns so cancellation cannot race directory teardown.
+	var settingsWork sync.WaitGroup
+	settingsWork.Go(func() { b.refreshEngineSettings(ctx) })
+	settingsWork.Go(func() {
+		b.runEngineRefresh(ctx, "managed-settings", func() { b.refreshManagedJournalRecoveries(ctx) })
+	})
+	defer func() {
+		cancel()
+		done := make(chan struct{})
+		go func() { settingsWork.Wait(); close(done) }()
+		timer := time.NewTimer(teardownWait(portFenceTimeout))
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			slog.Warn("engine settings shutdown join timed out")
+		}
+	}()
 
 	// Push the per-node inference metrics on a coalescing cadence: at most
 	// one snapshot per second, however many completions arrived in between.
@@ -2246,7 +2261,9 @@ func (b *Broker) Serve(ctx context.Context) error {
 
 	// Ownership gates remain closed through retries and open only on readiness
 	// or terminal exhaustion/missing, never just a transient spawn failure.
-	go b.runEngineAvailabilityAfterPortGates(ctx, b.runAutoAdvertise, b.runAutoAdvertiseLMStudio, b.runAutoAdvertiseOMLX)
+	settingsWork.Go(func() {
+		b.runEngineAvailabilityAfterPortGates(ctx, b.runAutoAdvertise, b.runAutoAdvertiseLMStudio, b.runAutoAdvertiseOMLX)
+	})
 	b.startWorker("workload-manager")
 	b.startWorker("manual-nodes")
 	b.startWorker("cluster-manager")

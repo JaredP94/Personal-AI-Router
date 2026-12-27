@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"log/slog"
-	"maps"
 	settings "nvpair-shared/enginesettings"
 	serviceerrors "nvpair-shared/errors"
 	"slices"
@@ -143,46 +142,123 @@ func (b *Broker) followManagedMove(engine string, from, to int) bool {
 	return err == nil
 }
 
-// repairSavedPorts is the first repair pass over records a managed move left
-// behind. An engine it could not check stays due for repeatSavedPortRepair.
-func (b *Broker) repairSavedPorts(ctx context.Context) {
+func (b *Broker) initSavedPortMigration() {
 	b.engineConfigMu.Lock()
-	b.savedPortsUnrepaired = map[string]bool{"ollama": true, "lmstudio": true}
-	b.engineConfigMu.Unlock()
+	defer b.engineConfigMu.Unlock()
+	if b.savedPortsUnrepaired == nil {
+		b.savedPortMigrationPending.Store(portMigrationBit("ollama") | portMigrationBit("lmstudio"))
+		b.savedPortsUnrepaired = map[string]bool{"ollama": true, "lmstudio": true}
+		b.savedPortCheckActive = make(map[string]bool)
+	}
+}
+
+func (b *Broker) repairSavedPorts(ctx context.Context) {
+	b.initSavedPortMigration()
 	b.repeatSavedPortRepair(ctx)
 }
 
-// repeatSavedPortRepair repairs the engines that are still due, once each.
 func (b *Broker) repeatSavedPortRepair(ctx context.Context) {
-	b.engineConfigMu.Lock()
-	due := maps.Clone(b.savedPortsUnrepaired)
-	b.engineConfigMu.Unlock()
-	if len(due) == 0 {
+	for _, engine := range []string{"ollama", "lmstudio"} {
+		b.checkSavedPort(ctx, engine)
+	}
+}
+
+func (b *Broker) checkSavedPort(ctx context.Context, engine string) {
+	if ctx.Err() != nil {
 		return
 	}
+	ready := b.ollamaPortReady
+	if engine == "lmstudio" {
+		ready = b.lmstudioPortReady
+	}
+	if ready != nil {
+		select {
+		case <-ready:
+		default:
+			return
+		}
+	}
+	b.engineConfigMu.Lock()
+	migrating, due := !b.portMigrationOver(engine), b.savedPortsUnrepaired[engine]
+	if (!migrating && !due) || b.savedPortCheckActive[engine] {
+		b.engineConfigMu.Unlock()
+		return
+	}
+	b.savedPortCheckActive[engine] = true
+	b.engineConfigMu.Unlock()
+	defer func() {
+		b.engineConfigMu.Lock()
+		delete(b.savedPortCheckActive, engine)
+		b.engineConfigMu.Unlock()
+	}()
+
 	parent, err := b.engineSettingsJournalDir()
 	var fresh map[string]*engineSettingsRecord
 	if err == nil {
 		fresh, err = readSettingsJournal(parent)
 	}
 	if err != nil {
-		slog.Warn("could not check the saved engine ports; the next refresh repeats it")
 		return
 	}
-	for engine := range due {
-		if fresh[engine] == nil {
-			// Another PAIR process may still save a first record with the port it
-			// knew before the move.
-			continue
-		}
-		if !b.repairSavedPort(ctx, engine, fresh[engine]) {
-			slog.Warn("could not check the saved port of an engine; the next refresh repeats it", "engine", engine)
-			continue
-		}
-		b.engineConfigMu.Lock()
-		delete(b.savedPortsUnrepaired, engine)
-		b.engineConfigMu.Unlock()
+	record := fresh[engine]
+	if record != nil && record.Managed != nil {
+		return
 	}
+	if migrating {
+		if !b.migrateSavedPort(ctx, parent, engine, record) {
+			return
+		}
+	} else if record == nil || !b.repairSavedPort(ctx, engine, record) {
+		return
+	}
+	b.engineConfigMu.Lock()
+	b.savedPortMigrationPending.And(^portMigrationBit(engine))
+	// Keep the old repair due for a late seed by another process until
+	// part 6. Absence is sufficient for migration but not for that repair.
+	if record != nil {
+		delete(b.savedPortsUnrepaired, engine)
+	}
+	b.engineConfigMu.Unlock()
+	if migrating && record != nil {
+		// Read-only to editable can be the only changed snapshot fact.
+		// Publish it even while the other engine's port gate is closed.
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		b.refreshSettingsSnapshots(readCtx, []string{engine})
+	}
+}
+
+func (b *Broker) migrateSavedPort(ctx context.Context, parent, engine string, baseline *engineSettingsRecord) bool {
+	if baseline == nil || baseline.Explicit {
+		return true
+	}
+	if !mirrorsConfiguration(baseline) {
+		return false
+	}
+	var saved struct{ Port int }
+	if err := b.settingsWorkerCall(ctx, "engine:saved-port", map[string]string{"engine": engine}, &saved); err != nil {
+		return false
+	}
+	if saved.Port == 0 {
+		return true
+	}
+	if !validManagedPort(saved.Port) {
+		return false
+	}
+	_, err := b.callSettingsJournal("migrate-saved-port", engine, func() (*engineSettingsRecord, error) {
+		return updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+			if !sameDurableRecord(baseline, record) {
+				return nil, errSettingsConflict
+			}
+			if saved.Port != record.Snapshot.Settings.ServerPort {
+				record.Snapshot.Settings.ServerPort = saved.Port
+				record.Snapshot.Revision++
+				record.Snapshot.AppliedRevision = record.Snapshot.Revision
+			}
+			return record, nil
+		})
+	})
+	return err == nil
 }
 
 // repairSavedPort compares a mirror with the override on disk. Manager
@@ -203,18 +279,21 @@ func (b *Broker) repairSavedPort(ctx context.Context, engine string, record *eng
 	return saved.Port == 0 || saved.Port == source || b.followManagedMove(engine, source, saved.Port)
 }
 
-// firstRepairOver reports whether a port read now may become a first record.
-// Before that, a managed move may still be under way.
-func (b *Broker) firstRepairOver() bool {
-	if b.savedPortsRepaired == nil {
-		return true
-	}
-	select {
-	case <-b.savedPortsRepaired:
-		return true
+func portMigrationBit(engine string) uint32 {
+	switch engine {
+	case "ollama":
+		return 1
+	case "lmstudio":
+		return 2
 	default:
-		return false
+		return 0
 	}
+}
+
+// portMigrationOver gates settings edits and the first seed per engine. Apply
+// checks it before admission, so this must not wait for engineConfigMu.
+func (b *Broker) portMigrationOver(engine string) bool {
+	return b.savedPortMigrationPending.Load()&portMigrationBit(engine) == 0
 }
 
 var journalRetryDelays = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1600 * time.Millisecond}

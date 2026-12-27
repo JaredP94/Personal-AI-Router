@@ -36,7 +36,7 @@ func (b *Broker) handleSettingsPortRPC(msg *Message, proxyEngine string) {
 	if proxyEngine != "" {
 		p.Engine = proxyEngine
 	}
-	if isManagedSettingsEngine(p.Engine) && b.managedJournalForEngine(p.Engine) != nil {
+	if !b.portMigrationOver(p.Engine) || isManagedSettingsEngine(p.Engine) && b.managedJournalForEngine(p.Engine) != nil {
 		_ = b.codec.RespondError(msg.ID, -32000, portSetupInProgress)
 		return
 	}

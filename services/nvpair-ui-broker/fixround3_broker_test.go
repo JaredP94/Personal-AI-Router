@@ -26,15 +26,14 @@ func TestProvisionalSettingsCannotSupplyAnApplyBaseline(t *testing.T) {
 		}{{"success", false}, {"failure", true}} {
 			t.Run(engine+"/"+tc.name, func(t *testing.T) {
 				h := newSettingsHarness(t)
-				gate := make(chan struct{})
-				h.b.savedPortsRepaired = gate
+				h.b.initSavedPortMigration()
 				ctx := context.Background()
 				base, err := h.b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
 				if err != nil || base.Settings.ServerPort == 0 || hasRecord(t, h.b, engine) {
 					t.Fatal("did not get the provisional settings")
 				}
 				setLaunchPort(h, reserveLoopbackPort(t))
-				close(gate)
+				h.b.repairSavedPorts(ctx)
 				ready, err := h.b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
 				if err != nil || !ready.Editable || ready.Revision != 1 || ready.Sequence <= base.Sequence || ready.Settings == base.Settings {
 					t.Fatal("the completed pass did not replace the provisional configuration")
@@ -413,8 +412,7 @@ func TestPortRPCDoesNotApplyProvisionalSettings(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			h := newSettingsHarness(t)
-			gate := make(chan struct{})
-			h.b.savedPortsRepaired = gate
+			h.b.initSavedPortMigration()
 			var wire lockedBuffer
 			h.b.codec = NewCodec(writeOnlyReadWriter{&wire})
 			port := reserveLoopbackPort(t)
@@ -438,7 +436,7 @@ func TestPortRPCDoesNotApplyProvisionalSettings(t *testing.T) {
 			if reply := call(); reply.Error == nil || reply.Error.Message != portSetupInProgress || h.applies.Load() != 0 || hasRecord(t, h.b, "ollama") {
 				t.Fatal("the port call used provisional settings")
 			}
-			close(gate)
+			h.b.repairSavedPorts(context.Background())
 			if reply := call(); reply.Error != nil {
 				t.Fatal("the completed setup still refused a port edit")
 			}

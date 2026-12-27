@@ -12,6 +12,7 @@ import (
 	"net"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -59,6 +60,26 @@ func TestManagedLMStudioProxyStartupArgs(t *testing.T) {
 	b.lmstudioProxyStartupPort.Store(0)
 	if got := b.lmstudioProxyArgs(); len(got) != 0 {
 		t.Fatalf("opt-out startup args = %v, want persisted-port behavior", got)
+	}
+}
+
+func TestLMStudioReadyRetriesTransientStatus(t *testing.T) {
+	b := &Broker{lmstudioPortReady: make(chan struct{})}
+	p := newFakeProxy(t, "lmstudio-proxy", 12400)
+	b.setLMStudioProxy(p.proc)
+	var attempts atomic.Int32
+	b.setEngineMgr(statusWorker(t, func(method string) (any, string) {
+		if method != "engine:status" {
+			return nil, "unexpected worker call"
+		}
+		if attempts.Add(1) == 1 {
+			return nil, "temporary status failure"
+		}
+		return ollamaPortStatus{Port: 12401, Running: true}, ""
+	}))
+	b.reconcileLMStudioProxyPortOnReady(12400)
+	if !isClosed(b.lmstudioPortReady) || attempts.Load() != 2 || b.lmstudioBackendPort.Load() != 12401 {
+		t.Fatal("transient LM Studio status failure prevented readiness")
 	}
 }
 
@@ -973,14 +994,17 @@ func TestUnknownCustomBackendStatusFailuresKeepRestoreGated(t *testing.T) {
 	b.setEngineMgr(engine)
 
 	statusCalls := make(chan struct{}, 2)
+	perReady := 1 + len(journalRetryDelays)
 	go func() {
-		for i := 0; i < 2; i++ {
+		for i := 0; i < 2*perReady; i++ {
 			msg, err := engineCodec.Read()
 			if err != nil {
 				return
 			}
-			statusCalls <- struct{}{}
 			_ = engineCodec.RespondError(msg.ID, -32000, "status unavailable")
+			if (i+1)%perReady == 0 {
+				statusCalls <- struct{}{}
+			}
 		}
 	}()
 	// Let the pre-fix local-backend call finish so an incorrect gate close is
@@ -1000,7 +1024,7 @@ func TestUnknownCustomBackendStatusFailuresKeepRestoreGated(t *testing.T) {
 		b.forwardLMStudioProxyNotification("ready", json.RawMessage(`{"port":12400}`))
 		select {
 		case <-statusCalls:
-		case <-time.After(2 * time.Second):
+		case <-time.After(ollamaStatusBudget + time.Second):
 			t.Fatalf("missing status attempt %d", i+1)
 		}
 		select {
@@ -1040,13 +1064,16 @@ func TestEngineManagerRespawnReconcilesUnknownCustomBackendBeforeRestore(t *test
 	b.setLMStudioProxy(proxy)
 	b.setEngineMgr(oldEngine)
 
-	oldStatus := make(chan struct{}, 1)
+	oldStatus := make(chan struct{})
 	go func() {
-		msg, err := oldEngineCodec.Read()
-		if err == nil {
-			oldStatus <- struct{}{}
+		for i := 0; i <= len(journalRetryDelays); i++ {
+			msg, err := oldEngineCodec.Read()
+			if err != nil {
+				return
+			}
 			_ = oldEngineCodec.RespondError(msg.ID, -32000, "manager exiting")
 		}
+		close(oldStatus)
 	}()
 	restoreDone := make(chan bool, 1)
 	go func() { restoreDone <- b.restoreEnabledEnginesAfterPortGate(context.Background()) }()
@@ -1054,7 +1081,7 @@ func TestEngineManagerRespawnReconcilesUnknownCustomBackendBeforeRestore(t *test
 	b.forwardLMStudioProxyNotification("ready", json.RawMessage(`{"port":12400}`))
 	select {
 	case <-oldStatus:
-	case <-time.After(2 * time.Second):
+	case <-time.After(ollamaStatusBudget + time.Second):
 		t.Fatal("initial status failure was not exercised")
 	}
 	select {

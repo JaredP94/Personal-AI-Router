@@ -78,6 +78,11 @@ func TestServeCancellationBoundsAllClientWrites(t *testing.T) {
 			default:
 				t.Fatal("scanner not reaped before Serve returned")
 			}
+			for _, key := range []string{"settings", "managed-settings", "ollama-migration", "lmstudio-migration"} {
+				if _, active := b.engineRefreshWakes.Load(key); active {
+					t.Errorf("%s refresh was still active after Serve returned", key)
+				}
+			}
 		})
 	}
 }
