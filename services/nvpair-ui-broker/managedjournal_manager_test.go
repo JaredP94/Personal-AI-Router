@@ -55,6 +55,7 @@ func TestManagedMoveCLI(t *testing.T) {
 type managedMoveListener struct {
 	starts, stops atomic.Int32
 	live          atomic.Pointer[http.Server]
+	beforeStop    func() bool
 }
 
 func (m *managedMoveListener) close() {
@@ -83,6 +84,11 @@ func (m *managedMoveListener) listen(port int) bool {
 
 func managedMoveCLI(t *testing.T, port int, running bool) *managedMoveListener {
 	t.Helper()
+	return managedMoveCLIWithStop(t, port, running, nil)
+}
+
+func managedMoveCLIWithStop(t *testing.T, port int, running bool, beforeStop func() bool) *managedMoveListener {
+	t.Helper()
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +98,7 @@ func managedMoveCLI(t *testing.T, port int, running bool) *managedMoveListener {
 		[]byte("#!/bin/sh\nexec \"$PAIR_MANAGED_MOVE_TEST\" -test.run=^TestManagedMoveCLI$ -- \"$@\"\n"), 0o700) != nil {
 		t.Fatal("install fixture CLI")
 	}
-	m := &managedMoveListener{}
+	m := &managedMoveListener{beforeStop: beforeStop}
 	t.Cleanup(m.close)
 	if running && !m.listen(port) {
 		t.Fatal("could not bind the test engine source")
@@ -100,6 +106,10 @@ func managedMoveCLI(t *testing.T, port int, running bool) *managedMoveListener {
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/stop" {
 			m.stops.Add(1)
+			if m.beforeStop != nil && !m.beforeStop() {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 			m.close()
 			w.WriteHeader(http.StatusNoContent)
 			return

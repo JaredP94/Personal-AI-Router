@@ -117,8 +117,8 @@ func TestManagedMoveCancellationAcknowledgementIsBounded(t *testing.T) {
 					_, _, fenced := b.moveManagedOllamaPort(ctx, worker, 11436, 11434, expected)
 					done <- fenced
 				} else {
-					_, _, _, fenced := b.moveManagedLMStudioPort(ctx, worker, 1235, 1234)
-					done <- fenced
+					out := b.journaledManagedMove(ctx, worker, nil, settings.ManagedPortMove{Engine: engine, Port: 1235, ExpectedSourcePort: 1234})
+					done <- out.disposition != managedJournalUnresolved
 				}
 			}()
 			select {
@@ -130,7 +130,7 @@ func TestManagedMoveCancellationAcknowledgementIsBounded(t *testing.T) {
 			select {
 			case fenced := <-done:
 				if fenced {
-					t.Fatal("unacknowledged cancellation reported fenced")
+					t.Fatal("unacknowledged cancellation was not reported as unresolved")
 				}
 			case <-time.After(portFenceTimeout + time.Second):
 				t.Fatal("managed cancellation join is unbounded")

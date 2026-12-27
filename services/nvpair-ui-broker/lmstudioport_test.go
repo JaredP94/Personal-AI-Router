@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	settings "nvpair-shared/enginesettings"
 )
 
 func TestPlanManagedLMStudioPorts(t *testing.T) {
@@ -573,13 +576,13 @@ func TestManagedLMStudioFailedRebindInvalidatesQueuedReady(t *testing.T) {
 }
 
 func TestPrepareManagedLMStudioFacadeMovesDefaultBackend(t *testing.T) {
-	settings, settingsCodec := newTestRPCWorkerPipe(t)
+	policy, settingsCodec := newTestRPCWorkerPipe(t)
 	engine, engineCodec := newTestRPCWorkerPipe(t)
-	b := &Broker{lmstudioPortReady: make(chan struct{})}
-	b.setSettings(settings)
+	b := &Broker{lmstudioPortReady: make(chan struct{}), clusterDir: filepath.Join(privateDir(t), "cluster")}
+	b.setSettings(policy)
 	b.setEngineMgr(engine)
 
-	calls := make(chan string, 3)
+	calls := make(chan string, 4)
 	go func() {
 		msg, err := settingsCodec.Read()
 		if err != nil {
@@ -604,32 +607,29 @@ func TestPrepareManagedLMStudioFacadeMovesDefaultBackend(t *testing.T) {
 		}
 		_ = engineCodec.Respond(status.ID, ollamaPortStatus{Running: true, Port: managedLMStudioFacadePort})
 
+		saved, err := engineCodec.Read()
+		if err != nil {
+			return
+		}
+		calls <- saved.Method
+		_ = engineCodec.Respond(saved.ID, map[string]int{"port": managedLMStudioBackendStart})
 		setPort, err := engineCodec.Read()
 		if err != nil {
 			return
 		}
 		calls <- setPort.Method
-		var request struct {
-			Engine string `json:"engine"`
-			Port   int    `json:"port"`
+		var request settings.ManagedPortMove
+		if json.Unmarshal(setPort.Params, &request) != nil || request.Engine != "lmstudio" || request.Port != 1235 || request.ExpectedSourcePort != 1235 || request.ExpectedListenerPort != 1234 || request.OperationID == "" || !request.Journaled {
+			t.Errorf("unexpected managed set-port request %+v", request)
 		}
-		if json.Unmarshal(setPort.Params, &request) != nil || request.Engine != "lmstudio" || request.Port != managedLMStudioBackendStart {
-			t.Errorf("internal:set-port params = %s", setPort.Params)
-		}
-		var operation struct {
-			OperationID string `json:"operationId"`
-		}
-		if json.Unmarshal(setPort.Params, &operation) != nil || operation.OperationID == "" {
-			t.Error("managed LM Studio move has no cancellation ID")
-		}
-		_ = engineCodec.Respond(setPort.ID, ollamaPortStatus{Running: true, Port: managedLMStudioBackendStart})
+		respondLMStudioJournaledMove(t, b, engine, engineCodec, setPort)
 	}()
 
 	b.prepareManagedLMStudioFacadeWithPortCheck(func(port int) bool {
 		return port == managedLMStudioFacadePort || port == managedLMStudioBackendStart
 	})
 
-	for i, want := range []string{"settings/get-force-ports", "engine:status", "internal:set-port"} {
+	for i, want := range []string{"settings/get-force-ports", "engine:status", "engine:saved-port", "internal:set-port"} {
 		select {
 		case got := <-calls:
 			if got != want {
@@ -653,6 +653,28 @@ func TestPrepareManagedLMStudioFacadeMovesDefaultBackend(t *testing.T) {
 		t.Fatal("preparation opened the gate before proxy readiness")
 	default:
 	}
+}
+
+func respondLMStudioJournaledMove(t *testing.T, b *Broker, worker *rpcWorker, codec *Codec, msg *Message) {
+	t.Helper()
+	var move settings.ManagedPortMove
+	if err := json.Unmarshal(msg.Params, &move); err != nil || !move.Journaled {
+		t.Error("expected journaled move")
+		_ = codec.RespondError(msg.ID, -32000, "expected journaled move")
+		return
+	}
+	request := settings.Request{Engine: move.Engine, RequestID: move.OperationID, SourcePort: move.ExpectedSourcePort, Settings: settings.Config{ServerPort: move.Port}}
+	for _, method := range []string{settings.BeginManagedMove, settings.SettleManagedMove} {
+		if method == settings.SettleManagedMove {
+			request.SourcePort = 0
+		}
+		if err := b.handleManagedJournalRelay(t.Context(), worker, settings.Relay{Method: method, Request: request}); err != nil {
+			t.Errorf("managed callback %s: %v", method, err)
+			_ = codec.RespondError(msg.ID, -32000, "callback refused")
+			return
+		}
+	}
+	_ = codec.Respond(msg.ID, settings.ManagedPortResult{Begun: true, Settled: true, SavedPort: move.Port})
 }
 
 func TestPrepareUnmanagedLMStudioPreservesPortsAndWaitsForProxy(t *testing.T) {

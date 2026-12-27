@@ -99,19 +99,26 @@ func TestManagedMoveUpdatesSeededLMStudioRecord(t *testing.T) {
 		}
 	}()
 	go func() {
-		for _, port := range []int{managedLMStudioFacadePort, managedLMStudioBackendStart} {
-			msg, err := engineCodec.Read()
-			if err != nil {
-				return
-			}
-			_ = engineCodec.Respond(msg.ID, ollamaPortStatus{Running: true, Port: port})
+		status, err := engineCodec.Read()
+		if err != nil {
+			return
+		}
+		_ = engineCodec.Respond(status.ID, ollamaPortStatus{Running: true, Port: managedLMStudioFacadePort})
+		saved, err := engineCodec.Read()
+		if err != nil {
+			return
+		}
+		_ = engineCodec.Respond(saved.ID, map[string]int{"port": managedLMStudioFacadePort})
+		if move, err := engineCodec.Read(); err == nil {
+			respondLMStudioJournaledMove(t, b, engine, engineCodec, move)
 		}
 	}()
 	b.prepareManagedLMStudioFacadeWithPortCheck(func(port int) bool {
 		return port == managedLMStudioFacadePort || port == managedLMStudioBackendStart
 	})
-	if got := savedRecord(t, b, "lmstudio").Snapshot.Settings.ServerPort; got != managedLMStudioBackendStart {
-		t.Fatalf("saved server port after the managed move = %d, want %d", got, managedLMStudioBackendStart)
+	r := savedRecord(t, b, "lmstudio")
+	if !mirrorsConfiguration(r) || r.Snapshot.Revision != 2 || r.Snapshot.AppliedRevision != 2 || r.Snapshot.Settings.ServerPort != managedLMStudioBackendStart {
+		t.Fatal("seeded LM Studio journal did not settle as a mirror at the new port and revision")
 	}
 }
 

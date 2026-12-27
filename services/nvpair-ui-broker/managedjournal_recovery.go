@@ -207,6 +207,9 @@ func (b *Broker) finishManagedJournalRecovery(ctx context.Context, parent, engin
 		}
 		if converged {
 			changed := b.storeJournalRecordLocked(engine, record, gen)
+			if engine == "lmstudio" && record.Snapshot.Settings.ServerPort > 0 {
+				b.lmstudioBackendPort.Store(int32(record.Snapshot.Settings.ServerPort))
+			}
 			delete(b.settingsManagedBlocked, engine)
 			if changed {
 				b.queueSettingsPublicationLocked(true)

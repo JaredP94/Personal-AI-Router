@@ -167,49 +167,48 @@ func TestRepairDoesNotUseStaleManagerMemory(t *testing.T) {
 }
 
 func TestManagedPortAuthorizationReadsTheRecordAgain(t *testing.T) {
-	for _, engine := range []string{"ollama", "lmstudio"} {
-		for _, phase := range []string{"unchanged", "explicit same port", "applying", "failed", "attempt"} {
-			t.Run(engine+"/"+phase, func(t *testing.T) {
-				h := newSettingsHarness(t)
-				b := h.b
-				parent := b.clusterManagerConfigDir()
-				initial := settings.Config{ServerPort: h.launch.ServerPort, ProxyPort: configuredProxyPort(engine)}
-				seedRecord(t, b, engine, initial)
-				b.engineConfigMu.Lock()
-				finish := b.registerManagedPortOperation("planned", managedPortAuthorization{
-					Engine: engine, Worker: b.getEngineMgr(), State: b.ollamaPortReconcileStateLocked(),
-				})
-				b.engineConfigMu.Unlock()
-				defer finish()
-				token, err := b.prepareEngineStart(context.Background(), engine, "planned")
-				if err != nil {
-					t.Fatal("a mirror did not allow planning a managed move")
-				}
-				if phase == "attempt" {
-					_, err = updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
-						record.Attempt = "present"
-						return record, nil
-					})
-				} else if phase != "unchanged" {
-					candidate := initial
-					candidate.LaunchText = "--explicit-choice"
-					_, err = acceptSettings(parent, engine, "competing-apply", "fixture-hash", 1, candidate, false, "other-attempt")
-					if err == nil && phase != "applying" {
-						failure := ""
-						if phase == "failed" {
-							failure = "the port change failed"
-						}
-						_, err = settleAttempt(parent, engine, "other-attempt", failure)
-					}
-				}
-				if err != nil || savedRecord(t, b, engine).Snapshot.Settings.ServerPort != initial.ServerPort {
-					t.Fatal("could not create the competing record without changing the server port")
-				}
-				if err := b.authorizeEngineStart(settings.Request{Engine: engine, RequestID: token}); (err == nil) != (phase == "unchanged") {
-					t.Fatal("managed authorization did not honor the competing record")
-				}
+	const engine = "ollama"
+	for _, phase := range []string{"unchanged", "explicit same port", "applying", "failed", "attempt"} {
+		t.Run(engine+"/"+phase, func(t *testing.T) {
+			h := newSettingsHarness(t)
+			b := h.b
+			parent := b.clusterManagerConfigDir()
+			initial := settings.Config{ServerPort: h.launch.ServerPort, ProxyPort: configuredProxyPort(engine)}
+			seedRecord(t, b, engine, initial)
+			b.engineConfigMu.Lock()
+			finish := b.registerManagedPortOperation("planned", managedPortAuthorization{
+				Engine: engine, Worker: b.getEngineMgr(), State: b.ollamaPortReconcileStateLocked(),
 			})
-		}
+			b.engineConfigMu.Unlock()
+			defer finish()
+			token, err := b.prepareEngineStart(context.Background(), engine, "planned")
+			if err != nil {
+				t.Fatal("a mirror did not allow planning a managed move")
+			}
+			if phase == "attempt" {
+				_, err = updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+					record.Attempt = "present"
+					return record, nil
+				})
+			} else if phase != "unchanged" {
+				candidate := initial
+				candidate.LaunchText = "--explicit-choice"
+				_, err = acceptSettings(parent, engine, "competing-apply", "fixture-hash", 1, candidate, false, "other-attempt")
+				if err == nil && phase != "applying" {
+					failure := ""
+					if phase == "failed" {
+						failure = "the port change failed"
+					}
+					_, err = settleAttempt(parent, engine, "other-attempt", failure)
+				}
+			}
+			if err != nil || savedRecord(t, b, engine).Snapshot.Settings.ServerPort != initial.ServerPort {
+				t.Fatal("could not create the competing record without changing the server port")
+			}
+			if err := b.authorizeEngineStart(settings.Request{Engine: engine, RequestID: token}); (err == nil) != (phase == "unchanged") {
+				t.Fatal("managed authorization did not honor the competing record")
+			}
+		})
 	}
 }
 

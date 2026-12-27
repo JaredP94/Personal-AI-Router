@@ -33,21 +33,6 @@ func (b *Broker) moveManagedOllamaPort(ctx context.Context, worker *rpcWorker, p
 	return rpcErr, err, cancelManagedPortWrite(worker, id)
 }
 
-// LM Studio's startup move uses the same worker-owned cancellation join as
-// Ollama. It already owns LM Studio port-op, so only this captured worker may
-// authorize its prepare-start callback; it must never recursively recover.
-func (b *Broker) moveManagedLMStudioPort(ctx context.Context, worker *rpcWorker, port, source int) (json.RawMessage, *RPCError, error, bool) {
-	id := settingsID()
-	defer b.registerManagedPortOperation(id, managedPortAuthorization{Engine: "lmstudio", Worker: worker})()
-	result, rpcErr, err := worker.Call(ctx, "internal:set-port", settingsJSON(settings.ManagedPortMove{
-		Engine: "lmstudio", Port: port, ExpectedSourcePort: source, OperationID: id,
-	}))
-	if err == nil {
-		return result, rpcErr, nil, true
-	}
-	return result, rpcErr, err, cancelManagedPortWrite(worker, id)
-}
-
 func cancelManagedPortWrite(worker *rpcWorker, id string) bool {
 	fenceCtx, cancel := context.WithTimeout(context.Background(), portFenceTimeout)
 	defer cancel()
@@ -93,9 +78,6 @@ func (b *Broker) managedPortAuthorizedLocked(engine, id string) bool {
 	b.settingsRelayMu.Unlock()
 	if !ok || operation.Engine != engine {
 		return false
-	}
-	if engine == "lmstudio" {
-		return operation.Worker == b.getEngineMgr()
 	}
 	return operation.State == b.ollamaPortReconcileStateLocked()
 }
