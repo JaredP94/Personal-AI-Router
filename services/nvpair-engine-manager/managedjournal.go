@@ -76,9 +76,11 @@ func (e *Executor) moveManagedPort(ctx context.Context, p settings.ManagedPortMo
 			return errors.New("cannot move the externally managed engine; stop it in its own app first")
 		}
 
+		// A managed port move doesn't edit launch configuration. As with
+		// an ordinary settings seed, use empty text if it cannot be shown.
 		launchText, err := launchTextForState(st, saved)
 		if err != nil {
-			return errors.New("managed engine saved launch configuration is unavailable")
+			launchText = ""
 		}
 		request := settings.Request{Engine: p.Engine, RequestID: p.OperationID, SourcePort: saved,
 			Settings: settings.Config{ServerPort: p.Port, LaunchText: launchText}}

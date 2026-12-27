@@ -186,6 +186,28 @@ func TestSettingsOpManagedJournalBeginRefusals(t *testing.T) {
 	}
 }
 
+func TestSettingsOpManagedJournalAllowsUnformattableLaunch(t *testing.T) {
+	const engine = "lmstudio"
+	f := newSettingsFix(t)
+	f.installLMSActions(false)
+	f.state(engine).plat.Runtime.EditableLaunch = nil
+	old, target := f.ports[engine], fixturePort(t)
+	b := newFakeBroker(f)
+	b.answer = func(relay settings.Relay) (bool, string) {
+		if relay.Method == settings.BeginManagedMove && relay.Request.Settings.LaunchText != "" {
+			t.Error("unformattable launch must be sent as empty text")
+		}
+		return true, ""
+	}
+	r, ok := managedJournalCall(t, context.Background(), b.m, "internal:set-port", managedJournalArgs(engine, old, target, 0))
+	if !ok || !r.Begun || !r.Settled || r.SavedPort != target || r.Failure != "" || b.methods() != "begin-managed-move settle-managed-move" {
+		t.Errorf("unformattable launch prevented move: begun=%t settled=%t saved=%d methods=%q", r.Begun, r.Settled, r.SavedPort, b.methods())
+	}
+	if saved, err := f.e.savedOverridePort(engine); err != nil || saved != target {
+		t.Error("move did not save the target")
+	}
+}
+
 func TestSettingsOpManagedJournalSettle(t *testing.T) {
 	for _, tc := range []string{"success", "stop failed", "save failed", "save uncertain", "restart failed", "newer OFF", "cancel before stop", "cancel before save", "cancel before start", "cancel during settle", "unreadable after save", "settle refused", "settle timeout", "settle lost"} {
 		t.Run(tc, func(t *testing.T) {
