@@ -199,6 +199,9 @@ func (b *Broker) prepareManagedLMStudioFacade() {
 }
 
 func (b *Broker) prepareManagedLMStudioFacadeWithPortCheck(portAvailable func(int) bool) {
+	if b.skipPlannerForManagedJournal("lmstudio") {
+		return
+	}
 	finish := b.beginPortOperation("lmstudio")
 	defer finish()
 	if b.prepareExplicitEngineSettings("lmstudio") {
@@ -456,7 +459,7 @@ func (b *Broker) reconcileLMStudioProxyPortOnReadyForGeneration(generation uint6
 		return
 	}
 	b.engineConfigMu.Lock()
-	if b.settingsRecoveryBlocked["lmstudio"] {
+	if b.engineSettingsBlockedLocked("lmstudio") {
 		backend, healthy = 0, false
 	}
 	seq := p.backendSeq.Add(1)

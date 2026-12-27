@@ -50,7 +50,7 @@ const (
 // any number of events. Never do RPCs on a worker notification goroutine.
 func (b *Broker) wakeEngineRefresh(engine string) {
 	b.engineRefreshWakes.Range(func(key, value any) bool {
-		if engine == "" || key == engine || key == "settings" {
+		if engine == "" || key == engine || key == "settings" || key == "managed-settings" {
 			select {
 			case value.(chan struct{}) <- struct{}{}:
 			default:

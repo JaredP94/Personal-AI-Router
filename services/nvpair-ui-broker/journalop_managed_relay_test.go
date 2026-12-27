@@ -6,8 +6,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,6 +63,153 @@ func TestJournalOpManagedRelay(t *testing.T) {
 	r := readJournal(t, parent)["ollama"]
 	if r == nil || r.Snapshot.Revision != 2 || r.Snapshot.Settings.ServerPort != managedTarget || r.Snapshot.Settings.LaunchText != "custom" || r.Managed != nil {
 		t.Error("move did not write a settled first record")
+	}
+}
+
+func TestJournalOpManagedRecoveryRetriesButDoesNotChurnAttempts(t *testing.T) {
+	parent, ok := opStore(t)
+	if !ok {
+		return
+	}
+	writeJournalDocument(t, parent, managedDocument)
+	fm := newFakeBrokerManager(t, parent, 11002)
+	var port, resolves atomic.Int32
+	fm.setHandler(func(_ context.Context, method string, raw json.RawMessage) (any, *RPCError) {
+		switch method {
+		case "engine:saved-port":
+			return map[string]int32{"port": port.Load()}, nil
+		case "internal:resolve-managed-port":
+			if resolves.Add(1) == 1 {
+				return settings.ManagedPortResult{Reason: `lock engine "ollama": resource busy`}, nil
+			}
+			var resolve settings.ManagedPortResolution
+			_ = json.Unmarshal(raw, &resolve)
+			req := settings.Request{Engine: resolve.Engine, RequestID: resolve.OperationID}
+			if _, err := fm.relay(settings.ReclaimManagedMove, req, ""); err != "" {
+				t.Error("reclaim refused")
+			}
+			req.Settings.ServerPort = managedSource
+			if _, err := fm.relay(settings.SettleManagedMove, req, ""); err != "" {
+				t.Error("resolve settlement refused")
+			}
+			return settings.ManagedPortResult{Begun: true, Settled: true, SavedPort: managedSource}, nil
+		default:
+			t.Errorf("unexpected recovery RPC: %s", method)
+			return nil, &RPCError{Code: -32000}
+		}
+	})
+	before := journalOpBytes(t, parent)
+	for _, invalid := range []int32{0, 0, 11007, 11007} {
+		port.Store(invalid)
+		fm.broker.refreshManagedJournalRecoveries(context.Background())
+		requireUnchanged(t, parent, before)
+		if resolves.Load() != 0 {
+			t.Fatal("resolve dispatched with a non-authoritative saved port")
+		}
+	}
+	port.Store(managedSource)
+	fm.broker.refreshManagedJournalRecoveries(context.Background())
+	if r := readJournal(t, parent)["ollama"]; r.Managed != nil || r.Snapshot.Settings.ServerPort != managedSource || resolves.Load() != 2 {
+		t.Fatal("repaired file did not settle after the brief busy lock")
+	}
+}
+
+func TestJournalOpManagedRecordPausesApplyReceiptReplay(t *testing.T) {
+	baseline := journalRecord("ollama", managedSource, 11002)
+	parent, ok := opStore(t, baseline)
+	if !ok {
+		return
+	}
+	fm := newFakeBrokerManager(t, parent, 11002)
+	p := settings.Request{Engine: "ollama", RequestID: "old-user-request", ExpectedRevision: 1, Settings: baseline.Snapshot.Settings}
+	digest := sha256.Sum256(settingsJSON(struct {
+		Caller  string
+		Request settings.Request
+	}{"", p}))
+	settled, err := acceptSettings(parent, p.Engine, p.RequestID, hex.EncodeToString(digest[:]), 1, p.Settings, false, "old-attempt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := beginManagedMove(parent, "node", p.Engine, settled, p.Settings, managedSource, managedTarget, managedAttempt); err != nil {
+		t.Fatal(err)
+	}
+	fm.broker.ollamaProxyStartupPort.Store(11009)
+	before := journalOpBytes(t, parent)
+	if _, err := fm.broker.applyEngineSettings(context.Background(), p, ""); err == nil || err.Error() != portSetupInProgress {
+		t.Error("managed record did not refuse receipt replay")
+	}
+	requireUnchanged(t, parent, before)
+	if fm.proxy.portWrites.Load() != 0 {
+		t.Fatal("refused apply converged the proxy")
+	}
+	// The ready proxy is still on its old port. Managed resolution, not the
+	// refused apply, is responsible for converging it to the planned binding.
+	fm.setHandler(func(_ context.Context, method string, raw json.RawMessage) (any, *RPCError) {
+		switch method {
+		case "engine:saved-port":
+			return map[string]int{"port": managedTarget}, nil
+		case "internal:resolve-managed-port":
+			var move settings.ManagedPortResolution
+			_ = json.Unmarshal(raw, &move)
+			req := settings.Request{Engine: move.Engine, RequestID: move.OperationID}
+			if _, err := fm.relay(settings.ReclaimManagedMove, req, ""); err != "" {
+				t.Error("reclaim refused")
+			}
+			req.Settings.ServerPort = managedTarget
+			if _, err := fm.relay(settings.SettleManagedMove, req, ""); err != "" {
+				t.Error("settle refused")
+			}
+			return settings.ManagedPortResult{Begun: true, Settled: true, SavedPort: managedTarget}, nil
+		default:
+			t.Errorf("unexpected recovery RPC: %s", method)
+			return nil, &RPCError{Code: -32000}
+		}
+	})
+	if managed, recovered := fm.broker.recoverManagedJournal(context.Background(), p.Engine); !managed || !recovered {
+		t.Fatal("could not resolve the managed record")
+	}
+	if fm.proxy.portWrites.Load() != 1 || fm.proxy.lastPort.Load() != 11009 {
+		t.Fatal("resolution did not converge the ready proxy")
+	}
+	got, err := fm.broker.applyEngineSettings(context.Background(), p, "")
+	if err != nil || got != settled.Receipts[p.RequestID] {
+		t.Error("receipt was not returned unchanged after settlement")
+	}
+}
+
+func TestJournalOpManagedRecoveryRoutesWithoutProxy(t *testing.T) {
+	parent, ok := opStore(t)
+	if !ok {
+		return
+	}
+	writeJournalDocument(t, parent, managedDocument)
+	fm := newFakeBrokerManager(t, parent, 11002)
+	fm.setHandler(func(_ context.Context, method string, raw json.RawMessage) (any, *RPCError) {
+		switch method {
+		case "engine:saved-port":
+			return map[string]int{"port": managedSource}, nil
+		case "internal:resolve-managed-port":
+			var resolve settings.ManagedPortResolution
+			_ = json.Unmarshal(raw, &resolve)
+			req := settings.Request{Engine: resolve.Engine, RequestID: resolve.OperationID}
+			if _, err := fm.relay(settings.ReclaimManagedMove, req, ""); err != "" {
+				t.Error("reclaim refused")
+			}
+			req.Settings.ServerPort = managedSource
+			if _, err := fm.relay(settings.SettleManagedMove, req, ""); err != "" {
+				t.Error("resolve settlement refused")
+			}
+			return settings.ManagedPortResult{Begun: true, Settled: true, SavedPort: managedSource}, nil
+		default:
+			t.Errorf("unexpected recovery RPC: %s", method)
+			return nil, &RPCError{Code: -32000}
+		}
+	})
+	if !fm.broker.recoverEngineSettingsForEngine("ollama") {
+		t.Error("managed record did not recover independently of proxy ownership")
+	}
+	if r := readJournal(t, parent)["ollama"]; r == nil || r.Managed != nil || r.Snapshot.Settings.ServerPort != managedSource {
+		t.Error("recovery did not settle the saved source")
 	}
 }
 

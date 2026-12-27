@@ -641,6 +641,9 @@ func (b *Broker) previewEngineSettings(ctx context.Context, p settings.Request, 
 	if err != nil {
 		return settings.Preview{}, err
 	}
+	if record := fresh[p.Engine]; record != nil && record.Managed != nil {
+		return settings.Preview{}, errors.New(portSetupInProgress)
+	}
 	var launch settings.LaunchState
 	if err := b.settingsWorkerCall(ctx, "engine:get-launch", map[string]string{"engine": p.Engine}, &launch); err != nil {
 		return settings.Preview{}, err
@@ -727,6 +730,10 @@ func (b *Broker) applyEngineSettingsWithinBudget(ctx context.Context, p settings
 	fresh, err := readSettingsJournal(parent)
 	if err != nil {
 		return settingsReceipt{}, err
+	}
+	if record := fresh[p.Engine]; record != nil && record.Managed != nil {
+		journalAdmitted = false // leave proxy convergence to managed recovery
+		return settingsReceipt{}, errors.New(portSetupInProgress)
 	}
 	fingerprint := sha256.Sum256(settingsJSON(struct {
 		Caller  string
@@ -997,7 +1004,7 @@ func (b *Broker) runSettingsOp(ctx context.Context, parent, engine, requestID, a
 		b.finishSettingsRecoveryLocked(engine, true)
 	}
 	pushBackend := false
-	if !b.settingsRecoveryBlocked[engine] && isOwnRequest && finalRec.Snapshot.Phase != "applying" && proxyReady && launch.Running && launch.EffectivePort > 0 && proxyPort > 0 && launch.EffectivePort != proxyPort {
+	if !b.engineSettingsBlockedLocked(engine) && isOwnRequest && finalRec.Snapshot.Phase != "applying" && proxyReady && launch.Running && launch.EffectivePort > 0 && proxyPort > 0 && launch.EffectivePort != proxyPort {
 		pushBackend = true
 		if b.regCache != nil && service != "" {
 			b.registerService(noderec.RegisterParams{Service: service, Port: proxyPort})
@@ -1041,6 +1048,8 @@ func (b *Broker) recoverEngineSettings() []string {
 		record := fresh[engine]
 		if err != nil {
 			b.blockUnreadableSettingsLocked(engine)
+		} else if record != nil && record.Managed != nil {
+			b.blockManagedJournalLocked(engine)
 		} else if record != nil && (record.Snapshot.Phase == "failed" || record.Snapshot.Phase == "applying") {
 			b.settingsRecoveryBlocked[engine] = true
 			b.withdrawAvailabilityLocked(engine)
@@ -1065,6 +1074,9 @@ func (b *Broker) recoverEngineSettings() []string {
 }
 
 func (b *Broker) recoverEngineSettingsForEngine(engine string) (recovered bool) {
+	if managed, recovered := b.recoverManagedJournal(context.Background(), engine); managed {
+		return recovered
+	}
 	op := b.portOperation(engine)
 	op.mu.Lock()
 	op.active.Store(true)
@@ -1073,7 +1085,7 @@ func (b *Broker) recoverEngineSettingsForEngine(engine string) (recovered bool) 
 		defer op.active.Store(false)
 		err := b.finishPortOperationWithin(context.Background(), engine, portFenceTimeout)
 		b.engineConfigMu.Lock()
-		recovered = recovered && err == nil && !b.settingsRecoveryBlocked[engine]
+		recovered = recovered && err == nil && !b.engineSettingsBlockedLocked(engine)
 		b.engineConfigMu.Unlock()
 	}()
 	recovered, _ = b.recoverEngineSettingsInOperation(engine)
@@ -1081,6 +1093,9 @@ func (b *Broker) recoverEngineSettingsForEngine(engine string) (recovered bool) 
 }
 
 func (b *Broker) tryRecoverEngineSettingsForStart(engine string) (recovered bool) {
+	if managed, recovered := b.recoverManagedJournal(context.Background(), engine); managed {
+		return recovered
+	}
 	op := b.portOperation(engine)
 	if !op.mu.TryLock() {
 		return false
@@ -1091,7 +1106,7 @@ func (b *Broker) tryRecoverEngineSettingsForStart(engine string) (recovered bool
 		defer op.active.Store(false)
 		err := b.finishPortOperationWithin(context.Background(), engine, portFenceTimeout)
 		b.engineConfigMu.Lock()
-		recovered = recovered && err == nil && !b.settingsRecoveryBlocked[engine]
+		recovered = recovered && err == nil && !b.engineSettingsBlockedLocked(engine)
 		b.engineConfigMu.Unlock()
 	}()
 	recovered, _ = b.recoverEngineSettingsInOperation(engine)
@@ -1130,6 +1145,15 @@ func (b *Broker) recoverEngineSettingsInOperation(engine string) (bool, bool) {
 		return false, false
 	}
 	record := fresh[engine]
+	if record != nil && record.Managed != nil {
+		// Another process began after the caller's read. Never route this
+		// record into configure recovery, even on this fresh-read path.
+		b.engineConfigMu.Lock()
+		b.blockManagedJournalLocked(engine)
+		b.engineConfigMu.Unlock()
+		b.wakeEngineRefresh("")
+		return false, false
+	}
 	if record == nil || (record.Snapshot.Phase != "failed" && record.Snapshot.Phase != "applying") {
 		b.engineConfigMu.Lock()
 		if record != nil {
@@ -1270,7 +1294,7 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 		b.engineConfigMu.Unlock()
 		return "", fmt.Errorf("%s", settingsRecoveryError)
 	}
-	blocked := b.settingsRecoveryBlocked[engine]
+	blocked := b.engineSettingsBlockedLocked(engine)
 	b.engineConfigMu.Unlock()
 
 	if isManagedSettingsEngine(engine) {
@@ -1283,11 +1307,18 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 		needsRecovery := err != nil || blocked || (record != nil && (record.Snapshot.Phase == "failed" || record.Snapshot.Phase == "applying"))
 		var recovered bool
 		if needsRecovery {
-			if operationID != "" || b.portOperation(engine).active.Load() {
+			if operationID != "" || (b.portOperation(engine).active.Load() && (record == nil || record.Managed == nil)) {
 				return "", fmt.Errorf("%s", settingsRecoveryError)
 			}
 			done := make(chan bool, 1)
-			go func() { done <- b.tryRecoverEngineSettingsForStart(engine) }()
+			go func() {
+				if record != nil && record.Managed != nil {
+					_, recovered := b.recoverManagedJournal(ctx, engine)
+					done <- recovered
+					return
+				}
+				done <- b.tryRecoverEngineSettingsForStart(engine)
+			}()
 			select {
 			case recovered = <-done:
 			case <-ctx.Done():
@@ -1321,7 +1352,7 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 	}
 
 	b.engineConfigMu.Lock()
-	if ctx.Err() != nil || b.settingsRecoveryBlocked[engine] || !b.managedPortAuthorizedLocked(engine, operationID) {
+	if ctx.Err() != nil || b.engineSettingsBlockedLocked(engine) || !b.managedPortAuthorizedLocked(engine, operationID) {
 		b.engineConfigMu.Unlock()
 		return "", fmt.Errorf("%s", settingsRecoveryError)
 	}
@@ -1384,6 +1415,8 @@ func (b *Broker) settingsSnapshotOp(ctx context.Context, parent, engine string, 
 	projected.Snapshot = projectSettings(record, launch, proxyReady, proxyPort)
 	if provisional {
 		projected.Snapshot.Revision, projected.Snapshot.AppliedRevision = 0, 0
+	}
+	if provisional || record.Managed != nil {
 		projected.Snapshot.Editable = false
 		projected.Snapshot.Reason = portSetupInProgress
 	}

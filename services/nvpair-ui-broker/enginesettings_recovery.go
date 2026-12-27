@@ -85,7 +85,7 @@ func (b *Broker) finishSettingsRecoveryLocked(engine string, recovered bool) {
 // Advertisers hold engineConfigMu. Suppress even a healthy external listener
 // when its settings could not be reconciled; do not claim ownership or stop it.
 func (b *Broker) settingsAvailabilityBlockedLocked(engine string) bool {
-	if !b.settingsRecoveryBlocked[engine] {
+	if !b.engineSettingsBlockedLocked(engine) {
 		return false
 	}
 	if service := engineSettingsService(engine); service != "" {
@@ -98,7 +98,7 @@ func (b *Broker) settingsAvailabilityBlockedLocked(engine string) bool {
 // withdrawAvailabilityLocked blocks like settingsAvailabilityBlockedLocked, but
 // does not wait for the proxy while engineConfigMu is held.
 func (b *Broker) withdrawAvailabilityLocked(engine string) {
-	if !b.settingsRecoveryBlocked[engine] {
+	if !b.engineSettingsBlockedLocked(engine) {
 		return
 	}
 	if service := engineSettingsService(engine); service != "" {
@@ -110,7 +110,7 @@ func (b *Broker) withdrawAvailabilityLocked(engine string) {
 	}
 	go func() {
 		b.engineConfigMu.Lock()
-		blocked := b.settingsRecoveryBlocked[engine]
+		blocked := b.engineSettingsBlockedLocked(engine)
 		seq := proxy.backendSeq.Add(1)
 		b.engineConfigMu.Unlock()
 		if blocked {
@@ -325,7 +325,7 @@ func (b *Broker) noteLeftOutOfRestore(excluded []string) {
 	defer b.engineConfigMu.Unlock()
 	b.restoreLeftOut = make(map[string]bool)
 	for _, engine := range excluded {
-		if b.settingsReadBlocked[engine] {
+		if b.settingsReadBlocked[engine] || b.settingsManagedSeen[engine] && !b.settingsRecoveryBlocked[engine] {
 			b.restoreLeftOut[engine] = true
 		}
 	}
@@ -341,7 +341,7 @@ func (b *Broker) restoreLeftOutEngine(engine string) {
 	}
 	worker := b.getEngineMgr()
 	b.engineConfigMu.Lock()
-	send := b.restoreLeftOut[engine] && !b.settingsReadBlocked[engine] && worker != nil
+	send := b.restoreLeftOut[engine] && !b.settingsReadBlocked[engine] && !b.settingsManagedBlocked[engine] && worker != nil
 	if send && b.settingsRecoveryBlocked[engine] {
 		delete(b.restoreLeftOut, engine) // blocked for another reason now
 		send = false

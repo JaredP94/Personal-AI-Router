@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"nvpair-shared/appdir"
+	"nvpair-shared/enginecoord"
 	settings "nvpair-shared/enginesettings"
 	"nvpair-shared/jsonrpc"
 )
@@ -348,6 +350,54 @@ func TestCutoverLinkedSettingsFolder(t *testing.T) {
 
 // The engine holds the facade port at the first start, so the first saved record
 // has both ports there. The next start moves the engine.
+func TestCutoverResolvesManagedMoveFromDisk(t *testing.T) {
+	for _, savedTarget := range []bool{false, true} {
+		name := "source"
+		if savedTarget {
+			name = "target"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newCutoverHome(t)
+			source, target := cutoverFreePort(t), cutoverFreePort(t)
+			if source == target {
+				target = cutoverFreePort(t)
+			}
+			if source == target {
+				t.Fatal("fixture needs distinct saved ports")
+			}
+			saved := source
+			if savedTarget {
+				saved = target
+			}
+			dir, err := appdir.Path("engines")
+			if err != nil || os.MkdirAll(dir, 0o700) != nil {
+				t.Fatal("prepare engine override directory")
+			}
+			override := []byte(fmt.Sprintf(`{"engine":"ollama","runtime":{"port":%d}}`, saved))
+			path := filepath.Join(dir, "ollama.json")
+			if os.WriteFile(path, override, 0o600) != nil {
+				t.Fatal("save synthetic override")
+			}
+			journal := []byte(fmt.Sprintf(`{"ollama":{"snapshot":{"nodeId":"fixture","engine":"ollama","revision":2,"appliedRevision":1,"settings":{"serverPort":%d,"proxyPort":11434,"launchText":""},"phase":"applying"},"previous":{"serverPort":%d,"proxyPort":11434,"launchText":""},"resume":false,"explicit":false,"attempt":"previous-manager","managed":{"from":%d,"to":%d}}}`, target, source, source, target))
+			if err := enginecoord.Update(h.base, enginecoord.SettingsJournal, func([]byte) ([]byte, error) { return journal, nil }); err != nil {
+				t.Fatal("seed managed journal")
+			}
+			broker := h.start("managed-recovery")
+			broker.eventually("managed record settled to the saved port", func() bool {
+				r := h.journal("ollama")
+				return r.Phase == "idle" && r.Revision == 2 && r.AppliedRevision == 2 && r.Settings.ServerPort == saved
+			})
+			view := broker.editable("ollama")
+			if view.Settings.ServerPort != saved || view.Revision != 2 {
+				t.Fatal("broker did not expose the settled revision")
+			}
+			if after, err := os.ReadFile(path); err != nil || string(after) != string(override) || h.engineRuns() {
+				t.Fatal("resolution rewrote the override or started the stopped engine")
+			}
+		})
+	}
+}
+
 func TestCutoverManagedMoveKeepsTheSavedRecordCurrent(t *testing.T) {
 	const facade = 11434
 	h := newCutoverHome(t)

@@ -36,6 +36,10 @@ func (b *Broker) handleSettingsPortRPC(msg *Message, proxyEngine string) {
 	if proxyEngine != "" {
 		p.Engine = proxyEngine
 	}
+	if isManagedSettingsEngine(p.Engine) && b.managedJournalForEngine(p.Engine) != nil {
+		_ = b.codec.RespondError(msg.ID, -32000, portSetupInProgress)
+		return
+	}
 	if b.rejectOllamaHostAliasPort(msg, p.Port, p.Engine) {
 		return
 	}
@@ -46,7 +50,7 @@ func (b *Broker) handleSettingsPortRPC(msg *Message, proxyEngine string) {
 	}
 	target := settings.Request{Engine: p.Engine}
 	snapshot, err := b.getEngineSettings(context.Background(), target, "")
-	if err == nil && snapshot.Revision == 0 {
+	if err == nil && (snapshot.Revision == 0 || snapshot.Reason == portSetupInProgress) {
 		_ = b.codec.RespondError(msg.ID, -32000, portSetupInProgress)
 		return
 	}

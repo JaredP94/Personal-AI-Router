@@ -164,6 +164,9 @@ func (b *Broker) prepareManagedOllamaFacade() {
 }
 
 func (b *Broker) prepareManagedOllamaFacadeWithPortCheck(portAvailable func(int) bool) {
+	if b.skipPlannerForManagedJournal("ollama") {
+		return
+	}
 	finish := b.beginPortOperation("ollama")
 	defer finish()
 	if b.prepareExplicitEngineSettings("ollama") {
@@ -339,6 +342,14 @@ func (b *Broker) reconcileProxyPortOnReady(boundPort int) {
 
 func (b *Broker) reconcileProxyPortOnReadyInOperation(boundPort int) {
 	defer b.wakeEngineRefresh("ollama")
+	if move := b.managedJournalForEngine("ollama"); move != nil {
+		// Recovery uses the independent refresh owner, never this port lock.
+		b.engineConfigMu.Lock()
+		b.blockManagedJournalLocked("ollama")
+		b.engineConfigMu.Unlock()
+		b.blockManagedOllamaFacade(portSetupInProgress, move.From, move.To)
+		return
+	}
 	var explicit bool
 	journalErr := b.retryJournalRead(func() (err error) {
 		_, explicit, err = b.explicitEngineSettings("ollama")

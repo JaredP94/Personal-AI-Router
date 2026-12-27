@@ -202,6 +202,9 @@ type Broker struct {
 	engineSettings            map[string]*engineSettingsRecord
 	engineSettingsGen         map[string]uint64  // per-engine cache change counter, guarded by engineConfigMu
 	settingsRecoveryBlocked   map[string]bool    // guarded by engineConfigMu
+	settingsManagedBlocked    map[string]bool    // separate from read, configure and bind blocks; guarded by engineConfigMu
+	settingsManagedSeen       map[string]bool    // for an initial restore exclusion racing resolution; guarded by engineConfigMu
+	managedRecoveryActive     map[string]bool    // guarded by engineConfigMu
 	stopping                  <-chan struct{}    // closed at shutdown; set by Serve
 	settingsReadBlocked       map[string]bool    // blocked only by a failed read; guarded by engineConfigMu
 	savedPortsRepaired        chan struct{}      // closed after the first repair pass at start
@@ -2179,6 +2182,7 @@ func (b *Broker) Serve(ctx context.Context) error {
 	// as in-flight. Independent of persistence above: it guards the live set.
 	go b.runStaleWorkloadSweep(ctx)
 	go b.refreshEngineSettings(ctx)
+	go b.runEngineRefresh(ctx, "managed-settings", func() { b.refreshManagedJournalRecoveries(ctx) })
 
 	// Push the per-node inference metrics on a coalescing cadence: at most
 	// one snapshot per second, however many completions arrived in between.
