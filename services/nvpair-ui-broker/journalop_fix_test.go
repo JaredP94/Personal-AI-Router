@@ -79,28 +79,8 @@ func waitProjectionForEngine(t *testing.T, ch <-chan []settings.Snapshot, engine
 	}
 }
 
-// Managed moves still refuse a changed state and never start recovery from an
-// operation id in prepareEngineStart.
+// A request with an operation ID never starts recovery from prepare-start.
 func TestJournalOpManagedPortStartGate(t *testing.T) {
-	t.Run("managed-move-changed-state-still-refused", func(t *testing.T) {
-		parent, supported := opStore(t, seeded())
-		if !supported {
-			return
-		}
-		fm := newFakeBrokerManager(t, parent, 11002)
-		fm.broker.engineConfigMu.Lock()
-		state := fm.broker.ollamaPortReconcileStateLocked()
-		fm.broker.managedPortOperations = map[string]managedPortAuthorization{
-			"mv-1": {Engine: "ollama", State: state},
-		}
-		fm.broker.ollamaBackendPort.Store(9999)
-		authorized := fm.broker.managedPortAuthorizedLocked("ollama", "mv-1")
-		fm.broker.engineConfigMu.Unlock()
-		if authorized {
-			t.Fatal("managed move with changed state was unexpectedly authorized")
-		}
-	})
-
 	t.Run("operation-id-never-starts-recovery", func(t *testing.T) {
 		rec := seeded()
 		rec.Snapshot.Phase = "failed"
@@ -116,15 +96,11 @@ func TestJournalOpManagedPortStartGate(t *testing.T) {
 		fm.setHandler(func(ctx context.Context, method string, params json.RawMessage) (any, *RPCError) {
 			return nil, &RPCError{Code: -32000, Message: "unexpected recovery call: " + method}
 		})
-		fm.broker.engineConfigMu.Lock()
-		state := fm.broker.ollamaPortReconcileStateLocked()
-		fm.broker.managedPortOperations = map[string]managedPortAuthorization{
-			"mv-2": {Engine: "ollama", State: state},
+		before := journalOpBytes(t, parent)
+		if grant, err := fm.broker.prepareEngineStart(context.Background(), "ollama", "mv-2"); grant != "" || err == nil || err.Error() != settingsRecoveryError {
+			t.Fatal("prepare-start did not refuse an operation ID on a failed record")
 		}
-		fm.broker.engineConfigMu.Unlock()
-		if _, err := fm.broker.prepareEngineStart(context.Background(), "ollama", "mv-2"); err == nil {
-			t.Fatal("managed move prepare-start unexpectedly granted on failed record")
-		}
+		requireUnchanged(t, parent, before)
 		if fm.configureCalls.Load() != 0 {
 			t.Fatalf("prepareEngineStart started recovery for operation id: %d calls", fm.configureCalls.Load())
 		}

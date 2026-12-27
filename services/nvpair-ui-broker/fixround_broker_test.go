@@ -122,7 +122,7 @@ func TestManagedMoveUpdatesSeededLMStudioRecord(t *testing.T) {
 	}
 }
 
-func TestStartRepairsOnlyMirrorRecords(t *testing.T) {
+func TestStartupMigrationChangesOnlyMirrorRecords(t *testing.T) {
 	for name, tc := range map[string]struct {
 		change  func(*engineSettingsRecord)
 		repairs bool
@@ -148,7 +148,8 @@ func TestStartRepairsOnlyMirrorRecords(t *testing.T) {
 			saveSettings(t, b)
 			b.engineSettings = nil
 			h.savedPort.Store(int32(h.launch.ServerPort))
-			b.repairSavedPorts(context.Background())
+			b.initSavedPortMigration()
+			b.migrateSavedPorts(context.Background())
 			want := stale
 			if tc.repairs {
 				want = h.launch.ServerPort
@@ -160,7 +161,7 @@ func TestStartRepairsOnlyMirrorRecords(t *testing.T) {
 	}
 }
 
-func TestStartRepairsStaleRecordBeforeRestore(t *testing.T) {
+func TestStartupMigratesStaleRecordAfterPortGate(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
 	b.ollamaPortReady, b.lmstudioPortReady = make(chan struct{}), make(chan struct{})
@@ -168,19 +169,20 @@ func TestStartRepairsStaleRecordBeforeRestore(t *testing.T) {
 	close(b.lmstudioPortReady)
 	seedRecord(t, b, "ollama", settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: configuredProxyPort("ollama")})
 	h.savedPort.Store(int32(h.launch.ServerPort))
+	b.initSavedPortMigration()
 	b.restoreEnabledEnginesAfterPortGate(context.Background())
 	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != h.launch.ServerPort {
 		t.Fatalf("saved server port = %d, want the configured %d", got, h.launch.ServerPort)
 	}
 }
 
-func TestStartRepairKeepsANewerChoice(t *testing.T) {
+func TestStartupMigrationKeepsANewerChoice(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
 	stale, newer := managedOllamaFacadePort, h.launch.ServerPort%60000+1
 	seedRecord(t, b, "ollama", settings.Config{ServerPort: stale, ProxyPort: configuredProxyPort("ollama")})
 	record := savedRecord(t, b, "ollama")
-	// Another process saves between this repair's read and its write.
+	// Another process saves between the migration's read and write.
 	hook := func() {
 		record.Snapshot.Settings.ServerPort = newer
 		record.Snapshot.Revision, record.Snapshot.AppliedRevision = 2, 2
@@ -190,7 +192,8 @@ func TestStartRepairKeepsANewerChoice(t *testing.T) {
 	}
 	h.onSavedPort.Store(&hook)
 	h.savedPort.Store(int32(h.launch.ServerPort))
-	b.repairSavedPorts(context.Background())
+	b.initSavedPortMigration()
+	b.migrateSavedPorts(context.Background())
 	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != newer {
 		t.Fatalf("saved server port = %d, want the newer %d", got, newer)
 	}

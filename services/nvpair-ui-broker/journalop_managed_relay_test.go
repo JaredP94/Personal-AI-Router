@@ -165,7 +165,7 @@ func TestJournalOpPortMigrationIsPerEngine(t *testing.T) {
 		t.Error("Ollama did not publish its editable state at the same revision")
 	}
 	b.markLMStudioPortReady()
-	b.repeatSavedPortRepair(ctx)
+	b.migrateSavedPorts(ctx)
 	lm := get("lmstudio")
 	if lm.Editable || lm.Reason != portSetupInProgress || lm.Revision != 1 || restores.Load() != 0 || !get("ollama").Editable {
 		t.Error("failed LM Studio migration became editable or affected the other engine")

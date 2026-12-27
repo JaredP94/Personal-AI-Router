@@ -4,7 +4,7 @@
 package main
 
 import (
-	"fmt"
+	"errors"
 
 	settings "nvpair-shared/enginesettings"
 )
@@ -17,45 +17,23 @@ func (b *Broker) authorizeEngineStart(p settings.Request) error {
 }
 
 func (b *Broker) authorizeEngineStartFrom(worker *rpcWorker, p settings.Request) error {
+	if p.RequestID == "" {
+		return errors.New(settingsRecoveryError)
+	}
 	b.settingsRelayMu.Lock()
+	defer b.settingsRelayMu.Unlock()
 	if op := b.managedJournalOperations[p.RequestID]; op != nil {
-		allowed := !op.sealed && op.begun && !op.settled && op.kind == managedJournalMove && op.engine == p.Engine && op.worker == worker && worker != nil && worker == b.getEngineMgr()
-		b.settingsRelayMu.Unlock()
-		if !allowed {
-			return fmt.Errorf("%s", settingsRecoveryError)
+		// An acknowledged begin is authoritative for this live move.
+		if !op.sealed && op.begun && !op.settled && op.kind == managedJournalMove &&
+			op.engine == p.Engine && worker != nil && op.worker == worker && worker == b.getEngineMgr() {
+			return nil
 		}
-		return nil
+		return errors.New(settingsRecoveryError)
 	}
 	operation, active := b.activeSettings[p.RequestID]
-	ordinary := (active && !operation.Sealed && operation.Engine == p.Engine) ||
-		(b.settingsStartGrants[p.Engine] == p.RequestID && !b.liveManagedMoveLocked(p.Engine))
-	managed, moving := b.managedPortOperations[p.RequestID]
-	b.settingsRelayMu.Unlock()
-	if p.RequestID == "" {
-		return fmt.Errorf("%s", settingsRecoveryError)
-	}
-	if ordinary {
+	if (active && !operation.Sealed && operation.Engine == p.Engine) ||
+		(b.settingsStartGrants[p.Engine] == p.RequestID && !b.liveManagedMoveLocked(p.Engine)) {
 		return nil
 	}
-	if !moving || managed.Engine != p.Engine {
-		return fmt.Errorf("%s", settingsRecoveryError)
-	}
-
-	// The worker owns the engine lock. Another PAIR may have applied a
-	// choice after prepare-start, including one that kept the source port.
-	parent, err := b.engineSettingsJournalDir()
-	if err != nil {
-		return fmt.Errorf("%s", settingsRecoveryError)
-	}
-	fresh, err := readSettingsJournal(parent)
-	if record := fresh[p.Engine]; err != nil || (record != nil && !mirrorsConfiguration(record)) {
-		return fmt.Errorf("%s", settingsRecoveryError)
-	}
-	b.settingsRelayMu.Lock()
-	current, moving := b.managedPortOperations[p.RequestID]
-	b.settingsRelayMu.Unlock()
-	if !moving || current != managed || managed.Worker != b.getEngineMgr() {
-		return fmt.Errorf("%s", settingsRecoveryError)
-	}
-	return nil
+	return errors.New(settingsRecoveryError)
 }

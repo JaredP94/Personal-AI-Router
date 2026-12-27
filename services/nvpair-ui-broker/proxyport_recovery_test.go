@@ -143,37 +143,43 @@ func TestJournaledMoveAndResolveWithManager(t *testing.T) {
 	}
 }
 
-func TestRepairMissingOverrideUsesBundledPortOnlyForMirror(t *testing.T) {
-	h, _ := recoveryWorker(t, nil)
-	b := h.b
-	const engine = "ollama"
-	folder, err := appdir.Path("engines")
-	if err != nil || os.Remove(filepath.Join(folder, engine+".json")) != nil {
-		t.Fatal("could not remove the saved override")
-	}
-	seedRecord(t, b, engine, settings.Config{ServerPort: 11435, ProxyPort: 11436})
-	t.Run("mirror", func(t *testing.T) {
-		if !b.repairSavedPort(context.Background(), engine, savedRecord(t, b, engine)) {
-			t.Fatal("repair refused a missing override")
-		}
-		if got := savedRecord(t, b, engine).Snapshot.Settings.ServerPort; got != 11434 {
-			t.Errorf("mirror port = %d, want bundled 11434", got)
-		}
-	})
-	t.Run("explicit", func(t *testing.T) {
-		_, err := updateSettingsRecord(b.clusterManagerConfigDir(), engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
-			record.Explicit = true
-			record.Snapshot.Settings.ServerPort = 11435
-			return record, nil
+func TestMigrationUsesBundledPortWithoutOverrideOnlyForMirror(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		explicit bool
+		want     int
+	}{{"mirror", false, 11434}, {"explicit", true, 11435}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := recoveryWorker(t, nil)
+			b := h.b
+			const engine = "ollama"
+			folder, err := appdir.Path("engines")
+			if err != nil || os.Remove(filepath.Join(folder, engine+".json")) != nil {
+				t.Fatal("could not remove the saved override")
+			}
+			seedRecord(t, b, engine, settings.Config{ServerPort: 11435, ProxyPort: 11436})
+			if tc.explicit {
+				_, err := updateSettingsRecord(b.clusterManagerConfigDir(), engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+					record.Explicit = true
+					return record, nil
+				})
+				if err != nil {
+					t.Fatal("could not save explicit port")
+				}
+			}
+			before := savedRecord(t, b, engine)
+			openPortGates(b)
+			b.initSavedPortMigration()
+			b.checkSavedPort(context.Background(), engine)
+			after := savedRecord(t, b, engine)
+			if !b.portMigrationOver(engine) || after.Snapshot.Settings.ServerPort != tc.want {
+				t.Fatalf("migration pending=%t, port = %d, want %d", !b.portMigrationOver(engine), after.Snapshot.Settings.ServerPort, tc.want)
+			}
+			if tc.explicit && !sameDurableRecord(before, after) {
+				t.Fatal("migration changed an explicit record")
+			}
 		})
-		if err != nil {
-			t.Fatal("could not save explicit port")
-		}
-		before := savedRecord(t, b, engine)
-		if !b.repairSavedPort(context.Background(), engine, before) || !sameDurableRecord(before, savedRecord(t, b, engine)) {
-			t.Fatal("repair changed an explicit port")
-		}
-	})
+	}
 }
 
 func workerServerPort(t *testing.T, worker *rpcWorker) int {

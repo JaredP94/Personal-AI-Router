@@ -1297,15 +1297,14 @@ func (b *Broker) recoverEngineSettingsInOperation(engine string) (bool, bool) {
 	return recovered, true
 }
 
-// prepareEngineStart reads the journal fresh on every call, triggers recovery
-// as a separate operation when needed (never when an operation id is given), and
-// grants only after a second fresh read passes. Managed moves keep today's rule.
+// prepareEngineStart serves ordinary starts only. It reads the journal fresh,
+// runs any needed recovery separately, and grants only after a second read.
 func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID string) (string, error) {
-	if b.hasManagedJournalOperation(operationID) || b.liveManagedMove(engine) {
+	if operationID != "" || b.liveManagedMove(engine) {
 		return "", errors.New(settingsRecoveryError) // journaled moves use authorize-start only
 	}
 	b.engineConfigMu.Lock()
-	if ctx.Err() != nil || !b.managedPortAuthorizedLocked(engine, operationID) {
+	if ctx.Err() != nil {
 		b.engineConfigMu.Unlock()
 		return "", fmt.Errorf("%s", settingsRecoveryError)
 	}
@@ -1325,7 +1324,7 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 		needsRecovery := err != nil || blocked || (record != nil && (record.Snapshot.Phase == "failed" || record.Snapshot.Phase == "applying"))
 		var recovered bool
 		if needsRecovery {
-			if operationID != "" || (b.portOperation(engine).active.Load() && (record == nil || record.Managed == nil)) {
+			if b.portOperation(engine).active.Load() && (record == nil || record.Managed == nil) {
 				return "", fmt.Errorf("%s", settingsRecoveryError)
 			}
 			done := make(chan bool, 1)
@@ -1362,16 +1361,14 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 			if rec2.Snapshot.Phase == "failed" && !(recovered && rec2.Attempt == "" && rec2.Snapshot.Error == settingsRestoredError) {
 				return "", fmt.Errorf("%s", settingsRecoveryError)
 			}
-			if operationID == "" {
-				b.engineConfigMu.Lock()
-				b.storeCachedSettingsIfUnchangedLocked(engine, rec2, gen2)
-				b.engineConfigMu.Unlock()
-			}
+			b.engineConfigMu.Lock()
+			b.storeCachedSettingsIfUnchangedLocked(engine, rec2, gen2)
+			b.engineConfigMu.Unlock()
 		}
 	}
 
 	b.engineConfigMu.Lock()
-	if ctx.Err() != nil || b.engineSettingsBlockedLocked(engine) || !b.managedPortAuthorizedLocked(engine, operationID) {
+	if ctx.Err() != nil || b.engineSettingsBlockedLocked(engine) {
 		b.engineConfigMu.Unlock()
 		return "", fmt.Errorf("%s", settingsRecoveryError)
 	}
@@ -1381,14 +1378,6 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 	defer b.settingsRelayMu.Unlock()
 	if b.liveManagedMoveLocked(engine) {
 		return "", errors.New(settingsRecoveryError)
-	}
-	if operationID != "" {
-		if b.managedPortOperations[operationID].Engine != engine {
-			return "", errors.New(settingsRecoveryError)
-		}
-		// Keep the managed grant separate from ordinary starts. It expires
-		// with the managed operation and requires another journal read.
-		return operationID, nil
 	}
 	if b.settingsStartGrants == nil {
 		b.settingsStartGrants = make(map[string]string)

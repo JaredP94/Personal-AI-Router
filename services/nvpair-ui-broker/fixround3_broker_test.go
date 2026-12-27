@@ -8,8 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -33,7 +31,7 @@ func TestProvisionalSettingsCannotSupplyAnApplyBaseline(t *testing.T) {
 					t.Fatal("did not get the provisional settings")
 				}
 				setLaunchPort(h, reserveLoopbackPort(t))
-				h.b.repairSavedPorts(ctx)
+				h.b.migrateSavedPorts(ctx)
 				ready, err := h.b.getEngineSettings(ctx, settings.Request{Engine: engine}, "")
 				if err != nil || !ready.Editable || ready.Revision != 1 || ready.Sequence <= base.Sequence || ready.Settings == base.Settings {
 					t.Fatal("the completed pass did not replace the provisional configuration")
@@ -95,7 +93,7 @@ func TestApplyRejectsDifferentFirstRecordSeededDuringPreview(t *testing.T) {
 	}
 }
 
-func TestRepairFollowsConfirmedMoveFromBusyCustomPort(t *testing.T) {
+func TestMigrationUsesSavedPortForStaleCustomMirror(t *testing.T) {
 	for _, tc := range []struct {
 		engine string
 		plan   func(bool, ollamaPortStatus, func(int) bool) managedPortPlan
@@ -121,31 +119,16 @@ func TestRepairFollowsConfirmedMoveFromBusyCustomPort(t *testing.T) {
 					return nil, "unexpected fixture method"
 				}
 			}))
-			// Make the write fail after the manager has saved the destination.
-			// Preserve the seed; a directory in place of the journal makes the
-			// follow fail regardless of the uid running the test.
-			path := filepath.Join(b.clusterManagerConfigDir(), journalFileName)
-			if os.Rename(path, path+".held") != nil || os.Mkdir(path, 0o700) != nil {
-				t.Fatal("could not withhold the journal")
-			}
-			if b.followManagedMove(tc.engine, source, plan.BackendPort) {
-				t.Fatal("the immediate follow did not fail")
-			}
-			if os.Remove(path) != nil || os.Rename(path+".held", path) != nil {
-				t.Fatal("could not restore the journal")
-			}
-			if got := savedRecord(t, b, tc.engine).Snapshot.Settings.ServerPort; got != source {
-				t.Fatal("the record was already repaired before the repair pass")
-			}
-			b.repairSavedPorts(context.Background())
+			b.initSavedPortMigration()
+			b.migrateSavedPorts(context.Background())
 			if got := savedRecord(t, b, tc.engine).Snapshot.Settings.ServerPort; got != tc.want {
-				t.Fatalf("repair did not follow the confirmed move: port = %d, want %d", got, tc.want)
+				t.Fatalf("migration did not use the saved port: port = %d, want %d", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestRepairDoesNotUseStaleManagerMemory(t *testing.T) {
+func TestMigrationDoesNotUseStaleManagerMemory(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
 	const engine, oldPort, savedPort = "ollama", 11434, 11435
@@ -160,55 +143,79 @@ func TestRepairDoesNotUseStaleManagerMemory(t *testing.T) {
 			return nil, "unexpected fixture method"
 		}
 	}))
-	b.repairSavedPorts(context.Background())
+	b.initSavedPortMigration()
+	b.migrateSavedPorts(context.Background())
 	if got := savedRecord(t, b, engine).Snapshot.Settings.ServerPort; got != savedPort {
-		t.Fatal("stale memory prevented the move from being repaired")
+		t.Fatal("stale memory prevented migration to the saved port")
 	}
 }
 
-func TestManagedPortAuthorizationReadsTheRecordAgain(t *testing.T) {
+func TestPrepareEngineStartRejectsOperationIDBeforeConfigLock(t *testing.T) {
+	h := newSettingsHarness(t)
+	b := h.b
+	breakJournal(t, b)
+	// The inherited start path takes this lock before its first journal read
+	// or recovery work. A request with an ID must never enter that path.
+	b.engineConfigMu.Lock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		grant, err := b.prepareEngineStart(ctx, "ollama", "unknown-operation")
+		if grant != "" {
+			t.Error("prepare-start issued a grant for an operation ID")
+		}
+		done <- err
+	}()
+	var err error
+	timedOut := false
+	select {
+	case err = <-done:
+	case <-time.After(time.Second):
+		timedOut = true
+	}
+	cancel()
+	b.engineConfigMu.Unlock()
+	if timedOut {
+		<-done
+		t.Fatal("prepare-start with an operation ID entered the configuration lock path")
+	}
+	if err == nil || err.Error() != settingsRecoveryError {
+		t.Fatal("prepare-start did not refuse an operation ID")
+	}
+}
+
+func TestManagedStartAuthorizationUsesLiveOperationNotJournal(t *testing.T) {
 	const engine = "ollama"
-	for _, phase := range []string{"unchanged", "explicit same port", "applying", "failed", "attempt"} {
-		t.Run(engine+"/"+phase, func(t *testing.T) {
-			h := newSettingsHarness(t)
-			b := h.b
-			parent := b.clusterManagerConfigDir()
-			initial := settings.Config{ServerPort: h.launch.ServerPort, ProxyPort: configuredProxyPort(engine)}
-			seedRecord(t, b, engine, initial)
-			b.engineConfigMu.Lock()
-			finish := b.registerManagedPortOperation("planned", managedPortAuthorization{
-				Engine: engine, Worker: b.getEngineMgr(), State: b.ollamaPortReconcileStateLocked(),
-			})
-			b.engineConfigMu.Unlock()
-			defer finish()
-			token, err := b.prepareEngineStart(context.Background(), engine, "planned")
-			if err != nil {
-				t.Fatal("a mirror did not allow planning a managed move")
-			}
-			if phase == "attempt" {
-				_, err = updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
-					record.Attempt = "present"
-					return record, nil
-				})
-			} else if phase != "unchanged" {
-				candidate := initial
-				candidate.LaunchText = "--explicit-choice"
-				_, err = acceptSettings(parent, engine, "competing-apply", "fixture-hash", 1, candidate, false, "other-attempt")
-				if err == nil && phase != "applying" {
-					failure := ""
-					if phase == "failed" {
-						failure = "the port change failed"
-					}
-					_, err = settleAttempt(parent, engine, "other-attempt", failure)
-				}
-			}
-			if err != nil || savedRecord(t, b, engine).Snapshot.Settings.ServerPort != initial.ServerPort {
-				t.Fatal("could not create the competing record without changing the server port")
-			}
-			if err := b.authorizeEngineStart(settings.Request{Engine: engine, RequestID: token}); (err == nil) != (phase == "unchanged") {
-				t.Fatal("managed authorization did not honor the competing record")
-			}
-		})
+	h := newSettingsHarness(t)
+	b, worker := h.b, h.b.getEngineMgr()
+	breakJournal(t, b)
+	b.managedJournalOperations = map[string]*managedJournalOperation{
+		"begun":   {engine: engine, worker: worker, kind: managedJournalMove, begun: true},
+		"unbegun": {engine: engine, worker: worker, kind: managedJournalMove},
+		"sealed":  {engine: engine, worker: worker, kind: managedJournalMove, begun: true, sealed: true},
+		"settled": {engine: engine, worker: worker, kind: managedJournalMove, begun: true, settled: true},
+		"resolve": {engine: engine, worker: worker, kind: managedJournalResolve, begun: true},
+	}
+	request := settings.Request{Engine: engine, RequestID: "begun"}
+	if err := b.authorizeEngineStartFrom(worker, request); err != nil {
+		t.Fatal("live begun move was refused with an unreadable journal")
+	}
+	for _, id := range []string{"", "unknown", "unbegun", "sealed", "settled", "resolve"} {
+		request.RequestID = id
+		if err := b.authorizeEngineStartFrom(worker, request); err == nil || err.Error() != settingsRecoveryError {
+			t.Errorf("invalid managed start ID %q was not refused", id)
+		}
+	}
+	request.RequestID = "begun"
+	request.Engine = "lmstudio"
+	if b.authorizeEngineStartFrom(worker, request) == nil {
+		t.Error("managed start authorized the wrong engine")
+	}
+	request.Engine = engine
+	replacement, _ := newTestRPCWorkerPipe(t)
+	b.setEngineMgr(replacement)
+	if b.authorizeEngineStartFrom(worker, request) == nil || b.authorizeEngineStartFrom(replacement, request) == nil {
+		t.Error("managed start authorized the replaced worker or its successor")
 	}
 }
 
@@ -435,7 +442,7 @@ func TestPortRPCDoesNotApplyProvisionalSettings(t *testing.T) {
 			if reply := call(); reply.Error == nil || reply.Error.Message != portSetupInProgress || h.applies.Load() != 0 || hasRecord(t, h.b, "ollama") {
 				t.Fatal("the port call used provisional settings")
 			}
-			h.b.repairSavedPorts(context.Background())
+			h.b.migrateSavedPorts(context.Background())
 			if reply := call(); reply.Error != nil {
 				t.Fatal("the completed setup still refused a port edit")
 			}

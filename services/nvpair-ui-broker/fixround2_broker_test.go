@@ -46,7 +46,7 @@ func hasRecord(t *testing.T, b *Broker, engine string) bool {
 	return view[engine] != nil
 }
 
-func TestRepairFollowsOnlyAnAuthoritativeSavedPort(t *testing.T) {
+func TestMigrationUsesOnlyAnAuthoritativeSavedPort(t *testing.T) {
 	for name, tc := range map[string]struct {
 		engine                              string
 		record, memory, savedOverride, want int
@@ -65,7 +65,8 @@ func TestRepairFollowsOnlyAnAuthoritativeSavedPort(t *testing.T) {
 			setLaunchPort(h, tc.memory)
 			h.savedPort.Store(int32(tc.savedOverride))
 			seedRecord(t, h.b, tc.engine, settings.Config{ServerPort: tc.record, ProxyPort: 12345})
-			h.b.repairSavedPorts(context.Background())
+			h.b.initSavedPortMigration()
+			h.b.migrateSavedPorts(context.Background())
 			if got := savedRecord(t, h.b, tc.engine).Snapshot.Settings.ServerPort; got != tc.want {
 				t.Fatalf("saved server port = %d, want %d", got, tc.want)
 			}
@@ -73,7 +74,7 @@ func TestRepairFollowsOnlyAnAuthoritativeSavedPort(t *testing.T) {
 	}
 }
 
-func TestRepairIsRepeatedAfterAFailedJournalRead(t *testing.T) {
+func TestMigrationRetriesAfterAFailedJournalRead(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
 	openPortGates(b)
@@ -90,22 +91,13 @@ func TestRepairIsRepeatedAfterAFailedJournalRead(t *testing.T) {
 	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != managedOllamaFacadePort {
 		t.Fatal("the stale record was not seeded before repair")
 	}
-	b.repeatSavedPortRepair(context.Background())
-	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != 11435 {
-		t.Fatal("the repeated repair did not update the record")
-	}
-	// It succeeded once, so a later difference is left alone. The record changes
-	// in one step: a refresh that met an empty journal would save its own first.
-	if back, err := followServerPort(b.clusterManagerConfigDir(), "ollama", 11435, managedOllamaFacadePort); err != nil || !back {
-		t.Fatalf("put the old port back: changed %v failed %v", back, err != nil)
-	}
-	b.repeatSavedPortRepair(context.Background())
-	if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != managedOllamaFacadePort {
-		t.Fatalf("a finished repair ran again: saved server port = %d", got)
+	b.migrateSavedPorts(context.Background())
+	if !b.portMigrationOver("ollama") || savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort != 11435 {
+		t.Fatal("migration did not update the record after the journal became readable")
 	}
 }
 
-func TestRepairIsRepeatedAfterAFailedOverrideRead(t *testing.T) {
+func TestMigrationRetriesAfterAFailedOverrideRead(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
 	openPortGates(b)
@@ -127,12 +119,12 @@ func TestRepairIsRepeatedAfterAFailedOverrideRead(t *testing.T) {
 	}
 	answers.Store(true)
 	runRefresh(t, b)
-	eventuallyTrue(t, "the repeated repair", func() bool {
-		return savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort == 11435
+	eventuallyTrue(t, "the retried migration", func() bool {
+		return b.portMigrationOver("ollama") && savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort == 11435
 	})
 }
 
-func TestNoFirstRecordBeforeTheFirstRepairPass(t *testing.T) {
+func TestNoFirstRecordBeforeStartupMigration(t *testing.T) {
 	h := newSettingsHarness(t)
 	b := h.b
 	b.initSavedPortMigration()
@@ -141,10 +133,10 @@ func TestNoFirstRecordBeforeTheFirstRepairPass(t *testing.T) {
 		t.Fatalf("answer before the pass: port %d revision %d", got.Settings.ServerPort, got.Revision)
 	}
 	if hasRecord(t, b, "ollama") {
-		t.Fatal("a first record was saved before the first repair pass was over")
+		t.Fatal("a first record was saved before startup migration completed")
 	}
 	// The pass ends between the read of the port and the save.
-	hook := func() { b.repairSavedPorts(context.Background()) }
+	hook := func() { b.migrateSavedPorts(context.Background()) }
 	h.onGetLaunch.Store(&hook)
 	cutoverGet(t, h)
 	h.onGetLaunch.Store(nil)
@@ -278,47 +270,28 @@ func TestLateFirstReadDoesNotSaveTheOldPort(t *testing.T) {
 	}
 }
 
-// Another PAIR process, whose manager still has the port of before the move,
-// can save the first record after this process finished its first pass.
-func TestLateFirstRecordOfAnotherProcessIsRepaired(t *testing.T) {
-	for name, explicit := range map[string]bool{"first record": false, "explicit record": true} {
-		t.Run(name, func(t *testing.T) {
-			h := newSettingsHarness(t)
-			b := h.b
-			openPortGates(b)
-			b.initSavedPortMigration()
-			setLaunchPort(h, 11435)
-			h.savedPort.Store(11435)
-			b.restoreEnabledEnginesAfterPortGate(context.Background())
-			if !b.portMigrationOver("ollama") || hasRecord(t, b, "ollama") {
-				t.Fatal("the first repair pass did not end without a record")
-			}
-			seedRecord(t, b, "ollama", settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: 12345})
-			if explicit {
-				if _, err := updateSettingsRecord(b.clusterManagerConfigDir(), "ollama", false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
-					record.Explicit = true
-					return record, nil
-				}); err != nil {
-					t.Fatal("could not mark the record explicit")
-				}
-			}
-			if record := savedRecord(t, b, "ollama"); record.Snapshot.Settings.ServerPort != managedOllamaFacadePort || record.Explicit != explicit {
-				t.Fatal("the stale record was not seeded before refresh")
-			}
-			runRefresh(t, b)
-			eventuallyTrue(t, "the completed repair pass", func() bool {
-				b.engineConfigMu.Lock()
-				defer b.engineConfigMu.Unlock()
-				return !b.savedPortsUnrepaired["ollama"]
-			})
-			want := 11435
-			if explicit {
-				want = managedOllamaFacadePort
-			}
-			if got := savedRecord(t, b, "ollama").Snapshot.Settings.ServerPort; got != want {
-				t.Fatalf("the completed repair pass saved port %d, want %d", got, want)
-			}
-		})
+func TestSavedPortMigrationCompletesWithoutARecord(t *testing.T) {
+	const engine = "ollama"
+	h := newSettingsHarness(t)
+	b := h.b
+	openPortGates(b)
+	b.initSavedPortMigration()
+	setLaunchPort(h, 11435)
+	h.savedPort.Store(11435)
+	ctx := context.Background()
+	b.migrateSavedPorts(ctx)
+	if !b.portMigrationOver(engine) || hasRecord(t, b, engine) {
+		t.Fatal("migration did not complete without creating a first record")
+	}
+
+	// A later first seed is not a reason to run startup migration again.
+	seedRecord(t, b, engine, settings.Config{ServerPort: managedOllamaFacadePort, ProxyPort: 12345})
+	before := journalOpBytes(t, b.clusterManagerConfigDir())
+	b.initSavedPortMigration()
+	b.migrateSavedPorts(ctx)
+	after := journalOpBytes(t, b.clusterManagerConfigDir())
+	if !slices.Equal(before, after) {
+		t.Fatal("completed migration rewrote a late stale mirror")
 	}
 }
 

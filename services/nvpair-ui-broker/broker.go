@@ -196,7 +196,6 @@ type Broker struct {
 	settingsApplyWorkDeadline atomic.Int64         // shared by journal reads while Apply owns settingsApplyMu
 	settingsApplyMu           sync.Mutex
 	engineConfigMu            sync.Mutex
-	managedPortOperations     map[string]managedPortAuthorization // guarded by settingsRelayMu
 	managedJournalOperations  map[string]*managedJournalOperation // guarded by settingsRelayMu
 	engineSettingsEpoch       string
 	engineSettings            map[string]*engineSettingsRecord
@@ -209,7 +208,6 @@ type Broker struct {
 	settingsReadBlocked       map[string]bool    // blocked only by a failed read; guarded by engineConfigMu
 	savedPortMigrationPending atomic.Uint32      // pending per-engine bits; read within admission without a lock
 	savedPortCheckActive      map[string]bool    // guarded by engineConfigMu
-	savedPortsUnrepaired      map[string]bool    // engines whose repair did not succeed yet; guarded by engineConfigMu
 	restoreLeftOut            map[string]bool    // left out of the restore at start by a failed read; guarded by engineConfigMu
 	testBeforeBackendPush     func(healthy bool) // test barrier between a push decision and the push
 	settingsJournalHook       atomic.Pointer[settingsJournalHook]
@@ -762,7 +760,7 @@ func (b *Broker) restoreEnabledEnginesAfterPortGate(ctx context.Context) bool {
 	excluded := b.recoverEngineSettings()
 	b.noteLeftOutOfRestore(excluded)
 	b.requestEngineRestore(b.getEngineMgr(), excluded)
-	b.repairSavedPorts(ctx)
+	b.migrateSavedPorts(ctx)
 	return true
 }
 

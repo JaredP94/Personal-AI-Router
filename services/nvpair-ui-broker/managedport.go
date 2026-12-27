@@ -27,39 +27,6 @@ func cancelManagedPortWrite(worker *rpcWorker, id string) bool {
 	return false
 }
 
-type managedPortAuthorization struct {
-	Engine string
-	Worker *rpcWorker
-	State  ollamaPortReconcileState
-}
-
-func (b *Broker) registerManagedPortOperation(id string, operation managedPortAuthorization) func() {
-	b.settingsRelayMu.Lock()
-	if b.managedPortOperations == nil {
-		b.managedPortOperations = make(map[string]managedPortAuthorization)
-	}
-	b.managedPortOperations[id] = operation
-	b.settingsRelayMu.Unlock()
-	return func() {
-		b.settingsRelayMu.Lock()
-		delete(b.managedPortOperations, id)
-		b.settingsRelayMu.Unlock()
-	}
-}
-
-func (b *Broker) managedPortAuthorizedLocked(engine, id string) bool {
-	if id == "" {
-		return true
-	}
-	b.settingsRelayMu.Lock()
-	operation, ok := b.managedPortOperations[id]
-	b.settingsRelayMu.Unlock()
-	if !ok || operation.Engine != engine {
-		return false
-	}
-	return operation.State == b.ollamaPortReconcileStateLocked()
-}
-
 // Only values that invalidate the plan belong here; snapshot sequence/health
 // refreshes do not. All journal fields are captured under engineConfigMu.
 type ollamaPortReconcileState struct {

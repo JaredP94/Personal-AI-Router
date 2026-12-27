@@ -332,18 +332,6 @@ func TestJournalOpManagedRefusesUserOperations(t *testing.T) {
 			})
 		})
 	}
-	t.Run("follow", func(t *testing.T) {
-		parent, base := managedFixture(t)
-		if base == nil {
-			return
-		}
-		before := journalOpBytes(t, parent)
-		followed, err := followServerPort(parent, "ollama", managedTarget, managedSource)
-		if followed || !errors.Is(err, errSettingsConflict) {
-			t.Fatal("user follow did not refuse managed record")
-		}
-		requireUnchanged(t, parent, before)
-	})
 }
 
 func TestJournalOpManagedUncertainConfirmation(t *testing.T) {
