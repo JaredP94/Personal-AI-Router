@@ -54,6 +54,7 @@ func cutoverRelay(dir string) {
 	gone := make(chan struct{})
 	go func() {
 		reader := bufio.NewReader(os.Stdin)
+		moves := 0
 		for {
 			line, err := reader.ReadBytes('\n')
 			if len(line) > 0 {
@@ -84,6 +85,10 @@ func cutoverRelay(dir string) {
 						}
 					}(line)
 					continue
+				}
+				if msg.Method == "internal:set-port" {
+					moves++
+					_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("move-dispatched-%d", moves)), nil, 0o600)
 				}
 				if _, writeErr := in.Write(line); writeErr != nil {
 					break

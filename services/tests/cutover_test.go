@@ -406,6 +406,78 @@ func TestCutoverResolvesManagedMoveFromDisk(t *testing.T) {
 	}
 }
 
+type managedCutoverRecord struct {
+	cutoverRecord
+	Managed json.RawMessage `json:"managed"`
+}
+
+func TestCutoverOllamaResolvesThenCommitsOneStartupMove(t *testing.T) {
+	const engine, source, target = "ollama", 11434, 11435
+	h := newCutoverHome(t)
+	for _, port := range []int{source, target} {
+		listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			t.Fatalf("Ollama test port %d unavailable: %v", port, err)
+		}
+		_ = listener.Close()
+	}
+	journal := []byte(`{"ollama":{"snapshot":{"nodeId":"fixture","engine":"ollama","revision":2,"appliedRevision":1,"settings":{"serverPort":11435,"proxyPort":11434,"launchText":""},"phase":"applying"},"previous":{"serverPort":11434,"proxyPort":11434,"launchText":""},"resume":false,"explicit":false,"attempt":"crash-before-save","managed":{"from":11434,"to":11435}}}`)
+	if err := enginecoord.Update(h.base, enginecoord.SettingsJournal, func([]byte) ([]byte, error) { return journal, nil }); err != nil {
+		t.Fatal("seed the crash-before-save record")
+	}
+	broker := h.start("resolve-and-move", settings.BeginManagedMove)
+	for deadline := time.Now().Add(8 * time.Second); ; {
+		if _, err := os.Stat(filepath.Join(broker.hold, "reached-"+settings.BeginManagedMove)); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			var status struct {
+				Ready bool
+				Port  int
+			}
+			broker.ok("proxy:get-status", nil, &status)
+			j := h.journal(engine)
+			t.Fatalf("no begin callback: journal %s revision %d server %d, proxy ready %t port %d", j.Phase, j.Revision, j.Settings.ServerPort, status.Ready, status.Port)
+		}
+		<-time.After(20 * time.Millisecond)
+	}
+	journals := func() managedCutoverRecord {
+		t.Helper()
+		data, err := enginecoord.Read(h.base, enginecoord.SettingsJournal)
+		var records map[string]managedCutoverRecord
+		if err != nil || json.Unmarshal(data, &records) != nil {
+			t.Fatal("read the managed journal")
+		}
+		return records[engine]
+	}
+	before := journals()
+	if before.Managed != nil || before.Attempt != "" || before.Snapshot.Phase != "idle" || before.Snapshot.Revision != 2 || before.Snapshot.Settings.ServerPort != source {
+		t.Error("startup initiated a move before resolving the old attempt to the bundled source")
+	}
+	if h.hasOverride(engine) || h.engineRuns() {
+		t.Error("resolving the leftover rewrote the override or started the engine")
+	}
+	broker.signal("release-" + settings.BeginManagedMove)
+	view := broker.editable(engine)
+	final := journals()
+	if final.Managed != nil || final.Attempt != "" || final.Snapshot.Phase != "idle" || final.Snapshot.Revision != 3 || final.Snapshot.AppliedRevision != 3 ||
+		view.Revision != 3 || view.Settings.ServerPort != target || final.Snapshot.Settings.ServerPort != target || h.savedPort(engine) != target || h.engineRuns() {
+		t.Error("startup did not settle the journal and override at the moved stopped engine port")
+	}
+	var proxy struct {
+		Ready bool `json:"ready"`
+		Port  int  `json:"port"`
+	}
+	broker.ok("proxy:get-status", nil, &proxy)
+	if !proxy.Ready || proxy.Port != source || !cutoverServes(source) {
+		t.Error("real proxy did not keep the compatibility listener")
+	}
+	moves, err := filepath.Glob(filepath.Join(broker.hold, "move-dispatched-*"))
+	if err != nil || len(moves) != 1 {
+		t.Errorf("manager observed %d move requests, want one forward move and no inverse", len(moves))
+	}
+}
+
 func TestCutoverManagedMoveKeepsTheSavedRecordCurrent(t *testing.T) {
 	const facade = 11434
 	h := newCutoverHome(t)
@@ -543,10 +615,7 @@ func TestCutoverJournaledStartupMovesAdoptedLMStudio(t *testing.T) {
 		return proxy.Ready && proxy.Port == source
 	})
 	data, err := enginecoord.Read(h.base, enginecoord.SettingsJournal)
-	var records map[string]struct {
-		cutoverRecord
-		Managed json.RawMessage `json:"managed"`
-	}
+	var records map[string]managedCutoverRecord
 	if err != nil || json.Unmarshal(data, &records) != nil {
 		t.Fatal("read the settled LM Studio journal")
 	}

@@ -2183,9 +2183,6 @@ func (b *Broker) Serve(ctx context.Context) error {
 	// them before Serve returns so cancellation cannot race directory teardown.
 	var settingsWork sync.WaitGroup
 	settingsWork.Go(func() { b.refreshEngineSettings(ctx) })
-	settingsWork.Go(func() {
-		b.runEngineRefresh(ctx, "managed-settings", func() { b.refreshManagedJournalRecoveries(ctx) })
-	})
 	defer func() {
 		cancel()
 		done := make(chan struct{})
@@ -2233,6 +2230,11 @@ func (b *Broker) Serve(ctx context.Context) error {
 	b.startWorker("engine-manager")
 	b.prepareManagedOllamaFacade()
 	b.prepareManagedLMStudioFacade()
+	// Give the startup planners first ownership of leftover recovery so a
+	// successfully resolved record can be planned before the proxy binds.
+	settingsWork.Go(func() {
+		b.runEngineRefresh(ctx, "managed-settings", func() { b.refreshManagedJournalRecoveries(ctx) })
+	})
 	b.prepareOMLXProxyPort()
 
 	b.startWorker("node-info")
