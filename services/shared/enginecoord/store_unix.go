@@ -183,6 +183,10 @@ func openStoreEntry(dir int, name string) (*os.File, error) {
 // A peek can read either side of an atomic rename. It validates the opened
 // inode without demanding that the name still identify that version.
 func openReadStoreEntry(dir int, name string, verifyName bool) (*os.File, error) {
+	return openReadStoreEntryOnce(dir, name, verifyName, !verifyName)
+}
+
+func openReadStoreEntryOnce(dir int, name string, verifyName, retryUnlinked bool) (*os.File, error) {
 	var named, opened unix.Stat_t
 	if err := unix.Fstatat(dir, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -198,6 +202,11 @@ func openReadStoreEntry(dir int, name string, verifyName bool) (*os.File, error)
 		return nil, namespaceOpenError(dir, name, "open store entry", err)
 	}
 	if err = unix.Fstat(fd, &opened); err == nil {
+		if retryUnlinked && opened.Nlink == 0 {
+			// An atomic replacement can unlink the opened inode before Fstat.
+			_ = unix.Close(fd)
+			return openReadStoreEntryOnce(dir, name, false, false)
+		}
 		err = lockFile.validate(&opened)
 	}
 	if err == nil && verifyName {

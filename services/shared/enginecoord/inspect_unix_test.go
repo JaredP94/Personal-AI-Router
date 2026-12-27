@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -84,6 +85,46 @@ func TestInspectEngineAndRepairWaiting(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(root, controlName, "engine-operation-lmstudio.json.initialized"), nil, 0o600))
 	if got := InspectEngine(root, LMStudio); got.State != RecordUncertain {
 		t.Fatal("missing initialized record was not uncertain")
+	}
+}
+
+func TestInspectDuringAtomicStoreUpdates(t *testing.T) {
+	root, ok := engineRoot(t)
+	if !ok {
+		return
+	}
+	record := recordBytes(LMStudio, "install", currentBoot(t), finishedPhase)
+	intent := []byte(`{"engines":{"lmstudio":false}}`)
+	publish := func(resource Resource, data []byte) error {
+		return Update(root, resource, func([]byte) ([]byte, error) { return data, nil })
+	}
+	must(t, publish(DesiredState, intent))
+	must(t, publish(lmStudioRecord, []byte(record)))
+	var readers sync.WaitGroup
+	stop := make(chan struct{})
+	for range 3 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if got := InspectDesiredState(root, func(data []byte) bool { return string(data) != string(intent) }); got.State != IntentClear {
+					t.Errorf("atomic intent replacement appeared invalid: state %d cause %d", got.State, got.UnsafeCause)
+					return
+				}
+				if got := InspectEngine(root, LMStudio); got.State != RecordClear {
+					t.Errorf("atomic record replacement appeared invalid: state %d cause %d", got.State, got.UnsafeCause)
+					return
+				}
+			}
+		})
+	}
+	defer func() { close(stop); readers.Wait() }()
+	for range 800 {
+		must(t, publish(DesiredState, intent))
+		must(t, publish(lmStudioRecord, []byte(record)))
 	}
 }
 
