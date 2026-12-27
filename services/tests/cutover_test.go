@@ -4,6 +4,7 @@
 package tests
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -445,49 +446,131 @@ func TestCutoverManagedMoveKeepsTheSavedRecordCurrent(t *testing.T) {
 	}
 }
 
-// F2: a broker that has to recover the engine cannot take the proxy port its
-// peer holds, so it stays refused until the peer is gone.
-func TestCutoverSecondBrokerStartsOnlyAfterTheFirst(t *testing.T) {
-	h := newCutoverHome(t)
-	one := h.start("one")
-	current := one.configured()
-	two := h.start("two")
-	two.eventually("the other broker's settings", func() bool {
-		seen, failure := two.snapshot("ollama")
-		return failure == "" && seen.Revision == current.Revision
-	})
-	wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
-	one.holdAt("settle-attempt")
-	reply := one.send("engine:apply-settings", wanted)
-	one.reached("settle-attempt")
-	start := map[string]string{"engine": "ollama"}
-	during := two.send("engine:start", start)
-	select {
-	case msg := <-during:
-		if msg.Error == nil {
-			t.Fatal("engine start succeeded in the middle of another broker's apply")
-		}
-		cutoverClear(t, msg.Error.Message)
-		during = nil
-	case <-time.After(5 * time.Second):
+func TestCutoverSecondBrokerStartsAroundForeignApply(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		t.Run(fmt.Sprintf("setup-active-%t", active), func(t *testing.T) {
+			const setup = "proxy-ready-lookup"
+			h := newCutoverHome(t)
+			t.Setenv("OLLAMA_HOST", "")
+			one := h.start("one")
+			current := one.configured()
+			// Broker two need not move the engine. Hold its ready-port conflict
+			// lookup, which owns the port operation without closing the start gate.
+			one.ok("settings/set-force-ports", map[string]bool{"value": false}, nil)
+			two := h.start("two", setup)
+			two.reached(setup)
+			two.editable("ollama")
+			finishSetup := func() {
+				two.signal("release-" + setup)
+				// Refusal at a future revision fences the port operation and
+				// writes nothing, even while the other apply owns the journal.
+				probe := two.applyRequest(current, func(*settings.Config) {})
+				probe.ExpectedRevision += 1000
+				if failure := two.applied(two.call("engine:apply-settings", probe)); failure != "settings changed on this device; reload before applying" {
+					t.Fatalf("could not fence proxy setup: %s", cutoverScrub(failure))
+				}
+			}
+			if !active {
+				finishSetup()
+			}
+			wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+			one.holdAt("settle-attempt")
+			reply := one.send("engine:apply-settings", wanted)
+			one.reached("settle-attempt")
+			wantRefusal := "Engine settings could not be reconciled. This engine is unavailable; restart it to retry."
+			applying := h.journalRecord("ollama")
+			if applying.Snapshot.Phase != "applying" || applying.Attempt == "" {
+				t.Fatal("peer apply did not hold a live journal attempt")
+			}
+			start := map[string]string{"engine": "ollama"}
+			during := two.call("engine:start", start)
+			if during.Error == nil {
+				t.Fatal("engine start succeeded in the middle of another broker's apply")
+			}
+			cutoverClear(t, during.Error.Message)
+			if during.Error.Message != wantRefusal {
+				t.Fatalf("start did not reach the settings guard: %s", cutoverScrub(during.Error.Message))
+			}
+			if active {
+				stat, err := os.Stat(filepath.Join(two.hold, "reached-"+setup))
+				if err != nil || time.Since(stat.ModTime()) >= 4900*time.Millisecond {
+					t.Fatal("ready lookup deadline could have expired before the first refusal")
+				}
+				finishSetup()
+			}
+			if h.engineRuns() || h.journalRecord("ollama") != applying {
+				t.Fatal("refused start ran an engine or changed the peer's active record")
+			}
+			one.signal("release-settle-attempt")
+			if failure := one.applied(one.await("engine:apply-settings", reply)); failure != "" {
+				t.Fatalf("the apply failed: %s", cutoverScrub(failure))
+			}
+			var proxy struct {
+				Ready bool `json:"ready"`
+				Port  int  `json:"port"`
+			}
+			one.ok("proxy:get-status", nil, &proxy)
+			if !proxy.Ready || proxy.Port != wanted.Settings.ProxyPort || !cutoverServes(proxy.Port) {
+				t.Fatal("the first broker no longer serves the applied proxy port")
+			}
+			journal := filepath.Join(h.base, "engine-settings-operations.json")
+			override, err := appdir.Path("engines", "ollama.json")
+			if err != nil {
+				t.Fatal("resolve override file")
+			}
+			read := func(path string) string {
+				t.Helper()
+				data, err := os.ReadFile(path)
+				if err != nil || len(data) == 0 {
+					t.Fatal("could not read saved settings")
+				}
+				return string(data)
+			}
+			settled, saved := read(journal), read(override)
+			msg := two.call("engine:start", start)
+			if msg.Error == nil && !active {
+				t.Fatal("the second broker started despite its earlier recovery block and the first broker's live proxy")
+			}
+			if msg.Error != nil {
+				cutoverClear(t, msg.Error.Message)
+				if !active {
+					if msg.Error.Message != wantRefusal {
+						t.Fatalf("expected the settings recovery refusal: %s", cutoverScrub(msg.Error.Message))
+					}
+					one.stop()
+					two.ok("engine:start", start, nil)
+					two.eventually("engine on the applied server port", func() bool { return cutoverServes(wanted.Settings.ServerPort) })
+				}
+				return
+			}
+
+			// No ordinary recovery block was required if the first call
+			// met an active port operation. A grant still must use the
+			// settled settings without changing them or starting twice.
+			two.eventually("engine on the applied server port", func() bool { return cutoverServes(wanted.Settings.ServerPort) })
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			count := 0
+			for _, name := range h.running(ctx) {
+				if name == "fake engine" {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("running engines = %d, want exactly one", count)
+			}
+			h.agree("ollama", wanted.Settings, one, two)
+			for _, broker := range []*cutoverBroker{one, two} {
+				seen, failure := broker.snapshot("ollama")
+				if failure != "" || seen.Phase != "succeeded" || seen.Revision != wanted.ExpectedRevision+1 || seen.AppliedRevision != seen.Revision {
+					t.Fatalf("broker %s did not see the settled revision", broker.name)
+				}
+			}
+			if read(journal) != settled || read(override) != saved {
+				t.Fatal("start changed the journal or override")
+			}
+		})
 	}
-	one.signal("release-settle-attempt")
-	if failure := one.applied(one.await("engine:apply-settings", reply)); failure != "" {
-		t.Fatalf("the apply failed: %s", failure)
-	}
-	if during != nil && two.await("engine:start", during).Error == nil {
-		t.Fatal("the second broker's waiting start succeeded while the first held the proxy port")
-	}
-	for attempt := 0; attempt < 5; attempt++ {
-		msg := two.call("engine:start", start)
-		if msg.Error == nil {
-			t.Fatal("the second broker started the engine while the first held the proxy port")
-		}
-		cutoverClear(t, msg.Error.Message)
-		time.Sleep(200 * time.Millisecond)
-	}
-	one.stop()
-	two.startsEventually("ollama")
 }
 
 // An engine that a broker left out of the restore at start, because it could

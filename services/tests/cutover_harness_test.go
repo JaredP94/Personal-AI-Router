@@ -57,12 +57,39 @@ func cutoverRelay(dir string) {
 		for {
 			line, err := reader.ReadBytes('\n')
 			if len(line) > 0 {
+				var msg jsonrpc.Message
+				_ = json.Unmarshal(line, &msg)
+				// Hold only the lookup made by Ollama's ready reconciliation.
+				// Forward all other traffic, including prepare-start, normally.
+				const setup = "proxy-ready-lookup"
+				if msg.Method == "engine:get-installed" && os.Remove(filepath.Join(dir, "hold-"+setup)) == nil {
+					go func(line []byte) {
+						deadline := time.NewTimer(5 * time.Second)
+						defer deadline.Stop()
+						tick := time.NewTicker(10 * time.Millisecond)
+						defer tick.Stop()
+						_ = os.WriteFile(filepath.Join(dir, "reached-"+setup), nil, 0o600)
+						for {
+							if _, err := os.Stat(filepath.Join(dir, "release-"+setup)); err == nil {
+								_, _ = in.Write(line)
+								return
+							}
+							select {
+							case <-tick.C:
+							case <-deadline.C:
+								return
+							case <-gone:
+								return
+							}
+						}
+					}(line)
+					continue
+				}
 				if _, writeErr := in.Write(line); writeErr != nil {
 					break
 				}
-				var msg jsonrpc.Message
 				var restore settings.RestoreEnabled
-				if json.Unmarshal(line, &msg) == nil && msg.Method == "engine:restore-enabled" &&
+				if msg.Method == "engine:restore-enabled" &&
 					json.Unmarshal(msg.Params, &restore) == nil {
 					phase := "restore-dispatched-ollama"
 					if slices.Contains(restore.ExcludedEngines, "ollama") {
@@ -402,7 +429,7 @@ type cutoverBroker struct {
 	done    chan struct{}
 }
 
-func (h *cutoverHome) start(name string) *cutoverBroker {
+func (h *cutoverHome) start(name string, startupHolds ...string) *cutoverBroker {
 	t := h.t
 	t.Helper()
 	hold, err := os.MkdirTemp(filepath.Dir(h.base), "hold-*")
@@ -414,6 +441,9 @@ func (h *cutoverHome) start(name string) *cutoverBroker {
 		t.Fatal("find the test binary")
 	}
 	b := &cutoverBroker{t: t, home: h, name: name, hold: hold, waiting: make(map[string]chan jsonrpc.Message), done: make(chan struct{})}
+	for _, callback := range startupHolds {
+		b.holdAt(callback)
+	}
 	b.cmd = testCommandInDir(t, h.home, brokerBin, "--scanner-path", scannerBin, "--cluster-dir", h.cluster,
 		"--engine-manager-path", h.shim, "--proxy-path", proxyBin, "--llamacpp-proxy-path", llamacppProxyBin,
 		"--lmstudio-proxy-path", lmstudioProxyBin, "--settings-path", nodeSettingsBin, "--errors-path", errorsBin)
@@ -685,16 +715,22 @@ func (b *cutoverBroker) signal(name string) {
 
 type cutoverRecord struct {
 	Snapshot settings.Snapshot `json:"snapshot"`
+	Attempt  string            `json:"attempt"`
 }
 
 func (h *cutoverHome) journal(engine string) settings.Snapshot {
+	h.t.Helper()
+	return h.journalRecord(engine).Snapshot
+}
+
+func (h *cutoverHome) journalRecord(engine string) cutoverRecord {
 	h.t.Helper()
 	data, err := enginecoord.Read(h.base, enginecoord.SettingsJournal)
 	var records map[string]cutoverRecord
 	if err != nil || (data != nil && json.Unmarshal(data, &records) != nil) {
 		h.t.Fatal("read the settings journal")
 	}
-	return records[engine].Snapshot
+	return records[engine]
 }
 
 // hasOverride reports whether an engine's override file exists.
