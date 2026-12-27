@@ -1319,9 +1319,10 @@ func (b *Broker) prepareEngineStart(ctx context.Context, engine, operationID str
 			done := make(chan bool, 1)
 			go func() {
 				if record != nil && record.Managed != nil {
-					_, recovered := b.recoverManagedJournal(ctx, engine)
-					done <- recovered
-					return
+					if handled, recovered := b.recoverManagedJournal(ctx, engine); handled {
+						done <- recovered
+						return
+					}
 				}
 				done <- b.tryRecoverEngineSettingsForStart(engine)
 			}()

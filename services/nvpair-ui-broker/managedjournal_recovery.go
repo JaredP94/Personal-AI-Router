@@ -89,7 +89,7 @@ func (b *Broker) recoverManagedJournal(ctx context.Context, engine string) (hand
 			return true, false
 		}
 	}
-	return true, b.finishManagedJournalRecovery(ctx, parent, engine, gen)
+	return b.finishManagedJournalRecovery(ctx, parent, engine, gen)
 }
 
 func (b *Broker) resolveManagedJournalWithRetry(ctx context.Context, parent, engine string, record *engineSettingsRecord) bool {
@@ -137,49 +137,60 @@ func (b *Broker) resolveManagedJournalWithRetry(ctx context.Context, parent, eng
 	return false
 }
 
-func (b *Broker) finishManagedJournalRecovery(ctx context.Context, parent, engine string, gen uint64) bool {
+func (b *Broker) finishManagedJournalRecovery(ctx context.Context, parent, engine string, gen uint64) (handled, recovered bool) {
 	// Only convergence (after resolution, not under the engine lock) borrows
 	// the port operation. If ready/apply currently owns it, retry at refresh.
 	op := b.portOperation(engine)
 	if !op.mu.TryLock() {
-		return false
+		return true, false
 	}
 	op.active.Store(true)
 	defer op.mu.Unlock()
 	defer op.active.Store(false)
-	fresh, err := readSettingsJournal(parent)
-	record := fresh[engine]
-	if err != nil || record == nil || record.Managed != nil || record.Attempt != "" || record.Snapshot.Phase == "applying" || record.Snapshot.Phase == "failed" {
-		return false
-	}
-	b.engineConfigMu.Lock()
-	if b.engineSettingsGenLocked(engine) != gen {
+	for converged := false; ; converged = true {
+		fresh, err := readSettingsJournal(parent)
+		record := fresh[engine]
+		if err != nil || record != nil && record.Managed != nil {
+			return true, false
+		}
+		b.engineConfigMu.Lock()
+		if b.engineSettingsGenLocked(engine) != gen {
+			b.engineConfigMu.Unlock()
+			return true, false
+		}
+		if record == nil {
+			delete(b.settingsManagedBlocked, engine)
+			b.engineConfigMu.Unlock()
+			b.wakeEngineRefresh(engine)
+			return true, true
+		}
+		if record.Attempt != "" || record.Snapshot.Phase == "applying" || record.Snapshot.Phase == "failed" {
+			// Transfer the block without making the engine available between
+			// ownership of the managed move and normal configure recovery.
+			if b.settingsRecoveryBlocked == nil {
+				b.settingsRecoveryBlocked = make(map[string]bool)
+			}
+			b.settingsRecoveryBlocked[engine] = true
+			delete(b.settingsManagedBlocked, engine)
+			b.engineConfigMu.Unlock()
+			return false, false
+		}
+		if converged {
+			changed := b.storeJournalRecordLocked(engine, record, gen)
+			delete(b.settingsManagedBlocked, engine)
+			if changed {
+				b.queueSettingsPublicationLocked(true)
+			}
+			b.engineConfigMu.Unlock()
+			b.wakeEngineRefresh(engine)
+			return true, true
+		}
 		b.engineConfigMu.Unlock()
-		return false
+		if err := b.finishPortOperationWithin(ctx, engine, portFenceTimeout); err != nil {
+			return true, false
+		}
+		// Re-read: a competing begin must not lift the block.
 	}
-	b.engineConfigMu.Unlock()
-	if err := b.finishPortOperationWithin(ctx, engine, portFenceTimeout); err != nil {
-		return false
-	}
-	// A competing begin after the first read must not lift this block.
-	fresh, err = readSettingsJournal(parent)
-	record = fresh[engine]
-	if err != nil || record == nil || record.Managed != nil || record.Attempt != "" || record.Snapshot.Phase == "applying" || record.Snapshot.Phase == "failed" {
-		return false
-	}
-	b.engineConfigMu.Lock()
-	if b.engineSettingsGenLocked(engine) != gen {
-		b.engineConfigMu.Unlock()
-		return false
-	}
-	changed := b.storeJournalRecordLocked(engine, record, gen)
-	delete(b.settingsManagedBlocked, engine)
-	if changed {
-		b.queueSettingsPublicationLocked(true)
-	}
-	b.engineConfigMu.Unlock()
-	b.wakeEngineRefresh(engine)
-	return true
 }
 
 // A blocked engine can leave the startup ownership gate without advertising
