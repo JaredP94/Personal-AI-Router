@@ -47,7 +47,7 @@ func tryLock(parent string, resource Resource) (*Lock, error) {
 	}
 	s.controlFD, err = unix.Openat(p, controlName, dirFlags, 0)
 	if err != nil {
-		return nil, namespaceError("open control directory", err)
+		return nil, namespaceOpenError(p, controlName, "open control directory", err)
 	}
 	if err := checkEntryIdentity(p, controlName, s.controlFD, controlDirectory); err != nil {
 		return nil, err
@@ -96,21 +96,36 @@ func openParent(path string) (int, error) {
 	if err != nil {
 		return -1, err
 	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+	if err := validateParent(fd); err != nil {
 		_ = unix.Close(fd)
-		return -1, fmt.Errorf("stat parent: %w", err)
-	}
-	if st.Uid != uint32(os.Geteuid()) || st.Mode&0o7077 != 0 {
-		_ = unix.Close(fd)
-		return -1, fmt.Errorf("%w: parent must be current-user private", ErrUnsafe)
+		return -1, err
 	}
 	return fd, nil
+}
+
+func validateParent(fd int) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("stat parent: %w", err)
+	}
+	if st.Uid != uint32(os.Geteuid()) {
+		return unsafe(UnsafeOwner, "parent directory belongs to another user")
+	}
+	if st.Mode&0o7077 != 0 {
+		return unsafe(UnsafePermissions, "parent directory is not private")
+	}
+	return nil
 }
 
 // openDirectory walks from the root without following symlinks or requiring read
 // access to ancestors. The final descriptor supports directory fsync.
 func openDirectory(path string) (int, error) {
+	return walkDirectory(path, false)
+}
+
+// An absent component is clear for inspection only after checking the opened
+// ancestor's filesystem. Never follow a symlink to decide absence.
+func walkDirectory(path string, absentOK bool) (int, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsRune(path, 0) {
 		return -1, fmt.Errorf("%w: path must be a clean absolute path", ErrUnsafe)
 	}
@@ -130,10 +145,16 @@ func openDirectory(path string) (int, error) {
 				flags = dirFlags
 			}
 			next, err := unix.Openat(fd, part, flags, 0)
-			_ = unix.Close(fd)
 			if err != nil {
-				return -1, namespaceError("open path component", err)
+				if absentOK && errors.Is(err, unix.ENOENT) {
+					err = checkFilesystem(fd)
+				} else {
+					err = namespaceOpenError(fd, part, "open path component", err)
+				}
+				_ = unix.Close(fd)
+				return -1, err
 			}
+			_ = unix.Close(fd)
 			fd = next
 		}
 	}
@@ -174,7 +195,7 @@ func openLockFileAfterStat(dir int, name string, entry unix.Stat_t, err error) (
 			return fd, nil
 		}
 		if !errors.Is(createErr, unix.EEXIST) {
-			return -1, namespaceError("create lock file", createErr)
+			return -1, namespaceOpenError(dir, name, "create lock file", createErr)
 		}
 		// A cooperating initializer won the create; validate its entry before
 		// opening it. Do not retry if the entry then disappears.
@@ -188,7 +209,7 @@ func openLockFileAfterStat(dir int, name string, entry unix.Stat_t, err error) (
 	}
 	fd, err := unix.Openat(dir, name, fileFlags, 0)
 	if err != nil {
-		return -1, namespaceError("open lock file", err)
+		return -1, namespaceOpenError(dir, name, "open lock file", err)
 	}
 	var opened unix.Stat_t
 	if err := unix.Fstat(fd, &opened); err != nil {
@@ -210,16 +231,24 @@ const (
 )
 
 func (k entryKind) validate(st *unix.Stat_t) error {
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return unsafe(UnsafeSymlink, "symbolic link in namespace")
+	}
 	if st.Uid != uint32(os.Geteuid()) {
-		return fmt.Errorf("%w: unexpected namespace owner", ErrUnsafe)
+		return unsafe(UnsafeOwner, "unexpected namespace owner")
 	}
-	if k == controlDirectory && st.Mode == unix.S_IFDIR|0o700 {
-		return nil
+	want := uint32(unix.S_IFREG | 0o600)
+	if k == controlDirectory {
+		want = unix.S_IFDIR | 0o700
 	}
-	if k == lockFile && st.Mode == unix.S_IFREG|0o600 && st.Nlink == 1 {
-		return nil
+	mode := uint32(st.Mode)
+	if mode&unix.S_IFMT != want&unix.S_IFMT || (k == lockFile && st.Nlink != 1) {
+		return unsafe(UnsafeOther, "unexpected namespace type or link count")
 	}
-	return fmt.Errorf("%w: unexpected namespace type, mode or link count", ErrUnsafe)
+	if mode != want {
+		return unsafe(UnsafePermissions, "unexpected namespace permissions")
+	}
+	return nil
 }
 
 func checkEntryIdentity(dir int, name string, fd int, kind entryKind) error {
@@ -256,9 +285,22 @@ func (s *lockState) verifyNamespace(parent, name string) error {
 	return checkEntryIdentity(s.controlFD, name, s.lockFD, lockFile)
 }
 
+func namespaceOpenError(dir int, name, operation string, err error) error {
+	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+		var st unix.Stat_t
+		if unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			return &unsafeError{cause: UnsafeSymlink, reason: operation + ": symbolic link in namespace", err: err}
+		}
+	}
+	return namespaceError(operation, err)
+}
+
 func namespaceError(operation string, err error) error {
+	if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+		return &unsafeError{cause: UnsafePermissions, reason: operation + ": permission denied", err: err}
+	}
 	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) ||
-		errors.Is(err, unix.EISDIR) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EACCES) {
+		errors.Is(err, unix.EISDIR) || errors.Is(err, unix.ENOENT) {
 		return fmt.Errorf("%s: %w: %w", operation, ErrUnsafe, err)
 	}
 	return fmt.Errorf("%s: %w", operation, err)

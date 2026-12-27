@@ -177,6 +177,12 @@ func runStore(parent string, resource Resource, change func([]byte) ([]byte, err
 // Stat before opening to reject special objects, then check that the pinned
 // read-only descriptor still designates the validated entry.
 func openStoreEntry(dir int, name string) (*os.File, error) {
+	return openReadStoreEntry(dir, name, true)
+}
+
+// A peek can read either side of an atomic rename. It validates the opened
+// inode without demanding that the name still identify that version.
+func openReadStoreEntry(dir int, name string, verifyName bool) (*os.File, error) {
 	var named, opened unix.Stat_t
 	if err := unix.Fstatat(dir, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -189,13 +195,16 @@ func openStoreEntry(dir int, name string) (*os.File, error) {
 	}
 	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
 	if err != nil {
-		return nil, namespaceError("open store entry", err)
+		return nil, namespaceOpenError(dir, name, "open store entry", err)
 	}
 	if err = unix.Fstat(fd, &opened); err == nil {
-		err = sameIdentity(&named, &opened)
+		err = lockFile.validate(&opened)
 	}
-	if err == nil {
-		err = checkEntryIdentity(dir, name, fd, lockFile)
+	if err == nil && verifyName {
+		err = sameIdentity(&named, &opened)
+		if err == nil {
+			err = checkEntryIdentity(dir, name, fd, lockFile)
+		}
 	}
 	if err == nil {
 		err = checkFilesystem(fd)
@@ -240,7 +249,7 @@ func (tx *storeTxn) recordInitialization() error {
 		}
 		fd, err := unix.Openat(tx.controlFD, tx.markerName(), fileFlags|unix.O_CREAT|unix.O_EXCL, 0o600)
 		if err != nil {
-			return namespaceError("create initialization marker", err)
+			return namespaceOpenError(tx.controlFD, tx.markerName(), "create initialization marker", err)
 		}
 		tx.marker = os.NewFile(uintptr(fd), tx.markerName())
 	}
@@ -310,7 +319,7 @@ func (tx *storeTxn) publish(old *os.File, next []byte) (err error) {
 	// Otherwise the inode number could be recycled before rename or cleanup.
 	pin, err = unix.Openat(tx.parentFD, temp, pinFlags, 0)
 	if err != nil {
-		return namespaceError("pin store temp", err)
+		return namespaceOpenError(tx.parentFD, temp, "pin store temp", err)
 	}
 	var pinned unix.Stat_t
 	if err := unix.Fstat(pin, &pinned); err != nil {

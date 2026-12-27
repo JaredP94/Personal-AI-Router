@@ -35,8 +35,14 @@ func (l *EngineLock) checkEngineFolder() error {
 }
 
 func checkEngineFolderStat(folder, parent *unix.Stat_t) error {
-	if folder.Mode&unix.S_IFMT != unix.S_IFDIR || folder.Uid != uint32(os.Geteuid()) || folder.Dev != parent.Dev {
-		return fmt.Errorf("%w: engine folder is not our own directory on the lock disk", ErrUnsafe)
+	if folder.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return unsafe(UnsafeSymlink, "engine folder is a symbolic link")
+	}
+	if folder.Uid != uint32(os.Geteuid()) {
+		return unsafe(UnsafeOwner, "engine folder belongs to another user")
+	}
+	if folder.Mode&unix.S_IFMT != unix.S_IFDIR || folder.Dev != parent.Dev {
+		return unsafe(UnsafeOther, "engine folder is not a directory on the lock disk")
 	}
 	return nil
 }

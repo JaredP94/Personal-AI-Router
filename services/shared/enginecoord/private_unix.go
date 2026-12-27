@@ -33,7 +33,7 @@ func makePrivate(dir string, probe func(changed bool)) error {
 		return fmt.Errorf("stat directory: %w", err)
 	}
 	if st.Uid != uint32(os.Geteuid()) {
-		return fmt.Errorf("%w: directory belongs to another user", ErrUnsafe)
+		return unsafe(UnsafeOwner, "directory belongs to another user")
 	}
 	if err := refuseUserDirectories(&st); err != nil {
 		return err
@@ -48,7 +48,7 @@ func makePrivate(dir string, probe func(changed bool)) error {
 		return err
 	}
 	if err := unix.Fchmod(fd, 0o700); err != nil {
-		return fmt.Errorf("make directory private: %w", err)
+		return namespaceError("make directory private", err)
 	}
 	if err := syncDescriptor(fd); err != nil {
 		return fmt.Errorf("sync private directory: %w", err)
@@ -64,19 +64,19 @@ func makePrivate(dir string, probe func(changed bool)) error {
 func refuseUserDirectories(target *unix.Stat_t) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return fmt.Errorf("%w: find home directory: %w", ErrUnsafe, err)
+		return unsafe(UnsafeUserDir, "cannot find home directory")
 	}
 	config, err := os.UserConfigDir()
 	if err != nil {
-		return fmt.Errorf("%w: find configuration directory: %w", ErrUnsafe, err)
+		return unsafe(UnsafeUserDir, "cannot find configuration directory")
 	}
 	for _, protected := range []string{home, config} {
 		if !filepath.IsAbs(protected) {
-			return fmt.Errorf("%w: user directory is not absolute", ErrUnsafe)
+			return unsafe(UnsafeUserDir, "user directory is not absolute")
 		}
 		// Cleaning would drop ".." even where the system resolves it elsewhere.
 		if slices.Contains(strings.Split(protected, "/"), "..") {
-			return fmt.Errorf("%w: user directory has a parent component", ErrUnsafe)
+			return unsafe(UnsafeUserDir, "user directory has a parent component")
 		}
 		// The named ancestors and, behind any symlink, the physical ones.
 		chains := []string{filepath.Clean(protected)}
@@ -87,14 +87,14 @@ func refuseUserDirectories(target *unix.Stat_t) error {
 				break
 			}
 			if !errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("%w: resolve user directory: %w", ErrUnsafe, err)
+				return userDirectoryError("cannot resolve user directory", err)
 			}
 			// What a dangling link points into cannot be compared.
 			switch info, err := os.Lstat(path); {
 			case err == nil && info.Mode()&fs.ModeSymlink != 0:
-				return fmt.Errorf("%w: user directory has a dangling link", ErrUnsafe)
+				return unsafe(UnsafeDanglingLink, "user directory has a dangling link")
 			case err != nil && !errors.Is(err, fs.ErrNotExist):
-				return fmt.Errorf("%w: stat user directory: %w", ErrUnsafe, err)
+				return userDirectoryError("cannot stat user directory", err)
 			}
 			if path == filepath.Dir(path) {
 				break
@@ -109,16 +109,30 @@ func refuseUserDirectories(target *unix.Stat_t) error {
 	return nil
 }
 
+func userDirectoryError(reason string, err error) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
+	cause := UnsafeUserDir
+	if errors.Is(err, fs.ErrPermission) {
+		cause = UnsafePermissions
+	} else if errors.Is(err, unix.ELOOP) {
+		cause = UnsafeSymlink
+	}
+	return &unsafeError{cause: cause, reason: reason, err: err}
+}
+
 func refuseSameOrAncestor(target *unix.Stat_t, path string) error {
 	for {
 		var st unix.Stat_t
 		switch err := unix.Stat(path, &st); {
 		case err == nil:
 			if sameIdentity(target, &st) == nil {
-				return fmt.Errorf("%w: directory holds user data beyond PAIR", ErrUnsafe)
+				return unsafe(UnsafeUserDir, "directory holds user data beyond PAIR")
 			}
 		case !errors.Is(err, unix.ENOENT):
-			return fmt.Errorf("%w: stat user directory: %w", ErrUnsafe, err)
+			return userDirectoryError("cannot stat user directory", err)
 		}
 		if path == filepath.Dir(path) {
 			return nil
