@@ -229,7 +229,7 @@ func (b *Broker) checkSavedPort(ctx context.Context, engine string) {
 }
 
 func (b *Broker) migrateSavedPort(ctx context.Context, parent, engine string, baseline *engineSettingsRecord) bool {
-	if baseline == nil || baseline.Explicit {
+	if baseline == nil || baseline.Explicit || baseline.Managed == nil && (baseline.Snapshot.Phase == "applying" || baseline.Snapshot.Phase == "failed") {
 		return true
 	}
 	if !mirrorsConfiguration(baseline) {
