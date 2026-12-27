@@ -27,29 +27,56 @@ func (m *Manager) startManagedPort(ctx context.Context, msg *Message) {
 		_ = m.codec.RespondError(msg.ID, -32602, "engine, destination port, source port and operationId are required")
 		return
 	}
-	ctx, cancel := context.WithCancel(context.WithValue(ctx, managedPortOperationKey{}, p.OperationID))
+	if p.Journaled && (p.ExpectedListenerPort < 0 || p.ExpectedListenerPort > 65535) {
+		_ = m.codec.RespondError(msg.ID, -32602, "expected listener port must be zero or a valid port")
+		return
+	}
+	m.startManagedPortOperation(ctx, msg, p.OperationID, func(ctx context.Context) (any, error) {
+		if p.Journaled {
+			return m.exec.moveManagedPort(ctx, p, m.managedPortCallback), nil
+		}
+		return m.exec.setPort(ctx, p.Engine, p.Port, p.ExpectedSourcePort)
+	})
+}
+
+func (m *Manager) startManagedPortResolution(ctx context.Context, msg *Message) {
+	var p settings.ManagedPortResolution
+	if !m.parse(msg, &p) {
+		return
+	}
+	if p.Engine == "" || p.OperationID == "" {
+		_ = m.codec.RespondError(msg.ID, -32602, "engine and operationId are required")
+		return
+	}
+	m.startManagedPortOperation(ctx, msg, p.OperationID, func(ctx context.Context) (any, error) {
+		return m.exec.resolveManagedPort(ctx, p, m.managedPortCallback), nil
+	})
+}
+
+func (m *Manager) startManagedPortOperation(ctx context.Context, msg *Message, id string, run func(context.Context) (any, error)) {
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, managedPortOperationKey{}, id))
 	move := &managedPortMove{cancel: cancel, done: make(chan struct{})}
 	m.managedPortsMu.Lock()
 	if m.managedPorts == nil {
 		m.managedPorts = make(map[string]*managedPortMove)
 	}
-	if m.managedPorts[p.OperationID] != nil || len(m.managedPorts) >= 64 {
+	if m.managedPorts[id] != nil || len(m.managedPorts) >= 64 {
 		m.managedPortsMu.Unlock()
 		cancel()
 		_ = m.codec.RespondError(msg.ID, -32000, "managed port operation unavailable")
 		return
 	}
 	// Register synchronously on the reader, before a following cancel frame.
-	m.managedPorts[p.OperationID] = move
+	m.managedPorts[id] = move
 	m.managedPortsMu.Unlock()
 	go func() {
-		st, err := m.exec.setPort(ctx, p.Engine, p.Port, p.ExpectedSourcePort)
+		result, err := run(ctx)
 		cancel()
 		m.managedPortsMu.Lock()
-		delete(m.managedPorts, p.OperationID)
+		delete(m.managedPorts, id)
 		close(move.done)
 		m.managedPortsMu.Unlock()
-		m.respondOrErr(msg, st, err)
+		m.respondOrErr(msg, result, err)
 	}()
 }
 

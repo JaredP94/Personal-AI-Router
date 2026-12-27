@@ -345,6 +345,9 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 	case "internal:set-port":
 		m.startManagedPort(ctx, msg)
 
+	case "internal:resolve-managed-port":
+		m.startManagedPortResolution(ctx, msg)
+
 	case "internal:cancel-set-port":
 		m.cancelManagedPort(msg)
 

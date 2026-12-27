@@ -232,6 +232,13 @@ func (m *Manager) settingsCallback(ctx context.Context, message settings.Relay) 
 	return err
 }
 
+func (m *Manager) managedPortCallback(ctx context.Context, method string, request settings.Request) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.settingsCallback(ctx, settings.Relay{Method: method, Request: request})
+}
+
 // configureLaunchSettings is ConfigureLaunch with the broker answering.
 func (m *Manager) configureLaunchSettings(ctx context.Context, p settings.Configure) (settings.LaunchState, error) {
 	request := settings.Request{Engine: p.Engine, RequestID: p.OperationID}

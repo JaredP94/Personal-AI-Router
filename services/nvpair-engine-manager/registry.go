@@ -544,13 +544,6 @@ func (r *Registry) otherOverrideNames(dir, engine string) (bool, error) {
 // loaded, that file alone says nothing about memory: found is false, as it is
 // when neither a file nor a bundled manifest says anything about the engine.
 func (r *Registry) resolveOverride(dir, engine string) (rt Runtime, found bool, err error) {
-	return r.resolveRuntime(dir, engine, false)
-}
-
-// resolveRuntime can require an actual override rather than falling back to
-// the bundled manifest. In either mode, other files for the engine make the
-// canonical file non-authoritative (E9a).
-func (r *Registry) resolveRuntime(dir, engine string, requireOverride bool) (rt Runtime, found bool, err error) {
 	if other, err := r.otherOverrideNames(dir, engine); err != nil || other {
 		return Runtime{}, false, err
 	}
@@ -559,7 +552,7 @@ func (r *Registry) resolveRuntime(dir, engine string, requireOverride bool) (rt 
 	override, err := os.ReadFile(path)
 	switch {
 	case os.IsNotExist(err):
-		if requireOverride || !ok {
+		if !ok {
 			return Runtime{}, false, nil
 		}
 	case err != nil:

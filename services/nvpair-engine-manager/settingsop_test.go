@@ -2960,8 +2960,8 @@ func TestSettingsOpSavedPortReadsOnlyTheAuthoritativeFile(t *testing.T) {
 	const engine = "ollama"
 	st := f.state(engine)
 	old := st.plat.Runtime.Port
-	if port, err := f.e.savedOverridePort(engine); port != 0 || err != nil {
-		t.Fatal("an absent override supplied a port")
+	if port, err := f.e.savedOverridePort(engine); port != old || err != nil {
+		t.Fatal("an absent override did not supply the bundled port")
 	}
 	saved := fixturePort(t)
 	f.writeOverride("ollama.json", fmt.Sprintf(`"port":%d`, saved))

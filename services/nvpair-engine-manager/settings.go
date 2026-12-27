@@ -132,6 +132,14 @@ func launchForState(st *engineState, port int) (launchCommand, error) {
 	return resolveRuntimeCommand(rt, index, vars)
 }
 
+func launchTextForState(st *engineState, port int) (string, error) {
+	command, err := launchForState(st, port)
+	if err != nil {
+		return "", err
+	}
+	return command.argumentText(st.plat.Runtime.EditableLaunch)
+}
+
 func (e *Executor) launchStateLocked(engine string, st *engineState) settings.LaunchState {
 	st.mu.Lock()
 	result := settings.LaunchState{
@@ -150,10 +158,8 @@ func (e *Executor) launchStateLocked(engine string, st *engineState) settings.La
 		return result
 	}
 
-	command, err := launchForState(st, result.ServerPort)
-	if err == nil {
-		result.LaunchText, err = command.argumentText(st.plat.Runtime.EditableLaunch)
-	}
+	text, err := launchTextForState(st, result.ServerPort)
+	result.LaunchText = text
 	switch {
 	case err != nil:
 		result.Reason = "The engine launch configuration cannot be displayed."

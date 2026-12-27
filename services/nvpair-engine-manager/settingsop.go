@@ -47,7 +47,8 @@ func (e *Executor) readIntentGate(engine string) (desiredIntent, func() error, e
 }
 
 // savedOverridePort reads the canonical override without touching engine
-// state or taking the engine operation lock. Zero means no authoritative file.
+// state or taking the engine operation lock. An absent file uses the bundled
+// port; zero means there is no authoritative configuration.
 func (e *Executor) savedOverridePort(engine string) (int, error) {
 	// Validate the engine before using it to identify a file.
 	if _, ok := e.reg.Get(engine); !ok {
@@ -56,7 +57,7 @@ func (e *Executor) savedOverridePort(engine string) (int, error) {
 	if e.overrideDir == "" {
 		return 0, nil
 	}
-	saved, found, err := e.reg.resolveRuntime(e.overrideDir, engine, true)
+	saved, found, err := e.reg.resolveOverride(e.overrideDir, engine)
 	if err != nil {
 		return 0, fmt.Errorf("the saved settings of %s could not be read; fix or remove its settings file", engine)
 	}

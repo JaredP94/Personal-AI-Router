@@ -72,6 +72,39 @@ func recoveryWorker(t *testing.T, intercept func(string, json.RawMessage) bool) 
 	return h, worker
 }
 
+func TestRepairMissingOverrideUsesBundledPortOnlyForMirror(t *testing.T) {
+	h, _ := recoveryWorker(t, nil)
+	b := h.b
+	const engine = "ollama"
+	folder, err := appdir.Path("engines")
+	if err != nil || os.Remove(filepath.Join(folder, engine+".json")) != nil {
+		t.Fatal("could not remove the saved override")
+	}
+	seedRecord(t, b, engine, settings.Config{ServerPort: 11435, ProxyPort: 11436})
+	t.Run("mirror", func(t *testing.T) {
+		if !b.repairSavedPort(context.Background(), engine, savedRecord(t, b, engine)) {
+			t.Fatal("repair refused a missing override")
+		}
+		if got := savedRecord(t, b, engine).Snapshot.Settings.ServerPort; got != 11434 {
+			t.Errorf("mirror port = %d, want bundled 11434", got)
+		}
+	})
+	t.Run("explicit", func(t *testing.T) {
+		_, err := updateSettingsRecord(b.clusterManagerConfigDir(), engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+			record.Explicit = true
+			record.Snapshot.Settings.ServerPort = 11435
+			return record, nil
+		})
+		if err != nil {
+			t.Fatal("could not save explicit port")
+		}
+		before := savedRecord(t, b, engine)
+		if !b.repairSavedPort(context.Background(), engine, before) || !sameDurableRecord(before, savedRecord(t, b, engine)) {
+			t.Fatal("repair changed an explicit port")
+		}
+	})
+}
+
 func workerServerPort(t *testing.T, worker *rpcWorker) int {
 	t.Helper()
 	raw, rpcErr, err := worker.Call(context.Background(), "engine:get-launch", settingsJSON(map[string]string{"engine": "ollama"}))
