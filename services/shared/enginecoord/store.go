@@ -6,6 +6,7 @@ package enginecoord
 import (
 	"errors"
 	"fmt"
+	"runtime"
 )
 
 // ErrUncertain means durability could not be established, required data is
@@ -44,6 +45,9 @@ func (r Resource) storeName() (string, error) {
 // but does not rewrite the data file. The parent and control namespace must
 // remain in place as for TryLock.
 func Read(parent string, resource Resource) ([]byte, error) {
+	if !supportedPlatform(runtime.GOOS, runtime.GOARCH) {
+		return nil, ErrUnsupported
+	}
 	return transactStore(parent, resource, nil)
 }
 
@@ -53,6 +57,9 @@ func Read(parent string, resource Resource) ([]byte, error) {
 // Nil current means first absence. Nil output leaves data unchanged; a nonnil
 // empty slice publishes an empty file. The callback's error rejects the change.
 func Update(parent string, resource Resource, change func(current []byte) ([]byte, error)) error {
+	if !supportedPlatform(runtime.GOOS, runtime.GOARCH) {
+		return ErrUnsupported
+	}
 	if change == nil {
 		return fmt.Errorf("%w: missing store transform", ErrUnsafe)
 	}
@@ -71,6 +78,9 @@ func IsStoreMissing(err error) bool { return err == errStoreMissing }
 // have Repair. rejects must be as short and pure as an Update transform. After an
 // error, read the store again before acting.
 func ResetDamaged(parent string, resource Resource, next []byte, rejects func([]byte) bool) (bool, error) {
+	if !supportedPlatform(runtime.GOOS, runtime.GOARCH) {
+		return false, ErrUnsupported
+	}
 	if resource != DesiredState || next == nil || rejects == nil {
 		return false, fmt.Errorf("%w: only the desired state can be reset", ErrUnsafe)
 	}

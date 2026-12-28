@@ -32,16 +32,18 @@ func supportedVolume(t *testing.T, path string) bool {
 func testUnsupportedFilesystem(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
+		arch  string
 		fs    string
 		flags uint32
 		want  error
 	}{
-		{"local APFS", "apfs", unix.MNT_LOCAL, nil},
-		{"HFS+", "hfs", unix.MNT_LOCAL, ErrUnsupported},
-		{"owners off", "apfs", unix.MNT_LOCAL | unix.MNT_IGNORE_OWNERSHIP, ErrUnsupported},
-		{"not local", "apfs", 0, ErrUnsupported},
+		{"Apple Silicon with local APFS", "arm64", "apfs", unix.MNT_LOCAL, nil},
+		{"Intel Mac with local APFS", "amd64", "apfs", unix.MNT_LOCAL, ErrUnsupported},
+		{"HFS+", "arm64", "hfs", unix.MNT_LOCAL, ErrUnsupported},
+		{"owners off", "arm64", "apfs", unix.MNT_LOCAL | unix.MNT_IGNORE_OWNERSHIP, ErrUnsupported},
+		{"not local", "arm64", "apfs", 0, ErrUnsupported},
 	} {
-		if err := checkMount(tc.fs, tc.flags); !errors.Is(err, tc.want) {
+		if err := checkMount(tc.arch, tc.fs, tc.flags); !errors.Is(err, tc.want) {
 			t.Errorf("%s classification: %v", tc.name, err)
 		}
 	}

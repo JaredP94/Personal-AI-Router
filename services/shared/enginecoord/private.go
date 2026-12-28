@@ -3,6 +3,8 @@
 
 package enginecoord
 
+import "runtime"
+
 // MakePrivate is for PAIR's own data or engine folder only. When that existing
 // directory is owned by the current user and has any group, other or special
 // mode bits, it is set to 0700, synced and checked; a private one is left
@@ -17,5 +19,8 @@ package enginecoord
 // owner cannot read dir. An error from the sync or the final
 // check can come after the mode changed. Access control lists are not checked.
 func MakePrivate(dir string) error {
+	if !supportedPlatform(runtime.GOOS, runtime.GOARCH) {
+		return ErrUnsupported
+	}
 	return makePrivate(dir, nil)
 }

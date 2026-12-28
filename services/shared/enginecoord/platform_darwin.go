@@ -5,6 +5,7 @@ package enginecoord
 
 import (
 	"fmt"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 )
@@ -42,12 +43,12 @@ func checkFilesystem(fd int) error {
 	if err := unix.Fstatfs(fd, &st); err != nil {
 		return fmt.Errorf("stat lock filesystem: %w", err)
 	}
-	return checkMount(unix.ByteSliceToString(st.Fstypename[:]), st.Flags)
+	return checkMount(runtime.GOARCH, unix.ByteSliceToString(st.Fstypename[:]), st.Flags)
 }
 
 // Owners-off volumes report every file as ours, so ownership checks mean nothing.
-func checkMount(fsType string, flags uint32) error {
-	if fsType != "apfs" || flags&unix.MNT_LOCAL == 0 || flags&unix.MNT_IGNORE_OWNERSHIP != 0 {
+func checkMount(arch, fsType string, flags uint32) error {
+	if arch != "arm64" || fsType != "apfs" || flags&unix.MNT_LOCAL == 0 || flags&unix.MNT_IGNORE_OWNERSHIP != 0 {
 		return ErrUnsupported
 	}
 	return nil

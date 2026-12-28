@@ -16,6 +16,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestSupportedPlatform(t *testing.T) {
+	for _, tc := range []struct {
+		goos, goarch string
+		want         bool
+	}{
+		{"darwin", "arm64", true},
+		{"darwin", "amd64", false},
+		{"linux", "arm64", true},
+		{"linux", "amd64", true},
+		{"windows", "amd64", false},
+		{"windows", "arm64", false},
+	} {
+		if got := supportedPlatform(tc.goos, tc.goarch); got != tc.want {
+			t.Errorf("supportedPlatform(%s, %s) = %t, want %t", tc.goos, tc.goarch, got, tc.want)
+		}
+	}
+}
+
 func TestInspectEngineAndRepairWaiting(t *testing.T) {
 	root := testParent(t)
 	missing := filepath.Join(root, "missing", "parent")

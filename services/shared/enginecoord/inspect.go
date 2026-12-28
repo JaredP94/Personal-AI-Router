@@ -44,6 +44,10 @@ type IntentStatus struct {
 	UnsafeCause UnsafeCause
 }
 
+func supportedPlatform(goos, goarch string) bool {
+	return goos == "linux" || (goos == "darwin" && goarch == "arm64")
+}
+
 // InspectEngine observes an operation record without acquiring locks, syncing,
 // or making files. The result can be stale immediately.
 func InspectEngine(parent string, engine Resource) RecordStatus {
@@ -52,7 +56,7 @@ func InspectEngine(parent string, engine Resource) RecordStatus {
 }
 
 func inspectEngine(parent string, engine Resource) (RecordStatus, error) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+	if !supportedPlatform(runtime.GOOS, runtime.GOARCH) {
 		return RecordStatus{State: RecordUnsupported}, ErrUnsupported
 	}
 	names, err := namespaceOf(engine)
@@ -100,6 +104,9 @@ func inspectEngine(parent string, engine Resource) (RecordStatus, error) {
 // InspectDesiredState checks whether the on/off choices are readable without
 // touching the store. rejects recognizes invalid data, not read failures.
 func InspectDesiredState(parent string, rejects func([]byte) bool) IntentStatus {
+	if !supportedPlatform(runtime.GOOS, runtime.GOARCH) {
+		return IntentStatus{State: IntentUnsupported}
+	}
 	data, err := peekStore(parent, DesiredState)
 	return intentStatus(data, err, rejects)
 }
