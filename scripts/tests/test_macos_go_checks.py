@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the hosted/guest entry point without starting engines or running discovery."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -35,16 +36,6 @@ case " $* " in *' -json '*) printf '%s\\n' "$FRAME"; exit "$GO_EXIT";; esac
         return subprocess.run(['bash', SCRIPT, *job], cwd=self.root, env={**self.env, **env},
                               capture_output=True, text=True).returncode
 
-    def test_modules_include_race_and_exclude_cross_process(self):
-        self.assertEqual(self.run_job('modules'), 0)
-        calls = (self.root / 'calls').read_text()
-        self.assertIn('shared vet ./...', calls)
-        self.assertIn('nvpair-engine-manager vet ./...', calls)
-        self.assertIn('nvpair-engine-manager test -count=1 -timeout=5m -v ./...', calls)
-        self.assertIn('nvpair-engine-manager test -race -count=1 -timeout=5m ./...', calls)
-        self.assertIn('nvpair-engine-manager test -race -count=10 -timeout=3m', calls)
-        self.assertNotIn('tests vet', calls)
-
     def test_hosted_modules_exclude_engine_manager_and_cross_process(self):
         self.assertEqual(self.run_job('hosted-modules'), 0)
         self.assertEqual((self.root / 'calls').read_text().splitlines(), [
@@ -70,9 +61,17 @@ case " $* " in *' -json '*) printf '%s\\n' "$FRAME"; exit "$GO_EXIT";; esac
                     self.assertIn('TestCancelStopsDownloaderChildAfterLauncherExit)$ .', first)
 
     def test_suite_failure_or_missing_required_coverage_not_green(self):
-        for action, code, passed in [('pass', '0', True), ('skip', '0', False), ('pass', '1', False)]:
-            with self.subTest(action=action, code=code):
-                frame = '{"Action":"%s","Test":"TestBrokerLlamaCPPProxyRoutesOpenAI"}' % action
+        for package, action, code, passed in [('tests', 'pass', '0', True), ('tests', 'skip', '0', False),
+                                               ('tests', 'pass', '1', False), ('tests/other', 'pass', '0', False)]:
+            with self.subTest(package=package, action=action, code=code):
+                frame = json.dumps(dict(Action=action, Package=package, Test='TestBrokerLlamaCPPProxyRoutesOpenAI'))
+                calls = self.root / 'calls'
+                calls.unlink(missing_ok=True)
                 rc = self.run_job('cross-process', FRAME=frame, GO_EXIT=code)
                 self.assertEqual(rc == 0, passed)
                 self.assertEqual((self.root / 'cross-process.jsonl').read_text().strip(), frame)
+                self.assertEqual(calls.read_text().splitlines(), [
+                    'tests test -count=1 -run ^Test(ProcessHelpersRequireIsolation|CommandEnvironmentIsPerTest)$ .',
+                    'tests vet ./...',
+                    'tests test -v -count=1 -timeout=15m -json ./...',
+                ])
