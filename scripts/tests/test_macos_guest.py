@@ -27,7 +27,8 @@ PARTS = [
 
 
 class GuestTest(unittest.TestCase):
-    def run_guest(self, failure=0, unexpected_skip_phase=None):
+    def run_guest(self, failure=0, unexpected_skip_phase=None, *, evidence_fault=None,
+                  fault_after=('cross-process',), extra_events=(), strict_package='tests'):
         sha = 'a' * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -62,15 +63,24 @@ class GuestTest(unittest.TestCase):
                     if self.part == ('engine-manager', unexpected_skip_phase) and '-v' in env.get('GOFLAGS', '').split():
                         stdout.write('--- SKIP: TestUnexpected (0s)\n')
                     if self.part == ('cross-process',):
-                        events = [dict(Package='tests', Test='TestStrictModelRoutingAcrossProcesses' + suffix, Action='pass')
-                                  for suffix in ('', '/ollama')]
+                        events = [dict(Package=strict_package, Test='TestStrictModelRoutingAcrossProcesses' + suffix,
+                                       Action='pass') for suffix in ('', '/ollama')]
                         events.append(dict(Package='tests', Test='TestEngineInspection', Action='skip'))
+                        events.extend(extra_events)
                         (evidence / 'cross-process.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
 
                 def wait(self, timeout=None):
                     if timeout is None:
                         return -signal.SIGKILL
                     calls.append((self.part, timeout))
+                    if self.part == fault_after and evidence_fault is not None:
+                        name, data = evidence_fault
+                        path = evidence / name
+                        path.unlink()
+                        if data == 'directory':
+                            path.mkdir()
+                        elif data is not None:
+                            path.write_bytes(data)
                     if self.part != ('hosted-modules',):
                         return 0
                     if failure == 124:
@@ -85,7 +95,10 @@ class GuestTest(unittest.TestCase):
                   patch.object(guest.os, 'geteuid', return_value=501),
                   patch.object(guest.subprocess, 'Popen', Child), patch.object(guest.os, 'killpg') as kill,
                   redirect_stdout(io.StringIO())):
-                status = guest.main()
+                try:
+                    status = guest.main()
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    self.fail(f'Guest did not finish after {[part for part, _ in calls]}: {exc}')
                 if failure == 124:
                     kill.assert_called_once_with(Child.pid, signal.SIGKILL)
                 else:
@@ -93,7 +106,9 @@ class GuestTest(unittest.TestCase):
             return status, calls, json.loads((evidence / 'result.json').read_text()), sorted(p.name for p in evidence.iterdir())
 
     def test_guest_runs_all_hosted_parts_with_their_limits(self):
-        status, calls, record, files = self.run_guest()
+        status, calls, record, files = self.run_guest(extra_events=[
+            dict(Action='build-output', ImportPath='tests [tests.test]', Output='build diagnostic\n'),
+        ])
         self.assertEqual(calls, PARTS)
         self.assertEqual(status, 0)
         self.assertEqual(record['result'], 'passed')
@@ -113,6 +128,49 @@ class GuestTest(unittest.TestCase):
                 self.assertEqual(calls, PARTS)
                 self.assertEqual(record['suites']['hosted-modules'], failure)
                 self.assertEqual(list(record['suites'].values())[1:], [0] * 5)
+
+    def assert_failed_evidence(self, name, data, *, fault_after=('cross-process',), failure=0):
+        status, calls, record, _ = self.run_guest(
+            evidence_fault=(name, data), fault_after=fault_after, failure=failure)
+        self.assertEqual(calls, PARTS)
+        self.assertEqual(status, 1)
+        self.assertEqual(record['result'], 'failed')
+        self.assertIn('finished', record)
+        self.assertTrue(record.get('evidence_errors', {}).get(name))
+
+    def test_every_log_is_required_at_end(self):
+        for part, _ in PARTS:
+            name = '-'.join(part) + '.log'
+            with self.subTest(name=name):
+                self.assert_failed_evidence(name, None)
+
+    def test_early_log_evidence_fault_does_not_stop_remaining_parts(self):
+        for data, failure in ((None, 0), (b'\xe2\x82', 124)):
+            with self.subTest(data=data, failure=failure):
+                self.assert_failed_evidence('hosted-modules.log', data, fault_after=('hosted-modules',), failure=failure)
+
+    def test_invalid_cross_jsonl_is_recorded(self):
+        for data in (None, 'directory', b'\xe2\x82', b'', b'{\n', b'[]\n', b'{}\n', b'{"Action":"skip"}\n',
+                     b'{"Action":"skip","Package":"tests","Test":42}\n'):
+            with self.subTest(data=data):
+                self.assert_failed_evidence('cross-process.jsonl', data)
+        status, _, record, _ = self.run_guest(extra_events=[dict(Action='skip', Test='TestEngineInspection')])
+        self.assertEqual(status, 1)
+        self.assertIn('cross-process.jsonl', record['evidence_errors'])
+
+    def test_cross_process_package_skip_is_recorded_and_refused(self):
+        status, _, record, _ = self.run_guest(extra_events=[dict(Action='skip', Package='tests/other')])
+        self.assertEqual(status, 1)
+        self.assertTrue(record['cross_process']['strict_ran'])
+        self.assertIn('services/tests/other/(package)', record['cross_process']['skipped'])
+
+    def test_wrong_package_cannot_supply_allowed_skip_or_required_strict_pass(self):
+        status, _, record, _ = self.run_guest(extra_events=[dict(Action='skip', Package='tests/other', Test='TestEngineInspection')])
+        self.assertEqual(status, 1)
+        self.assertIn('services/tests/other/TestEngineInspection', record['cross_process']['skipped'])
+        status, _, record, _ = self.run_guest(strict_package='tests/other')
+        self.assertEqual(status, 1)
+        self.assertFalse(record['cross_process']['strict_ran'])
 
     def test_unexpected_race_skip_is_visible_and_disqualifies_guest(self):
         for phase in ('race', 'downloader'):
@@ -176,4 +234,5 @@ class GuestTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             guest.require_control('a'*40, 'b'*40)
         guest.require_control('a'*40, 'a'*40)
-        guest.require_control(guest.LEGACY, 'b'*40)
+        with self.assertRaises(ValueError):
+            guest.require_control('68310a699d9ed442ebccf48773b320bcf7173f3e', 'b'*40)

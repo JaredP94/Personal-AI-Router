@@ -18,7 +18,6 @@ import sys
 sys.dont_write_bytecode = True
 from macos_capacity import REPO, require_single_run, validate
 
-LEGACY = '68310a699d9ed442ebccf48773b320bcf7173f3e'
 CONTROL = Path(__file__).resolve().parents[2]
 
 # Match the macOS job and step deadlines in .github/workflows/ci.yml.
@@ -47,7 +46,7 @@ def require_platform(system, arch, model, go):
 
 
 def require_control(sha, control):
-    if sha != control and sha != LEGACY:
+    if sha != control:
         raise ValueError('use the qualification scripts from the candidate SHA')
 
 
@@ -64,16 +63,34 @@ def clean(root):
 def cross_summary(path):
     strict = 'TestStrictModelRoutingAcrossProcesses'
     terminal, skipped = {}, set()
-    with path.open() as events:
-        for line in events:
+    line_number = 0
+    with path.open(encoding='utf-8') as events:
+        for line_number, line in enumerate(events, 1):
             event = json.loads(line)
-            name, package, action = event.get('Test'), event.get('Package'), event['Action']
-            if not name:
+            if not isinstance(event, dict):
+                raise ValueError(f'line {line_number}: expected a JSON event object')
+            action = event.get('Action')
+            if not isinstance(action, str) or not action:
+                raise ValueError(f'line {line_number}: missing or invalid Action')
+            # go test -json can also emit build events, which use ImportPath.
+            if action in ('build-output', 'build-fail'):
+                import_path = event.get('ImportPath')
+                if not isinstance(import_path, str) or not import_path:
+                    raise ValueError(f'line {line_number}: missing or invalid ImportPath')
+                if action == 'build-output' and not isinstance(event.get('Output'), str):
+                    raise ValueError(f'line {line_number}: missing or invalid build Output')
                 continue
+            name, package = event.get('Test'), event.get('Package')
+            if not isinstance(package, str) or not package:
+                raise ValueError(f'line {line_number}: missing or invalid Package')
+            if 'Test' in event and (not isinstance(name, str) or not name):
+                raise ValueError(f'line {line_number}: invalid Test')
             if action == 'skip':
-                skipped.add(f'services/{package}/{name}')
-            if package == 'tests' and action in ('pass', 'skip', 'fail'):
+                skipped.add(f'services/{package}/{name or "(package)"}')
+            if package == 'tests' and name and action in ('pass', 'skip', 'fail'):
                 terminal[name] = action
+    if not line_number:
+        raise ValueError('no JSON events in cross-process evidence')
     cases = {name: outcome for name, outcome in terminal.items() if name.startswith(strict + '/')}
     return dict(strict_ran=terminal.get(strict) == 'pass' and bool(cases) and all(v == 'pass' for v in cases.values()),
                 strict_cases=cases, skipped=sorted(skipped))
@@ -82,7 +99,7 @@ def cross_summary(path):
 def module_skips(path):
     module = None
     skipped = []
-    with path.open() as log:
+    with path.open(encoding='utf-8') as log:
         for line in log:
             if line.startswith('==> '):
                 module = line[4:].strip()
@@ -164,7 +181,6 @@ def main():
                   started=datetime.datetime.now(datetime.timezone.utc).isoformat(), suites={})
     summary = evidence / 'result.json'
     summary.write_text(json.dumps(record, indent=2))
-    skips = set()
     for args, minutes in PARTS:
         name = '-'.join(args)
         record['suites'][name] = suite(name, args, minutes, source, evidence, env)
@@ -174,15 +190,29 @@ def main():
                 raise ValueError(f'checkout changed during validation: {root}')
         if hashlib.sha256(entry.read_bytes()).hexdigest() != script_hash:
             raise ValueError('shared test entry point changed during validation')
-        if name != 'cross-process':
-            skips.update(module_skips(evidence / f'{name}.log'))
+    # Check the final evidence after all parts have run: a bad log must fail
+    # qualification, but must not stop any later part from running.
+    skips, evidence_errors = set(), {}
+    for name in record['suites']:
+        log = evidence / f'{name}.log'
+        try:
+            if name == 'cross-process':
+                # The JSONL is authoritative for coverage; still require a readable log.
+                log.read_text(encoding='utf-8')
+            else:
+                skips.update(module_skips(log))
+        except (OSError, UnicodeError) as exc:
+            evidence_errors[log.name] = str(exc)
     cross_log = evidence / 'cross-process.jsonl'
     record['module_skips'] = sorted(skips)
     try:
         record['cross_process'] = cross_summary(cross_log)
-    except (FileNotFoundError, json.JSONDecodeError) as exc:
-        record['cross_process'] = dict(strict_ran=False, skipped=[], error=str(exc))
-    sufficient = coverage_ok(record['module_skips'], record['cross_process'])
+    except (OSError, ValueError, RecursionError) as exc:
+        # UnicodeError and JSONDecodeError both derive from ValueError.
+        evidence_errors[cross_log.name] = str(exc)
+        record['cross_process'] = dict(strict_ran=False, skipped=[])
+    record['evidence_errors'] = evidence_errors
+    sufficient = not evidence_errors and coverage_ok(record['module_skips'], record['cross_process'])
     record['result'] = 'passed' if not any(record['suites'].values()) and sufficient else 'failed'
     record['finished'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     summary.write_text(json.dumps(record, indent=2))

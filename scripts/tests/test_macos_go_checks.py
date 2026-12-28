@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the hosted/guest entry point without starting engines or running discovery."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -60,9 +61,10 @@ case " $* " in *' -json '*) printf '%s\\n' "$FRAME"; exit "$GO_EXIT";; esac
                     self.assertIn('TestCancelStopsDownloaderChildAfterLauncherExit)$ .', first)
 
     def test_suite_failure_or_missing_required_coverage_not_green(self):
-        for action, code, passed in [('pass', '0', True), ('skip', '0', False), ('pass', '1', False)]:
-            with self.subTest(action=action, code=code):
-                frame = '{"Action":"%s","Test":"TestBrokerLlamaCPPProxyRoutesOpenAI"}' % action
+        for package, action, code, passed in [('tests', 'pass', '0', True), ('tests', 'skip', '0', False),
+                                               ('tests', 'pass', '1', False), ('tests/other', 'pass', '0', False)]:
+            with self.subTest(package=package, action=action, code=code):
+                frame = json.dumps(dict(Action=action, Package=package, Test='TestBrokerLlamaCPPProxyRoutesOpenAI'))
                 calls = self.root / 'calls'
                 calls.unlink(missing_ok=True)
                 rc = self.run_job('cross-process', FRAME=frame, GO_EXIT=code)

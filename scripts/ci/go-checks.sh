@@ -45,7 +45,7 @@ case ${1:-} in
         go test -count=1 -run '^Test(ProcessHelpersRequireIsolation|CommandEnvironmentIsPerTest)$' .
         go vet ./...
         go test -v -count=1 -timeout=15m -json ./... | tee "$RUNNER_TEMP/cross-process.jsonl" | jq --unbuffered -j 'select(.Output != null) | .Output'
-        jq -ne 'any(inputs; .Action == "pass" and .Test == "TestBrokerLlamaCPPProxyRoutesOpenAI")' "$RUNNER_TEMP/cross-process.jsonl"
+        jq -ne 'any(inputs; .Action == "pass" and .Package == "tests" and .Test == "TestBrokerLlamaCPPProxyRoutesOpenAI")' "$RUNNER_TEMP/cross-process.jsonl"
         ;;
     *) usage ;;
 esac

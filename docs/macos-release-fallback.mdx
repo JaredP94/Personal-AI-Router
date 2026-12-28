@@ -28,7 +28,7 @@ Use an authorized Apple Silicon host with enough free storage for a second copy 
 
 ## 3. Run the same checks as hosted CI
 
-Copy `eligibility.json` into the guest. Make a pristine, detached checkout of the exact reviewed SHA (including no ignored build outputs). On future releases use that same checkout for **both** scripts and source. In the guest:
+Copy `eligibility.json` into the guest. Make a pristine, detached checkout of the exact reviewed SHA (including no ignored build outputs). Use that same checkout for **both** scripts and source. In the guest:
 
 ```bash
 export GOTOOLCHAIN=local GOENV=off GOPROXY=off
@@ -36,7 +36,7 @@ export GOMODCACHE="$HOME/release-deps/pkg/mod"  # prewarmed guest-local copy
 python3 -B "$CONTROL/scripts/ci/macos_guest.py" "$SHA" "$SOURCE" "$INPUT/eligibility.json" "$HOME/release-evidence"
 ```
 
-`CONTROL` and `SOURCE` are absolute paths. **Transition for 1.1.0 only:** `68310a699d9ed442ebccf48773b320bcf7173f3e` predates these scripts. Use a second, pristine checkout of this reviewed tooling commit as `CONTROL`, record both SHAs and compare its `go-checks.sh` to the candidate’s `.github/workflows/ci.yml` before running. Do not add or copy files into `SOURCE`. Verify the control SHA against the independently reviewed PR head before transfer. Remove this one-SHA transition when 1.1.0 is released or abandoned; other candidates require matching control and source SHAs.
+Set both `CONTROL` and `SOURCE` to the absolute path of that checkout. The scripts refuse to run if the control and source SHAs differ.
 
 The guest runs all six parts in order, even if a part fails or times out. It uses the same test commands and Go timeouts as hosted CI. The guest uses the hosted job budgets for the modules and cross-process commands and the hosted step budgets for the four engine manager commands. The hosted engine manager job also has a 60-minute cap including setup; its four command budgets total 55 minutes.
 
@@ -49,7 +49,7 @@ The guest runs all six parts in order, even if a part fails or times out. It use
 | Engine manager downloader race repeats | 8 min | 6 min | `engine-manager-downloader.log` |
 | Cross-process | 20 min | 15 min for the full suite | `cross-process.log` |
 
-The command requires a new evidence directory. `result.json` records incomplete or failed runs, each part's exit code (124 on timeout), and module and cross-process skips separately. It passes only when all six parts exit zero, the required llama.cpp check and strict-routing suite (including its reported cases) pass, and there are no unexpected skips. The only allowed skips are five named Linux-only engine manager fixtures, the Linux arm64 `TestEngineInspection` cross-process test, and the opt-in live oMLX conversation test. The engine manager race logs are verbose so skips are visible even when a command exits zero. Inspect `cross-process.jsonl` for the full suite's exact pass/fail/skip events. A VM that skips LAN or discovery checks is not qualified, even if hosted macOS sometimes skips multicast. Failing discovery or cleanup tests are failures, not infrastructure skips.
+The command requires a new evidence directory. `result.json` records incomplete or failed runs, each part's exit code (124 on timeout), module and cross-process skips, and any errors reading or decoding evidence files. It passes only when all six logs and `cross-process.jsonl` are readable and valid, all six parts exit zero, the required llama.cpp check and strict-routing suite (including its reported cases) pass, and there are no unexpected skips. The only allowed skips are five named Linux-only engine manager fixtures, the Linux arm64 `TestEngineInspection` cross-process test, and the opt-in live oMLX conversation test. The engine manager race logs are verbose so skips are visible even when a command exits zero. Inspect `cross-process.jsonl` for the full suite's exact pass/fail/skip events. A VM that skips LAN or discovery checks is not qualified, even if hosted macOS sometimes skips multicast. Failing discovery or cleanup tests are failures, not infrastructure skips.
 
 ## 4. Preserve evidence, then discard the guest
 
