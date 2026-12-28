@@ -171,9 +171,9 @@ macOS (local APFS with ownership) and Linux (EXT), journaled managed port moves,
 and added confirmed **Repair** and **Reset on/off choices** actions on the
 owning machine.
 
-The [1.0 release checklist](https://github.com/JaredP94/Personal-AI-Router/issues/83)
-is tracked separately and does not certify `1.3.1`; see also
-[0.10.1 validation](docs/release-readiness.mdx#published-0101).
+Some [live and clean-install checks](https://github.com/JaredP94/Personal-AI-Router/issues/107)
+are still open. See the [1.3.1 validation record](docs/release-readiness.mdx#pair-131-qualification)
+for what was tested.
 
 **On macOS,** review the installer script before running it. It replaces
 `/Applications/PAIR.app` while retaining application data. The script does not
