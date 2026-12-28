@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,16 +24,11 @@ func TestSettingsForeignLoopbackPortRejectedWithoutMutation(t *testing.T) {
 	h := newSettingsHarness(t)
 	request := h.request(t)
 	before := request.Settings
-	foreign, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("could not open the foreign listener fixture")
-	}
-	defer foreign.Close()
-	request.Settings.ProxyPort = foreign.Addr().(*net.TCPAddr).Port
+	request.Settings.ProxyPort = listenLoopbackPort(t)
 	if tcpPortAvailable(request.Settings.ProxyPort) {
 		t.Error("broker probe accepted foreign loopback owner")
 	}
-	_, err = h.b.applyEngineSettings(context.Background(), request, "")
+	_, err := h.b.applyEngineSettings(context.Background(), request, "")
 	if err == nil || !strings.Contains(err.Error(), "already in use") {
 		t.Fatal("apply did not reject the occupied proxy port")
 	}
@@ -143,38 +139,68 @@ func TestSettingsFailedRevisionPersistsRestoredConfiguration(t *testing.T) {
 	if err != nil || duplicate != receipt || h.applies.Load() != 1 {
 		t.Fatal("retry repeated the failed operation")
 	}
-	h.b.engineSettingsLoaded = false
-	if err := h.b.loadEngineSettingsLocked(); err != nil {
+	view, err := readSettingsJournal(h.b.clusterManagerConfigDir())
+	if err != nil {
 		t.Fatal("could not reload the failed settings journal")
 	}
-	snapshot := h.b.engineSettings["ollama"].Snapshot
-	if snapshot.Settings != previous || !snapshot.Running || snapshot.Phase != "failed" || snapshot.Error == "" {
+	snapshot := view["ollama"].Snapshot
+	if running := h.b.engineSettings["ollama"].Snapshot.Running; snapshot.Settings != previous || !running || snapshot.Phase != "failed" || snapshot.Error == "" {
 		t.Fatal("journal did not retain restoration outcome and previous configuration")
 	}
-	if config, ok := h.b.explicitEngineSettingsLocked("ollama"); !ok || config != previous {
+	if config, ok, err := h.b.explicitEngineSettings("ollama"); err != nil || !ok || config != previous {
 		t.Fatal("startup would replay the failed launch settings")
 	}
 }
 
+// fixturePorts holds the loopback ports that running tests use. A reserved
+// port is closed again, so the system may give it to the next listener; a test
+// whose engine then got the port of another fixture proxy saw a real conflict.
+var fixturePorts = struct {
+	sync.Mutex
+	used map[int]bool
+}{used: map[int]bool{}}
+
+// fixtureListener opens a loopback listener on a port that no running test
+// has. The port stays taken for others until the test ends.
+func fixtureListener(t *testing.T) (net.Listener, int) {
+	t.Helper()
+	fixturePorts.Lock()
+	defer fixturePorts.Unlock()
+	for range 100 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal("could not open a loopback fixture listener")
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if fixturePorts.used[port] {
+			// Held until this function returns, so the next try gets another.
+			defer ln.Close()
+			continue
+		}
+		fixturePorts.used[port] = true
+		t.Cleanup(func() {
+			fixturePorts.Lock()
+			defer fixturePorts.Unlock()
+			delete(fixturePorts.used, port)
+		})
+		return ln, port
+	}
+	t.Fatal("no free loopback fixture port")
+	return nil, 0
+}
+
 func reserveLoopbackPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("could not reserve a loopback fixture port")
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
+	ln, port := fixtureListener(t)
 	_ = ln.Close()
 	return port
 }
 
 func listenLoopbackPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("could not open a loopback fixture listener")
-	}
+	ln, port := fixtureListener(t)
 	t.Cleanup(func() { _ = ln.Close() })
-	return ln.Addr().(*net.TCPAddr).Port
+	return port
 }
 
 func callSettingsRelay[T any](t *testing.T, h *settingsHarness, method, caller string, req settings.Request) (T, string) {
@@ -312,7 +338,8 @@ func TestSettingsListenerMoveMatrix(t *testing.T) {
 
 				preview, errMsg := previewCall(t, h, caller, req)
 				if errMsg != "" || preview.Restart || len(preview.Errors) != 0 {
-					t.Fatal("unchanged engine listener preview did not allow the proxy move without restart")
+					_, conflict := preview.Errors["ports"]
+					t.Fatalf("unchanged engine listener preview did not allow the proxy move without restart: failed %v restart %v port conflict %v", errMsg != "", preview.Restart, conflict)
 				}
 				receipt, errMsg := applyCall(t, h, caller, req)
 				if errMsg != "" || receipt.Phase != "succeeded" {
@@ -348,9 +375,6 @@ func TestSettingsListenerMoveMatrix(t *testing.T) {
 				if ready, port := h.b.getProxy().Status(); !ready || port != before.ProxyPort {
 					t.Fatalf("proxy binding changed: ready=%v port=%d want=%d", ready, port, before.ProxyPort)
 				}
-				h.b.engineConfigMu.Lock()
-				h.b.engineSettingsLoaded = false
-				h.b.engineConfigMu.Unlock()
 				snapshot, err := h.b.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
 				if err != nil || snapshot.Settings != before {
 					t.Fatal("could not confirm persisted settings after occupied-listener rejection")
@@ -384,9 +408,6 @@ func TestSettingsListenerMoveMatrix(t *testing.T) {
 				if ready, port := h.b.getProxy().Status(); !ready || port != before.ProxyPort {
 					t.Fatalf("proxy binding changed: ready=%v port=%d want=%d", ready, port, before.ProxyPort)
 				}
-				h.b.engineConfigMu.Lock()
-				h.b.engineSettingsLoaded = false
-				h.b.engineConfigMu.Unlock()
 				snapshot, err := h.b.getEngineSettings(context.Background(), settings.Request{Engine: "ollama"}, "")
 				if err != nil || snapshot.Settings != before {
 					t.Fatal("could not confirm persisted settings after reported-listener rejection")
@@ -546,9 +567,6 @@ func TestSettingsListenerMoveMatrix(t *testing.T) {
 				if ready, port := h.b.getOMLXProxy().Status(); !ready || port != before.ProxyPort {
 					t.Fatalf("oMLX proxy changed after rejection: ready=%v port=%d want=%d", ready, port, before.ProxyPort)
 				}
-				h.b.engineConfigMu.Lock()
-				h.b.engineSettingsLoaded = false
-				h.b.engineConfigMu.Unlock()
 				reloaded, err := h.b.getEngineSettings(context.Background(), settings.Request{Engine: "omlx"}, "")
 				if err != nil || reloaded.Settings != before {
 					t.Fatal("could not confirm persisted oMLX settings after reported-listener rejection")
@@ -617,9 +635,6 @@ func TestSettingsListenerMoveMatrix(t *testing.T) {
 				}
 
 				disarm(h)
-				h.b.engineConfigMu.Lock()
-				h.b.engineSettingsLoaded = false
-				h.b.engineConfigMu.Unlock()
 				if excluded := h.b.recoverEngineSettings(); len(excluded) != 0 {
 					t.Fatal("FF-ASSERT: journal recovery excluded an engine")
 				}

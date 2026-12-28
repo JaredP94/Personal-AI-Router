@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -109,7 +110,7 @@ func extractTarGzip(ctx context.Context, source, root string, maxBytes int64, ma
 		}
 		for key := range h.PAXRecords {
 			if strings.Contains(strings.ToLower(key), "com.apple.quarantine") {
-				return fmt.Errorf("cannot install %s: it carries com.apple.quarantine; leave the file unchanged and obtain an unquarantined official archive", h.Name)
+				return userFail(fmt.Errorf("cannot install %s: it carries com.apple.quarantine; leave the file unchanged and obtain an unquarantined official archive", h.Name), "PAIR cannot install this download because it is quarantined. Obtain an unquarantined official archive.")
 			}
 		}
 		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir && h.Typeflag != tar.TypeSymlink && h.Typeflag != tar.TypeLink {
@@ -219,15 +220,8 @@ func installArchive(ctx context.Context, source, target, engine, digest string, 
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		return err
 	}
-	exists := false
-	oldID := ""
-	if _, err := os.Lstat(target); err == nil {
-		if !installedByPAIR(target, target) {
-			return fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", target)
-		}
-		exists = true
-		oldID = fileIdentity(target)
-	} else if !os.IsNotExist(err) {
+	exists, oldID, err := archiveTarget(target, "")
+	if err != nil {
 		return err
 	}
 	stage, err := os.MkdirTemp(filepath.Dir(target), ".engine-stage-*")
@@ -239,6 +233,32 @@ func installArchive(ctx context.Context, source, target, engine, digest string, 
 	if err != nil {
 		return err
 	}
+	if err := buildArchiveStage(ctx, source, stage, spec, verify); err != nil {
+		return err
+	}
+	// After an exchange stage holds the previous tree, removed by the defer.
+	return publishArchiveStage(stage, target, engine, digest, exists, oldID)
+}
+
+// archiveTarget reports whether target holds an earlier install that PAIR may replace.
+func archiveTarget(target, displayName string) (exists bool, oldID string, err error) {
+	if _, err := os.Lstat(target); err == nil {
+		if !installedByPAIR(target, target) {
+			cause := fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", target)
+			if displayName == "" {
+				return false, "", userFail(cause, "PAIR has no record of installing this copy, so it was left unchanged.")
+			}
+			return false, "", userFail(cause, "PAIR has no record of installing this copy of %s, so it was left unchanged.", displayName)
+		}
+		return true, fileIdentity(target), nil
+	} else if !os.IsNotExist(err) {
+		return false, "", err
+	}
+	return false, "", nil
+}
+
+// buildArchiveStage fills and verifies stage without touching the installed copy.
+func buildArchiveStage(ctx context.Context, source, stage string, spec *ArchiveInstall, verify func(context.Context, string, *ArchiveInstall) error) error {
 	if err := extractTarGzip(ctx, source, stage, archiveMaxBytes, archiveMaxFiles); err != nil {
 		return err
 	}
@@ -262,6 +282,10 @@ func installArchive(ctx context.Context, source, target, engine, digest string, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return nil
+}
+
+func publishArchiveStage(stage, target, engine, digest string, exists bool, oldID string) error {
 	marker := installMarker{Engine: engine, InstalledAt: time.Now().UTC().Format(time.RFC3339), Creates: target, Identity: fileIdentity(stage), ArtifactSHA256: digest}
 	if marker.Identity == "" {
 		return fmt.Errorf("cannot establish install directory identity")
@@ -271,10 +295,10 @@ func installArchive(ctx context.Context, source, target, engine, digest string, 
 	}
 	if exists {
 		if oldID == "" || fileIdentity(target) != oldID || !installedByPAIR(target, target) {
-			return fmt.Errorf("PAIR install identity changed during update; leaving it unchanged")
+			return userFail(fmt.Errorf("PAIR install identity changed during update; leaving it unchanged"), "The installed copy changed during the update, so it was left unchanged. Try again.")
 		}
 		// Exchange is a single atomic filesystem operation. After success stage
-		// holds the previous tree and its previous claim, removed by the defer.
+		// holds the previous tree and its previous claim.
 		return swapArchiveDirectories(stage, target)
 	}
 	return renameArchiveNew(stage, target)
@@ -319,7 +343,7 @@ func (e *Executor) installManagedArchive(ctx context.Context, engine string, st 
 	}
 	if ok, _ := e.Detect(engine); ok {
 		if !installedByPAIR(st.installDir, st.installDir) {
-			return fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", engine)
+			return userFail(fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", engine), "PAIR has no record of installing this copy of %s, so it was left unchanged.", st.manifest.DisplayName)
 		}
 		data, readErr := os.ReadFile(installMarkerPath(st.installDir))
 		var marker installMarker
@@ -338,7 +362,7 @@ func (e *Executor) installManagedArchive(ctx context.Context, engine string, st 
 	st.mu.Unlock()
 	presence := e.reconcilePresence(ctx, engine, st, fileExists(filepath.Join(st.installDir, inst.Archive.Codesign)), port, false)
 	if running || presence.Occupied {
-		return fmt.Errorf("stop %s before installing or updating it; its server port must be available", st.manifest.DisplayName)
+		return userFail(fmt.Errorf("stop %s before installing or updating it; its server port must be available", st.manifest.DisplayName), "Stop %s before installing or updating it; its server port must be available.", st.manifest.DisplayName)
 	}
 	e.emitInstallProgress(engine, "downloading", 0)
 	download, err := e.download(ctx, engine, inst.Fetch)
@@ -348,7 +372,11 @@ func (e *Executor) installManagedArchive(ctx context.Context, engine string, st 
 	defer os.Remove(download)
 	e.emitInstallProgress(engine, "installing", 0)
 	if err := installArchive(ctx, download, st.installDir, engine, inst.Fetch.SHA256, inst.Archive, verifyArchivePlatform); err != nil {
-		return err
+		var known *userError
+		if errors.As(err, &known) {
+			return err
+		}
+		return userFail(err, "PAIR could not verify or unpack the %s download. Check free disk space, then try again.", st.manifest.DisplayName)
 	}
 	e.Detect(engine)
 	e.reporter.clear(installFailedID(engine))

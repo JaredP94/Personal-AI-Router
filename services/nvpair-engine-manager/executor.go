@@ -31,17 +31,22 @@ const defaultEngineActionTimeout = 30 * time.Minute
 // EngineStatus is the snapshot returned by engine:status and
 // engine:get-installed.
 type EngineStatus struct {
-	Engine       string       `json:"engine"`
-	DisplayName  string       `json:"display_name"`
-	Installed    bool         `json:"installed"`
-	Running      bool         `json:"running"`
-	Healthy      bool         `json:"healthy"`
-	Port         int          `json:"port,omitempty"`
-	Capabilities Capabilities `json:"capabilities"`
+	Engine         string       `json:"engine"`
+	DisplayName    string       `json:"display_name"`
+	Installed      bool         `json:"installed"`
+	Running        bool         `json:"running"`
+	Healthy        bool         `json:"healthy"`
+	Port           int          `json:"port,omitempty"`
+	Capabilities   Capabilities `json:"capabilities"`
+	Blocked        bool         `json:"blocked,omitempty"`
+	BlockReason    string       `json:"block_reason,omitempty"`
+	RecoveryAction string       `json:"recovery_action,omitempty"`
 }
 
 // engineState is the per-engine runtime state.
 type engineState struct {
+	inspection     *inspectionSource
+	inspectionBit  inspectionMask
 	inventory      *modelInventoryCache // invalidate before model readers can skip this operation
 	manifest       *Manifest
 	plat           *Platform
@@ -103,14 +108,32 @@ func (st *engineState) platformSnapshot() (Platform, string) {
 	return *st.plat, st.installDir
 }
 
+func (st *engineState) isRunning() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.running
+}
+
 // lockOperation marks the entire serialized operation, including external I/O.
 func (st *engineState) lockOperation() {
 	st.opMu.Lock()
+	st.beginOperation(true)
+}
+
+// beginOperation marks a successfully acquired opMu, including when acquired
+// through the cancellable LM Studio path. Preserve each caller's inventory policy.
+func (st *engineState) beginOperation(invalidateInventory bool) {
 	st.mu.Lock()
-	st.inventory.invalidate()
+	if invalidateInventory {
+		st.inventory.invalidate()
+	}
 	st.opDone = make(chan struct{})
 	st.revision++
+	wake := st.inspection.commit(st.inspectionBit, inspectionOperationStarted)
 	st.mu.Unlock()
+	if wake {
+		st.inspection.kick()
+	}
 }
 
 func (st *engineState) unlockOperation() {
@@ -118,8 +141,12 @@ func (st *engineState) unlockOperation() {
 	st.revision++
 	close(st.opDone)
 	st.opDone = nil
+	wake := st.inspection.commit(st.inspectionBit, inspectionOperationEnded)
 	st.mu.Unlock()
 	st.opMu.Unlock()
+	if wake {
+		st.inspection.kick()
+	}
 }
 
 // Executor owns engine lifecycle for every engine known on this host.
@@ -127,6 +154,7 @@ func (st *engineState) unlockOperation() {
 // layer runs the long ones (install, start) in goroutines so the read
 // loop stays responsive.
 type Executor struct {
+	inspection     *inspectionSource
 	inventory      modelInventoryCache
 	llamaHub       *llamaHub
 	llamaFreeSpace func(*os.File) (uint64, error)
@@ -152,9 +180,6 @@ type Executor struct {
 	pulls    map[string]*activePull
 	progress *progressHub
 	baseDir  string // user-scoped install base
-	// desired persists explicit per-engine ON/OFF intent. Runtime state remains
-	// in-memory; shutdown cleanup must not rewrite this store.
-	desired *desiredStateStore
 	// overrideDir is the per-user manifest-override directory (the same
 	// engines/ dir buildRegistry overlays). engine:set-port persists the
 	// chosen port here as a manifest override. Empty disables persistence.
@@ -195,7 +220,8 @@ type Executor struct {
 }
 
 func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), baseDir string) *Executor {
-	return &Executor{
+	e := &Executor{
+		inspection:          newInspectionSource(),
 		llamaHub:            newLlamaHub(),
 		llamaFreeSpace:      llamaCacheFree,
 		llamaCommit:         llamaCacheCommit,
@@ -207,7 +233,6 @@ func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), base
 		actionClients:       make(map[time.Duration]*http.Client),
 		progress:            newProgressHub(),
 		baseDir:             baseDir,
-		desired:             newDesiredStateStore(baseDir),
 		detectTimeout:       30 * time.Second,
 		actionTimeout:       defaultEngineActionTimeout,
 		engineNativeTimeout: defaultEngineNativeTimeout,
@@ -216,6 +241,8 @@ func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), base
 		engines:             make(map[string]*engineState),
 		clock:               time.Now,
 	}
+	e.inspection.sample = e.sampleInspection
+	return e
 }
 
 func (e *Executor) SetReservedPort(port int) error {
@@ -228,7 +255,7 @@ func (e *Executor) SetReservedPort(port int) error {
 
 func (e *Executor) reservedPortError(port int) error {
 	if port > 0 && int(e.reservedPort.Load()) == port {
-		return fmt.Errorf("port %d is reserved by the inherited OLLAMA_HOST proxy alias", port)
+		return reservedAliasError(port)
 	}
 	return nil
 }
@@ -285,19 +312,21 @@ func (e *Executor) state(engine string) (*engineState, error) {
 	}
 	m, ok := e.reg.Get(engine)
 	if !ok {
-		return nil, fmt.Errorf("unknown engine %q", engine)
+		return nil, errUnknownEngine
 	}
 	plat, ok := m.HostPlatform()
 	if !ok {
 		return nil, fmt.Errorf("engine %q has no platform block for %s/%s", engine, runtime.GOOS, runtime.GOARCH)
 	}
 	st := &engineState{
-		inventory:  &e.inventory,
-		manifest:   m,
-		plat:       plat,
-		logs:       newLogBuffer(),
-		port:       plat.Runtime.Port,
-		installDir: filepath.Join(e.baseDir, engine),
+		inspection:    e.inspection,
+		inspectionBit: inspectionBit(engine),
+		inventory:     &e.inventory,
+		manifest:      m,
+		plat:          plat,
+		logs:          newLogBuffer(),
+		port:          plat.Runtime.Port,
+		installDir:    filepath.Join(e.baseDir, engine),
 	}
 	if plat.ModelsDir != "" {
 		if plat.Install != nil && plat.Install.Archive != nil && plat.ModelsDir == "{install_dir}-models" {

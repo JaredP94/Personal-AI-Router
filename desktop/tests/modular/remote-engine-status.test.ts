@@ -8,6 +8,47 @@ vi.mock('@/electron/window', () => ({ createOverviewWindow: vi.fn() }))
 
 import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
 
+describe('engine recovery status', () => {
+    it('projects recovery facts locally and narrows unrecognized actions', () => {
+        const state = getModularBridgeState()
+        state.setSelfId('local-recovery')
+        const status = () =>
+            state
+                .getEngineInitialState()
+                .statuses.find(
+                    item => item.nodeId === 'local-recovery' && item.engineType === 'lm-studio'
+                )
+
+        state.applyEngineManagerStatus({
+            engine: 'lmstudio',
+            installed: false,
+            running: true,
+            blocked: true,
+            block_reason: 'Use Repair.',
+            recovery_action: 'repair'
+        })
+        expect(status()).toMatchObject({
+            processStatus: 'running',
+            blocked: true,
+            blockReason: 'Use Repair.',
+            recoveryAction: 'repair'
+        })
+
+        state.applyEngineManagerStatus({
+            engine: 'lmstudio',
+            blocked: true,
+            block_reason: 'Future action.',
+            recovery_action: 'future'
+        })
+        expect(status()).toMatchObject({ blocked: true, blockReason: 'Future action.' })
+        expect(status()?.recoveryAction).toBeUndefined()
+
+        state.applyEngineManagerStatus({ engine: 'lmstudio', installed: true })
+        expect(status()?.blocked).toBeUndefined()
+        expect(status()?.blockReason).toBeUndefined()
+    })
+})
+
 describe('remote engine status', () => {
     it('prefers authoritative stopped facts over proxy presence', () => {
         const state = getModularBridgeState()
@@ -48,7 +89,10 @@ describe('remote engine status', () => {
                     installed: true,
                     running: false,
                     healthy: false,
-                    port: 1235
+                    port: 1235,
+                    blocked: true,
+                    block_reason: 'Repair on this node.',
+                    recovery_action: 'repair'
                 }
             ]
         })
@@ -63,6 +107,9 @@ describe('remote engine status', () => {
         ).toMatchObject({
             processStatus: 'stopped',
             enginePort: 1235,
+            blocked: true,
+            blockReason: 'Repair on this node.',
+            recoveryAction: 'repair',
             // The proxy remains discoverable even though the engine behind it is stopped.
             proxyPort: 1234
         })

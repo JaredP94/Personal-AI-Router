@@ -49,6 +49,44 @@ func TestRunningEnginePort(t *testing.T) {
 	}
 }
 
+func TestAdvertiserPushDoesNotHoldEngineConfig(t *testing.T) {
+	for _, tc := range []struct {
+		engine    string
+		attach    func(*Broker, *proxyProcess)
+		reconcile func(*Broker)
+	}{
+		{"ollama", (*Broker).setProxy, func(b *Broker) { b.reconcileAdvertise(nil) }},
+		{"lmstudio", (*Broker).setLMStudioProxy, func(b *Broker) { b.reconcileAdvertiseLMStudio(nil) }},
+		{"omlx", (*Broker).setOMLXProxy, func(b *Broker) { b.reconcileAdvertiseOMLX(nil) }},
+		{"llamacpp", (*Broker).setLlamaCPPProxy, func(b *Broker) { b.reconcileAdvertiseLlamaCPP(nil) }},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			for _, blocked := range []bool{false, true} {
+				b := &Broker{regCache: relay.NewRegistrationCache(), settingsRecoveryBlocked: map[string]bool{tc.engine: blocked}}
+				observed := make(chan bool, 1)
+				p := newTelemetryProxyPeer(t, func(c *Codec, m *Message) {
+					unlocked := b.engineConfigMu.TryLock()
+					if unlocked {
+						b.engineConfigMu.Unlock()
+					}
+					observed <- unlocked && m.Method == "node/set-local-backend"
+					_ = c.Respond(m.ID, true)
+				})
+				tc.attach(b, p)
+				tc.reconcile(b)
+				select {
+				case unlocked := <-observed:
+					if !unlocked {
+						t.Errorf("proxy push held the engine config lock (blocked=%t)", blocked)
+					}
+				default:
+					t.Error("reconciliation did not synchronously push the proxy update")
+				}
+			}
+		})
+	}
+}
+
 func TestLMStudioFallbackNeverAdvertisesItsProxy(t *testing.T) {
 	proxyClient, proxyServer := net.Pipe()
 	defer proxyClient.Close()

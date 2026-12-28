@@ -5,12 +5,103 @@ SPDX-License-Identifier: Apache-2.0
 
 # Performance and Energy: Upcoming Release
 
+## PAIR 1.3.0 Comparative Profile (2026-12-28)
+
+The ad hoc–sealed macOS arm64 `1.3.0` candidate was profiled against the installed
+`1.2.0` release in an idle disposable macOS 27.3.1 arm64 VM with the
+[release profiling harness](../scripts/perf/README.md) (`overview`) plus a
+companion headless script reusing the same `Libproc`/`Accounting` collector
+(`services-idle`). This is a VM comparison on an unclustered node with no
+engines, **not** a bare-metal power benchmark or a certified cluster result (see
+[What Was Not Covered](#what-was-not-covered-130)).
+
+**Result:** total CPU, wakeups and memory are essentially unchanged between
+`1.2.0` and `1.3.0`, with overlapping ranges across `overview` and
+`services-idle`. No unexplained energy, CPU, wakeup or I/O regression was
+observed.
+
+### Setup
+
+| Item | Value |
+| --- | --- |
+| Candidate | `3767cdd9`, `NVPAIR-Setup-1.3.0-arm64.dmg` SHA-256 `04e6adebbc52d2a47a07ed93dab5c0af56293b692ebb2ee505ee0cb8dbc3b126`; bundle content-manifest SHA-256 `94b5e59bfbec82360e56bc41e436ea94b55c2444dc7256122023e0481b58fbef`; service product `4.0.0` |
+| Baseline | Installed `1.2.0` (`1c368658`, service product `3.3.0`); bundle content-manifest SHA-256 `f65673e4297328c064fb7b8b4990830832f25ee1c5ee29df7bb3d8f89294261d` |
+| Machine | `VirtualMac2,1` (Apple M5 Max Virtual, 8 vCPU, 16 GB RAM), macOS 27.3.1 (`26C91`), AC power, idle VM |
+| Topology | Fresh disposable `0700` home per run: unclustered, no engines, tracing disabled |
+| Protocol | Strictly alternating baseline/candidate (`seed 20261228`), `n=5` per variant per scenario, 5 s interval. **Overview:** 60 s warm-up, 120 s steady (`scripts/perf/profile.py`). **Services-only idle:** 30 s warm-up, 90 s steady (`nvpair-ui-broker` + 13 workers) |
+
+All 20 runs (10 `overview`, 10 `services-idle`) succeeded with clean exits, zero
+worker restarts and zero accounting warnings.
+
+### Overview Open (`1.2.0` n=5, `1.3.0` n=5)
+
+Medians, with min–max in brackets. CPU is percent of one core.
+
+| Metric | 1.2.0 baseline | 1.3.0 candidate |
+| --- | ---: | ---: |
+| Total CPU, owned processes (excl. `ioreg`) | 0.986 (0.974–1.001) | 1.001 (0.985–1.007) |
+| `nvpair-node-info` `ioreg` child CPU | 0.000 (0.000–0.000) | 0.000 (0.000–0.000) |
+| `PAIR` main process CPU | 0.330 (0.329–0.333) | 0.332 (0.330–0.335) |
+| `PAIR Helper` CPU | 0.144 (0.139–0.146) | 0.143 (0.143–0.145) |
+| Renderer (`PAIR Helper (Renderer)`) CPU | 0.235 (0.233–0.236) | 0.236 (0.233–0.243) |
+| `nvpair-ui-broker` CPU | 0.0257 (0.0247–0.0298) | 0.0466 (0.0448–0.0496) |
+| `nvpair-engine-manager` CPU | 0.0731 (0.0705–0.0780) | 0.0592 (0.0562–0.0600) |
+| `nvpair-node-info` CPU | 0.1102 (0.1084–0.1113) | 0.1122 (0.1100–0.1135) |
+| `nvpair-node-scanner` CPU | 0.0331 (0.0304–0.0352) | 0.0329 (0.0308–0.0363) |
+| Package idle wakeups per second | 20.11 (18.84–20.45) | 20.42 (19.92–22.19) |
+| Interrupt wakeups per second, all processes | 64.45 (63.63–68.97) | 65.72 (62.78–69.94) |
+| Physical footprint (mean) | 271.5 MB (269.3–275.2 MB) | 272.9 MB (272.4–275.6 MB) |
+| RSS (mean) | 627.8 MB (626.3–629.8 MB) | 636.9 MB (634.1–638.3 MB) |
+| Logical writes | 614.4 B/s (512.0–682.7) | 716.7 B/s (614.4–750.9) |
+
+All logical writes in `overview` came from the `PAIR` main process; all 14 Go
+service processes recorded `0.0 B/s` in the steady windows.
+
+### Headless Services-Only Idle (`1.2.0` n=5, `1.3.0` n=5)
+
+| Metric | 1.2.0 baseline | 1.3.0 candidate |
+| --- | ---: | ---: |
+| Total CPU, broker + 13 workers | 0.2477 (0.1894–0.2606) | 0.2650 (0.2427–0.2743) |
+| `nvpair-ui-broker` CPU | 0.0364 (0.0255–0.0388) | 0.0655 (0.0541–0.0738) |
+| `nvpair-engine-manager` CPU | 0.0954 (0.0746–0.1070) | 0.0781 (0.0693–0.0807) |
+| `nvpair-node-info` CPU | 0.0298 (0.0228–0.0350) | 0.0281 (0.0270–0.0302) |
+| `nvpair-node-scanner` CPU | 0.0423 (0.0331–0.0462) | 0.0454 (0.0403–0.0693) |
+| Package idle wakeups per second | 3.010 (2.366–3.355) | 3.210 (2.611–4.365) |
+| Interrupt wakeups per second, all processes | 36.45 (32.20–37.72) | 36.86 (36.08–38.54) |
+| Physical footprint (mean) | 99.58 MB (98.62–101.32 MB) | 93.76 MB (92.94–94.72 MB) |
+| RSS (mean) | 185.12 MB (183.95–186.90 MB) | 185.18 MB (183.99–185.86 MB) |
+| Logical writes | 0.0 B/s (0.0–0.0) | 0.0 B/s (0.0–0.0) |
+
+### What the Numbers Show
+
+- **Total idle cost is flat.** Total CPU and wakeup ranges overlap in both
+  `overview` and `services-idle`.
+- **Small opposite shift between broker and engine manager.** In both scenarios,
+  `nvpair-ui-broker` used slightly more CPU (`+0.021%` of one core in `overview`,
+  `+0.029%` in `services-idle`) while `nvpair-engine-manager` used less
+  (`−0.014%` in `overview`, `−0.017%` in `services-idle`). The isolated cause of
+  that split has not been profiled separately.
+- **Memory is comparable.** In `services-idle`, median physical footprint fell
+  from `99.58 MB` to `93.76 MB` while RSS was flat (`185.12 MB` vs `185.18 MB`).
+  In `overview`, median RSS rose from `627.8 MB` to `636.9 MB` (`+9.0 MB`,
+  `+1.4%`) while physical footprint overlapped (`271.5 MB` vs `272.9 MB`).
+- **Observed logical writes stay low.** `0.0 B/s` in the Go-only sample means
+  no writes occurred during those windows, not a zero-I/O guarantee.
+
+### What Was Not Covered (1.3.0)
+
+- **Physical power and GPU polling counters.** `VirtualMac2,1` reports `0` for
+  `ri_billed_energy` and does not incur bare-metal `ioreg` GPU sampling CPU; no
+  hardware power meter was attached.
+- Tray-only GUI close scenario (PAIR opens Overview on launch and no synthetic
+  GUI close hook ran in the VM).
+- Clustered peers, live engines, controlled inference and tracing-enabled runs.
+- Windows and Linux.
+
 ## Release-Candidate Profile (2026-10-20)
 
 The unsigned macOS arm64 `0.7.0-rc.2` candidate was profiled against the published
-`0.7.0-rc.1` with the [release profiling harness](../scripts/perf/README.md). This is the
-`0.7.0-rc.2` comparison; **no profile has been recorded for the current
-candidate**. It is a partial gate result, not a certified
+`0.7.0-rc.1` with the [release profiling harness](../scripts/perf/README.md). This is a historical comparison; see the [PAIR 1.3.0 profile](#pair-130-comparative-profile-2026-12-28) above for the 1.3.0 comparison. It is a partial gate result, not a certified
 benchmark: the inference scenario and tracing-enabled runs were not measured (see
 [What Was Not Covered](#what-was-not-covered)).
 

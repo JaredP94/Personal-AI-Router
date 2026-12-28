@@ -47,6 +47,9 @@ function sameEngineStatus(left: EngineStatusData | undefined, right: EngineStatu
         left.enginePort === right.enginePort &&
         left.proxyPort === right.proxyPort &&
         left.installedVersion === right.installedVersion &&
+        left.blocked === right.blocked &&
+        left.blockReason === right.blockReason &&
+        left.recoveryAction === right.recoveryAction &&
         sameCapabilities(left.capabilities, right.capabilities)
     )
 }

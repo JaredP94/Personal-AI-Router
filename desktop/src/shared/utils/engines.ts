@@ -11,6 +11,12 @@ import {
     ModelExpiry
 } from '@/shared/types/engines'
 
+export function canInstallEngine(
+    status: Pick<EngineStatusData, 'blocked' | 'recoveryAction'>
+): boolean {
+    return !status.blocked || status.recoveryAction === 'reinstall'
+}
+
 const ENGINE_TYPE_SET: ReadonlySet<string> = new Set(EngineTypes)
 /**
  * Runtime type guard — narrows a `string` (typically arriving from service

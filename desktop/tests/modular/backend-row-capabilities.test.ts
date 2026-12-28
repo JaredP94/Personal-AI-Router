@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EngineCapabilityFlags } from '@/shared/types/engines'
 import type { BackendInfo } from '@/ui/types/engine-info'
+import NodeEnginesInline from '@/ui/components/NodeList/NodeEnginesInline'
 import { BackendRow } from '@/ui/components/BackendRow/BackendRow'
 import { useEngineStatusStore } from '@/ui/stores/engine-status.store'
 import { useConnectionStore } from '@/ui/stores/connection.store'
@@ -49,32 +50,37 @@ const backend: BackendInfo = {
     processStatus: 'stopped',
     port: 11434,
     proxyPort: 54301,
-    models: [],
-    updateAvailable: {
-        currentVersion: '1',
-        latestVersion: '2',
-        releaseUrl: 'https://example.test',
-        installType: 'managed'
-    }
+    models: []
 }
 let container: HTMLDivElement
 let root: Root
 const install = vi.fn()
-const update = vi.fn()
+const repair = vi.fn()
 
-function render(flags: EngineCapabilityFlags | null, installed = true): void {
+function button(label: string, within: ParentNode = container): HTMLButtonElement | undefined {
+    return Array.from(within.querySelectorAll('button')).find(b => b.textContent === label)
+}
+
+function render(
+    flags: EngineCapabilityFlags | null,
+    installed = true,
+    overrides: Partial<BackendInfo> = {},
+    nodeId = 'local'
+): void {
     act(() => {
         useEngineStatusStore.setState({
             statusByNode: flags
                 ? new Map([
                       [
-                          'local',
+                          nodeId,
                           new Map([
                               [
                                   'ollama',
                                   {
                                       engineType: 'ollama',
-                                      nodeId: 'local',
+                                      nodeId,
+                                      blocked: overrides.blocked,
+                                      recoveryAction: overrides.recoveryAction,
                                       processStatus: installed ? 'stopped' : 'not-installed',
                                       capabilities: flags,
                                       enginePort: 11434,
@@ -88,8 +94,12 @@ function render(flags: EngineCapabilityFlags | null, installed = true): void {
         })
         root.render(
             createElement(BackendRow, {
-                backend: { ...backend, processStatus: installed ? 'stopped' : 'not-installed' },
-                nodeId: 'local',
+                backend: {
+                    ...backend,
+                    processStatus: installed ? 'stopped' : 'not-installed',
+                    ...overrides
+                },
+                nodeId,
                 statusKnown: true
             })
         )
@@ -135,15 +145,25 @@ describe('BackendRow reported capability gates', () => {
     })
 
     beforeEach(() => {
+        vi.clearAllMocks()
         vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+        HTMLDialogElement.prototype.showModal = function showModal() {
+            this.open = true
+        }
+        HTMLDialogElement.prototype.close = function close() {
+            this.open = false
+        }
         vi.stubGlobal('pairApi', {
             engines: {
                 install,
-                update,
+                repair,
+                getInitialState: async () => ({ statuses: [], models: [], activeProgress: [] }),
+                onStateChanged: () => () => {},
                 getSettings: () => new Promise<EngineSettingsSnapshot>(() => {}),
                 onSettingsChanged: () => () => {},
                 onSettingsDisconnected: () => () => {}
-            }
+            },
+            nodes: { onRemove: () => () => {} }
         })
         useEngineSettingsStore.setState({ entries: {} })
         useEngineSettingsStore.getState().receive(settings)
@@ -162,6 +182,98 @@ describe('BackendRow reported capability gates', () => {
         vi.unstubAllGlobals()
     })
 
+    it('shows the block, gates Install, and keeps Stop enabled', () => {
+        const block: Partial<BackendInfo> = { blocked: true, blockReason: 'Restart the computer.' }
+        render(supported, false, { ...block, recoveryAction: 'restart_computer' })
+        expect(container.textContent).toContain('Restart the computer.')
+        expect(button('Install')).toBeUndefined()
+        render(supported, false, { ...block, recoveryAction: 'reinstall' })
+        expect(button('Install')?.disabled).toBe(false)
+        render(supported, true, { ...block, processStatus: 'running' })
+        const stop = container.querySelector<HTMLButtonElement>('[aria-label="Stop Ollama"]')
+        expect(stop?.disabled).toBe(false)
+    })
+
+    it('sends Repair only after confirmation and shows the reply', async () => {
+        repair.mockResolvedValueOnce({ message: 'Engine repaired.' })
+        render(supported, false, { blocked: true, recoveryAction: 'repair' })
+        act(() => button('Repair')?.click())
+        expect(repair).not.toHaveBeenCalled()
+        const dialog = document.querySelector('dialog[open]')
+        expect(dialog?.textContent).toContain('will not auto-start')
+        await act(async () => {
+            if (dialog) button('Repair', dialog)?.click()
+        })
+        expect(repair).toHaveBeenCalledWith('ollama')
+        expect(container.textContent).toContain('Engine repaired.')
+    })
+
+    it('shows the name but not Install in the overview for a blocked engine', () => {
+        const inline = () =>
+            act(() => root.render(createElement(NodeEnginesInline, { nodeId: 'local' })))
+        render(supported, false, { blocked: true, recoveryAction: 'repair' })
+        inline()
+        expect(container.textContent).toContain('Ollama')
+        expect(container.querySelector('[aria-label="Install Ollama"]')).toBeNull()
+        render(supported, false, { blocked: true, recoveryAction: 'reinstall' })
+        inline()
+        expect(container.querySelector('[aria-label="Install Ollama"]')).not.toBeNull()
+    })
+
+    it('does not offer Repair on a remote node even with repair recovery facts', () => {
+        render(
+            supported,
+            false,
+            {
+                blocked: true,
+                blockReason: 'Use Repair on the owning node.',
+                recoveryAction: 'repair'
+            },
+            'peer'
+        )
+        expect(container.textContent).toContain('Use Repair on the owning node.')
+        expect(button('Repair')).toBeUndefined()
+    })
+
+    it('does not reopen Repair after the action becomes unavailable', () => {
+        render(supported, false, { blocked: true, recoveryAction: 'repair' })
+        act(() => button('Repair')?.click())
+        expect(document.querySelector('dialog[open]')).not.toBeNull()
+        render(supported, false, { blocked: true, recoveryAction: 'restart_computer' })
+        expect(document.querySelector('dialog[open]')).toBeNull()
+        render(supported, false, { blocked: true, recoveryAction: 'repair' })
+        expect(button('Repair')).toBeDefined()
+        expect(document.querySelector('dialog[open]')).toBeNull()
+    })
+
+    it.each(['process status', 'recovery action', 'install click'])(
+        'clears a settled Repair receipt after a change to %s',
+        async change => {
+            repair.mockResolvedValueOnce({ message: 'Engine stays off.' })
+            render(supported, false, { blocked: true, recoveryAction: 'repair' })
+            act(() => button('Repair')?.click())
+            const dialog = document.querySelector('dialog[open]')
+            await act(async () => {
+                if (dialog) button('Repair', dialog)?.click()
+                if (change === 'install click') {
+                    // A status delivered with the reply makes reinstall available
+                    // without invalidating the new receipt itself.
+                    render(supported, false, { blocked: true, recoveryAction: 'reinstall' })
+                }
+            })
+            expect(container.textContent).toContain('Engine stays off.')
+            if (change === 'process status') {
+                render(supported, true, { processStatus: 'running', recoveryAction: 'repair' })
+            } else if (change === 'recovery action') {
+                render(supported, false, { blocked: true, recoveryAction: 'restart_computer' })
+            } else {
+                act(() => button('Install')?.click())
+                expect(install).toHaveBeenCalledExactlyOnceWith('ollama', 'local')
+            }
+            expect(container.textContent).not.toContain('Engine stays off.')
+        }
+    )
+
     it('offers install only when the owning node reports install', () => {
         render({ ...supported, install: false }, false)
         expect(buttons().find(button => button.textContent === 'Install')).toBeUndefined()
@@ -172,20 +284,13 @@ describe('BackendRow reported capability gates', () => {
         expect(install).toHaveBeenCalledExactlyOnceWith('ollama', 'local')
     })
 
-    it('does not offer uninstall or reinstall-update without the required capabilities', () => {
+    it('offers manual uninstall only when reported and does not offer reinstall', () => {
         render({ ...supported, uninstall: false })
         expand()
         expect(buttons().find(button => button.textContent === 'Uninstall')).toBeUndefined()
-        const updateButton = buttons().find(button => button.textContent === 'Update')
-        expect(updateButton === undefined || updateButton.disabled).toBe(true)
-        act(() => updateButton?.click())
-        expect(update).not.toHaveBeenCalled()
         render(supported)
         expect(buttons().find(button => button.textContent === 'Uninstall')).toBeDefined()
-        expect(buttons().find(button => button.textContent === 'Update')?.disabled).toBe(false)
-        render({ ...supported, install: false })
-        const reinstallButton = buttons().find(button => button.textContent === 'Update')
-        expect(reinstallButton === undefined || reinstallButton.disabled).toBe(true)
+        expect(buttons().find(button => button.textContent === 'Update')).toBeUndefined()
     })
 
     it('uses the revisioned settings authority rather than the old port capability', () => {

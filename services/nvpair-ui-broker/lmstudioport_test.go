@@ -10,10 +10,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	settings "nvpair-shared/enginesettings"
 )
 
 func TestPlanManagedLMStudioPorts(t *testing.T) {
@@ -59,6 +64,26 @@ func TestManagedLMStudioProxyStartupArgs(t *testing.T) {
 	b.lmstudioProxyStartupPort.Store(0)
 	if got := b.lmstudioProxyArgs(); len(got) != 0 {
 		t.Fatalf("opt-out startup args = %v, want persisted-port behavior", got)
+	}
+}
+
+func TestLMStudioReadyRetriesTransientStatus(t *testing.T) {
+	b := &Broker{lmstudioPortReady: make(chan struct{})}
+	p := newFakeProxy(t, "lmstudio-proxy", 12400)
+	b.setLMStudioProxy(p.proc)
+	var attempts atomic.Int32
+	b.setEngineMgr(statusWorker(t, func(method string) (any, string) {
+		if method != "engine:status" {
+			return nil, "unexpected worker call"
+		}
+		if attempts.Add(1) == 1 {
+			return nil, "temporary status failure"
+		}
+		return ollamaPortStatus{Port: 12401, Running: true}, ""
+	}))
+	b.reconcileLMStudioProxyPortOnReady(12400)
+	if !isClosed(b.lmstudioPortReady) || attempts.Load() != 2 || b.lmstudioBackendPort.Load() != 12401 {
+		t.Fatal("transient LM Studio status failure prevented readiness")
 	}
 }
 
@@ -310,6 +335,23 @@ func TestManagedLMStudioRequestsWaitForPortGate(t *testing.T) {
 	}
 }
 
+func TestManagedMoveWarningUsesOnlyKnownCauses(t *testing.T) {
+	for _, tc := range []struct{ reason, want string }{
+		{"engine-changing", "another PAIR process"},
+		{"engine-recovery-pending", "did not finish"},
+		{"engine-folder-link", "symbolic link"},
+		{"engine-folder-access", "private permissions"},
+		{"engine-folder-unsafe", "check its folder by hand"},
+		{"engine-storage-unsupported", "local APFS"},
+		{"unrecognized worker diagnostic", ""},
+	} {
+		got := managedMoveWarning("the engine could not be moved", managedJournalOutcome{reason: tc.reason})
+		if tc.want == "" && got != "the engine could not be moved" || tc.want != "" && !strings.Contains(got, tc.want) {
+			t.Error("managed move omitted a recognized cause or exposed an unrecognized one")
+		}
+	}
+}
+
 func TestManagedLMStudioPortGateRequestMatcher(t *testing.T) {
 	for _, tc := range []struct {
 		method string
@@ -323,6 +365,9 @@ func TestManagedLMStudioPortGateRequestMatcher(t *testing.T) {
 		{"engine:install", `{"engine":"lmstudio"}`, false},
 		{"engine:status", `{"engine":"ollama"}`, false},
 		{"engine:models", `{"engine":"lmstudio"}`, false},
+		{"engine:repair", `{"engine":"lmstudio"}`, false},
+		{"engine:intent-status", `{}`, false},
+		{"engine:reset-intent", `{}`, false},
 		{"engine:status", `{`, false},
 	} {
 		if got := needsLMStudioPortGate(tc.method, json.RawMessage(tc.params)); got != tc.want {
@@ -552,13 +597,13 @@ func TestManagedLMStudioFailedRebindInvalidatesQueuedReady(t *testing.T) {
 }
 
 func TestPrepareManagedLMStudioFacadeMovesDefaultBackend(t *testing.T) {
-	settings, settingsCodec := newTestRPCWorkerPipe(t)
+	policy, settingsCodec := newTestRPCWorkerPipe(t)
 	engine, engineCodec := newTestRPCWorkerPipe(t)
-	b := &Broker{lmstudioPortReady: make(chan struct{})}
-	b.setSettings(settings)
+	b := &Broker{lmstudioPortReady: make(chan struct{}), clusterDir: filepath.Join(privateDir(t), "cluster")}
+	b.setSettings(policy)
 	b.setEngineMgr(engine)
 
-	calls := make(chan string, 3)
+	calls := make(chan string, 4)
 	go func() {
 		msg, err := settingsCodec.Read()
 		if err != nil {
@@ -583,32 +628,29 @@ func TestPrepareManagedLMStudioFacadeMovesDefaultBackend(t *testing.T) {
 		}
 		_ = engineCodec.Respond(status.ID, ollamaPortStatus{Running: true, Port: managedLMStudioFacadePort})
 
+		saved, err := engineCodec.Read()
+		if err != nil {
+			return
+		}
+		calls <- saved.Method
+		_ = engineCodec.Respond(saved.ID, map[string]int{"port": managedLMStudioBackendStart})
 		setPort, err := engineCodec.Read()
 		if err != nil {
 			return
 		}
 		calls <- setPort.Method
-		var request struct {
-			Engine string `json:"engine"`
-			Port   int    `json:"port"`
+		var request settings.ManagedPortMove
+		if json.Unmarshal(setPort.Params, &request) != nil || request.Engine != "lmstudio" || request.Port != 1235 || request.ExpectedSourcePort != 1235 || request.ExpectedListenerPort != 1234 || request.OperationID == "" || !request.Journaled {
+			t.Errorf("unexpected managed set-port request %+v", request)
 		}
-		if json.Unmarshal(setPort.Params, &request) != nil || request.Engine != "lmstudio" || request.Port != managedLMStudioBackendStart {
-			t.Errorf("internal:set-port params = %s", setPort.Params)
-		}
-		var operation struct {
-			OperationID string `json:"operationId"`
-		}
-		if json.Unmarshal(setPort.Params, &operation) != nil || operation.OperationID == "" {
-			t.Error("managed LM Studio move has no cancellation ID")
-		}
-		_ = engineCodec.Respond(setPort.ID, ollamaPortStatus{Running: true, Port: managedLMStudioBackendStart})
+		respondLMStudioJournaledMove(t, b, engine, engineCodec, setPort)
 	}()
 
 	b.prepareManagedLMStudioFacadeWithPortCheck(func(port int) bool {
 		return port == managedLMStudioFacadePort || port == managedLMStudioBackendStart
 	})
 
-	for i, want := range []string{"settings/get-force-ports", "engine:status", "internal:set-port"} {
+	for i, want := range []string{"settings/get-force-ports", "engine:status", "engine:saved-port", "internal:set-port"} {
 		select {
 		case got := <-calls:
 			if got != want {
@@ -632,6 +674,28 @@ func TestPrepareManagedLMStudioFacadeMovesDefaultBackend(t *testing.T) {
 		t.Fatal("preparation opened the gate before proxy readiness")
 	default:
 	}
+}
+
+func respondLMStudioJournaledMove(t *testing.T, b *Broker, worker *rpcWorker, codec *Codec, msg *Message) {
+	t.Helper()
+	var move settings.ManagedPortMove
+	if err := json.Unmarshal(msg.Params, &move); err != nil || !move.Journaled {
+		t.Error("expected journaled move")
+		_ = codec.RespondError(msg.ID, -32000, "expected journaled move")
+		return
+	}
+	request := settings.Request{Engine: move.Engine, RequestID: move.OperationID, SourcePort: move.ExpectedSourcePort, Settings: settings.Config{ServerPort: move.Port}}
+	for _, method := range []string{settings.BeginManagedMove, settings.SettleManagedMove} {
+		if method == settings.SettleManagedMove {
+			request.SourcePort = 0
+		}
+		if err := b.handleManagedJournalRelay(t.Context(), worker, settings.Relay{Method: method, Request: request}); err != nil {
+			t.Errorf("managed callback %s: %v", method, err)
+			_ = codec.RespondError(msg.ID, -32000, "callback refused")
+			return
+		}
+	}
+	_ = codec.Respond(msg.ID, settings.ManagedPortResult{Begun: true, Settled: true, SavedPort: move.Port})
 }
 
 func TestPrepareUnmanagedLMStudioPreservesPortsAndWaitsForProxy(t *testing.T) {
@@ -973,14 +1037,17 @@ func TestUnknownCustomBackendStatusFailuresKeepRestoreGated(t *testing.T) {
 	b.setEngineMgr(engine)
 
 	statusCalls := make(chan struct{}, 2)
+	perReady := 1 + len(journalRetryDelays)
 	go func() {
-		for i := 0; i < 2; i++ {
+		for i := 0; i < 2*perReady; i++ {
 			msg, err := engineCodec.Read()
 			if err != nil {
 				return
 			}
-			statusCalls <- struct{}{}
 			_ = engineCodec.RespondError(msg.ID, -32000, "status unavailable")
+			if (i+1)%perReady == 0 {
+				statusCalls <- struct{}{}
+			}
 		}
 	}()
 	// Let the pre-fix local-backend call finish so an incorrect gate close is
@@ -1000,7 +1067,7 @@ func TestUnknownCustomBackendStatusFailuresKeepRestoreGated(t *testing.T) {
 		b.forwardLMStudioProxyNotification("ready", json.RawMessage(`{"port":12400}`))
 		select {
 		case <-statusCalls:
-		case <-time.After(2 * time.Second):
+		case <-time.After(ollamaStatusBudget + time.Second):
 			t.Fatalf("missing status attempt %d", i+1)
 		}
 		select {
@@ -1040,13 +1107,16 @@ func TestEngineManagerRespawnReconcilesUnknownCustomBackendBeforeRestore(t *test
 	b.setLMStudioProxy(proxy)
 	b.setEngineMgr(oldEngine)
 
-	oldStatus := make(chan struct{}, 1)
+	oldStatus := make(chan struct{})
 	go func() {
-		msg, err := oldEngineCodec.Read()
-		if err == nil {
-			oldStatus <- struct{}{}
+		for i := 0; i <= len(journalRetryDelays); i++ {
+			msg, err := oldEngineCodec.Read()
+			if err != nil {
+				return
+			}
 			_ = oldEngineCodec.RespondError(msg.ID, -32000, "manager exiting")
 		}
+		close(oldStatus)
 	}()
 	restoreDone := make(chan bool, 1)
 	go func() { restoreDone <- b.restoreEnabledEnginesAfterPortGate(context.Background()) }()
@@ -1054,7 +1124,7 @@ func TestEngineManagerRespawnReconcilesUnknownCustomBackendBeforeRestore(t *test
 	b.forwardLMStudioProxyNotification("ready", json.RawMessage(`{"port":12400}`))
 	select {
 	case <-oldStatus:
-	case <-time.After(2 * time.Second):
+	case <-time.After(ollamaStatusBudget + time.Second):
 		t.Fatal("initial status failure was not exercised")
 	}
 	select {

@@ -17,6 +17,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"nvpair-shared/enginecoord"
 )
 
 const llamaManifestName = ".pair-models.json"
@@ -401,7 +403,23 @@ func (e *Executor) deleteLlamaModel(ctx context.Context, id string) (json.RawMes
 		return nil, err
 	}
 	defer release()
-	dir, err := openLlamaCache(st.installDir+"-models", false)
+	// The engine lock covers the whole deletion. The operation lock is not
+	// taken: the reservation refuses while an operation is open. Neither side
+	// waits for the other, so they cannot deadlock: Start refuses when the
+	// cache is reserved, and the engine lock refuses when it is held.
+	var result json.RawMessage
+	err = e.underEngineLock("llamacpp", func(held *enginecoord.EngineLock, err error) error {
+		if err := blocked(held, err); err != nil {
+			return err
+		}
+		result, err = deleteOwnedLlamaModel(ctx, st.installDir+"-models", id)
+		return err
+	})
+	return result, err
+}
+
+func deleteOwnedLlamaModel(ctx context.Context, cache, id string) (json.RawMessage, error) {
+	dir, err := openLlamaCache(cache, false)
 	if err != nil {
 		return nil, err
 	}

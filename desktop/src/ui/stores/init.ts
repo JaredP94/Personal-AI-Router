@@ -12,7 +12,6 @@ import { useWorkloadsStore } from '@/ui/stores/workloads.store'
 import { useEngineStatusStore } from '@/ui/stores/engine-status.store'
 import { useEngineModelsStore } from '@/ui/stores/engine-models.store'
 import { useEngineProgressStore } from '@/ui/stores/engine-progress.store'
-import { useEngineUpdateAvailableStore } from '@/ui/stores/engine-update-available.store'
 import { usePendingActionsStore } from '@/ui/stores/pending-actions.store'
 import { useDiscoveredNodesStore } from '@/ui/stores/discovered-nodes.store'
 import { useClusterInvitationsStore } from '@/ui/stores/cluster-invitations.store'
@@ -94,8 +93,7 @@ async function initializeAllStores(): Promise<void> {
             engineInitial = {
                 statuses: [],
                 models: [],
-                activeProgress: [],
-                updateAvailable: []
+                activeProgress: []
             }
         }
     }
@@ -103,7 +101,6 @@ async function initializeAllStores(): Promise<void> {
     if (isOverview) {
         await useEngineModelsStore.getState().initialize(engineInitial)
         await useEngineProgressStore.getState().initialize(engineInitial)
-        await useEngineUpdateAvailableStore.getState().initialize(engineInitial)
         usePendingActionsStore.getState().initialize()
     }
     await useWorkloadsStore.getState().initialize()
@@ -136,7 +133,6 @@ function cleanupAllStores(): void {
     useEngineStatusStore.getState().cleanup()
     useEngineModelsStore.getState().cleanup()
     useEngineProgressStore.getState().cleanup()
-    useEngineUpdateAvailableStore.getState().cleanup()
     usePendingActionsStore.getState().cleanup()
     useWorkloadsStore.getState().cleanup()
 }
@@ -173,8 +169,7 @@ async function resyncAllStores(): Promise<void> {
             engineInitial = {
                 statuses: [],
                 models: [],
-                activeProgress: [],
-                updateAvailable: []
+                activeProgress: []
             }
         }
     }
@@ -182,7 +177,6 @@ async function resyncAllStores(): Promise<void> {
     if (isOverview) {
         useEngineModelsStore.getState().initialize(engineInitial)
         useEngineProgressStore.getState().initialize(engineInitial)
-        useEngineUpdateAvailableStore.getState().initialize(engineInitial)
         usePendingActionsStore.getState().initialize()
     }
 }

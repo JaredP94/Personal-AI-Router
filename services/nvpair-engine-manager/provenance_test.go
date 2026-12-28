@@ -39,7 +39,7 @@ func vendorEngineManifest(vendorRoot string, remove []string) *Manifest {
 		ok = []string{"cmd", "/c", "exit", "0"}
 	}
 	return &Manifest{
-		Engine:          "vendor",
+		Engine:          "ollama",
 		DisplayName:     "Vendor Engine",
 		ManifestVersion: 1,
 		Platforms: map[string]Platform{
@@ -95,11 +95,11 @@ func TestUninstallDeclinesUnmarkedCommandEngine(t *testing.T) {
 	binary, weights, settings := vendorEngineOnDisk(t, vendorRoot)
 	ex := vendorExecutor(t, vendorEngineManifest(vendorRoot, []string{filepath.Join(vendorRoot, "bin")}))
 
-	status, err := ex.Status("vendor")
+	status, err := ex.Status("ollama")
 	if err != nil || !status.Installed || status.Capabilities.Uninstall {
 		t.Errorf("status = %+v, %v; want installed with uninstall not offered", status, err)
 	}
-	if err := ex.Uninstall(context.Background(), "vendor"); err == nil {
+	if err := ex.Uninstall(context.Background(), "ollama"); err == nil {
 		t.Fatal("expected uninstall to decline an engine PAIR has no record of installing")
 	}
 	for _, path := range []string{binary, weights, settings} {
@@ -115,16 +115,16 @@ func TestUninstallRemovesAMarkedEngineAndKeepsItsData(t *testing.T) {
 	vendorRoot := t.TempDir()
 	binary, weights, settings := vendorEngineOnDisk(t, vendorRoot)
 	ex := vendorExecutor(t, vendorEngineManifest(vendorRoot, []string{filepath.Join(vendorRoot, "bin")}))
-	installDir := filepath.Join(ex.baseDir, "vendor")
-	if err := writeInstallMarker(installDir, "vendor", "", ""); err != nil {
+	installDir := filepath.Join(ex.baseDir, "ollama")
+	if err := writeInstallMarker(installDir, "ollama", "", ""); err != nil {
 		t.Fatal(err)
 	}
 
-	status, err := ex.Status("vendor")
+	status, err := ex.Status("ollama")
 	if err != nil || !status.Capabilities.Uninstall {
 		t.Errorf("status = %+v, %v; want uninstall offered for a PAIR install", status, err)
 	}
-	if err := ex.Uninstall(context.Background(), "vendor"); err != nil {
+	if err := ex.Uninstall(context.Background(), "ollama"); err != nil {
 		t.Fatalf("uninstall: %v", err)
 	}
 	if fileExists(binary) {
@@ -147,12 +147,12 @@ func TestUninstallRemovesAMarkedEngineAndKeepsItsData(t *testing.T) {
 func TestUninstallClearsTheMarkerWhenAlreadyGone(t *testing.T) {
 	vendorRoot := t.TempDir() // nothing laid down, so detection fails
 	ex := vendorExecutor(t, vendorEngineManifest(vendorRoot, []string{filepath.Join(vendorRoot, "bin")}))
-	installDir := filepath.Join(ex.baseDir, "vendor")
-	if err := writeInstallMarker(installDir, "vendor", "", ""); err != nil {
+	installDir := filepath.Join(ex.baseDir, "ollama")
+	if err := writeInstallMarker(installDir, "ollama", "", ""); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := ex.Uninstall(context.Background(), "vendor"); err != nil {
+	if err := ex.Uninstall(context.Background(), "ollama"); err != nil {
 		t.Fatalf("uninstalling an absent engine should succeed: %v", err)
 	}
 	if installedByPAIR(installDir, "") {

@@ -44,9 +44,6 @@ func (b *Broker) ownPortOperationWithin(ctx context.Context, engine string, op *
 		defer op.mu.Unlock()
 		defer op.active.Store(false)
 		if err := b.finishPortOperationWithin(ctx, engine, fenceBudget); err != nil {
-			b.engineConfigMu.Lock()
-			b.finishSettingsRecoveryLocked(engine, false)
-			b.engineConfigMu.Unlock()
 			slog.Warn("proxy port convergence failed; engine remains unavailable", "engine", engine)
 			return err
 		}
@@ -54,21 +51,8 @@ func (b *Broker) ownPortOperationWithin(ctx context.Context, engine string, op *
 	}
 }
 
-// Caller owns port-op, not engineConfigMu. A ready notification is an observed
-// fact, never a new desired configuration. Always compare with the accepted
-// journal (or the managed startup choice) after the last worker call, including
-// discarded stale results and rollback. Never import an accidental bind into
-// persisted settings. Call even when reconciliation otherwise returns early.
-func (b *Broker) finishPortOperation(engine string) error {
-	return b.finishPortOperationWithin(context.Background(), engine, portFenceTimeout)
-}
-
-func (b *Broker) finishPortOperationWithin(ctx context.Context, engine string, fenceBudget time.Duration) error {
+func (b *Broker) convergeProxyPortWithin(ctx context.Context, engine string, port int, fenceBudget time.Duration) error {
 	b.engineConfigMu.Lock()
-	port := b.proxyStartupPort(engine)
-	if r := b.engineSettings[engine]; r != nil && r.Explicit {
-		port = r.Snapshot.Settings.ProxyPort
-	}
 	p := b.settingsProxy(engine)
 	b.engineConfigMu.Unlock()
 	if port <= 0 || p == nil {

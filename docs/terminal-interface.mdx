@@ -287,11 +287,13 @@ Select an engine with `j` / `k`, then use:
 | Key | Action | Availability |
 | --- | --- | --- |
 | `n` | Next target node | Local and peers |
-| `i` | Local: install (then `s` to start); peer: install and start | Reported `install` capability |
+| `i` | Local: install (then `s` to start); peer: install and start | Reported `install` capability; not blocked unless recovery calls for **Reinstall** |
 | `s` / `x` | Start / stop | Local and peers |
 | `r` | Restart | Local only |
 | `u` | Confirm uninstall | Local; reported `uninstall` capability |
-| `U` | Confirm update (reinstall; capital U) | Local; reported `install` and `uninstall` capabilities |
+| `U` | Refresh local bundle inspection (capital U) | This node only; no install capability required |
+| `R` | Confirm **Repair** | This node only; shown when the selected engine calls for Repair |
+| `Z` | Confirm **Reset on/off choices** | This node only; shown when the saved choices file is proven damaged |
 | `e` | Edit engine server port, then confirm | Local; reported `set_port` capability |
 | `m` | Open / close model inventory | Selected engine |
 | `p` | Download a model | Reported `pull_model` capability |
@@ -318,13 +320,28 @@ Port editing (`e`) accepts integers from 1 to 65535. After `enter`, confirm the
 warning that the engine will restart on that port if running. This changes the
 engine's persistent server port, not its proxy port.
 
-**Update is destructive reinstall, not an in-place upgrade.** `U` warns that the
-engine is uninstalled, then installed and started: inference stops meanwhile,
-and files removed by its uninstaller are deleted. If uninstall fails, install
-is not attempted. The status line identifies the failing phase; there is no
-rollback or data-preservation guarantee.
+**Last checked** shows the local broker’s read-only comparison of recorded
+engine metadata with the bundled descriptors. A bundled version is not proof
+of what is installed, and the check does not verify installed executable bytes
+or look for newer vendor releases. Follow vendor instructions for guidance-only
+or vendor-managed engines. After a successful subscription, press `U` to
+refresh or retry unavailable inspection. If the subscription itself failed,
+leave and reopen **Engines** to subscribe again. Inspection never installs,
+uninstalls, starts or stops an engine, including llama.cpp. It is not shown
+for peer targets. There is no polling; changes made outside PAIR may not
+appear until the next check.
 
-Uninstall, update, port changes and model deletion require `y` to proceed;
+The selected engine shows its recovery block reason. A failed local Stop
+refreshes the engine's status without hiding the error; PAIR saves **Off**
+before attempting to stop. **Repair** clears the interrupted-change block
+and saves that engine **Off**. Follow the status if a computer restart or
+reinstall is needed. **Reset on/off choices** forgets the saved choices for
+all four engines without requiring a restart or deleting models or settings.
+Neither repair nor reset starts or stops an engine. See
+[Recovering from an interrupted engine change](engine-lifecycle.mdx#recovering-from-an-interrupted-engine-change)
+for supported platforms and what to do if the data folder is refused.
+
+Uninstall, port changes, model deletion, Repair and reset require `y` to proceed;
 `n`, `esc`, or `enter` cancel. Other navigation and quit keys are captured while
 the confirmation is open. The question freezes the displayed target, so later
 list changes do not redirect it. Model deletion also names the node, engine and
@@ -385,8 +402,9 @@ It is an operations tool, not a full replacement for the desktop application:
 - It has no built-in way to send an inference request. Use `curl` or another
   client against the proxy port, as in
   [Getting Started](getting-started.mdx#6-run-your-first-inference).
-- It cannot uninstall, update or change the port of an engine on another node.
-  Those operations are local-only; peer restart is not offered either.
+- It cannot inspect the bundle, uninstall, repair, reset on/off choices, or
+  change engine ports on another node. Those operations are local-only; peer
+  restart is not offered either.
 - It cannot pull or delete oMLX models: the engine offers neither action.
   Manage those files outside PAIR using oMLX's own workflow.
 

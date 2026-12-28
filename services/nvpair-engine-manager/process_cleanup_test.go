@@ -72,14 +72,14 @@ func TestFakeEngineFailureFixture(t *testing.T) {
 		reg := NewRegistry()
 		m := testEngineManifest(fakeEngineBin)
 		reg.engines[m.Engine] = m
-		ex = reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), nil, t.TempDir()))
+		ex = reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), nil, privateDir(t)))
 	} else {
 		ex = newTestExecutor(t, testEngineManifest(fakeEngineForTest(t)))
 	}
-	if err := ex.Start(context.Background(), "fake"); err != nil {
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
-	st, _ := ex.state("fake")
+	st, _ := ex.state("ollama")
 	st.mu.Lock()
 	record := fakeProcessRecord{PID: st.proc.cmd.Process.Pid, Image: st.proc.cmd.Path}
 	st.mu.Unlock()

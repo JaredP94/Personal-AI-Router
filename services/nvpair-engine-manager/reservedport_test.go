@@ -15,7 +15,7 @@ func TestReservedAliasPortBlocksLocalAndRemoteStarts(t *testing.T) {
 	manifest := testEngineManifest(fakeEngineForTest(t))
 	reg := NewRegistry()
 	reg.engines[manifest.Engine] = manifest
-	exec := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, t.TempDir()))
+	exec := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, privateDir(t)))
 	exec.overrideDir = t.TempDir()
 	if err := exec.SetReservedPort(15555); err != nil {
 		t.Fatal(err)
@@ -28,7 +28,7 @@ func TestReservedAliasPortBlocksLocalAndRemoteStarts(t *testing.T) {
 		t.Fatalf("set-port error = %v, want reserved-port rejection", err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, controlStartPath, strings.NewReader(`{"engine":"fake","port":15555}`))
+	req := httptest.NewRequest(http.MethodPost, controlStartPath, strings.NewReader(`{"engine":"ollama","port":15555}`))
 	rec := httptest.NewRecorder()
 	(&controlServer{exec: exec}).handleStart(rec, req)
 	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "reserved") {

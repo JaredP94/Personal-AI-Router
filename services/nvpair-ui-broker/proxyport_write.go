@@ -67,6 +67,9 @@ func writeProxyPortWithFence(ctx context.Context, p *proxyProcess, params json.R
 // Use the normal control-plane deadline, not an engine restart budget.
 const portFenceTimeout = proxyCallTimeout
 
+// ollamaExitWait bounds the wait for a manager whose move could not be canceled.
+var ollamaExitWait = 5 * time.Second
+
 func (p *proxyProcess) retirePortWrites() {
 	p.readyMu.Lock()
 	p.portWritesRetired = true
@@ -78,13 +81,83 @@ func (p *proxyProcess) retirePortWrites() {
 	}
 }
 
+// proxyGenerationIsCurrent reports whether an engine's proxy was not replaced
+// since the given generation started.
+func (b *Broker) proxyGenerationIsCurrent(engine string, generation uint64) bool {
+	switch engine {
+	case "ollama":
+		return generation == b.currentOllamaProxyGeneration()
+	case "lmstudio":
+		return generation == b.lmstudioProxyGeneration.Load()
+	case "omlx":
+		return generation == b.omlxProxyGeneration.Load()
+	case "llamacpp":
+		return generation == b.llamacppProxyGeneration.Load()
+	}
+	return false
+}
+
 // Error readers only enqueue this operation; they never acquire port-op.
 func (b *Broker) recoverProxyBindFailure(engine string, generation uint64, port int) {
-	finish := b.beginPortOperation(engine)
-	defer finish()
-	b.engineConfigMu.Lock()
-	_, explicit := b.explicitEngineSettingsLocked(engine)
-	b.engineConfigMu.Unlock()
+	ended := func() bool {
+		return b.isStopping() || !b.proxyGenerationIsCurrent(engine, generation)
+	}
+	if ended() {
+		return
+	}
+	op := b.portOperation(engine)
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	limit := time.NewTimer(proxyCallTimeout)
+	defer limit.Stop()
+	for !op.mu.TryLock() {
+		select {
+		case <-b.stopping:
+			return
+		case <-limit.C:
+			go b.retryProxyBindFailure(engine, generation, port)
+			return
+		case <-poll.C:
+			if ended() {
+				return
+			}
+		}
+	}
+	if ended() {
+		op.mu.Unlock()
+		return
+	}
+	finish := b.ownPortOperation(engine, op)
+	defer func() {
+		if ended() {
+			// An obsolete handler must not block the replacement engine or
+			// converge a port on its behalf.
+			op.active.Store(false)
+			op.mu.Unlock()
+			return
+		}
+		finish()
+	}()
+	// Without the saved choice no fallback port may be picked. A replaced proxy
+	// ends its own chain, also between two reads.
+	var explicit bool
+	err := b.retryJournalRead(func() (err error) {
+		if ended() {
+			return nil
+		}
+		_, explicit, err = b.explicitEngineSettings(engine)
+		return err
+	})
+	if ended() {
+		return
+	}
+	if err != nil {
+		b.engineConfigMu.Lock()
+		b.blockUnreadableSettingsLocked(engine)
+		b.engineConfigMu.Unlock()
+		go b.retryProxyBindFailure(engine, generation, port)
+		return
+	}
 	if explicit {
 		return
 	}

@@ -4,12 +4,12 @@
 package ui
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
 	"nvpair-tui/rpc"
 )
@@ -19,7 +19,7 @@ const editableEngine = `{"engines":[{"engine":"custom","display_name":"Custom en
 func localEditableEngine(t *testing.T) (*enginesView, *rpc.Codec) {
 	t.Helper()
 	v, c := engineWire(t)
-	v.Update(engineRequest(t, v.loadCmd(), c, "engine:get-installed", `null`, editableEngine))
+	applyLocalEngineLoad(t, v, c, v.loadCmd(), editableEngine)
 	return v, c
 }
 
@@ -72,7 +72,7 @@ func TestEnginePortValidationAndConfirmation(t *testing.T) {
 	}
 }
 
-func TestEnginePortAndUpdateCapabilityGates(t *testing.T) {
+func TestEnginePortCapabilityGate(t *testing.T) {
 	for _, tc := range []struct {
 		wire string
 		peer bool
@@ -83,42 +83,26 @@ func TestEnginePortAndUpdateCapabilityGates(t *testing.T) {
 		{editableEngine, true},
 	} {
 		v, c := engineWire(t)
-		v.Update(engineRequest(t, v.loadCmd(), c, "engine:get-installed", `null`, tc.wire))
+		applyLocalEngineLoad(t, v, c, v.loadCmd(), tc.wire)
 		if tc.peer {
 			v.target = "peer-uuid"
 		}
-		e := v.byName[v.selectedEngine()]
-		for _, k := range []string{"e", "U"} {
-			allowed := !tc.peer && ((k == "e" && e.Capabilities.SetPort) || (k == "U" && e.Capabilities.Install && e.Capabilities.Uninstall))
-			if allowed {
-				continue
-			}
-			if cmd := v.Update(engineKey(k)); cmd != nil || v.CapturingInput() {
-				t.Fatalf("unsupported %s prompted/dispatched", k)
-			}
-			for _, b := range v.Help() {
-				for _, helpKey := range b.Keys() {
-					if helpKey == k {
-						t.Fatalf("unsupported help: %s", k)
-					}
-				}
+		if cmd := v.Update(engineKey("e")); cmd != nil || v.CapturingInput() {
+			t.Fatal("unsupported port edit prompted/dispatched")
+		}
+		for _, b := range v.Help() {
+			if key.Matches(engineKey("e"), b) {
+				t.Fatal("unsupported port edit shown in help")
 			}
 		}
 	}
 	v, _ := localEditableEngine(t)
-	for _, k := range []string{"e", "U"} {
-		found := false
-		for _, b := range v.Help() {
-			for _, helpKey := range b.Keys() {
-				if helpKey == k {
-					found = true
-				}
-			}
-		}
-		if !found {
-			t.Fatalf("supported help absent: %s", k)
+	for _, b := range v.Help() {
+		if key.Matches(engineKey("e"), b) {
+			return
 		}
 	}
+	t.Fatal("supported port edit absent from help")
 }
 
 func engineErrorReply(t *testing.T, cmd tea.Cmd, c *rpc.Codec, method, params, detail string) tea.Msg {
@@ -155,83 +139,8 @@ func TestEnginePortErrorAndFrozenInput(t *testing.T) {
 	}
 }
 
-func TestEngineUpdatePhasesAndFrozenTarget(t *testing.T) {
-	for _, phase := range []string{"uninstall", "install", "success"} {
-		t.Run(phase, func(t *testing.T) {
-			v, c := localEditableEngine(t)
-			if cmd := v.Update(engineKey("U")); cmd != nil {
-				t.Fatal("update dispatched before y")
-			}
-			warning := "Update reinstalls custom: it is uninstalled, then installed and started. Inference stops meanwhile, and files the engine's uninstaller removes are deleted."
-			if !v.CapturingInput() || !strings.Contains(v.View(), warning) {
-				t.Fatalf("update warning: %s", v.View())
-			}
-			v.merge(engineStatus{Engine: "other"})
-			v.table.SetCursor(1)
-			cmd := v.Update(engineKey("y"))
-			if cmd == nil {
-				t.Fatal("no update command")
-			}
-			done := make(chan tea.Msg, 1)
-			go func() { done <- cmd() }()
-			q, err := c.Read()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if q.Method != "engine:uninstall" || string(q.Params) != `{"engine":"custom"}` {
-				t.Fatalf("first phase=%s %s", q.Method, q.Params)
-			}
-			if phase == "uninstall" {
-				if err := c.RespondError(q.ID, -32000, "uninstall refused"); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				if err := c.Respond(q.ID, json.RawMessage(`{"engine":"custom","installed":false}`)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			// Uninstall failure must terminate the update; success must issue
-			// install only after the uninstall reply.
-			var result tea.Msg
-			if phase == "uninstall" {
-				result = <-done
-			} else {
-				q, err = c.Read()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if q.Method != "engine:install" || string(q.Params) != `{"engine":"custom","start":true}` {
-					t.Fatalf("second phase=%s %s", q.Method, q.Params)
-				}
-				if phase == "install" {
-					err = c.RespondError(q.ID, -32000, "installer failed")
-				} else {
-					err = c.Respond(q.ID, json.RawMessage(`{"engine":"custom","installed":true,"running":true}`))
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				result = <-done
-			}
-			if next := v.Update(result); next != nil {
-				t.Fatal("unexpected RPC after terminal update result")
-			}
-			want := "update custom ok"
-			if phase != "success" {
-				want = phase + " failed"
-			}
-			if !strings.Contains(v.View(), want) {
-				t.Fatalf("phase outcome absent: %s", v.View())
-			}
-			if cmd := v.Update(engineKey("y")); cmd != nil {
-				t.Fatal("update repeated")
-			}
-		})
-	}
-}
-
 func TestEngineNewPromptsDefaultCancel(t *testing.T) {
-	for _, k := range []string{"e", "U", "u"} {
+	for _, k := range []string{"e", "u"} {
 		for _, cancel := range []tea.KeyMsg{engineKey("n"), {Type: tea.KeyEsc}, enterKey()} {
 			v, _ := localEditableEngine(t)
 			if cmd := v.Update(engineKey(k)); k != "e" && cmd != nil {

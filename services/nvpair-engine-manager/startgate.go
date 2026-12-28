@@ -23,8 +23,7 @@ func (e *Executor) prepareStart(ctx context.Context, engine string) (context.Con
 	if e.settingsParent == nil {
 		return ctx, errors.New(settingsRecoveryError)
 	}
-	operationID, _ := ctx.Value(managedPortOperationKey{}).(string)
-	raw, err := e.settingsParent(ctx, "prepare-start", settings.Request{Engine: engine, RequestID: operationID}, "")
+	raw, err := e.settingsParent(ctx, "prepare-start", settings.Request{Engine: engine}, "")
 	var token string
 	if err != nil || json.Unmarshal(raw, &token) != nil || token == "" {
 		return ctx, errors.New(settingsRecoveryError)

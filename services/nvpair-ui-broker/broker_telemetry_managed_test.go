@@ -22,7 +22,7 @@ import (
 
 func isolateTelemetryData(t *testing.T) {
 	t.Helper()
-	home := t.TempDir()
+	home := resolvedTempDir(t)
 	t.Setenv("HOME", home)
 	t.Setenv("LOCALAPPDATA", home)
 	t.Setenv("XDG_CONFIG_HOME", home)

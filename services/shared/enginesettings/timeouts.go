@@ -12,6 +12,9 @@ import "time"
 const (
 	ConfigureBudget = 10*time.Minute + 30*time.Second
 	OperationBudget = ConfigureBudget + 30*time.Second
+	// ArbitratedOperationBudget adds room for compensation, stops, and the
+	// detached settle callback inside the unchanged ApplyBudget.
+	ArbitratedOperationBudget = ConfigureBudget + time.Minute // 11 minutes 30 seconds
 	// ApplyBudget is the broker end-to-end deadline, starting before admission.
 	// It includes validation, execution/rollback, callback joins and convergence.
 	ApplyBudget = OperationBudget + time.Minute // 12 minutes

@@ -12,6 +12,7 @@ import (
 	"log"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,6 +62,12 @@ type setPortParam struct {
 	Port   int    `json:"port"`
 }
 
+// Lifecycle methods the broker sends to this worker.
+const (
+	restoreEnabledMethod  = "engine:restore-enabled"
+	prepareShutdownMethod = "engine:prepare-shutdown"
+)
+
 // Manager is the engine-manager's JSON-RPC front end. It dispatches the
 // engine:* surface to the Executor. Long-running operations (install,
 // start, stop, restart, action) run in their own goroutine so the read
@@ -73,6 +80,7 @@ type Manager struct {
 	remotePulls          map[string]*remotePull
 	codec                *Codec
 	settingsRelay        settingsRelay
+	callbackLimit        time.Duration // 0 means settingsCallbackLimit; tests shorten it
 	managedPortsMu       sync.Mutex
 	managedPorts         map[string]*managedPortMove
 	exec                 *Executor
@@ -135,6 +143,11 @@ func (m *Manager) Run(ctx context.Context) error {
 	if err := m.codec.Notify(noderec.MethodSubscribe, noderec.SubscribeParams{Services: []noderec.ServiceKey{noderec.ServiceEngineControl}}); err != nil {
 		slog.Warn("failed to subscribe to discovery relay for ec peers", "err", err)
 	}
+
+	// Inspection waits for explicit local interest; it has no watcher or poll.
+	go m.exec.inspection.publish(ctx, func(snapshot inspectionSnapshot) {
+		_ = m.codec.Notify(inspectionChanged, snapshot)
+	})
 
 	// Watch each running engine's loaded-model set and emit engine:models-changed
 	// on change (load/unload, JIT auto-load, TTL eviction). Bound to ctx: stops
@@ -214,8 +227,12 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 			return
 		}
 		go func() {
+			m.exec.reportCompletedRepairs()
 			if err := m.exec.RestoreEnabled(ctx, p.ExcludedEngines...); err != nil {
-				slog.Warn("one or more enabled engines could not be restored", "err", err)
+				if m.exec.inspectIntent().CanReset {
+					m.exec.reportDamagedIntent()
+				}
+				slog.Warn("one or more enabled engines could not be restored", "cause", m.exec.lifecycleMessage("", err))
 			}
 		}()
 		return
@@ -240,6 +257,20 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 		}
 		log.Println("shutdown requested via JSON-RPC")
 		m.cancel()
+
+	case inspectionMethod:
+		if !validInspectionParams(msg.Params) {
+			m.codec.RespondError(msg.ID, -32602, "expected empty object")
+			return
+		}
+		go func() {
+			snapshot, err := m.exec.inspectUpdates(ctx)
+			if err != nil {
+				m.codec.RespondError(msg.ID, -32000, "inspection unavailable")
+				return
+			}
+			m.codec.Respond(msg.ID, snapshot)
+		}()
 
 	case "engine:get-installed":
 		go func() {
@@ -303,6 +334,20 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 	case "engine:install", "engine:uninstall", "engine:start", "engine:stop", "engine:restart":
 		go m.runOp(ctx, msg)
 
+	case "engine:repair":
+		go m.runRepair(msg)
+
+	case "engine:intent-status", "engine:reset-intent":
+		if !validInspectionParams(msg.Params) {
+			m.codec.RespondError(msg.ID, -32602, "expected empty object")
+			return
+		}
+		if msg.Method == "engine:intent-status" {
+			go func() { m.codec.Respond(msg.ID, m.exec.inspectIntent()) }()
+		} else {
+			go m.runResetIntent(msg)
+		}
+
 	case "engine:install-tool":
 		go m.runInstallTool(ctx, msg)
 
@@ -311,6 +356,9 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 
 	case "internal:set-port":
 		m.startManagedPort(ctx, msg)
+
+	case "internal:resolve-managed-port":
+		m.startManagedPortResolution(ctx, msg)
 
 	case "internal:cancel-set-port":
 		m.cancelManagedPort(msg)
@@ -378,26 +426,30 @@ func (m *Manager) runOp(ctx context.Context, msg *Message) {
 			return
 		}
 	}
-	start := func() error {
-		return m.exec.StartWith(ctx, p.Engine, startOpts{Port: p.Port, Bind: p.Bind})
+	if _, exists := m.exec.reg.Get(p.Engine); !exists {
+		m.codec.RespondError(msg.ID, -32000, errUnknownEngine.Error())
+		return
 	}
+	if _, err := engineResource(p.Engine); err != nil {
+		m.codec.RespondError(msg.ID, -32000, err.Error())
+		return
+	}
+	opts := startOpts{Port: p.Port, Bind: p.Bind}
 	var err error
 	switch msg.Method {
 	case "engine:install":
-		if err = m.exec.Install(ctx, p.Engine); err == nil && p.Start {
-			err = start()
-		}
+		err = m.exec.Install(ctx, p.Engine, p.Start, opts)
 	case "engine:uninstall":
 		err = m.exec.Uninstall(ctx, p.Engine)
 	case "engine:start":
-		err = start()
+		err = m.exec.StartWith(ctx, p.Engine, opts)
 	case "engine:stop":
 		err = m.exec.Stop(p.Engine)
 	case "engine:restart":
 		err = m.exec.Restart(ctx, p.Engine)
 	}
 	if err != nil {
-		m.codec.RespondError(msg.ID, -32000, err.Error())
+		m.codec.RespondError(msg.ID, -32000, m.exec.lifecycleMessage(p.Engine, err))
 		return
 	}
 	st, err := m.exec.Status(p.Engine)
@@ -420,7 +472,11 @@ func (m *Manager) runSetPort(ctx context.Context, msg *Message) {
 		return
 	}
 	st, err := m.exec.SetPort(ctx, p.Engine, p.Port)
-	m.respondOrErr(msg, st, err)
+	if err != nil {
+		m.codec.RespondError(msg.ID, -32000, m.exec.lifecycleMessage(p.Engine, err))
+		return
+	}
+	m.codec.Respond(msg.ID, st)
 }
 
 // runModels answers engine:models with the union of running engines' model
@@ -460,7 +516,15 @@ func (m *Manager) runAction(ctx context.Context, msg *Message) {
 		res, err = m.exec.Action(ctx, p.Engine, p.Action, p.Params)
 	}
 	if err != nil {
-		m.codec.RespondError(msg.ID, -32000, err.Error())
+		message := m.exec.coordinationMessage(p.Engine, err)
+		if i := strings.Index(err.Error(), "failed to restart: "); message != "" && i >= 0 {
+			// The action itself ran: keep saying so before the safe cause.
+			message = err.Error()[:i] + "failed to restart: " + message
+		}
+		if message == "" {
+			message = err.Error()
+		}
+		m.codec.RespondError(msg.ID, -32000, message)
 		return
 	}
 	// An action may have changed what's resident (load/unload/pull/delete/run, or

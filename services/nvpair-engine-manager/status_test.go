@@ -25,7 +25,7 @@ func TestStatusReads_ReturnDuringLifecycleOperation(t *testing.T) {
 	test := func(name string, read func(*Executor) (EngineStatus, error)) {
 		t.Run(name, func(t *testing.T) {
 			ex := newTestExecutor(t, testEngineManifest(filepath.Join(t.TempDir(), "missing"+exeExt())))
-			st, err := ex.state("fake")
+			st, err := ex.state("ollama")
 			require.NoError(t, err)
 			st.lockOperation()
 			defer st.unlockOperation()
@@ -46,7 +46,7 @@ func TestStatusReads_ReturnDuringLifecycleOperation(t *testing.T) {
 			}
 		})
 	}
-	test("status", func(ex *Executor) (EngineStatus, error) { return ex.Status("fake") })
+	test("status", func(ex *Executor) (EngineStatus, error) { return ex.Status("ollama") })
 	test("get installed", func(ex *Executor) (EngineStatus, error) {
 		statuses := ex.GetInstalled()
 		if len(statuses) != 1 {
@@ -64,7 +64,7 @@ func TestStatus_DoesNotReadoptAfterStopDuringProbe(t *testing.T) {
 	// Save the delayed status result so it can be checked after Stop.
 	finished := make(chan statusResult, 1)
 	go func() {
-		status, err := ex.Status("fake")
+		status, err := ex.Status("ollama")
 		finished <- statusResult{status, err}
 	}()
 	select {
@@ -77,7 +77,7 @@ func TestStatus_DoesNotReadoptAfterStopDuringProbe(t *testing.T) {
 
 	// Bound the wait for Stop so a lock regression fails promptly.
 	stopped := make(chan error, 1)
-	go func() { stopped <- ex.Stop("fake") }()
+	go func() { stopped <- ex.Stop("ollama") }()
 	select {
 	case err := <-stopped:
 		require.NoError(t, err)
@@ -89,7 +89,7 @@ func TestStatus_DoesNotReadoptAfterStopDuringProbe(t *testing.T) {
 	got := awaitResult(t, finished)
 	require.NoError(t, got.err)
 	require.False(t, got.status.Running, "an old probe re-adopted after Stop")
-	status, err := ex.Status("fake")
+	status, err := ex.Status("ollama")
 	require.NoError(t, err)
 	require.False(t, status.Running, "later status undid an explicit Stop")
 }
@@ -99,7 +99,7 @@ func TestStatus_DoesNotReadoptAfterStopDuringProbe(t *testing.T) {
 func TestStatus_DoesNotMarkReadyStoppingEngineUnhealthy(t *testing.T) {
 	fixture := newBlockedReadinessFixture(t)
 	fixture.releaseProbe()
-	st, err := fixture.executor.state("fake")
+	st, err := fixture.executor.state("ollama")
 	require.NoError(t, err)
 	// Reproduce the state left by a failed stop without terminating a process.
 	st.mu.Lock()
@@ -109,7 +109,7 @@ func TestStatus_DoesNotMarkReadyStoppingEngineUnhealthy(t *testing.T) {
 	st.stopping = true
 	st.mu.Unlock()
 
-	status, err := fixture.executor.Status("fake")
+	status, err := fixture.executor.Status("ollama")
 	require.NoError(t, err)
 	require.True(t, status.Running)
 	require.True(t, status.Healthy, "a successfully identified listener was marked unhealthy")
@@ -130,7 +130,7 @@ func TestStatus_DoesNotRestoreOldPortAfterSetPort(t *testing.T) {
 	// Save the old-port status result for comparison after SetPort finishes.
 	finished := make(chan statusResult, 1)
 	go func() {
-		status, err := ex.Status("fake")
+		status, err := ex.Status("ollama")
 		finished <- statusResult{status, err}
 	}()
 	awaitProbeStart(t, fixture.probeStarted)
@@ -138,7 +138,7 @@ func TestStatus_DoesNotRestoreOldPortAfterSetPort(t *testing.T) {
 	// Check that SetPort returns before allowing the old status reply through.
 	changed := make(chan statusResult, 1)
 	go func() {
-		status, err := ex.SetPort(context.Background(), "fake", newPort)
+		status, err := ex.SetPort(context.Background(), "ollama", newPort)
 		changed <- statusResult{status, err}
 	}()
 	select {
@@ -153,7 +153,7 @@ func TestStatus_DoesNotRestoreOldPortAfterSetPort(t *testing.T) {
 	got := awaitResult(t, finished)
 	require.NoError(t, got.err)
 	require.Equal(t, newPort, got.status.Port, "an old probe restored the former port")
-	status, err := ex.Status("fake")
+	status, err := ex.Status("ollama")
 	require.NoError(t, err)
 	require.Equal(t, newPort, status.Port)
 }
@@ -168,17 +168,17 @@ func TestStatus_SecondReaderUsesProbeAfterFirstCancels(t *testing.T) {
 	// Capture this caller's cancellation separately from the remaining reader.
 	first := make(chan error, 1)
 	go func() {
-		_, err := ex.statusWithContext(ctx, "fake", 0, false)
+		_, err := ex.statusWithContext(ctx, "ollama", 0, false)
 		first <- err
 	}()
 	awaitProbeStart(t, fixture.probeStarted)
 	// Save the other caller's result to prove that its request survives.
 	second := make(chan statusResult, 1)
 	go func() {
-		status, err := ex.Status("fake")
+		status, err := ex.Status("ollama")
 		second <- statusResult{status, err}
 	}()
-	state, err := ex.state("fake")
+	state, err := ex.state("ollama")
 	require.NoError(t, err)
 	// Wait until the second reader joins before canceling the first. Without
 	// this check, scheduling could make the test cancel the probe too early.
@@ -215,7 +215,7 @@ func TestStatusAtPort_WaitsForActiveOperation(t *testing.T) {
 		platform.Runtime.Ready = nil
 		m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = platform
 		ex := newTestExecutor(t, m)
-		st, err := ex.state("fake")
+		st, err := ex.state("ollama")
 		require.NoError(t, err)
 		st.lockOperation()
 		// Unlock even if an assertion ends the test before the normal release.
@@ -225,7 +225,7 @@ func TestStatusAtPort_WaitsForActiveOperation(t *testing.T) {
 		// Save the result while synctest waits for the caller to block or finish.
 		finished := make(chan statusResult, 1)
 		go func() {
-			status, err := ex.StatusAtPort("fake", 12345)
+			status, err := ex.StatusAtPort("ollama", 12345)
 			finished <- statusResult{status, err}
 		}()
 		synctest.Wait()
@@ -242,30 +242,36 @@ func TestStatusAtPort_WaitsForActiveOperation(t *testing.T) {
 func TestStartDoesNotWaitForPassiveProbe(t *testing.T) {
 	fixture := newBlockedReadinessFixture(t)
 	ex := fixture.executor
-	st, err := ex.state("fake")
+	st, err := ex.state("ollama")
 	require.NoError(t, err)
 	st.plat.Detect = []string{fakeEngineForTest(t)}
 	st.plat.Runtime.Bin = fakeEngineForTest(t)
 	finished := make(chan statusResult, 1)
 	go func() {
-		status, err := ex.Status("fake")
+		status, err := ex.Status("ollama")
 		finished <- statusResult{status, err}
 	}()
 	awaitProbeStart(t, fixture.probeStarted)
 	port, err := freePort()
 	require.NoError(t, err)
-	// Keep the operation observable even if startup finishes between polls.
-	// Persistence is the last step of StartWith, after spawning and readiness.
-	ex.desired.mu.Lock()
+	// Keep the operation observable even if startup finishes between polls: the
+	// state it reports last, after spawning and readiness, waits here. The
+	// passive reader's status has the fixture's port, not this one.
+	persist := make(chan struct{})
 	var persistOnce sync.Once
-	allowPersistence := func() { persistOnce.Do(ex.desired.mu.Unlock) }
+	allowPersistence := func() { persistOnce.Do(func() { close(persist) }) }
+	ex.emit = func(_ string, params any) {
+		if status, ok := params.(EngineStatus); ok && status.Port == port && status.Running {
+			<-persist
+		}
+	}
 	t.Cleanup(func() {
 		allowPersistence()
 		fixture.releaseProbe()
 		ex.StopAll()
 	})
 	started := make(chan error, 1)
-	go func() { started <- ex.StartWith(context.Background(), "fake", startOpts{Port: port}) }()
+	go func() { started <- ex.StartWith(context.Background(), "ollama", startOpts{Port: port}) }()
 	// Only lifecycle entry has this short deadline, not real process startup.
 	require.Eventually(t, func() bool {
 		st.mu.Lock()
@@ -286,7 +292,7 @@ func TestStartDoesNotWaitForPassiveProbe(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("engine startup did not finish after lifecycle entry")
 	}
-	status := ex.snapshot("fake", st)
+	status := ex.snapshot("ollama", st)
 	require.True(t, status.Running)
 	require.Equal(t, port, status.Port)
 }

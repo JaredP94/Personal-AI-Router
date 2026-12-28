@@ -15,11 +15,20 @@ import (
 // handleEngineSettingsRead demultiplexes the live bind-permission read and
 // engine settings operations through one captured worker and reply path.
 func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
+	b.handleEngineSettingsReadFrom(b.getEngineMgr(), raw)
+}
+
+func (b *Broker) handleEngineSettingsReadFrom(worker *rpcWorker, raw json.RawMessage) {
 	var relay settings.Relay
 	if json.Unmarshal(raw, &relay) != nil || relay.ID == "" {
 		return
 	}
-	worker := b.getEngineMgr()
+	managed := relay.Method == settings.BeginManagedMove || relay.Method == settings.ReclaimManagedMove || relay.Method == settings.SettleManagedMove
+	if !managed && !((relay.Method == "authorize-start" || relay.Method == "prepare-start") && b.hasManagedJournalOperation(relay.Request.RequestID)) {
+		// Leave legacy callbacks (including bind permission) on the existing
+		// worker selection path. Journaled callbacks use the actual sender.
+		worker = b.getEngineMgr()
+	}
 	if worker == nil {
 		return
 	}
@@ -59,23 +68,27 @@ func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
 		} else if relay.Method == "prepare-start" {
 			result, err = b.prepareEngineStart(ctx, relay.Request.Engine, relay.Request.RequestID)
 		} else if relay.Method == "authorize-start" {
-			err = b.authorizeEngineStart(relay.Request)
+			err = b.authorizeEngineStartFrom(worker, relay.Request)
+		} else if managed {
+			err = b.handleManagedJournalRelay(ctx, worker, relay)
+		} else if relay.Method == "admit-attempt" || relay.Method == "settle-attempt" {
+			err = b.handleSettingsRelayOp(ctx, cancel, relay)
 		} else if relay.Method == "rebind" || relay.Method == "rollback" {
 			b.settingsRelayMu.Lock()
 			operation, ok := b.activeSettings[relay.Request.RequestID]
-			if ok && operation.Callbacks != nil {
+			if ok && !operation.Sealed && operation.Callbacks != nil {
 				operation.Callbacks.Add(1)
 			}
 			b.settingsRelayMu.Unlock()
 			stopCancel := func() bool { return false }
-			if ok && operation.Context != nil {
+			if ok && !operation.Sealed && operation.Context != nil {
 				stopCancel = context.AfterFunc(operation.Context, cancel)
 				if operation.Context.Err() != nil {
 					cancel()
 				}
 			}
 			defer stopCancel()
-			if !ok || operation.Engine != relay.Request.Engine || operation.Port != relay.Request.Settings.ProxyPort {
+			if !ok || operation.Sealed || operation.Engine != relay.Request.Engine || operation.Port != relay.Request.Settings.ProxyPort {
 				err = fmt.Errorf("unknown settings operation")
 			} else {
 				port := operation.Port
@@ -89,7 +102,7 @@ func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
 					// A bounded parent join may have sealed this callback while
 					// it was descheduled. Never publish intent after that fence.
 					b.settingsRelayMu.Lock()
-					if _, active := b.activeSettings[relay.Request.RequestID]; active && ctx.Err() == nil {
+					if cur, active := b.activeSettings[relay.Request.RequestID]; active && !cur.Sealed && ctx.Err() == nil {
 						b.settingsStartupPort(operation.Engine, port)
 					} else {
 						err = fmt.Errorf("settings operation is no longer active")
@@ -97,7 +110,7 @@ func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
 					b.settingsRelayMu.Unlock()
 				}
 			}
-			if ok && operation.Callbacks != nil {
+			if ok && !operation.Sealed && operation.Callbacks != nil {
 				operation.Callbacks.Done()
 			}
 		} else {

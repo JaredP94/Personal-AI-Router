@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Divider, Stack, Text } from '@nvidia/foundations-react-core'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Button, Divider, Stack, Text } from '@nvidia/foundations-react-core'
 import type { BackendInfo } from '@/ui/types/engine-info'
 import type { EngineProcessStatus } from '@/shared/types/engines'
+import getErrorString from '@/shared/utils/get-error-string'
 import { noEngineCapabilities } from '@/shared/utils/engines'
 import { engineProgressKey } from '@/shared/utils/engine-progress'
 import { useConnectionStore } from '@/ui/stores/connection.store'
@@ -19,7 +20,6 @@ import { ConfirmModal } from '@/ui/components/ConfirmModal'
 import { ModelSection } from '@/ui/components/ModelManager/ModelSection'
 import { BackendHeader } from './BackendHeader'
 import { BackendFooter } from './BackendFooter'
-import { BackendUpdateBanner } from './BackendUpdateBanner'
 import { EngineSettingsSection } from './EngineSettingsSection'
 
 /**
@@ -37,7 +37,6 @@ function syntheticPendingStatus(
 ): EngineProcessStatus | null {
     switch (action) {
         case 'install':
-        case 'update':
             return 'installing'
         case 'uninstall':
             return 'uninstalling'
@@ -60,6 +59,19 @@ export function BackendRow({
 }) {
     const [expanded, setExpanded] = useState(false)
     const [confirmUninstall, setConfirmUninstall] = useState(false)
+    const [confirmRepair, setConfirmRepair] = useState(false)
+    const [repairing, setRepairing] = useState(false)
+    const [repairReceipt, setRepairReceipt] = useState<{ message: string }>()
+    const previousReceipt = useRef(repairReceipt)
+    const receiptRevision = useRef(0)
+    useEffect(() => {
+        // Keep a newly settled receipt even if Repair itself changed the status.
+        // A status change with the same receipt means the receipt has gone stale.
+        if (repairReceipt && repairReceipt === previousReceipt.current) {
+            setRepairReceipt(undefined)
+        }
+        previousReceipt.current = repairReceipt
+    }, [backend.processStatus, backend.recoveryAction, repairReceipt])
     const reported =
         useEngineStatusStore(
             state => state.statusByNode.get(nodeId)?.get(backend.type)?.capabilities
@@ -149,21 +161,46 @@ export function BackendRow({
     const nodeOs = useNodesStore(state => state.nodes.get(nodeId)?.os)
     const targetOs = nodeOs ?? window.windowApi.platform
 
+    const clearRepairReceipt = useCallback(() => {
+        receiptRevision.current++
+        setRepairReceipt(undefined)
+    }, [])
+
     const handleToggle = useCallback(() => {
+        clearRepairReceipt()
         window.pairApi.engines.toggle(backend.type, nodeId)
-    }, [backend.type, nodeId])
+    }, [backend.type, nodeId, clearRepairReceipt])
 
     const handleInstall = useCallback(() => {
+        clearRepairReceipt()
         window.pairApi.engines.install(backend.type, nodeId)
-    }, [backend.type, nodeId])
+    }, [backend.type, nodeId, clearRepairReceipt])
+
+    const canRepair = isLocalNode && displayBackend.recoveryAction === 'repair'
+    useEffect(() => {
+        if (!canRepair) setConfirmRepair(false)
+    }, [canRepair])
+
+    const handleRepair = async () => {
+        if (!canRepair || repairing) return
+        setRepairing(true)
+        clearRepairReceipt()
+        const revision = receiptRevision.current
+        try {
+            const reply = await window.pairApi.engines.repair(backend.type)
+            if (revision === receiptRevision.current) setRepairReceipt({ message: reply.message })
+        } catch (err) {
+            if (revision === receiptRevision.current)
+                setRepairReceipt({ message: getErrorString(err) })
+        } finally {
+            setRepairing(false)
+        }
+    }
 
     const handleUninstall = useCallback(() => {
+        clearRepairReceipt()
         window.pairApi.engines.uninstall(backend.type, nodeId)
-    }, [backend.type, nodeId])
-
-    const handleUpdate = useCallback(() => {
-        window.pairApi.engines.update(backend.type, nodeId)
-    }, [backend.type, nodeId])
+    }, [backend.type, nodeId, clearRepairReceipt])
 
     const requestUninstall = useCallback(() => {
         setConfirmUninstall(true)
@@ -175,19 +212,11 @@ export function BackendRow({
     }, [isUnavailable])
 
     // Lifecycle and model actions use the owning peer's reported flags;
-    // uninstall and update remain local-only.
+    // uninstall remains local-only.
     const controlsDisabled = isTransitioning
 
     const content = expanded ? (
         <Stack gap="4" className="max-w-full overflow-hidden pt-4">
-            <BackendUpdateBanner
-                backend={displayBackend}
-                disabled={
-                    controlsDisabled || !isLocalNode || !reported.install || !reported.uninstall
-                }
-                onUpdate={handleUpdate}
-            />
-
             {canShowAccordions && (
                 <ModelSection backend={displayBackend} nodeId={nodeId} disabled={isTransitioning} />
             )}
@@ -227,6 +256,27 @@ export function BackendRow({
                         canInstall={reported.install}
                         onInstall={handleInstall}
                     />
+                    {!isUnavailable && displayBackend.blocked && displayBackend.blockReason && (
+                        <Text kind="body/regular/sm" className="mt-2">
+                            {displayBackend.blockReason}
+                        </Text>
+                    )}
+                    {canRepair && (
+                        <Button
+                            className="mt-2 self-start"
+                            kind="secondary"
+                            size="small"
+                            disabled={repairing || isTransitioning}
+                            onClick={() => setConfirmRepair(true)}
+                        >
+                            Repair
+                        </Button>
+                    )}
+                    {repairReceipt?.message && (
+                        <Text kind="body/regular/sm" role="status" className="mt-2">
+                            {repairReceipt.message}
+                        </Text>
+                    )}
                     {backend.type === 'llamacpp' && (
                         <Text kind="body/regular/sm">
                             macOS arm64 only. Not notarized, like PAIR itself. Catalog models are
@@ -237,6 +287,15 @@ export function BackendRow({
                     {content}
                 </Stack>
             </div>
+
+            <ConfirmModal
+                open={confirmRepair && canRepair}
+                onOpenChange={setConfirmRepair}
+                title={`Repair ${backend.displayName}?`}
+                message="Repair clears the interrupted-change block and saves this engine as off, so it will not auto-start. It does not start or stop any engine. You may need to restart the computer."
+                confirmLabel="Repair"
+                onConfirm={handleRepair}
+            />
 
             <ConfirmModal
                 open={confirmUninstall}

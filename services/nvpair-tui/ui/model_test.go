@@ -299,7 +299,7 @@ func TestRecoveryReplacesEveryOwningViewAndReinstallsConnectionSubscriptions(t *
 				t.Errorf("%s queried %d times", method, count)
 			}
 		}
-		for _, method := range []string{"broker:resync", "discovery:get-nodes", "workloads:get-initial", "engine:get-installed", "nodes:get-initial", "cluster:get-node-id", "errors:get-initial", "workers:get-status", "nodes/list", "settings/get-force-ports", "proxy:get-status", "proxy:nodes/list", "proxy:node/selected"} {
+		for _, method := range []string{"broker:resync", "discovery:get-nodes", "workloads:get-initial", "engine:get-installed", "engine:intent-status", "nodes:get-initial", "cluster:get-node-id", "errors:get-initial", "workers:get-status", "nodes/list", "settings/get-force-ports", "proxy:get-status", "proxy:nodes/list", "proxy:node/selected"} {
 			if counts[method] != 1 {
 				t.Errorf("%s not fetched once: %v", method, counts)
 			}

@@ -28,11 +28,12 @@ Deletion reuses `engine:remote-delete-model` and authenticated ec
 engine refuses deletion with its stop-engine reason.
 
 
-A config-driven control plane for local inference engines (Ollama today;
-Intel/others via a dropped-in manifest). It manages everything about an
-engine **except serving inference**: detect, user-mode install,
-start/stop/restart, health, and config-declared actions. Adding an engine
-is a JSON manifest, not code.
+A config-driven control plane for Ollama, LM Studio, oMLX, and llama.cpp.
+Engines with other names are refused. It handles detection, user-mode install,
+start/stop/restart, health, and manifest-declared actions, not inference serving.
+Keep each engine's overrides in `engines/<engine>.json`. If another valid
+`*.json` file there names the same engine, PAIR processes do not check for each
+other's saved port changes.
 
 [llama.cpp](LLAMACPP.md) is supported on macOS arm64, pinned to b12171. Its
 macOS build is not notarized, like PAIR itself. The dedicated `llamacpp-proxy`
@@ -76,6 +77,61 @@ domain socket or Windows named pipe instead. The service is
 `nvpair-ui-broker`) and carries no front-end dependency, so the
 same binary runs under any supervisor with zero code change. The `engine:*`
 namespace is the surface the orchestrator/broker forwards from the UI.
+
+## Local bundled-engine inspection (internal worker IPC)
+
+`engine:inspect-updates` takes exactly an empty params object (`{}`); any
+other params return `-32602`. A check that cannot complete or loses its
+observation generation returns `-32000` (inspection unavailable). The result
+and `engine:updates-changed` notification are full snapshots:
+
+```json
+{
+  "instanceId": "e6f09cec-7aff-405a-8089-cc24b5e31a33",
+  "revision": 1,
+  "entries": [
+    {"engine":"ollama","state":"unknown","reason":"no-proof","bundleVersion":"v0.40.15"},
+    {"engine":"llamacpp","state":"blocked","reason":"unsupported"},
+    {"engine":"lmstudio","state":"blocked","reason":"guidance-only"},
+    {"engine":"omlx","state":"blocked","reason":"unsupported"}
+  ]
+}
+```
+
+The four engine IDs are in that order. `instanceId` is random per worker start;
+`revision` increases within that instance and is a positive JS-safe integer,
+not a relay sequence number. Only notifications use the relay-v2 epoch/seq
+fields. This is a local worker contract for the broker, not an HTTP, peer or
+installation endpoint. It carries fixed state/reason codes and optional
+reviewed `installedVersion` / `bundleVersion` labels only.
+
+Inspection uses the supported shipped descriptors and the effective local
+manifest. Port changes are allowed, including saved empty launch arrays when
+proven equivalent to the shipped process command. Changes to the command
+or environment are not allowed. A bundled label describes an exact shipping
+recipe, not a fresh vendor lookup or a claim about installed
+bytes. Ordinary Ollama markers cannot prove an artifact, even if a digest is
+present. A matching llama.cpp archive marker and contained layout still require
+signature verification (`blocked/archive-verification-required`); inspection
+never runs `codesign` or the engine. LM Studio and oMLX use vendor guidance. No
+production upgrade pairs are enabled. Inspection does not probe listeners,
+download, install, uninstall, change files, or grant permission to do so.
+
+There is no sampling before the first check and no polling. Concurrent checks
+share one filesystem sample with a five-second budget. A generation change
+invalidates the old sample; operation starts and changes in installed/adopted
+selection (including silent passive observations) invalidate the last result.
+Once observed, affected entries are replaced with `blocked/unstable`; terminal
+and passive commits can coalesce one replacement check. While an operation is
+active, a check returns `blocked/busy` rather than waiting on its lifecycle
+lock. Changed and invalidation frames are serialized, not emitted per read.
+No filesystem I/O happens under the engine state or publication mutexes.
+
+Metadata is sampled before and after bounded, root-contained reads; marker
+reads are limited to 16 KiB and reject malformed or duplicate fields. Results
+are point-in-time observations, not an exclusion lock, tamper detection or
+content verification. External writers may change evidence without triggering
+an event; refresh to observe it again. Manual lifecycle RPCs are unchanged.
 
 ## One-shot executable resolution
 
@@ -293,6 +349,7 @@ Requests (caller → service):
 |---|---|---|
 | `worker/health` | — | `{"ok":true}` — control-loop responsiveness only |
 | `engine:get-installed` | — | `{ engines: [EngineStatus] }` |
+| `engine:inspect-updates` | `{}` | [local inspection snapshot](#local-bundled-engine-inspection-internal-worker-ipc) (internal) |
 | `engine:describe` | `{ engine }` | the engine's manifest |
 | `engine:status` | `{ engine }` | `EngineStatus` |
 | `engine:install` | `{ engine, start?, port?, bind? }` | `EngineStatus` (after install; also starts it if `start:true`) |
@@ -301,6 +358,9 @@ Requests (caller → service):
 | `engine:start` | `{ engine, port?, bind? }` | `EngineStatus` (after readiness) |
 | `engine:stop` | `{ engine }` | `EngineStatus` |
 | `engine:restart` | `{ engine }` | `EngineStatus` |
+| `engine:repair` | `{ engine }` | `{ engine, outcome, restart_first?, message, status: EngineStatus }` |
+| `engine:intent-status` | `{}` | `{ state, can_reset, message? }` |
+| `engine:reset-intent` | `{}` | `{ reset, message }` |
 | `engine:set-port` | `{ engine, port }` | `EngineStatus` (after rebind); oMLX server settings stay in its app |
 | `internal:set-port` | `{ engine, port, operationId }` | `EngineStatus` (broker-only managed move, fenced by captured configuration) |
 | `internal:cancel-set-port` | `{ operationId }` | `null` after canceling and joining that managed move |
@@ -412,6 +472,44 @@ a successful command must leave the tool detectable.
 | `-32010` | `homebrew-missing`: no executable Homebrew candidate was found. Install Homebrew, then run `brew install macmon`. |
 | `-32011` | `unsupported-platform`: the node is not `darwin/arm64`. |
 | `-32012` | `install-failed`: the install command failed or macmon was not detected afterwards. Command failures include only the last 20 stderr lines, capped to the last 4096 bytes; stdout is discarded. |
+
+### Engine coordination and recovery
+
+PAIR takes a per-engine OS lock for lifecycle changes in a shared data folder.
+A second process attempting a conflicting change gets a busy error. Install and
+uninstall record unfinished work durably with the OS boot identity, so a process
+exit releases the lock but cannot make partial engine files look installed.
+There is no automatic retry of the interrupted operation or force-unlock. Stop
+persists OFF before attempting to stop the engine; even a failed stop can leave
+it saved OFF. Startup restoration only considers engines explicitly saved ON.
+
+`EngineStatus` can include `blocked` (boolean), `block_reason` (display text),
+and `recovery_action` (`repair`, `restart_computer`, `reinstall`, `fix_folder`,
+or `unsupported`). Interrupted install/uninstall blocks the affected engine,
+not other engines. `engine:repair` is local and does not inspect or change any
+running listener. Its outcomes are `done`, `restart_needed`, `reinstall`, and
+`not_needed`. Repair saves OFF before clearing an interrupted-change block;
+it starts or stops nothing. Follow the reply if a restart or reinstall is
+required first.
+
+`engine:intent-status` reports `ok`, `damaged`, `unsafe`, `unsupported`, or
+`unreadable`; only proven damage sets `can_reset`. `engine:reset-intent` checks
+again before forgetting all four engines' saved ON/OFF choices. It does not
+start or stop engines, require a restart, or delete models or settings. It does
+not reset unsafe or unreadable files.
+
+The shared lock and stores require private folders without symlinks in their
+paths (including linked home or config folders). PAIR sets mode `0700` on its
+own data and `engine-bin` folders when owned by the current user, not on the
+home folder or other ancestors. Access control lists (ACLs) are not checked.
+Engine changes require Apple Silicon macOS on local APFS with ownership enabled,
+or Linux on an EXT filesystem. Windows, Intel Macs and other filesystems refuse
+engine changes with an explanatory reason. The `engine-bin` lock does not cover
+external vendor install paths. Keep each engine's overrides in
+`engines/<engine>.json`. If another valid `*.json` file there names the same
+engine, PAIR processes do not check for each other's saved port changes.
+PAIR manages only Ollama, LM Studio, oMLX, and llama.cpp; engines with other
+names are refused. Uninstall does not automatically drain in-flight model pulls.
 
 ### Enabled-engine startup gate
 
@@ -536,7 +634,7 @@ capabilities unchanged, not capabilities inferred from the caller's manifests.
 Clients must treat an absent `capabilities` object from an older peer as all-false.
 
 Notifications (service → caller): `engine:ready{version}`,
-`engine:state-changed{EngineStatus}`,
+`engine:state-changed{EngineStatus}`, `engine:updates-changed{instanceId,revision,entries}` (internal),
 `engine:models-changed{engine, models}` — pushed when an engine's set of
 loaded (in-memory) models changes (explicit load/unload, JIT auto-load, or
 TTL/idle eviction); `models` is the full `engine:models` shape (incl.
@@ -990,7 +1088,14 @@ Each managed engine's stdout/stderr is captured into a bounded ring
 are recorded and surfaced as `errors:report` / `errors:clear`
 notifications using the `nvpair-shared/errors` wire shape. The broker
 (`nvpair-ui-broker`) forwards them to the `nvpair-errors` registry.
-Ids follow `engine-manager:<class>:<engine>`.
+IDs generally follow `engine-manager:<class>:<engine>`. Sticky recovery reports:
+
+| ID | Meaning |
+|---|---|
+| `engine-manager:repair-completed:<engine>` | An engine block cleared after the computer restarted; PAIR left the engine off. |
+| `engine-manager:complete-repairs-failed` | Startup could not complete one or more pending repairs. |
+| `engine-manager:folder-private-failed` | Startup could not make PAIR's data or engine folders private. |
+| `engine-manager:intent-damaged` | The saved engine ON/OFF choices file was proven damaged. |
 
 ## Security posture
 
@@ -1026,10 +1131,10 @@ with a loud warning.
 
 ## Cross-platform
 
-One binary compiles and runs on Windows, Linux, and macOS × amd64/arm64.
-Per-OS variance lives in the manifest first; OS primitives (process
-termination, console hiding) are the only build-tagged Go
-(`proc_windows.go` / `proc_unix.go`).
+Engine-manager builds for Windows, Linux, and macOS × amd64/arm64. Build
+support does not imply support for engine changes; see
+[Engine coordination and recovery](#engine-coordination-and-recovery) for the
+supported platforms and filesystems.
 
 ## Shutdown
 

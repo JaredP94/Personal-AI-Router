@@ -5,37 +5,47 @@ package main
 
 import (
 	"context"
-	"time"
-
+	"log/slog"
 	settings "nvpair-shared/enginesettings"
 	serviceerrors "nvpair-shared/errors"
+	"slices"
+	"time"
 )
 
-func (b *Broker) explicitEngineSettings(engine string) (settings.Config, bool) {
-	b.engineConfigMu.Lock()
-	defer b.engineConfigMu.Unlock()
-	return b.explicitEngineSettingsLocked(engine)
-}
-
-func (b *Broker) explicitEngineSettingsLocked(engine string) (settings.Config, bool) {
-	if err := b.loadEngineSettingsLocked(); err != nil {
-		return settings.Config{}, false
+// explicitEngineSettings reads the journal fresh: another PAIR process may
+// have saved a choice. The caller holds no broker lock.
+func (b *Broker) explicitEngineSettings(engine string) (settings.Config, bool, error) {
+	parent, err := b.engineSettingsJournalDir()
+	if err != nil {
+		return settings.Config{}, false, err
 	}
-	if record := b.engineSettings[engine]; record != nil && record.Explicit {
-		return record.Snapshot.Settings, true
+	view, err := readSettingsJournal(parent)
+	if err != nil {
+		return settings.Config{}, false, err
 	}
-	return settings.Config{}, false
+	if record := view[engine]; record != nil && record.Explicit {
+		return record.Snapshot.Settings, true, nil
+	}
+	return settings.Config{}, false, nil
 }
 
 func (b *Broker) prepareExplicitEngineSettings(engine string) bool {
-	b.engineConfigMu.Lock()
-	loadErr := b.loadEngineSettingsLocked()
-	b.engineConfigMu.Unlock()
-	if loadErr != nil {
-		return true
-	} // preserve component stores; recovery reports the journal error
-	config, ok := b.explicitEngineSettings(engine)
-	if !ok {
+	config, ok, err := b.explicitEngineSettings(engine)
+	return b.prepareExplicitEngineSettingsFrom(engine, config, ok, err)
+}
+
+func (b *Broker) prepareExplicitEngineSettingsFrom(engine string, config settings.Config, explicit bool, err error) bool {
+	if err != nil {
+		if engine == "ollama" && persistedProxyPort(engine) == 0 {
+			// Without a saved port the proxy would take its own default, which is
+			// the managed port of the engine. A saved port may be an explicit
+			// choice that cannot be read now, so nothing may stand in for it.
+			b.cacheOllamaPortStatus()
+			b.setOllamaProxyFallback(int(b.ollamaBackendPort.Load()))
+		}
+		return true // preserve component stores; recovery reports the journal error
+	}
+	if !explicit {
 		return false
 	}
 	b.setExplicitSettings(engine, true)
@@ -51,134 +61,10 @@ func (b *Broker) prepareExplicitEngineSettings(engine string) bool {
 	return true
 }
 
-// Replay accepted operations before automatic engine startup. Component stores
-// can be at any phase after a crash; configure revalidates and converges them
-// under the same engine lock used by a live Apply, then records its outcome.
-func (b *Broker) recoverEngineSettings() []string {
-	b.engineConfigMu.Lock()
-	b.settingsRecoveryBlocked = make(map[string]bool)
-	loadErr := b.loadEngineSettingsLocked()
-	for _, engine := range []string{"ollama", "lmstudio", "omlx", "llamacpp"} {
-		record := b.engineSettings[engine]
-		if loadErr != nil || (record != nil && (record.Snapshot.Phase == "failed" || record.Snapshot.Phase == "applying")) {
-			b.settingsRecoveryBlocked[engine] = true
-			b.settingsAvailabilityBlockedLocked(engine)
-		}
-	}
-	b.engineConfigMu.Unlock()
-	var excluded []string
-	for _, engine := range []string{"ollama", "lmstudio", "omlx", "llamacpp"} {
-		if !b.recoverEngineSettingsForEngine(engine) {
-			excluded = append(excluded, engine)
-		}
-	}
-	return excluded
-}
-
-// Operation executor, never called inline from a reverse callback. Startup,
-// lifecycle entry points, and queued recovery all use the same serialiser.
-func (b *Broker) recoverEngineSettingsForEngine(engine string) (recovered bool) {
-	finish := b.beginPortOperation(engine)
-	defer func() {
-		finish()
-		b.engineConfigMu.Lock()
-		recovered = recovered && !b.settingsRecoveryBlocked[engine]
-		b.engineConfigMu.Unlock()
-	}()
-	return b.recoverEngineSettingsInOperation(engine)
-}
-
-// Submitted by prepare-start, but never waits behind a port operation. The
-// callback remains fail-closed if an operation won admission in the meantime.
-func (b *Broker) tryRecoverEngineSettingsForStart(engine string) (recovered bool) {
-	op := b.portOperation(engine)
-	if !op.mu.TryLock() {
-		return false
-	}
-	finish := b.ownPortOperation(engine, op)
-	defer func() {
-		finish()
-		b.engineConfigMu.Lock()
-		recovered = recovered && !b.settingsRecoveryBlocked[engine]
-		b.engineConfigMu.Unlock()
-	}()
-	return b.recoverEngineSettingsInOperation(engine)
-}
-
-func (b *Broker) recoverEngineSettingsInOperation(engine string) bool {
-	b.settingsApplyMu.Lock()
-	defer b.settingsApplyMu.Unlock()
-	b.engineConfigMu.Lock()
-	defer b.engineConfigMu.Unlock()
-	if b.engineSettingsError != nil {
-		b.engineSettingsLoaded = false
-		b.engineSettingsError = nil
-	}
-	return b.recoverEngineSettingsLocked(engine)
-}
-
 const settingsRecoveryError = "Engine settings could not be reconciled. This engine is unavailable; restart it to retry."
 
-// Called with both settings locks held. Failure in one engine must not prevent
-// another engine's journal entry from being reconciled.
-func (b *Broker) recoverEngineSettingsLocked(engine string) bool {
-	if b.settingsRecoveryBlocked == nil {
-		b.settingsRecoveryBlocked = make(map[string]bool)
-	}
-	if err := b.loadEngineSettingsLocked(); err != nil {
-		b.finishSettingsRecoveryLocked(engine, false)
-		return false
-	}
-	if proxy := b.settingsProxy(engine); proxy != nil {
-		proxy.readyMu.Lock()
-		retired := proxy.portWritesRetired
-		proxy.readyMu.Unlock()
-		if retired {
-			b.finishSettingsRecoveryLocked(engine, false)
-			return false
-		}
-	}
-	record := b.engineSettings[engine]
-	if record == nil || (record.Snapshot.Phase != "failed" && record.Snapshot.Phase != "applying") {
-		b.finishSettingsRecoveryLocked(engine, true)
-		return true
-	}
-	// Keep polling advertisers and the operation's own advertisement restoration
-	// gated while the journal lock is released for the worker call.
-	b.settingsRecoveryBlocked[engine] = true
-	ctx, cancel := context.WithTimeout(context.Background(), settings.OperationBudget)
-	defer cancel()
-	var err error
-	if record.Snapshot.Phase == "failed" {
-		// Converge previous choices without changing the original failed receipt.
-		recovery := *record
-		recovery.Receipts = make(map[string]settingsReceipt)
-		recovery.Resume = false
-		err = b.runSettingsOperationLocked(ctx, engine, &recovery)
-		if err == nil {
-			recovery.Snapshot.Error = "Settings could not be applied; previous settings were restored."
-		}
-		phase, applied, sequence := record.Snapshot.Phase, record.Snapshot.AppliedRevision, record.Snapshot.Sequence
-		record.Snapshot = recovery.Snapshot
-		record.Snapshot.Phase = phase
-		record.Snapshot.AppliedRevision = applied
-		record.Snapshot.Sequence = sequence
-		record.Resume = false
-		if saveErr := b.saveEngineSettingsLocked(); saveErr != nil {
-			err = saveErr
-		}
-		b.publishSettingsLocked()
-	} else {
-		// Startup restoration, not replay of an interrupted operation, owns the
-		// decision to start a stopped engine after reconciliation succeeds.
-		record.Resume = false
-		err = b.runSettingsOperationLocked(ctx, engine, record)
-	}
-	b.finishSettingsRecoveryLocked(engine, err == nil)
-	return err == nil
-}
-
 func (b *Broker) finishSettingsRecoveryLocked(engine string, recovered bool) {
+	delete(b.settingsReadBlocked, engine)
 	if b.settingsRecoveryBlocked == nil {
 		b.settingsRecoveryBlocked = make(map[string]bool)
 	}
@@ -192,43 +78,319 @@ func (b *Broker) finishSettingsRecoveryLocked(engine string, recovered bool) {
 	b.settingsRelayMu.Lock()
 	delete(b.settingsStartGrants, engine)
 	b.settingsRelayMu.Unlock()
-	b.settingsAvailabilityBlockedLocked(engine)
+	b.withdrawAvailabilityLocked(engine)
 	b.forwardErrorsReport(serviceerrors.ServiceError{
 		ID: id, NodeID: b.nodeID, Timestamp: nowMillis(),
 		Message: engine + ": " + settingsRecoveryError, Severity: "error", Action: "none",
 	})
 }
 
-// Advertisers hold engineConfigMu. Suppress even a healthy external listener
-// when its settings could not be reconciled; do not claim ownership or stop it.
-func (b *Broker) settingsAvailabilityBlockedLocked(engine string) bool {
-	if !b.settingsRecoveryBlocked[engine] {
-		return false
+// Advertisers hold engineConfigMu only while making the decision. Suppress
+// even a healthy external listener when its settings could not be reconciled.
+func (b *Broker) settingsAvailabilityBlockedLocked(engine string) (proxyEngineUpdate, bool) {
+	if !b.engineSettingsBlockedLocked(engine) {
+		return proxyEngineUpdate{}, false
+	}
+	return b.stageEngineAdvertisementLocked(engineSettingsService(engine), b.settingsProxy(engine), 0, 0, false), true
+}
+
+// withdrawAvailabilityLocked blocks like settingsAvailabilityBlockedLocked, but
+// does not wait for the proxy while engineConfigMu is held.
+func (b *Broker) withdrawAvailabilityLocked(engine string) {
+	if !b.engineSettingsBlockedLocked(engine) {
+		return
 	}
 	if service := engineSettingsService(engine); service != "" {
 		b.unregisterService(service)
 	}
-	b.setProxyLocalBackend(b.settingsProxy(engine), engine, 0, false)
-	return true
-}
-
-// Legacy lifecycle/port RPCs share the node lock. Reconcile their component
-// changes into the same revision stream before allowing another Apply.
-func (b *Broker) reconcileLegacySettingsLocked() {
-	if !b.engineSettingsLoaded || b.engineSettingsError != nil {
+	proxy := b.settingsProxy(engine)
+	if proxy == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	changed := false
-	for engine, record := range b.engineSettings {
-		before := record.Snapshot
-		after, err := b.settingsSnapshotLocked(ctx, engine)
-		if err == nil && before != after {
-			changed = true
+	go func() {
+		b.engineConfigMu.Lock()
+		blocked := b.engineSettingsBlockedLocked(engine)
+		seq := proxy.backendSeq.Add(1)
+		b.engineConfigMu.Unlock()
+		if blocked {
+			b.beforeBackendPush(false)
+			b.pushProxyLocalBackend(proxy, engine, 0, false, seq)
+		}
+	}()
+}
+
+func (b *Broker) beforeBackendPush(healthy bool) {
+	if b.testBeforeBackendPush != nil {
+		b.testBeforeBackendPush(healthy)
+	}
+}
+
+func (b *Broker) initSavedPortMigration() {
+	b.engineConfigMu.Lock()
+	defer b.engineConfigMu.Unlock()
+	if b.savedPortCheckActive == nil {
+		b.savedPortMigrationPending.Store(portMigrationBit("ollama") | portMigrationBit("lmstudio"))
+		b.savedPortCheckActive = make(map[string]bool)
+	}
+}
+
+func (b *Broker) migrateSavedPorts(ctx context.Context) {
+	for _, engine := range []string{"ollama", "lmstudio"} {
+		b.checkSavedPort(ctx, engine)
+	}
+}
+
+func (b *Broker) checkSavedPort(ctx context.Context, engine string) {
+	if ctx.Err() != nil {
+		return
+	}
+	ready := b.ollamaPortReady
+	if engine == "lmstudio" {
+		ready = b.lmstudioPortReady
+	}
+	if ready != nil {
+		select {
+		case <-ready:
+		default:
+			return
 		}
 	}
-	if changed {
-		b.publishSettingsLocked()
+	b.engineConfigMu.Lock()
+	if b.portMigrationOver(engine) || b.savedPortCheckActive[engine] {
+		b.engineConfigMu.Unlock()
+		return
+	}
+	b.savedPortCheckActive[engine] = true
+	b.engineConfigMu.Unlock()
+	defer func() {
+		b.engineConfigMu.Lock()
+		delete(b.savedPortCheckActive, engine)
+		b.engineConfigMu.Unlock()
+	}()
+
+	parent, err := b.engineSettingsJournalDir()
+	var fresh map[string]*engineSettingsRecord
+	if err == nil {
+		fresh, err = readSettingsJournal(parent)
+	}
+	if err != nil {
+		return
+	}
+	record := fresh[engine]
+	if record != nil && record.Managed != nil {
+		return
+	}
+	if !b.migrateSavedPort(ctx, parent, engine, record) {
+		return
+	}
+	// Absence is a successful migration too: a later seed is not startup work.
+	b.savedPortMigrationPending.And(^portMigrationBit(engine))
+	if record != nil {
+		// Read-only to editable can be the only changed snapshot fact.
+		// Publish it even while the other engine's port gate is closed.
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		b.refreshSettingsSnapshots(readCtx, []string{engine})
+	}
+}
+
+func (b *Broker) migrateSavedPort(ctx context.Context, parent, engine string, baseline *engineSettingsRecord) bool {
+	if baseline == nil || baseline.Explicit || baseline.Managed == nil && (baseline.Snapshot.Phase == "applying" || baseline.Snapshot.Phase == "failed") {
+		return true
+	}
+	if !mirrorsConfiguration(baseline) {
+		return false
+	}
+	var saved struct{ Port int }
+	if err := b.settingsWorkerCall(ctx, "engine:saved-port", map[string]string{"engine": engine}, &saved); err != nil {
+		return false
+	}
+	if saved.Port == 0 {
+		return true
+	}
+	if !validManagedPort(saved.Port) {
+		return false
+	}
+	_, err := b.callSettingsJournal("migrate-saved-port", engine, func() (*engineSettingsRecord, error) {
+		return updateSettingsRecord(parent, engine, false, func(record *engineSettingsRecord) (*engineSettingsRecord, error) {
+			if !sameDurableRecord(baseline, record) {
+				return nil, errSettingsConflict
+			}
+			if saved.Port != record.Snapshot.Settings.ServerPort {
+				record.Snapshot.Settings.ServerPort = saved.Port
+				record.Snapshot.Revision++
+				record.Snapshot.AppliedRevision = record.Snapshot.Revision
+			}
+			return record, nil
+		})
+	})
+	return err == nil
+}
+
+func portMigrationBit(engine string) uint32 {
+	switch engine {
+	case "ollama":
+		return 1
+	case "lmstudio":
+		return 2
+	default:
+		return 0
+	}
+}
+
+// portMigrationOver gates settings edits and the first seed per engine. Apply
+// checks it before admission, so this must not wait for engineConfigMu.
+func (b *Broker) portMigrationOver(engine string) bool {
+	return b.savedPortMigrationPending.Load()&portMigrationBit(engine) == 0
+}
+
+var journalRetryDelays = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1600 * time.Millisecond}
+
+// retryJournalRead repeats a failed journal read for a few seconds, or until
+// shutdown. No lock may be taken for it while it waits.
+func (b *Broker) retryJournalRead(read func() error) error {
+	err := read()
+	for _, delay := range journalRetryDelays {
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-b.stopping:
+			return err
+		case <-time.After(delay):
+		}
+		err = read()
+	}
+	return err
+}
+
+func (b *Broker) isStopping() bool {
+	select {
+	case <-b.stopping:
+		return true
+	default:
+		return false
+	}
+}
+
+const unreadableSettingsReason = "the saved engine settings could not be read"
+
+// endUnreadableOllamaSetup ends a facade setup whose saved settings could not be
+// read. An engine that needs no move keeps its managed mode and its proxy; the
+// end of the port operation reports the read error and the refresh lifts it.
+func (b *Broker) endUnreadableOllamaSetup(boundPort int) {
+	backend := b.ollamaBackendPort.Load()
+	if b.managedOllamaBackend.Load() == 0 && !b.ollamaMoveInFlight.Load() && backend > 0 && backend != managedOllamaFacadePort {
+		slog.Warn(unreadableSettingsReason)
+		b.markOllamaPortReady()
+		return
+	}
+	b.blockOllamaFacadeSetup(unreadableSettingsReason, boundPort)
+}
+
+// blockOllamaFacadeSetup ends a facade setup that cannot be completed: no
+// pending backend, proxy off the compatibility port, gate open.
+func (b *Broker) blockOllamaFacadeSetup(reason string, boundPort int) {
+	defer b.markOllamaPortReady()
+	if !b.managedOllamaFacade.Load() && b.managedOllamaBackend.Load() == 0 {
+		slog.Warn(reason)
+		return
+	}
+	fallback := b.blockManagedOllamaFacadePending(reason)
+	p := b.getProxy()
+	if p == nil || fallback == 0 {
+		return
+	}
+	if ready, port := p.Status(); ready {
+		boundPort = port
+	}
+	if boundPort != managedOllamaFacadePort {
+		return
+	}
+	body := settingsJSON(map[string]int{"port": fallback})
+	if _, rpcErr, err := writeProxyPort(context.Background(), p, body); err != nil || rpcErr != nil {
+		slog.Warn("failed to vacate managed Ollama facade", "err", err, "rpcErr", rpcErr)
+	}
+}
+
+// blockUnreadableSettingsLocked blocks an engine only because the journal could
+// not be read. A block for another reason stays one.
+func (b *Broker) blockUnreadableSettingsLocked(engine string) {
+	only := !b.settingsRecoveryBlocked[engine] || b.settingsReadBlocked[engine]
+	b.finishSettingsRecoveryLocked(engine, false)
+	if only {
+		if b.settingsReadBlocked == nil {
+			b.settingsReadBlocked = make(map[string]bool)
+		}
+		b.settingsReadBlocked[engine] = true
+	}
+}
+
+// recoverReadBlockedEngines runs the normal recovery once the journal can be
+// read again. The port operation admits one per engine at a time.
+func (b *Broker) recoverReadBlockedEngines() {
+	b.engineConfigMu.Lock()
+	defer b.engineConfigMu.Unlock()
+	for engine := range b.settingsReadBlocked {
+		go func() {
+			if b.tryRecoverEngineSettingsForStart(engine) {
+				b.restoreLeftOutEngine(engine)
+			}
+		}()
+	}
+	for engine := range b.restoreLeftOut {
+		if !b.settingsReadBlocked[engine] {
+			go b.restoreLeftOutEngine(engine)
+		}
+	}
+}
+
+// noteLeftOutOfRestore remembers the engines that the restore at start leaves
+// out only because the journal could not be read.
+func (b *Broker) noteLeftOutOfRestore(excluded []string) {
+	b.engineConfigMu.Lock()
+	defer b.engineConfigMu.Unlock()
+	b.restoreLeftOut = make(map[string]bool)
+	for _, engine := range excluded {
+		if b.settingsReadBlocked[engine] || b.settingsManagedSeen[engine] && !b.settingsRecoveryBlocked[engine] {
+			b.restoreLeftOut[engine] = true
+		}
+	}
+}
+
+// restoreLeftOutEngine makes up the restore at start for one engine, once. The
+// manager starts it only if it is saved as on. The port operation is free again
+// before the request, because the manager asks this broker for the start.
+func (b *Broker) restoreLeftOutEngine(engine string) {
+	op := b.portOperation(engine)
+	if !op.mu.TryLock() {
+		return // the next refresh decides
+	}
+	worker := b.getEngineMgr()
+	b.engineConfigMu.Lock()
+	// A managed refresh can hand its block to configure recovery. Do not
+	// discard the pending restore while that one recovery try is in flight.
+	send := b.restoreLeftOut[engine] && !b.settingsReadBlocked[engine] && !b.settingsManagedBlocked[engine] && !b.managedRecoveryActive[engine] && worker != nil
+	if send && b.settingsRecoveryBlocked[engine] {
+		delete(b.restoreLeftOut, engine) // blocked for another reason now
+		send = false
+	}
+	b.engineConfigMu.Unlock()
+	op.mu.Unlock()
+	if send {
+		b.requestEngineRestore(worker, slices.DeleteFunc(slices.Clone(managedSettingsEngines), func(other string) bool { return other == engine }))
+	}
+}
+
+// retryProxyBindFailure hands a bind failure that could not be decided back to
+// its handler after one refresh interval.
+func (b *Broker) retryProxyBindFailure(engine string, generation uint64, port int) {
+	if b.isStopping() || !b.proxyGenerationIsCurrent(engine, generation) {
+		return
+	}
+	select {
+	case <-b.stopping:
+	case <-time.After(engineReconcileInterval):
+		b.recoverProxyBindFailure(engine, generation, port)
 	}
 }

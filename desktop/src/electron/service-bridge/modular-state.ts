@@ -8,6 +8,7 @@ import type {
     EngineProcessStatus,
     EngineProgress,
     EngineStatusData,
+    EngineRecoveryAction,
     EngineType,
     EngineCapabilityFlags,
     ModelItem
@@ -113,6 +114,8 @@ interface EnginePresence {
     version: string | null
 }
 
+type EngineRecovery = Pick<EngineStatusData, 'blocked' | 'blockReason' | 'recoveryAction'>
+
 /**
  * Authoritative install/run facts for a remote peer's engine, read from that
  * peer's cluster-scoped `ec` control surface via `engine:remote-get-installed`
@@ -123,6 +126,7 @@ interface EnginePresence {
  * for clustered, reachable peers; when absent we fall back to presence.
  */
 interface RemoteEngineFacts {
+    recovery: EngineRecovery
     installed: boolean
     running: boolean
     healthy: boolean
@@ -884,6 +888,26 @@ const INSTALL_PENDING_OP_IDLE_TIMEOUT_MS = 30 * 60_000
 
 function pendingEngineOpIdleTimeoutMs(status: EngineProcessStatus): number {
     return status === 'installing' ? INSTALL_PENDING_OP_IDLE_TIMEOUT_MS : PENDING_OP_IDLE_TIMEOUT_MS
+}
+
+function isEngineRecoveryAction(value: JsonValue | undefined): value is EngineRecoveryAction {
+    return (
+        value === 'repair' ||
+        value === 'restart_computer' ||
+        value === 'reinstall' ||
+        value === 'fix_folder' ||
+        value === 'unsupported'
+    )
+}
+
+function parseEngineRecovery(obj: JsonObject): EngineRecovery {
+    return {
+        blocked: typeof obj.blocked === 'boolean' ? obj.blocked : undefined,
+        blockReason: typeof obj.block_reason === 'string' ? obj.block_reason : undefined,
+        recoveryAction: isEngineRecoveryAction(obj.recovery_action)
+            ? obj.recovery_action
+            : undefined
+    }
 }
 
 /**
@@ -1659,6 +1683,7 @@ class ModularBridgeState {
             installed: boolean
             running: boolean
             port: number
+            recovery: EngineRecovery
             capabilities: EngineCapabilityFlags
         }
     >()
@@ -1686,6 +1711,7 @@ class ModularBridgeState {
      * change, terminal progress, or matching error), with a safety timer.
      */
     private pendingEngineOps = new Map<EngineType, EngineProcessStatus>()
+    private localEngineRevisions = new Map<EngineType, number>()
     private pendingOpTimers = new Map<EngineType, ReturnType<typeof setTimeout>>()
     /**
      * Optimistic transitional status for a remote peer while a user-initiated
@@ -1888,8 +1914,7 @@ class ModularBridgeState {
         return {
             statuses,
             models,
-            activeProgress: Array.from(this.activePulls.values()),
-            updateAvailable: []
+            activeProgress: Array.from(this.activePulls.values())
         }
     }
 
@@ -2207,7 +2232,9 @@ class ModularBridgeState {
         const engineType = engineManagerEngineType(stringValue(obj.engine))
         if (!engineType) return
 
+        this.bumpLocalEngineRevision(engineType)
         this.engineManagerFacts.set(engineType, {
+            recovery: parseEngineRecovery(obj),
             installed: booleanValue(obj.installed),
             running: booleanValue(obj.running),
             port: numberValue(obj.port),
@@ -2230,6 +2257,7 @@ class ModularBridgeState {
      */
     beginLocalEngineOp(engineType: EngineType, status: EngineProcessStatus): void {
         if (!this.selfId) return
+        this.bumpLocalEngineRevision(engineType)
         this.pendingEngineOps.set(engineType, status)
         this.armPendingOpTimer(engineType, status)
         this.emitLocalEngineStatus(engineType)
@@ -2258,6 +2286,15 @@ class ModularBridgeState {
      */
     clearPendingEngineOp(engineType: EngineType): void {
         this.clearLocalEngineOp(engineType)
+    }
+
+    /** Revision used to discard a Stop-error refresh superseded by newer local state. */
+    getLocalEngineRevision(engineType: EngineType): number {
+        return this.localEngineRevisions.get(engineType) ?? 0
+    }
+
+    private bumpLocalEngineRevision(engineType: EngineType): void {
+        this.localEngineRevisions.set(engineType, this.getLocalEngineRevision(engineType) + 1)
     }
 
     private armPendingOpTimer(engineType: EngineType, status: EngineProcessStatus): void {
@@ -2516,6 +2553,7 @@ class ModularBridgeState {
                 enginePort: facts.installed && facts.port > 0 ? facts.port : null,
                 // The peer's promoted proxy port, when its engine is advertised.
                 proxyPort: presence?.up && presence.port > 0 ? presence.port : null,
+                ...facts.recovery,
                 // The peer's own report of what this engine supports there.
                 capabilities: facts.capabilities
             }
@@ -2574,6 +2612,7 @@ class ModularBridgeState {
                 installed: booleanValue(engineObj.installed),
                 running: booleanValue(engineObj.running),
                 healthy: booleanValue(engineObj.healthy),
+                recovery: parseEngineRecovery(engineObj),
                 port: numberValue(engineObj.port),
                 capabilities: parseEngineCapabilities(engineObj.capabilities)
             })
@@ -2604,6 +2643,7 @@ class ModularBridgeState {
             running: booleanValue(obj.running),
             healthy: booleanValue(obj.healthy),
             port: numberValue(obj.port),
+            recovery: parseEngineRecovery(obj),
             capabilities: parseEngineCapabilities(obj.capabilities)
         })
         this.emitRemoteEngineStatus(nodeId, engineType)
@@ -2867,6 +2907,7 @@ class ModularBridgeState {
                 engineType,
                 nodeId,
                 processStatus: pending,
+                ...facts?.recovery,
                 capabilities: facts?.capabilities ?? noEngineCapabilities(),
                 enginePort: facts && facts.running && facts.port > 0 ? facts.port : null,
                 proxyPort: isProxyEngine(engineType) ? this.getProxyPort(engineType) : null
@@ -2893,6 +2934,7 @@ class ModularBridgeState {
                 // (`ollama-proxy` / `lmstudio-proxy`); report that engine's bound
                 // proxy port. Loopback-only engines get null.
                 proxyPort: isProxyEngine(engineType) ? this.getProxyPort(engineType) : null,
+                ...facts.recovery,
                 // What the local engine manager reports this engine can do here.
                 capabilities: facts.capabilities
             }
@@ -2945,6 +2987,7 @@ class ModularBridgeState {
         // started outside our UI (backend auto-resume) — so the progress line
         // renders. The UI only shows progress when processStatus is transitional.
         if (this.pendingEngineOps.get(engineType) !== 'installing') {
+            this.bumpLocalEngineRevision(engineType)
             this.pendingEngineOps.set(engineType, 'installing')
             this.emitLocalEngineStatus(engineType)
         }

@@ -36,7 +36,7 @@ func llamaDownloadExecutor(t *testing.T, serve func(http.ResponseWriter, *http.R
 	m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = p
 	reg := NewRegistry()
 	reg.engines["llamacpp"] = m
-	ex := NewExecutor(reg, NewReporter(nil), nil, t.TempDir())
+	ex := NewExecutor(reg, NewReporter(nil), nil, privateDir(t))
 	bytes := llamaTestBytes()
 	sum := sha256.Sum256(bytes)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

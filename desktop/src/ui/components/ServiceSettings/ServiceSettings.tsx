@@ -29,6 +29,7 @@ import FirewallSetupCard from './FirewallSetupCard'
 import RoutingDiagnostics from './RoutingDiagnostics'
 import ObservabilityCard from './ObservabilityCard'
 import WorkersCard from './WorkersCard'
+import EngineIntentResetCard from './EngineIntentResetCard'
 import WipeAppDataCard from './WipeAppDataCard'
 import { useOverviewUiStore } from '@/ui/stores/overview-ui.store'
 import { useInferenceDemoStore } from '@/ui/stores/inference-demo.store'
@@ -387,6 +388,7 @@ export default function ServiceSettings() {
 
             <RoutingDiagnostics />
             <WorkersCard />
+            <EngineIntentResetCard />
             <ObservabilityCard />
             <FirewallSetupCard />
             <VersionsCard />

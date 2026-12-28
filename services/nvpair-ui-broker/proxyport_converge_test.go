@@ -18,6 +18,7 @@ func TestProxyCanceledCommittedWriteConvergesToAcceptedPort(t *testing.T) {
 	h.b.engineConfigMu.Lock()
 	h.b.engineSettings["ollama"].Explicit = true
 	h.b.engineConfigMu.Unlock()
+	saveSettings(t, h.b)
 	worker, codec := newTestRPCWorkerPipe(t)
 	initial := request.Settings.ProxyPort
 	candidate := initial + 1

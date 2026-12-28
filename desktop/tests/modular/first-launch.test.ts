@@ -1,10 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from 'vitest'
+// @vitest-environment jsdom
+
+import { act, createElement } from 'react'
+import { createRoot } from 'react-dom/client'
+import { describe, expect, it, vi } from 'vitest'
 import type { NodeItem } from '@/shared/types/nodes'
 import type { EngineProcessStatus, EngineStatusData, EngineType } from '@/shared/types/engines'
 import { noEngineCapabilities } from '@/shared/utils/engines'
+import { WelcomeModal } from '@/ui/components/Welcome/WelcomeModal'
+import { useEngineStatusStore } from '@/ui/stores/engine-status.store'
 import { buildOverviewNodes } from '@/ui/utils/overview-nodes'
 import {
     areWelcomeEnginesInstalled,
@@ -33,9 +39,92 @@ function engineStatus(
 describe('first launch', () => {
     it('never treats an unknown or existing engine as an install target', () => {
         expect(isWelcomeEngineInstallable(undefined)).toBe(false)
-        expect(isWelcomeEngineInstallable('running')).toBe(false)
-        expect(isWelcomeEngineInstallable('stopped')).toBe(false)
-        expect(isWelcomeEngineInstallable('not-installed')).toBe(true)
+        expect(isWelcomeEngineInstallable(engineStatus('ollama', 'running'))).toBe(false)
+        expect(isWelcomeEngineInstallable(engineStatus('ollama', 'stopped'))).toBe(false)
+        expect(isWelcomeEngineInstallable(engineStatus('ollama', 'not-installed'))).toBe(true)
+    })
+
+    it('offers Welcome installation on a blocked engine only for reinstall recovery', () => {
+        const status = { ...engineStatus('ollama', 'not-installed'), blocked: true }
+        expect(isWelcomeEngineInstallable({ ...status, recoveryAction: 'repair' })).toBe(false)
+        expect(isWelcomeEngineInstallable({ ...status, recoveryAction: 'reinstall' })).toBe(true)
+    })
+
+    it('shows why a blocked Welcome engine is off without showing install progress for it', async () => {
+        const blockReason = 'Use Repair before installing again.'
+        const local = new Map<EngineType, EngineStatusData>([
+            [
+                'ollama',
+                {
+                    ...engineStatus('ollama', 'not-installed'),
+                    blocked: true,
+                    recoveryAction: 'repair',
+                    blockReason
+                }
+            ],
+            [
+                'lm-studio',
+                {
+                    ...engineStatus('lm-studio', 'not-installed'),
+                    blocked: true,
+                    recoveryAction: 'reinstall'
+                }
+            ]
+        ])
+        const priorStatuses = useEngineStatusStore.getState().statusByNode
+        useEngineStatusStore.setState({ statusByNode: new Map([['self', local]]) })
+        const install = vi.fn()
+        vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+        vi.stubGlobal('windowApi', { platform: 'Linux' })
+        vi.stubGlobal('pairApi', { engines: { install } })
+        HTMLDialogElement.prototype.showModal = function showModal() {
+            this.open = true
+        }
+        HTMLDialogElement.prototype.close = function close() {
+            this.open = false
+        }
+        const container = document.createElement('div')
+        document.body.appendChild(container)
+        const root = createRoot(container)
+        const click = async (label: string) => {
+            const button = Array.from(document.querySelectorAll('button')).find(
+                b => b.textContent === label
+            )
+            expect(button).toBeDefined()
+            await act(async () => button?.click())
+        }
+        try {
+            await act(async () =>
+                root.render(
+                    createElement(WelcomeModal, {
+                        open: true,
+                        selfId: 'self',
+                        onOpenChange: vi.fn()
+                    })
+                )
+            )
+            await click('Next')
+            const blocked = document.querySelector<HTMLInputElement>(
+                'input[role="switch"][aria-label="Install Ollama"]'
+            )
+            const reinstall = document.querySelector<HTMLInputElement>(
+                'input[role="switch"][aria-label="Install LM Studio"]'
+            )
+            expect(blocked?.checked).toBe(false)
+            expect(blocked?.disabled).toBe(true)
+            expect(document.body.textContent).toContain(blockReason)
+            expect(reinstall?.checked).toBe(true)
+            expect(reinstall?.disabled).toBe(false)
+
+            await click('Install')
+            expect(install.mock.calls).toEqual([['lm-studio', 'self']])
+            expect(document.querySelectorAll('.spinner-element')).toHaveLength(1)
+        } finally {
+            await act(async () => root.unmount())
+            container.remove()
+            vi.unstubAllGlobals()
+            useEngineStatusStore.setState({ statusByNode: priorStatuses })
+        }
     })
 
     it('waits for every local welcome-engine status before onboarding', () => {

@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"net"
 	"strings"
 	"testing"
 
@@ -69,18 +68,15 @@ func TestLlamaSettingsPortReservations(t *testing.T) {
 		}
 	}
 	request.Settings.ProxyPort = s.Settings.ProxyPort
-	h.otherEnginePort.Store(int32(request.Settings.ServerPort))
+	otherPort := reserveLoopbackPort(t)
+	h.otherEnginePort.Store(int32(otherPort))
+	request.Settings.ServerPort = otherPort
 	p, err := h.b.previewEngineSettings(ctx, request, "")
 	if err == nil && !strings.Contains(p.Errors["ports"], "configured engine") {
 		t.Fatalf("reservation not enforced: %+v %v", p, err)
 	}
 	h.otherEnginePort.Store(0)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	request.Settings.ServerPort = listener.Addr().(*net.TCPAddr).Port
+	request.Settings.ServerPort = listenLoopbackPort(t)
 	p, err = h.b.previewEngineSettings(ctx, request, "")
 	if err == nil && !strings.Contains(p.Errors["ports"], "in use") {
 		t.Fatalf("occupied port accepted: %+v %v", p, err)
@@ -99,12 +95,11 @@ func TestLlamaSettingsRecoveryWithProxy(t *testing.T) {
 	r.Previous = s.Settings
 	r.Snapshot.Phase = "applying"
 	r.Snapshot.Settings.LaunchText = "--threads 2"
-	if err := h.b.saveEngineSettingsLocked(); err != nil {
-		t.Fatal(err)
-	}
+	saveSettings(t, h.b)
 	if excluded := h.b.recoverEngineSettings(); len(excluded) != 0 {
 		t.Fatalf("recovery blocked: %v", excluded)
 	}
+	r = h.b.engineSettings["llamacpp"]
 	if r.Snapshot.Phase != "succeeded" || r.Snapshot.Settings.ProxyPort != s.Settings.ProxyPort {
 		t.Fatalf("bad recovery: %+v", r.Snapshot)
 	}

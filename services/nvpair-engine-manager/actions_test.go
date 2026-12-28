@@ -31,7 +31,7 @@ func TestHTTPActionPathPlaceholders(t *testing.T) {
 
 	key := runtime.GOOS + "/" + runtime.GOARCH
 	m := &Manifest{
-		Engine:          "test-engine",
+		Engine:          "ollama",
 		DisplayName:     "Test Engine",
 		ManifestVersion: 1,
 		Platforms: map[string]Platform{
@@ -52,7 +52,7 @@ func TestHTTPActionPathPlaceholders(t *testing.T) {
 	}
 
 	ex := newTestExecutor(t, m)
-	st, err := ex.state("test-engine")
+	st, err := ex.state("ollama")
 	if err != nil {
 		t.Fatalf("get state: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestHTTPActionPathPlaceholders(t *testing.T) {
 	st.port = port
 
 	params := json.RawMessage(`{"model":"OsaurusAI--LFM2.5-8B-A1B-MXFP8"}`)
-	res, err := ex.Action(context.Background(), "test-engine", "load_model", params)
+	res, err := ex.Action(context.Background(), "ollama", "load_model", params)
 	if err != nil {
 		t.Fatalf("Action failed: %v", err)
 	}

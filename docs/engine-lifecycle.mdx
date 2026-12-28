@@ -14,8 +14,8 @@ started, stopped and configured, and is served by its own routing proxy on
 then **Settings → Startup model** to choose the catalog ID and preview/apply the
 cache-relative selection. Desktop and TUI expose the existing Go catalog,
 download, cancel and delete operations. Its official b12171 macOS build is **not notarized**, like PAIR itself.
-This page explains what you can expect when you install, start, stop, update, or
-remove an engine.
+This page explains how to install, start, stop, repair, and remove an engine,
+and how to check the local bundle.
 
 For first-time setup, refer to [Getting started](getting-started.mdx). If
 something does not start, refer to [Troubleshooting](troubleshooting.mdx).
@@ -46,23 +46,18 @@ From there you can install or remove an engine, turn it on or off, change its
 port when PAIR manages it, download models, and review progress while long
 operations run.
 
-These actions need the UI:
-
-- Listing, loading, ejecting, and deleting models
-- Updating an engine
-- Managing another node's engines
+Loading and ejecting models need the UI.
 
 In the terminal:
 
 On a machine with no desktop, the [terminal interface](terminal-interface.mdx)
 handles these engine lifecycle actions:
 
-- Install an engine.
-- Start an engine.
-- Stop an engine.
-- Restart an engine.
-- Uninstall an engine.
-- Pull a model.
+- Install, start, or stop an engine on this node or a supported peer.
+- Restart or uninstall an engine on this node.
+- List downloaded models, pull a model, or delete a model where the engine
+  reports support.
+- Inspect the local bundle and recover from an interrupted engine change.
 
 It does not do everything that the application does.
 
@@ -145,7 +140,9 @@ engine.
 - **Start** brings the engine up and marks it as something PAIR should keep
   running for you across relaunches. Refer to
   [What Persists Across Restarts](#what-persists-across-restarts).
-- **Stop** turns it off and remembers that you want it off.
+- **Stop** saves **Off** before trying to stop the engine. If Stop reports an
+  error, check the engine's current status: it may still be running even though
+  PAIR has saved it as Off for the next launch.
 - Progress and status update live on the Overview and engine views. Wait for the
   switch and status text to settle before assuming the change failed.
 
@@ -153,16 +150,18 @@ An engine must be **running** before **Endpoints** or your applications can use
 its models. If **Endpoints** says **No engines are running**, start an engine
 first.
 
-## Updating and Uninstalling an Engine
+## Checking the Bundle and Uninstalling an Engine
 
-Both actions apply only to an engine PAIR installed:
+**Bundled engine inspection** in local Engine settings replaces **Update**.
+It compares PAIR's recorded installation information with the descriptors
+included in this build. **Refresh** checks again. It neither verifies the
+installed executable nor looks for vendor releases, and it does not apply an
+update or change a running engine. For vendor-managed engines, follow the
+vendor's update instructions. In the terminal, use `U` on **This node**.
 
-- **Update** (when offered) updates an NVPAIR-installed engine, and like install
-  it usually leaves the engine running. PAIR only updates engines it installed.
-  It leaves one you installed yourself alone, though it may offer an NVPAIR
-  install alongside it.
-- **Uninstall** removes the NVPAIR-installed copy of that engine. Use it when you
-  no longer want PAIR to own that engine on the machine.
+**Uninstall** removes the NVPAIR-installed copy of an engine. Wait for active
+model downloads to finish or cancel them before uninstalling; PAIR does not
+wait for them automatically.
 
 Uninstalling an engine does **not** remove its models. Downloaded model files stay
 on disk, in the engine's own storage such as `~/.ollama`, so uninstalling and
@@ -184,20 +183,49 @@ controlled:
 Refer to [Engines and Ports](architecture.mdx#engines-and-ports) in the
 architecture guide.
 
+## Recovering from an Interrupted Engine Change
+
+If two PAIR processes use the same data folder, they cannot change the same
+engine at the same time. A conflicting request gets a busy error. Wait for
+that operation to finish before trying again.
+
+If an install or uninstall did not finish, PAIR blocks only that engine and
+shows what to do: **Repair**, **Restart computer**, or **Reinstall**. It does not
+retry the interrupted operation automatically or offer a force-unlock. If
+**Repair** is offered, confirm it on the machine that owns the engine. Repair
+clears the block and saves **Off** without starting or stopping an engine.
+PAIR may ask you to restart the computer before clearing the block. If the
+status asks for **Reinstall**, follow the instructions shown for that engine.
+
+If PAIR proves the saved on/off choices file is damaged, use **Settings →
+Service → Reset on/off choices** on that machine (or `Z` in the terminal).
+This forgets the saved choices for all four engines. It does not start or stop
+anything, require a restart, or delete models or settings. It is not a fix for
+an unsafe folder or an interrupted engine installation.
+
+Engine changes require Apple Silicon macOS on local APFS with ownership
+enabled, or Linux on an EXT filesystem. Windows, Intel Macs and other
+filesystems refuse engine changes and show why. PAIR makes only its own data
+and `engine-bin` folders private (`0700`: owner access only). It does not
+change permissions on the home folder or other ancestors, or check access
+control lists (ACLs). Paths through symlinks, including a linked home or
+config folder, are refused. See [Engine Change Limits](known-issues.mdx#engine-change-limits)
+for custom manifests and outside installation paths.
+
 ## Managing Engines on Other Machines
 
 After systems are paired, you can view another machine's engines from
 **Overview** and, where supported, start or stop engines and pull models on that
 peer.
 
-Some actions stay **local only** on each machine, for example uninstall, update,
-and changing ports. Perform those on the machine that owns the engine, or connect
+Some actions stay **local only** on each machine, for example uninstall, bundle
+inspection, Repair, resetting on/off choices, and changing ports. Perform those on the machine that owns the engine, or connect
 to that machine's PAIR application or terminal interface.
 
 Everything you change is scoped to one machine. A port you set on this node moves
 that node's engine and nothing else. The other nodes keep the ports they already
-had, and PAIR does not push the value across the cluster. Installing, updating,
-and uninstalling work the same way, because each is a decision about one machine.
+had, and PAIR does not push the value across the cluster. Installing and
+uninstalling also affect only the target machine.
 This is why the endpoint to use is the one shown on the machine you are working
 at, rather than a port you remember from somewhere else.
 
@@ -210,10 +238,10 @@ PAIR remembers whether each local NVPAIR-installed engine should be on or off.
 
 - When you quit or restart PAIR, it stops running engines cleanly as part of
   shutdown.
-- The next time PAIR starts, it restores engines that were left **on**, so you
-  do not have to flip every switch again.
-- On the **first** open of the application on a machine, PAIR also starts
-  engines that are already installed once, so a fresh setup is ready to use.
+- During startup restoration, only engines explicitly saved **On** start
+  automatically. Engines saved **Off**, or without a saved choice, are not restored.
+- Separately, on the desktop's **first** open, onboarding requests Start for
+  engines it finds already installed.
 
 If you stopped an engine on purpose, it stays stopped after relaunch until you
 start it again.
@@ -237,10 +265,8 @@ brings it back without fetching it again.
 
 ![An engine's model list showing the Load, Eject, and Delete actions against a downloaded model.](assets/onboarding/engine-lifecycle/04-model-actions.png)
 
-On a headless machine the terminal interface covers installing, starting,
-stopping, restarting, and uninstalling an engine, and pulling a model. Operations
-it does not have, such as deleting a model or updating an engine, need the
-desktop application on that machine.
+On a headless machine the terminal interface can also show model inventory,
+pull models, and delete them where the engine reports support.
 
 A fresh PAIR session does **not** pre-load models into memory. Depending on the
 engine, a model loads when you load it explicitly or when a request needs it.

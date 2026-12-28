@@ -12,6 +12,52 @@ type RestoreEnabled struct {
 	ExcludedEngines []string `json:"excludedEngines,omitempty"`
 }
 
+// ManagedPortMove is the internal broker-to-manager port change. The source
+// must still match under the engine lock before the manager saves the move.
+type ManagedPortMove struct {
+	Engine               string `json:"engine"`
+	Port                 int    `json:"port"`
+	ExpectedSourcePort   int    `json:"expectedSourcePort"`
+	ExpectedListenerPort int    `json:"expectedListenerPort,omitempty"`
+	OperationID          string `json:"operationId"`
+	Journaled            bool   `json:"journaled,omitempty"`
+}
+
+// ManagedPortResolution reclaims a previously begun move without replaying it.
+type ManagedPortResolution struct {
+	Engine      string `json:"engine"`
+	OperationID string `json:"operationId"`
+}
+
+const (
+	BeginManagedMove   = "begin-managed-move"
+	SettleManagedMove  = "settle-managed-move"
+	ReclaimManagedMove = "reclaim-managed-move"
+)
+
+// ManagedPortFailure describes an effect failure independently of settlement.
+type ManagedPortFailure string
+
+const (
+	ManagedPortStopFailed    ManagedPortFailure = "stop"
+	ManagedPortSaveFailed    ManagedPortFailure = "save"
+	ManagedPortRestartFailed ManagedPortFailure = "restart"
+	ManagedPortCanceled      ManagedPortFailure = "canceled"
+	ManagedPortBusy          ManagedPortFailure = "busy"
+)
+
+// ManagedPortResult separates begin/reclaim acknowledgment from the on-disk
+// port, settlement and effects. After an acknowledgment, !Settled means the
+// journal still needs resolution. A zero SavedPort is not authoritative.
+// Without an acknowledgment, an empty Reason means the move was a no-op.
+type ManagedPortResult struct {
+	Begun     bool               `json:"begun"`
+	Settled   bool               `json:"settled"`
+	SavedPort int                `json:"savedPort,omitempty"`
+	Failure   ManagedPortFailure `json:"failure,omitempty"`
+	Reason    string             `json:"reason,omitempty"`
+}
+
 type Config struct {
 	ServerPort int `json:"serverPort"`
 	ProxyPort  int `json:"proxyPort"`
@@ -26,10 +72,14 @@ type Request struct {
 	Model            string `json:"model,omitempty"`
 	LoadText         string `json:"loadText,omitempty"`
 	ExpectedRevision uint64 `json:"expectedRevision"`
-	RequestID        string `json:"requestId,omitempty"`
-	Settings         Config `json:"settings"`
-	Resolution       string `json:"resolution,omitempty"`
-	Format           string `json:"format,omitempty"`
+	// BeginManagedMove supplies the saved source here and the target plus
+	// saved launch text in Settings. SettleManagedMove puts the saved port
+	// in Settings.ServerPort. The broker owns the proxy port.
+	SourcePort int    `json:"sourcePort,omitempty"`
+	RequestID  string `json:"requestId,omitempty"`
+	Settings   Config `json:"settings"`
+	Resolution string `json:"resolution,omitempty"`
+	Format     string `json:"format,omitempty"`
 }
 
 type Snapshot struct {
@@ -110,4 +160,5 @@ type Relay struct {
 	Method  string  `json:"method"`
 	Caller  string  `json:"caller,omitempty"`
 	Request Request `json:"request"`
+	Failure string  `json:"failure,omitempty"`
 }

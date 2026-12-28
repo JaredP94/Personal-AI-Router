@@ -84,6 +84,20 @@ func filePresent(path string) bool {
 // Only the Windows fixture has a Job Object to report.
 var writeJobWitness func(path string, daemonPID int) error
 
+// argsAddr reads llama-server's --host and --port flags.
+func argsAddr(args []string) string {
+	host, port := "127.0.0.1", "0"
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--host":
+			host = args[i+1]
+		case "--port":
+			port = args[i+1]
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
 func main() {
 	// Registration is test-only and precedes every subcommand, including
 	// detached download children. It also follows copies of this executable.
@@ -412,7 +426,7 @@ func main() {
 		addr = strings.TrimPrefix(os.Getenv("OLLAMA_HOST"), "http://")
 	}
 	if addr == "" {
-		addr = "127.0.0.1:0"
+		addr = argsAddr(os.Args[1:])
 	}
 	if path := os.Getenv("FAKE_PID_FILE"); path != "" {
 		if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
@@ -430,6 +444,11 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
+	})
+	// llama.cpp identifies itself as a router here.
+	mux.HandleFunc("/props", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"role":"router"}`))
 	})
 	// Ollama-shape model API (stateful).
 	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, r *http.Request) {
@@ -490,6 +509,15 @@ func main() {
 				})
 				return
 			}
+		}
+		// A generation that lasts until its client or the engine goes away.
+		// The model shows as loaded once the request is here.
+		if bstr(b, "prompt") == "hang" {
+			modelsMu.Lock()
+			loaded[model] = true
+			modelsMu.Unlock()
+			<-r.Context().Done()
+			return
 		}
 		if model != "" && bstr(b, "prompt") == "" {
 			modelsMu.Lock()

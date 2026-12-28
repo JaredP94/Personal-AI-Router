@@ -52,21 +52,33 @@ func settingsExecutor(t *testing.T, command bool) *Executor {
 	}
 	m.Platforms[key] = p
 	e := newTestExecutor(t, m)
+	bundleTestManifest(t, e, m)
 	e.overrideDir = t.TempDir()
-	if _, err := e.Detect("fake"); err != nil {
+	if _, err := e.Detect("ollama"); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = e.Stop("fake") })
+	t.Cleanup(func() { _ = e.Stop("ollama") })
 	return e
+}
+
+// bundleTestManifest records the manifest as LoadFS does. Without it a partial
+// override has nothing to be merged onto and cannot be resolved.
+func bundleTestManifest(t *testing.T, e *Executor, m *Manifest) {
+	t.Helper()
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.reg.bundledRaw[m.Engine] = raw
 }
 
 func settingsRequest(t *testing.T, e *Executor) settings.Request {
 	t.Helper()
-	s, err := e.LaunchSettings("fake")
+	s, err := e.LaunchSettings("ollama")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return settings.Request{Engine: "fake", Settings: settings.Config{ServerPort: s.ServerPort, ProxyPort: 54301, LaunchText: s.LaunchText}}
+	return settings.Request{Engine: "ollama", Settings: settings.Config{ServerPort: s.ServerPort, ProxyPort: 54301, LaunchText: s.LaunchText}}
 }
 
 // eachEngineMode runs test against both Runtime.Mode lifecycles: "process",
@@ -91,7 +103,7 @@ func previewSettings(t *testing.T, e *Executor, request settings.Request) settin
 
 func settingsState(t *testing.T, e *Executor) *engineState {
 	t.Helper()
-	state, err := e.state("fake")
+	state, err := e.state("ollama")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +256,7 @@ func TestSettingsEmptyArgumentsRestoreManagedDefaults(t *testing.T) {
 
 func readSettingsOverride(t *testing.T, e *Executor) Runtime {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(e.overrideDir, "fake.json"))
+	data, err := os.ReadFile(filepath.Join(e.overrideDir, "ollama.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +292,7 @@ func TestSettingsConfigureLifecycle(t *testing.T) {
 			startLog := filepath.Join(t.TempDir(), "starts.jsonl")
 			st.plat.Runtime.Env["FAKE_START_LOG"] = startLog
 			if want != staysStopped {
-				if err := e.Start(context.Background(), "fake"); err != nil {
+				if err := e.Start(context.Background(), "ollama"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -300,7 +312,7 @@ func TestSettingsConfigureLifecycle(t *testing.T) {
 				t.Fatalf("preview: %+v", preview)
 			}
 			rebinds := 0
-			result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: preview.Settings}, func(context.Context, bool) error { rebinds++; return nil })
+			result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { rebinds++; return nil }, allowAdmit, allowSettle)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -382,10 +394,10 @@ func TestSettingsProxyOnlyApplyPreservesEffectiveListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.StartWith(context.Background(), "fake", startOpts{Port: effective}); err != nil {
+	if err := e.StartWith(context.Background(), "ollama", startOpts{Port: effective}); err != nil {
 		t.Fatal(err)
 	}
-	before, err := e.LaunchSettings("fake")
+	before, err := e.LaunchSettings("ollama")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +416,7 @@ func TestSettingsProxyOnlyApplyPreservesEffectiveListener(t *testing.T) {
 		t.Fatalf("FF-ASSERT: proxy-only preview errors=%d conflict=%v restart=%v", len(preview.Errors), preview.Conflict != nil, preview.Restart)
 	}
 	rebinds := 0
-	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: preview.Settings}, func(context.Context, bool) error { rebinds++; return nil })
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { rebinds++; return nil }, allowAdmit, allowSettle)
 	if err != nil {
 		t.Fatalf("FF-ASSERT: proxy-only apply failed")
 	}
@@ -414,7 +426,7 @@ func TestSettingsProxyOnlyApplyPreservesEffectiveListener(t *testing.T) {
 	if !result.Running || result.EffectivePort != effective || result.ServerPort != before.ServerPort {
 		t.Fatalf("FF-ASSERT: apply result running=%v effective=%d configured=%d, want running effective=%d configured=%d", result.Running, result.EffectivePort, result.ServerPort, effective, before.ServerPort)
 	}
-	after, err := e.LaunchSettings("fake")
+	after, err := e.LaunchSettings("ollama")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +446,7 @@ func TestSettingsProxyOnlyApplyPreservesEffectiveListener(t *testing.T) {
 	if len(preview.Errors) != 0 || !preview.Restart {
 		t.Fatalf("FF-ASSERT: restart preview errors=%d restart=%v", len(preview.Errors), preview.Restart)
 	}
-	result, err = e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: preview.Settings}, func(context.Context, bool) error { return nil })
+	result, err = e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 	if err != nil {
 		t.Fatalf("FF-ASSERT: restart apply failed")
 	}
@@ -446,7 +458,7 @@ func TestSettingsProxyOnlyApplyPreservesEffectiveListener(t *testing.T) {
 func TestSettingsNoOpApplyKeepsEngineLogCapture(t *testing.T) {
 	e := settingsExecutor(t, false)
 	st := settingsState(t, e)
-	if err := e.Start(context.Background(), "fake"); err != nil {
+	if err := e.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
 	if len(st.logs.snapshot()) == 0 {
@@ -457,7 +469,7 @@ func TestSettingsNoOpApplyKeepsEngineLogCapture(t *testing.T) {
 	if err != nil || len(preview.Errors) > 0 {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: preview.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 		t.Fatal(err)
 	}
 	st.mu.Lock()
@@ -466,11 +478,11 @@ func TestSettingsNoOpApplyKeepsEngineLogCapture(t *testing.T) {
 	if persisted == nil || len(*persisted) != 0 {
 		t.Fatalf("expected a no-op Apply to leave an empty launch_env, got %v", persisted)
 	}
-	if err := e.Stop("fake"); err != nil {
+	if err := e.Stop("ollama"); err != nil {
 		t.Fatal(err)
 	}
 	before := len(st.logs.snapshot())
-	if err := e.Start(context.Background(), "fake"); err != nil {
+	if err := e.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
 	if len(st.logs.snapshot()) == before {
@@ -480,13 +492,13 @@ func TestSettingsNoOpApplyKeepsEngineLogCapture(t *testing.T) {
 
 func TestSettingsEarlyLaunchFailureRestoresPreviousOptions(t *testing.T) {
 	e := settingsExecutor(t, false)
-	if err := e.Start(context.Background(), "fake"); err != nil {
+	if err := e.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
 	p := settingsRequest(t, e)
 	p.Settings.LaunchText += " --fail-launch private-value"
 	started := time.Now()
-	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: p.Settings}, func(context.Context, bool) error { return nil })
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 	if err == nil || !result.Running || !strings.Contains(err.Error(), "previous settings were restored") {
 		t.Fatalf("early failure misreported: %+v %v", result, err)
 	}
@@ -499,7 +511,7 @@ func TestSettingsEarlyLaunchFailureRestoresPreviousOptions(t *testing.T) {
 	if strings.Contains(err.Error(), "private-value") {
 		t.Fatal("vendor echo escaped into error")
 	}
-	if errors := e.Errors(); hasErr(errors, startFailedID("fake")) || hasErr(errors, exitedID("fake")) {
+	if errors := e.Errors(); hasErr(errors, startFailedID("ollama")) || hasErr(errors, exitedID("ollama")) {
 		t.Fatalf("settings failure was also reported through the global dialog: %+v", errors)
 	}
 }
@@ -508,13 +520,13 @@ func TestEarlyExitHasOneStartError(t *testing.T) {
 	e := settingsExecutor(t, false)
 	p := settingsRequest(t, e)
 	p.Settings.LaunchText += " --fail-launch"
-	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: p.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Start(context.Background(), "fake"); err == nil {
+	if err := e.Start(context.Background(), "ollama"); err == nil {
 		t.Fatal("expected failed start")
 	}
-	if errors := e.Errors(); len(errors) != 1 || !hasErr(errors, startFailedID("fake")) || hasErr(errors, exitedID("fake")) {
+	if errors := e.Errors(); len(errors) != 1 || !hasErr(errors, startFailedID("ollama")) || hasErr(errors, exitedID("ollama")) {
 		t.Fatalf("expected one start failure, got %+v", errors)
 	}
 }
@@ -586,7 +598,7 @@ func TestSettingsManifestEnvironmentCanBeOverridden(t *testing.T) {
 			if preview := previewSettings(t, e, request); len(preview.Errors) != 0 {
 				t.Fatalf("rejected replacement library path %q: %+v", replacement, preview)
 			}
-			if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: request.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+			if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 				t.Fatal(err)
 			}
 			override := readSettingsOverride(t, e)
@@ -627,7 +639,7 @@ func TestSettingsSafeEditPreservesManifestEnvironment(t *testing.T) {
 			if len(actual) == 0 || actual[0] != tokens[0] {
 				t.Fatalf("safe edit lost fixed library path: %v", actual)
 			}
-			if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: request.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+			if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 				t.Fatal(err)
 			}
 			state := settingsState(t, e)
@@ -689,7 +701,7 @@ func TestSavedLaunchOverridesManifestEnvironmentLiterally(t *testing.T) {
 
 func TestSettingsSwapsLiveServerAndProxyPorts(t *testing.T) {
 	e := settingsExecutor(t, false)
-	if err := e.Start(context.Background(), "fake"); err != nil {
+	if err := e.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
 	proxy, err := net.Listen("tcp", "127.0.0.1:0")
@@ -707,7 +719,7 @@ func TestSettingsSwapsLiveServerAndProxyPorts(t *testing.T) {
 		t.Fatalf("swap preview: %+v %v", preview, err)
 	}
 	rebinds := 0
-	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: preview.Settings}, func(context.Context, bool) error {
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: preview.Settings}, func(context.Context, bool) error {
 		rebinds++
 		next, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", oldServer))
 		if err != nil {
@@ -716,7 +728,7 @@ func TestSettingsSwapsLiveServerAndProxyPorts(t *testing.T) {
 		_ = proxy.Close()
 		proxy = next
 		return nil
-	})
+	}, allowAdmit, allowSettle)
 	if err != nil || !result.Running || result.EffectivePort != p.Settings.ServerPort || rebinds != 1 {
 		t.Fatalf("live swap: %+v rebinds=%d err=%v", result, rebinds, err)
 	}
@@ -735,10 +747,10 @@ func TestSettingsCommandLaunchPreservesLiteralsAndCleansFailedStart(t *testing.T
 	rt.Stop = &StopSpec{Cmd: []string{fakeEngineForTest(t), "touch", stopped}}
 	p := settingsRequest(t, e)
 	p.Settings.LaunchText += ` "{port}" "$HOME" "two words" ""`
-	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: p.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Start(context.Background(), "fake"); err != nil {
+	if err := e.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(capture)
@@ -746,7 +758,7 @@ func TestSettingsCommandLaunchPreservesLiteralsAndCleansFailedStart(t *testing.T
 	if err != nil || json.Unmarshal(data, &args) != nil || len(args) < 4 || !reflect.DeepEqual(args[len(args)-4:], []string{"{port}", "$HOME", "two words", ""}) {
 		t.Fatalf("command mode expanded literal options: %s %v", data, err)
 	}
-	if err := e.Stop("fake"); err != nil {
+	if err := e.Stop("ollama"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(stopped); err != nil {
@@ -754,10 +766,10 @@ func TestSettingsCommandLaunchPreservesLiteralsAndCleansFailedStart(t *testing.T
 	}
 	p = settingsRequest(t, e)
 	p.Settings.LaunchText += " --fail-launch private-value"
-	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: p.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 		t.Fatal(err)
 	}
-	err = e.Start(context.Background(), "fake")
+	err = e.Start(context.Background(), "ollama")
 	if err == nil || strings.Contains(err.Error(), "private-value") {
 		t.Fatalf("failed command output was not classified safely: %v", err)
 	}
@@ -787,7 +799,7 @@ func TestSettingsEnvironmentReachesEngineAndCanBeEditedAndRemoved(t *testing.T) 
 			p := settingsRequest(t, e)
 			p.Settings.LaunchText = prefix + " " + p.Settings.LaunchText
 			configure := func() settings.LaunchState {
-				result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: p.Settings}, func(context.Context, bool) error { return nil })
+				result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -796,7 +808,7 @@ func TestSettingsEnvironmentReachesEngineAndCanBeEditedAndRemoved(t *testing.T) 
 			if configure().Running {
 				t.Fatal("environment edit started stopped engine")
 			}
-			if err := e.Start(context.Background(), "fake"); err != nil {
+			if err := e.Start(context.Background(), "ollama"); err != nil {
 				t.Fatal(err)
 			}
 			readEnv := func() map[string]string {
@@ -863,20 +875,20 @@ func TestSettingsFailedStopLeavesSavedConfigurationIntact(t *testing.T) {
 	rt.EditableLaunch.FixedArgs = []string{"captureargs", capture}
 	rt.Ready, rt.Health = nil, nil
 	rt.Stop = &StopSpec{Cmd: []string{fakeEngineForTest(t), "failmark", filepath.Join(t.TempDir(), "stop-attempts")}}
-	if err := e.Start(context.Background(), "fake"); err != nil {
+	if err := e.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
-	override := filepath.Join(e.overrideDir, "fake.json")
+	override := filepath.Join(e.overrideDir, "ollama.json")
 	before, err := os.ReadFile(override)
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
 	request := settingsRequest(t, e)
 	request.Settings.LaunchText += " --parallel 7"
-	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: request.Settings}, func(context.Context, bool) error {
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error {
 		t.Error("rebound an engine that could not be stopped")
 		return nil
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil {
 		t.Fatalf("failed stop reported success: %+v", result)
 	}
@@ -887,7 +899,7 @@ func TestSettingsFailedStopLeavesSavedConfigurationIntact(t *testing.T) {
 	if !bytes.Equal(before, after) {
 		t.Fatalf("stop failure still rewrote saved configuration: %q -> %q", before, after)
 	}
-	live := e.launchStateLocked("fake", st)
+	live := e.launchStateLocked("ollama", st)
 	if strings.Contains(live.LaunchText, "--parallel 7") {
 		t.Fatalf("in-memory launch adopted the rejected change: %q", live.LaunchText)
 	}
@@ -902,7 +914,7 @@ func TestSettingsRejectBeforeMutationAndRestoreAcceptedFailure(t *testing.T) {
 	st.adopted = true
 	st.mu.Unlock()
 	request.Settings.LaunchText += " --new"
-	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: request.Settings}, func(context.Context, bool) error { t.Fatal("rebound adopted engine"); return nil }); err == nil {
+	if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { t.Fatal("rebound adopted engine"); return nil }, allowAdmit, allowSettle); err == nil {
 		t.Fatal("adopted process accepted")
 	}
 	assertNoSettingsOverride(t, e)
@@ -910,12 +922,12 @@ func TestSettingsRejectBeforeMutationAndRestoreAcceptedFailure(t *testing.T) {
 	st.running = false
 	st.adopted = false
 	st.mu.Unlock()
-	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: request.Settings}, func(_ context.Context, rollback bool) error {
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(_ context.Context, rollback bool) error {
 		if rollback {
 			return nil
 		}
 		return fmt.Errorf("bind failed")
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil || result.Running || strings.Contains(result.LaunchText, "--new") || !strings.Contains(err.Error(), "previous settings were restored") {
 		t.Fatalf("previous stopped configuration not restored: %+v %v", result, err)
 	}
@@ -1014,7 +1026,7 @@ func TestSettingsOmlxLaunchStateAndRestrictions(t *testing.T) {
 	_, err = e.ConfigureLaunch(context.Background(), settings.Configure{
 		Engine:   "omlx",
 		Settings: settings.Config{ServerPort: 9999, ProxyPort: 54321, LaunchText: ""},
-	}, func(context.Context, bool) error { return nil })
+	}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 	if err == nil {
 		t.Fatal("expected ConfigureLaunch to reject changed serverPort")
 	}
@@ -1023,7 +1035,7 @@ func TestSettingsOmlxLaunchStateAndRestrictions(t *testing.T) {
 	_, err = e.ConfigureLaunch(context.Background(), settings.Configure{
 		Engine:   "omlx",
 		Settings: settings.Config{ServerPort: 1235, ProxyPort: 54321, LaunchText: "--arg"},
-	}, func(context.Context, bool) error { return nil })
+	}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle)
 	if err == nil {
 		t.Fatal("expected ConfigureLaunch to reject non-empty launchText")
 	}
@@ -1036,7 +1048,7 @@ func TestSettingsOmlxLaunchStateAndRestrictions(t *testing.T) {
 	}, func(context.Context, bool) error {
 		rebound = true
 		return nil
-	})
+	}, allowAdmit, allowSettle)
 	if err != nil {
 		t.Fatalf("ConfigureLaunch failed for proxyPort: %v", err)
 	}

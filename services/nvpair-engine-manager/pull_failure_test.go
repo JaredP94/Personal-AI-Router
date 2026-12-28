@@ -29,9 +29,10 @@ func TestPullEngineErrorBecomesRPCError(t *testing.T) {
 			}))
 			defer engine.Close()
 			manifest := testEngineManifest(fakeEngineForTest(t))
+			manifest.Engine = "omlx" // its pull cannot be canceled
 			manifest.Actions["pull_model"] = Action{HTTP: &ActionHTTP{Method: "POST", Path: "/api/pull"}}
 			ex := newTestExecutor(t, manifest)
-			st, err := ex.state("fake")
+			st, err := ex.state("omlx")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -42,11 +43,11 @@ func TestPullEngineErrorBecomesRPCError(t *testing.T) {
 			case "local":
 				mgr := NewManager(NewCodec(&out), ex, nil)
 				mgr.runAction(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "engine:action",
-					Params: json.RawMessage(`{"engine":"fake","action":"pull_model","params":{"name":"missing-model"}}`)})
+					Params: json.RawMessage(`{"engine":"omlx","action":"pull_model","params":{"name":"missing-model"}}`)})
 			case "peer-endpoint":
 				rec := httptest.NewRecorder()
 				(&controlServer{exec: ex}).handlePull(rec, httptest.NewRequest("POST", controlPullPath,
-					strings.NewReader(`{"opId":"failure","engine":"fake","model":"missing-model"}`)))
+					strings.NewReader(`{"opId":"failure","engine":"omlx","model":"missing-model"}`)))
 				dec := json.NewDecoder(rec.Body)
 				var terminal streamFrame
 				for dec.More() {
@@ -76,7 +77,7 @@ func TestPullEngineErrorBecomesRPCError(t *testing.T) {
 				mgr.peers.set([]noderec.DirectoryNode{{HostUUID: "host-peer", ClusterUUID: "pull-peer", IP: "127.0.0.1", IdentityVerification: "verified", Trusted: true, PeerRecordID: "peer-record",
 					Services: map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceEngineControl: {Port: portOf(t, srv.URL)}}}})
 				mgr.runRemote(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "engine:remote-pull-model",
-					Params: json.RawMessage(`{"node":"host-peer","engine":"fake","model":"missing-model"}`)})
+					Params: json.RawMessage(`{"node":"host-peer","engine":"omlx","model":"missing-model"}`)})
 			}
 			dec := json.NewDecoder(&out)
 			var response Message

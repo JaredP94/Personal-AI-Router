@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	settings "nvpair-shared/enginesettings"
 )
 
 func TestEnabledEngineRestoreWaitsForBothPortGates(t *testing.T) {
@@ -191,33 +193,74 @@ func TestDuplicateOllamaReadyDoesNotOpenGateDuringMove(t *testing.T) {
 }
 
 func TestOwningOllamaReadyOpensGateAfterMove(t *testing.T) {
-	engineClient, engineServer := net.Pipe()
-	defer engineClient.Close()
-	defer engineServer.Close()
-	worker := &rpcWorker{peer: NewPeer(NewCodec(engineClient))}
-	go worker.peer.Serve(nil, nil)
+	h, _ := pendingOllama(t)
+	b := h.b
+	b.ollamaBackendPort.Store(11435)
+	serveOllamaJournaledMove(t, b, 11435, nil)
+	b.reconcileProxyPortOnReady(managedOllamaFacadePort)
+	if !isClosed(b.ollamaPortReady) || !b.managedOllamaFacade.Load() || b.ollamaBackendPort.Load() != 11436 {
+		t.Fatal("owning reconciler did not open the gate with the settled backend")
+	}
+}
 
-	b := &Broker{ollamaPortReady: make(chan struct{})}
-	b.managedOllamaFacade.Store(true)
-	b.managedOllamaBackend.Store(managedOllamaBackendStart + 1)
-	b.ollamaBackendPort.Store(managedOllamaBackendStart)
+func serveOllamaJournaledMove(t *testing.T, b *Broker, source int, status func() (any, string)) {
+	t.Helper()
+	worker, codec := newTestRPCWorkerPipe(t)
 	b.setEngineMgr(worker)
-	b.setProxy(&proxyProcess{})
-
 	go func() {
-		codec := NewCodec(engineServer)
-		msg, err := codec.Read()
-		if err == nil {
-			_ = codec.Respond(msg.ID, ollamaPortStatus{Port: managedOllamaBackendStart + 1})
+		for {
+			msg, err := codec.Read()
+			if err != nil {
+				return
+			}
+			switch msg.Method {
+			case "engine:status":
+				if status == nil {
+					_ = codec.RespondError(msg.ID, -32000, "unexpected status call")
+					continue
+				}
+				value, failure := status()
+				if failure != "" {
+					_ = codec.RespondError(msg.ID, -32000, failure)
+				} else {
+					_ = codec.Respond(msg.ID, value)
+				}
+			case "engine:saved-port":
+				_ = codec.Respond(msg.ID, map[string]int{"port": source})
+			case "internal:set-port":
+				result := fixtureOllamaJournaledMove(t, b, worker, source, msg.Params)
+				_ = codec.Respond(msg.ID, result)
+			}
 		}
 	}()
+}
 
-	b.reconcileProxyPortOnReady(managedOllamaFacadePort)
-	select {
-	case <-b.ollamaPortReady:
-	default:
-		t.Fatal("owning reconciler did not open the gate after a successful move")
+func fixtureOllamaJournaledMove(t *testing.T, b *Broker, worker *rpcWorker, source int, raw json.RawMessage) settings.ManagedPortResult {
+	t.Helper()
+	return fixtureOllamaJournaledResult(t, b, worker, source, raw, "")
+}
+
+func fixtureOllamaJournaledResult(t *testing.T, b *Broker, worker *rpcWorker, source int, raw json.RawMessage, failure settings.ManagedPortFailure) settings.ManagedPortResult {
+	t.Helper()
+	var move settings.ManagedPortMove
+	if json.Unmarshal(raw, &move) != nil || !move.Journaled || move.ExpectedSourcePort != source || move.ExpectedListenerPort != 0 {
+		t.Error("ready-time move did not use the saved source and journal")
+		return settings.ManagedPortResult{Reason: "unexpected fixture move"}
 	}
+	req := settings.Request{Engine: "ollama", RequestID: move.OperationID, SourcePort: source, Settings: settings.Config{ServerPort: move.Port}}
+	if err := b.handleManagedJournalRelay(t.Context(), worker, settings.Relay{Method: settings.BeginManagedMove, Request: req}); err != nil {
+		t.Error(err)
+		return settings.ManagedPortResult{Reason: "begin rejected"}
+	}
+	req.SourcePort = 0
+	if failure == settings.ManagedPortSaveFailed {
+		req.Settings.ServerPort = source
+	}
+	err := b.handleManagedJournalRelay(t.Context(), worker, settings.Relay{Method: settings.SettleManagedMove, Request: req})
+	if err != nil {
+		t.Error(err)
+	}
+	return settings.ManagedPortResult{Begun: true, Settled: err == nil, SavedPort: req.Settings.ServerPort, Failure: failure}
 }
 
 func TestEnginePortAssignmentRequest(t *testing.T) {
@@ -533,6 +576,9 @@ func TestNeedsOllamaPortGate(t *testing.T) {
 		{"engine:restart", `{"engine":"ollama"}`, true},
 		{"engine:status", `{"engine":"lmstudio"}`, false},
 		{"engine:models", `{"engine":"ollama"}`, false},
+		{"engine:repair", `{"engine":"ollama"}`, false},
+		{"engine:intent-status", `{}`, false},
+		{"engine:reset-intent", `{}`, false},
 		{"engine:status", `{`, false},
 	} {
 		if got := needsOllamaPortGate(tc.method, []byte(tc.params)); got != tc.want {

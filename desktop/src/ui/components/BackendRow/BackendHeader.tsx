@@ -6,6 +6,7 @@ import { Button, Flex, Stack, Switch, Text } from '@nvidia/foundations-react-cor
 import { Check, ContentCopy, ExpandMore, OpenInNew } from '@/ui/components/icons'
 import type { BackendInfo } from '@/ui/types/engine-info'
 import type { PlatformDisplayName } from '@/shared/types/platform'
+import { canInstallEngine } from '@/shared/utils/engines'
 import { InstallButton } from './InstallButton'
 import { DismissibleTooltip } from '@/ui/components/DismissibleTooltip/DismissibleTooltip'
 import {
@@ -211,7 +212,8 @@ export function BackendHeader({
                 (() => {
                     const missingPrereqs = (backend.prerequisites ?? []).filter(p => !p.installed)
                     const prereqsMet = missingPrereqs.length === 0
-                    const isStartDisabled = !prereqsMet && backend.processStatus !== 'running'
+                    const isStartDisabled =
+                        (!prereqsMet || backend.blocked) && backend.processStatus !== 'running'
 
                     const toggle = (
                         <Switch
@@ -224,7 +226,7 @@ export function BackendHeader({
                         />
                     )
 
-                    if (isStartDisabled) {
+                    if (isStartDisabled && !prereqsMet) {
                         return (
                             <DismissibleTooltip
                                 slotContent={
@@ -250,6 +252,7 @@ export function BackendHeader({
                 })()}
 
             {canInstall &&
+                canInstallEngine(backend) &&
                 !isUnavailable &&
                 !isTransitioning &&
                 backend.processStatus === 'not-installed' && (

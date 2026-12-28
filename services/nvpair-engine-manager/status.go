@@ -59,10 +59,15 @@ func (e *Executor) Detect(engine string) (bool, error) {
 	if binPath != "" {
 		st.binPath = binPath
 	}
+	wake := false
 	if changed {
 		st.revision++
+		wake = st.inspection.commit(st.inspectionBit, inspectionObserved)
 	}
 	st.mu.Unlock()
+	if wake {
+		st.inspection.kick()
+	}
 	return installed, nil
 }
 
@@ -96,7 +101,7 @@ func (e *Executor) statusWithContext(ctx context.Context, engine string, probePo
 		// (matching get-installed) rather than erroring, so status is
 		// consistent for the same engine across methods.
 		if m, ok := e.reg.Get(engine); ok {
-			return EngineStatus{Engine: engine, DisplayName: m.DisplayName}, nil
+			return e.withRecovery(EngineStatus{Engine: engine, DisplayName: m.DisplayName}, false), nil
 		}
 		return EngineStatus{}, err
 	}
@@ -123,7 +128,7 @@ func (e *Executor) statusWithContext(ctx context.Context, engine string, probePo
 			result := statusLocked(engine, st)
 			adopted := st.adopted
 			st.mu.Unlock()
-			return e.withCapabilities(result, st, adopted), nil
+			return e.withCapabilities(result, st, adopted, true), nil
 		}
 		key := statusProbeKey{revision: st.revision, port: port, explicit: probePort > 0}
 		if st.statusRuns == nil {
@@ -173,7 +178,7 @@ func (e *Executor) statusWithContext(ctx context.Context, engine string, probePo
 			result := statusLocked(engine, st)
 			adopted := st.adopted
 			st.mu.Unlock()
-			return e.withCapabilities(result, st, adopted), nil
+			return e.withCapabilities(result, st, adopted, false), nil
 		}
 		return e.snapshot(engine, st), nil
 	}
@@ -206,19 +211,20 @@ func (e *Executor) Errors() []serviceError {
 func (e *Executor) snapshot(engine string, st *engineState) EngineStatus {
 	st.mu.Lock()
 	result := statusLocked(engine, st)
-	adopted := st.adopted
+	adopted, inProgress := st.adopted, st.opDone != nil
 	st.mu.Unlock()
-	return e.withCapabilities(result, st, adopted)
+	return e.withCapabilities(result, st, adopted, inProgress)
 }
 
 // Capability derivation may probe installation markers and executable paths.
 // Keep that I/O outside mu and use the live platform, not the registry original.
-func (e *Executor) withCapabilities(result EngineStatus, st *engineState, adopted bool) EngineStatus {
+func (e *Executor) withCapabilities(result EngineStatus, st *engineState, adopted, inProgress bool) EngineStatus {
 	plat, installDir := st.platformSnapshot()
 	result.Capabilities = capabilitiesForPlatform(st.manifest, plat, runtime.GOOS, adopted, installDir)
-	return result
+	return e.withRecovery(result, inProgress)
 }
 
+// statusLocked copies runtime facts only. Recovery inspection runs outside mu.
 func statusLocked(engine string, st *engineState) EngineStatus {
 	return EngineStatus{
 		Engine:      engine,
@@ -245,6 +251,12 @@ func (e *Executor) refreshPassiveStatus(engine string, st *engineState, key stat
 	}()
 	defer run.cancel()
 	ctx := run.ctx
+
+	// Pending recovery makes install markers and external listeners unfit
+	// for adoption. Leave the already-known running state untouched.
+	if recoveryPending(engineRecord(e.baseDir, engine)) {
+		return
+	}
 
 	st.mu.Lock()
 	if st.opDone != nil || st.revision != key.revision {
@@ -281,6 +293,10 @@ func (e *Executor) refreshPassiveStatus(engine string, st *engineState, key stat
 	}
 	if ctx.Err() != nil {
 		run.err = ctx.Err()
+		return
+	}
+	// Another PAIR process can change the record while the probe is in flight.
+	if recoveryPending(engineRecord(e.baseDir, engine)) {
 		return
 	}
 
@@ -343,13 +359,21 @@ func (e *Executor) refreshPassiveStatus(engine string, st *engineState, key stat
 		}
 	}
 	after := statusLocked(engine, st)
-	if before != after || oldBinPath != st.binPath || oldAdopted != st.adopted {
+	selectionChanged := before.Installed != after.Installed || oldBinPath != st.binPath || oldAdopted != st.adopted
+	if before != after || selectionChanged {
 		st.revision++
+	}
+	wake := false
+	if selectionChanged {
+		wake = st.inspection.commit(st.inspectionBit, inspectionObserved)
 	}
 	// Committed here, past the staleness check above, so a probe that was in
 	// flight across a lifecycle operation cannot leave its refusal behind.
 	st.refusal = refusal
 	st.mu.Unlock()
+	if wake {
+		st.inspection.kick()
+	}
 	if emit {
 		e.emitState(engine)
 	}

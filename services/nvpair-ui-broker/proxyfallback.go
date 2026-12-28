@@ -5,8 +5,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"slices"
+	"time"
 )
 
 // Called under the target engine's port-operation serialiser. Snapshot local
@@ -46,23 +49,38 @@ func (b *Broker) proxyFallbackExclusions(engine string, excluded []int) []int {
 			}
 		}
 	}
-	if b.getEngineMgr() != nil {
+	// The control peer can disconnect before the process is reaped.
+	if em := b.getEngineMgr(); em != nil && !em.disconnected() {
 		var configured struct {
 			Engines []struct {
 				Port int `json:"port"`
 			} `json:"engines"`
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), rpcWorkerCallTimeout)
-		err := b.settingsWorkerCall(ctx, "engine:configured-ports", nil, &configured)
-		cancel()
-		if err != nil {
-			slog.Warn("cannot verify configured engine ports for proxy fallback", "engine", engine, "err", err)
-			// No safe candidate is proven. Do not probe arbitrary ports on a
-			// failed inventory read; the next supervised attempt can retry.
-			return nil
+		ctx := context.Background()
+		if deadline := b.settingsApplyWorkDeadline.Load(); deadline != 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, time.Unix(0, deadline))
+			defer cancel()
 		}
-		for _, configuredEngine := range configured.Engines {
-			excluded = append(excluded, configuredEngine.Port)
+		// Call imposes rpcWorkerCallTimeout. Use the same peer throughout so
+		// a replacement manager cannot change how this call's error is handled.
+		result, rpcErr, err := em.Call(ctx, "engine:configured-ports", settingsJSON(nil))
+		if err == nil {
+			if rpcErr != nil {
+				err = errors.New(rpcErr.Message)
+			} else {
+				err = json.Unmarshal(result, &configured)
+			}
+		}
+		if err == nil {
+			for _, configuredEngine := range configured.Engines {
+				excluded = append(excluded, configuredEngine.Port)
+			}
+		} else if !errors.Is(err, errPeerClosed) || !em.disconnected() {
+			slog.Warn("cannot verify configured engine ports for proxy fallback", "engine", engine, "err", err)
+			// A live manager with an unsuccessful inventory read supplies no
+			// safe candidate. The next supervised attempt can retry.
+			return nil
 		}
 	}
 	return excluded

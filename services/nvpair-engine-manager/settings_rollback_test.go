@@ -24,17 +24,17 @@ func TestSettingsRollbackNeverWidensPreviousBind(t *testing.T) {
 	capture := filepath.Join(t.TempDir(), "environment.json")
 	st.plat.Runtime.Bind = "0.0.0.0"
 	st.plat.Runtime.Env["PAIR_TEST_ENV_FILE"] = capture
-	if err := e.StartWith(context.Background(), "fake", startOpts{Bind: "127.0.0.1"}); err != nil {
+	if err := e.StartWith(context.Background(), "ollama", startOpts{Bind: "127.0.0.1"}); err != nil {
 		t.Fatal(err)
 	}
 	request := settingsRequest(t, e)
 	request.Settings.LaunchText += " --parallel 3"
-	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: request.Settings}, func(_ context.Context, rollback bool) error {
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(_ context.Context, rollback bool) error {
 		if rollback {
 			return nil
 		}
 		return fmt.Errorf("bind failed")
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil || !result.Running {
 		t.Fatal("previous running state not restored")
 	}
@@ -50,7 +50,7 @@ func TestSettingsRollbackNeverWidensPreviousBind(t *testing.T) {
 
 func TestSettingsRollbackSurvivesApplyCancellation(t *testing.T) {
 	e := settingsExecutor(t, false)
-	if err := e.Start(context.Background(), "fake"); err != nil {
+	if err := e.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
 	request := settingsRequest(t, e)
@@ -58,13 +58,13 @@ func TestSettingsRollbackSurvivesApplyCancellation(t *testing.T) {
 	request.Settings.LaunchText += " --parallel 3"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	result, err := e.ConfigureLaunch(ctx, settings.Configure{Engine: "fake", Settings: request.Settings}, func(callbackCtx context.Context, rollback bool) error {
+	result, err := e.ConfigureLaunch(ctx, settings.Configure{Engine: "ollama", Settings: request.Settings}, func(callbackCtx context.Context, rollback bool) error {
 		if rollback {
 			return callbackCtx.Err()
 		}
 		cancel()
 		return ctx.Err()
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil || !result.Running || result.LaunchText != previous.LaunchText || !strings.Contains(err.Error(), "previous settings were restored") {
 		t.Fatal("cancellation abandoned compensation")
 	}
@@ -72,13 +72,13 @@ func TestSettingsRollbackSurvivesApplyCancellation(t *testing.T) {
 
 func TestSettingsRollbackPersistenceFailureLeavesEngineStopped(t *testing.T) {
 	e := settingsExecutor(t, false)
-	if err := e.Start(context.Background(), "fake"); err != nil {
+	if err := e.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
 	request := settingsRequest(t, e)
 	request.Settings.LaunchText += " --parallel 3"
-	path := filepath.Join(e.overrideDir, "fake.json")
-	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: request.Settings}, func(_ context.Context, rollback bool) error {
+	path := filepath.Join(e.overrideDir, "ollama.json")
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(_ context.Context, rollback bool) error {
 		if rollback {
 			return nil
 		}
@@ -94,7 +94,7 @@ func TestSettingsRollbackPersistenceFailureLeavesEngineStopped(t *testing.T) {
 			t.Fatal(err)
 		}
 		return fmt.Errorf("bind failed")
-	})
+	}, allowAdmit, allowSettle)
 	if err == nil || result.Running || !strings.Contains(err.Error(), "restoration failed") {
 		t.Fatal("failed persistence compensation restarted the engine or reported success")
 	}
@@ -109,14 +109,14 @@ func TestSettingsApplyRestoresPreviousState(t *testing.T) {
 			request := settingsRequest(t, e)
 			if point != "persist" {
 				request.Settings.LaunchText += " --parallel 2"
-				if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: request.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+				if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := e.Start(context.Background(), "fake"); err != nil {
+			if err := e.Start(context.Background(), "ollama"); err != nil {
 				t.Fatal(err)
 			}
-			before, err := e.LaunchSettings("fake")
+			before, err := e.LaunchSettings("ollama")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -128,16 +128,25 @@ func TestSettingsApplyRestoresPreviousState(t *testing.T) {
 				}
 				defer os.Chmod(parent, 0700)
 			}
-			path := filepath.Join(e.overrideDir, "fake.json")
+			path := filepath.Join(e.overrideDir, "ollama.json")
 			saved, err := os.ReadFile(path)
 			savedExists := err == nil
 			if err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
-			next, err := freePort()
+			// Both are held until every port is chosen, so the engine that listens
+			// elsewhere in the readiness case cannot get the requested one.
+			requested, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer requested.Close()
+			elsewhere, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer elsewhere.Close()
+			next, elsewhereAddr := requested.Addr().(*net.TCPAddr).Port, elsewhere.Addr().String()
 			request.Settings.ServerPort = next
 			proxy, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -149,15 +158,17 @@ func TestSettingsApplyRestoresPreviousState(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			_ = requested.Close()
+			_ = elsewhere.Close()
 			request.Settings.LaunchText += " --parallel 3"
 			switch point {
 			case "start":
 				request.Settings.LaunchText += " --fail-launch private-value"
 			case "readiness":
-				request.Settings.LaunchText = "FAKE_ADDR=127.0.0.1:0 " + request.Settings.LaunchText
+				request.Settings.LaunchText = "FAKE_ADDR=" + elsewhereAddr + " " + request.Settings.LaunchText
 				settingsState(t, e).plat.Runtime.Ready.TimeoutS = 1
 			}
-			result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: request.Settings}, func(_ context.Context, rollback bool) error {
+			result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: request.Settings}, func(_ context.Context, rollback bool) error {
 				port := request.Settings.ProxyPort
 				if rollback {
 					if point == "rollback" {
@@ -186,7 +197,7 @@ func TestSettingsApplyRestoresPreviousState(t *testing.T) {
 					return fmt.Errorf("private-value")
 				}
 				return nil
-			})
+			}, allowAdmit, allowSettle)
 			if err == nil {
 				t.Fatal("failed apply reported success")
 			}
@@ -218,7 +229,7 @@ func TestSettingsApplyRestoresPreviousState(t *testing.T) {
 			if (readErr != nil && !os.IsNotExist(readErr)) || (readErr == nil) != savedExists || !bytes.Equal(saved, after) {
 				t.Error("previous persisted configuration not restored exactly")
 			}
-			if errs := e.Errors(); hasErr(errs, startFailedID("fake")) || hasErr(errs, exitedID("fake")) {
+			if errs := e.Errors(); hasErr(errs, startFailedID("ollama")) || hasErr(errs, exitedID("ollama")) {
 				t.Error("duplicate lifecycle error")
 			}
 		})

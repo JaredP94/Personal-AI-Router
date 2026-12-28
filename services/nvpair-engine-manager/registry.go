@@ -446,19 +446,148 @@ func (r *Registry) LoadFS(fsys fs.FS, root string) error {
 }
 
 func (r *Registry) addManifest(src string, data []byte) (string, error) {
+	m, err := parseManifest(src, data)
+	if err != nil {
+		return "", err
+	}
+	r.engines[m.Engine] = m
+	return m.Engine, nil
+}
+
+func parseManifest(src string, data []byte) (*Manifest, error) {
 	merged, err := applyPlatformDefaults(data)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", src, err)
+		return nil, fmt.Errorf("%s: %w", src, err)
 	}
 	var m Manifest
 	if err := json.Unmarshal(merged, &m); err != nil {
-		return "", fmt.Errorf("%s: invalid JSON: %w", src, err)
+		return nil, fmt.Errorf("%s: invalid JSON: %w", src, err)
 	}
 	if err := m.Validate(); err != nil {
-		return "", fmt.Errorf("%s: %w", src, err)
+		return nil, fmt.Errorf("%s: %w", src, err)
 	}
-	r.engines[m.Engine] = &m
-	return m.Engine, nil
+	return &m, nil
+}
+
+// isManifestFile is the loader's rule for which directory entries it reads.
+func isManifestFile(e fs.DirEntry) bool {
+	return !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".json")
+}
+
+// namedEngine is the engine an override file says it is for.
+func namedEngine(data []byte) (string, error) {
+	var named struct {
+		Engine string `json:"engine"`
+	}
+	err := json.Unmarshal(data, &named)
+	return named.Engine, err
+}
+
+// otherOverrideNames reports whether a file other than <engine>.json in dir
+// would be loaded for engine by LoadOverrideDir. On a case-insensitive volume,
+// an entry whose name differs only in case and is the same file as
+// <engine>.json counts as the engine's own file. A file that cannot be read
+// or fails the loader's merge or manifest validation does not count.
+func (r *Registry) otherOverrideNames(dir, engine string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	ownName := engine + ".json"
+	var ownInfo os.FileInfo
+	ownInfoTried := false
+	for _, e := range entries {
+		if !isManifestFile(e) {
+			continue
+		}
+		name := e.Name()
+		if name == ownName {
+			continue
+		}
+		if strings.EqualFold(name, ownName) {
+			if !ownInfoTried {
+				ownInfoTried = true
+				ownInfo, _ = os.Stat(filepath.Join(dir, ownName))
+			}
+			if ownInfo != nil {
+				if info, err := os.Stat(filepath.Join(dir, name)); err == nil && os.SameFile(ownInfo, info) {
+					continue
+				}
+			}
+		}
+		p := filepath.Join(dir, name)
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		merged, err := r.mergeOntoBundled(data)
+		if err != nil {
+			continue
+		}
+		m, err := parseManifest(p, merged)
+		if err != nil {
+			continue
+		}
+		if m.Engine == engine {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// resolveOverride returns the host runtime that <engine>.json in dir gives over
+// the bundled manifest; a missing file means the bundled values. The loader
+// applies every valid file naming the engine, so when another one would be
+// loaded, that file alone says nothing about memory: found is false, as it is
+// when neither a file nor a bundled manifest says anything about the engine.
+func (r *Registry) resolveOverride(dir, engine string) (rt Runtime, found bool, err error) {
+	if other, err := r.otherOverrideNames(dir, engine); err != nil || other {
+		return Runtime{}, false, err
+	}
+	data, ok := r.bundledRaw[engine]
+	path := filepath.Join(dir, engine+".json")
+	override, err := os.ReadFile(path)
+	switch {
+	case os.IsNotExist(err):
+		if !ok {
+			return Runtime{}, false, nil
+		}
+	case err != nil:
+		return Runtime{}, false, err
+	default:
+		name, err := namedEngine(override)
+		if err != nil {
+			return Runtime{}, false, err
+		}
+		if name != engine {
+			return Runtime{}, false, errors.New("override names another engine")
+		}
+		// A null block would erase the bundled values instead of keeping them.
+		var parts map[string]any
+		if err := json.Unmarshal(override, &parts); err != nil {
+			return Runtime{}, false, err
+		}
+		for _, key := range []string{"runtime", "platforms"} {
+			if _, err := overrideObject(parts, key); err != nil {
+				return Runtime{}, false, err
+			}
+		}
+		if data, err = r.mergeOntoBundled(override); err != nil {
+			return Runtime{}, false, err
+		}
+	}
+	m, err := parseManifest(path, data)
+	if err != nil {
+		return Runtime{}, false, err
+	}
+	platform, ok := m.HostPlatform()
+	if !ok {
+		return Runtime{}, false, errors.New("no platform for this host")
+	}
+	return platform.Runtime, true, nil
 }
 
 // LoadOverrideDir overlays per-user manifests from a config directory onto
@@ -480,7 +609,7 @@ func (r *Registry) LoadOverrideDir(dir string) error {
 	}
 	sort.Slice(entries, func(a, b int) bool { return entries[a].Name() < entries[b].Name() })
 	for _, e := range entries {
-		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".json") {
+		if !isManifestFile(e) {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())

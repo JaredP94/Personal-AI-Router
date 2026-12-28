@@ -91,13 +91,8 @@ func (s *controlServer) handleInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.streamOp(w, r, req.OpID, req.Engine, "install", func(ctx context.Context) (streamFrame, error) {
-		if err := s.exec.Install(ctx, req.Engine); err != nil {
+		if err := s.exec.Install(ctx, req.Engine, req.Start, startOpts{}); err != nil {
 			return streamFrame{}, err
-		}
-		if req.Start {
-			if err := s.exec.StartWith(ctx, req.Engine, startOpts{}); err != nil {
-				return streamFrame{}, err
-			}
 		}
 		st, err := s.exec.Status(req.Engine)
 		if err != nil {
@@ -233,7 +228,11 @@ func (s *controlServer) streamOp(w http.ResponseWriter, r *http.Request, opID, e
 			}
 			frame := res.frame
 			if res.err != nil {
-				frame = streamFrame{Type: "error", OpID: opID, Engine: engine, Op: op, Message: res.err.Error()}
+				message := res.err.Error()
+				if op == "install" {
+					message = s.exec.lifecycleMessage(engine, res.err)
+				}
+				frame = streamFrame{Type: "error", OpID: opID, Engine: engine, Op: op, Message: message}
 				var te *toolError
 				if errors.As(res.err, &te) {
 					frame.Code = te.Code

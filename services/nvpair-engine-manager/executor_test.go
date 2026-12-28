@@ -30,7 +30,7 @@ import (
 func testEngineManifest(bin string) *Manifest {
 	key := runtime.GOOS + "/" + runtime.GOARCH
 	return &Manifest{
-		Engine:          "fake",
+		Engine:          "ollama",
 		DisplayName:     "Fake Engine",
 		ManifestVersion: 1,
 		Platforms: map[string]Platform{
@@ -56,7 +56,7 @@ func newTestExecutor(t *testing.T, m *Manifest) *Executor {
 	t.Helper()
 	reg := NewRegistry()
 	reg.engines[m.Engine] = m
-	return reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, t.TempDir()))
+	return reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, privateDir(t)))
 }
 
 func responseHeaderTimeout(t *testing.T, client *http.Client) time.Duration {
@@ -98,7 +98,7 @@ func TestActionDeclaredTimeoutBoundsResponseHeaders(t *testing.T) {
 	port, _ := strconv.Atoi(u.Port())
 
 	m := testEngineManifest(fakeEngineForTest(t))
-	m.Engine = "other"
+	m.Engine = "ollama"
 	platform := m.Platforms[runtime.GOOS+"/"+runtime.GOARCH]
 	platform.Runtime.Port = port
 	m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = platform
@@ -108,16 +108,16 @@ func TestActionDeclaredTimeoutBoundsResponseHeaders(t *testing.T) {
 	}
 	ex := newTestExecutor(t, m)
 	ex.client = newEngineHTTPClient(20 * time.Millisecond)
-	st, err := ex.state("other")
+	st, err := ex.state("ollama")
 	if err != nil {
 		t.Fatal(err)
 	}
 	st.running = true
 
-	if _, err := ex.Action(context.Background(), "other", "chat", json.RawMessage(`{"model":"tiny"}`)); err != nil {
+	if _, err := ex.Action(context.Background(), "ollama", "chat", json.RawMessage(`{"model":"tiny"}`)); err != nil {
 		t.Fatalf("an action declaring timeout_s was cut off by the default budget: %v", err)
 	}
-	if _, err := ex.Action(context.Background(), "other", "delete_model", json.RawMessage(`{"name":"tiny"}`)); err == nil || !strings.Contains(err.Error(), "timeout awaiting response headers") {
+	if _, err := ex.Action(context.Background(), "ollama", "delete_model", json.RawMessage(`{"name":"tiny"}`)); err == nil || !strings.Contains(err.Error(), "timeout awaiting response headers") {
 		t.Fatalf("ordinary action error = %v, want bounded response-header timeout", err)
 	}
 }
@@ -156,9 +156,9 @@ func TestActionTimeoutValidation(t *testing.T) {
 func TestEngineLifecycle(t *testing.T) {
 	ex := newTestExecutor(t, testEngineManifest(fakeEngineForTest(t)))
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
 
-	installed, err := ex.Detect("fake")
+	installed, err := ex.Detect("ollama")
 	if err != nil {
 		t.Fatalf("detect: %v", err)
 	}
@@ -166,10 +166,10 @@ func TestEngineLifecycle(t *testing.T) {
 		t.Fatalf("expected fake engine to be detected (bin=%s)", fakeEngineForTest(t))
 	}
 
-	if err := ex.Start(ctx, "fake"); err != nil {
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	st, _ := ex.Status("fake")
+	st, _ := ex.Status("ollama")
 	if !st.Running || !st.Healthy {
 		t.Fatalf("expected running+healthy, got %+v", st)
 	}
@@ -177,7 +177,7 @@ func TestEngineLifecycle(t *testing.T) {
 		t.Fatalf("expected a non-zero port, got %+v", st)
 	}
 
-	res, err := ex.Action(ctx, "fake", "list_models", nil)
+	res, err := ex.Action(ctx, "ollama", "list_models", nil)
 	if err != nil {
 		t.Fatalf("action: %v", err)
 	}
@@ -185,10 +185,10 @@ func TestEngineLifecycle(t *testing.T) {
 		t.Fatalf("unexpected action result: %s", res)
 	}
 
-	if err := ex.Stop("fake"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
-	st, _ = ex.Status("fake")
+	st, _ = ex.Status("ollama")
 	if st.Running {
 		t.Fatalf("expected stopped, got %+v", st)
 	}
@@ -249,7 +249,7 @@ func TestCrashThenExternalServiceIsAdoptedWithoutRespawn(t *testing.T) {
 
 func TestActionRequiresRunning(t *testing.T) {
 	ex := newTestExecutor(t, testEngineManifest(fakeEngineForTest(t)))
-	if _, err := ex.Action(context.Background(), "fake", "list_models", nil); err == nil {
+	if _, err := ex.Action(context.Background(), "ollama", "list_models", nil); err == nil {
 		t.Fatal("expected error: action on a non-running engine")
 	}
 }
@@ -263,12 +263,12 @@ func TestStartUnknownEngine(t *testing.T) {
 
 func TestStartPortOverride(t *testing.T) {
 	ex := newTestExecutor(t, testEngineManifest(fakeEngineForTest(t))) // manifest Port is 0
-	t.Cleanup(func() { _ = ex.Stop("fake") })
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
 	const want = 17777
-	if err := ex.StartWith(context.Background(), "fake", startOpts{Port: want}); err != nil {
+	if err := ex.StartWith(context.Background(), "ollama", startOpts{Port: want}); err != nil {
 		t.Fatalf("start with port override: %v", err)
 	}
-	st, _ := ex.Status("fake")
+	st, _ := ex.Status("ollama")
 	if st.Port != want {
 		t.Fatalf("expected port %d, got %d", want, st.Port)
 	}
@@ -405,7 +405,7 @@ func TestInstallAdoptsExternalServiceWithoutDownloading(t *testing.T) {
 
 	key := runtime.GOOS + "/" + runtime.GOARCH
 	m := &Manifest{
-		Engine: "external-install", DisplayName: "External Install", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "External Install", ManifestVersion: 1,
 		Platforms: map[string]Platform{
 			key: {
 				Detect:  []string{filepath.Join(t.TempDir(), "missing"+exeExt())},
@@ -421,9 +421,9 @@ func TestInstallAdoptsExternalServiceWithoutDownloading(t *testing.T) {
 	reg := NewRegistry()
 	reg.engines[m.Engine] = m
 	var methods []string
-	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(method string, _ any) { methods = append(methods, method) }, t.TempDir()))
+	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(method string, _ any) { methods = append(methods, method) }, privateDir(t)))
 
-	if err := ex.Install(context.Background(), m.Engine); err != nil {
+	if err := ex.Install(context.Background(), m.Engine, false, startOpts{}); err != nil {
 		t.Fatalf("install should adopt the external service: %v", err)
 	}
 	if got := downloads.Load(); got != 0 {
@@ -465,7 +465,7 @@ func TestInstallDoesNotOverwriteUnknownListener(t *testing.T) {
 
 	key := runtime.GOOS + "/" + runtime.GOARCH
 	m := &Manifest{
-		Engine: "occupied", DisplayName: "Expected Engine", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Expected Engine", ManifestVersion: 1,
 		Platforms: map[string]Platform{key: {
 			Detect:  []string{filepath.Join(t.TempDir(), "missing"+exeExt())},
 			Install: &Install{Fetch: &Fetch{URL: downloadSrv.URL}},
@@ -475,7 +475,7 @@ func TestInstallDoesNotOverwriteUnknownListener(t *testing.T) {
 		}},
 	}
 	ex := newTestExecutor(t, m)
-	err := ex.Install(context.Background(), m.Engine)
+	err := ex.Install(context.Background(), m.Engine, false, startOpts{})
 	if err == nil || !strings.Contains(err.Error(), "occupied") {
 		t.Fatalf("install over an unknown listener error = %v, want occupied", err)
 	}
@@ -503,7 +503,7 @@ func TestCommandModeMissingCLIInstallsDespiteLiveAPI(t *testing.T) {
 
 	key := runtime.GOOS + "/" + runtime.GOARCH
 	m := &Manifest{
-		Engine: "missing-cli", DisplayName: "Missing CLI", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Missing CLI", ManifestVersion: 1,
 		Platforms: map[string]Platform{key: {
 			Detect:  []string{cli},
 			Install: &Install{Run: []string{fakeEngineForTest(t), "touch", cli}},
@@ -517,7 +517,7 @@ func TestCommandModeMissingCLIInstallsDespiteLiveAPI(t *testing.T) {
 	if st, err := ex.Status(m.Engine); err != nil || st.Installed || st.Running {
 		t.Fatalf("live API without CLI status = %+v, err=%v; want not installed", st, err)
 	}
-	if err := ex.Install(context.Background(), m.Engine); err != nil {
+	if err := ex.Install(context.Background(), m.Engine, false, startOpts{}); err != nil {
 		t.Fatalf("install missing command-mode CLI: %v", err)
 	}
 	if !fileExists(cli) {
@@ -570,7 +570,7 @@ func TestAdoptedExternalLivenessIsTruthful(t *testing.T) {
 
 	key := runtime.GOOS + "/" + runtime.GOARCH
 	m := &Manifest{
-		Engine: "external-liveness", DisplayName: "External Liveness", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "External Liveness", ManifestVersion: 1,
 		Platforms: map[string]Platform{key: {
 			Detect: []string{filepath.Join(t.TempDir(), "missing"+exeExt())},
 			Runtime: Runtime{Port: port, Ready: &Probe{
@@ -624,7 +624,7 @@ func TestProxyFacadeCannotIdentifyAsOllama(t *testing.T) {
 	if st, err := ex.Status("ollama"); err != nil || st.Installed || st.Running || st.Healthy {
 		t.Fatalf("proxy facade was adopted: status=%+v err=%v", st, err)
 	}
-	if err := ex.Install(context.Background(), "ollama"); err == nil || !strings.Contains(err.Error(), "occupied") {
+	if err := ex.Install(context.Background(), "ollama", false, startOpts{}); err == nil || !strings.Contains(err.Error(), "occupied") {
 		t.Fatalf("install over proxy facade error = %v", err)
 	}
 	if err := ex.Start(context.Background(), "ollama"); err == nil || !strings.Contains(err.Error(), "occupied") {
@@ -681,7 +681,7 @@ func TestPreviouslyAdoptedForeignReplacementFailsClosed(t *testing.T) {
 	if err := ex.Start(context.Background(), "ollama"); err == nil || !strings.Contains(err.Error(), "occupied") {
 		t.Fatalf("Start accepted foreign replacement: %v", err)
 	}
-	if err := ex.Install(context.Background(), "ollama"); err == nil || !strings.Contains(err.Error(), "occupied") {
+	if err := ex.Install(context.Background(), "ollama", false, startOpts{}); err == nil || !strings.Contains(err.Error(), "occupied") {
 		t.Fatalf("Install accepted foreign replacement: %v", err)
 	}
 }
@@ -690,8 +690,8 @@ func TestPreviouslyAdoptedForeignReplacementFailsClosed(t *testing.T) {
 // engine started without an executor process handle. Uninstall must reconcile
 // and reclaim that exact managed image before deleting it.
 func TestUninstallTerminatesRunningInstance(t *testing.T) {
-	baseDir := t.TempDir()
-	bin := filepath.Join(baseDir, "fake", "fakeu"+strconv.Itoa(os.Getpid())+exeExt())
+	baseDir := privateDir(t)
+	bin := filepath.Join(baseDir, "ollama", "fakeu"+strconv.Itoa(os.Getpid())+exeExt())
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -724,10 +724,10 @@ func TestUninstallTerminatesRunningInstance(t *testing.T) {
 	reg := NewRegistry()
 	reg.engines[m.Engine] = m
 	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, baseDir))
-	if err := ex.Uninstall(context.Background(), "fake"); err != nil {
+	if err := ex.Uninstall(context.Background(), "ollama"); err != nil {
 		t.Fatalf("uninstall: %v", err)
 	}
-	if ok, _ := ex.Detect("fake"); ok {
+	if ok, _ := ex.Detect("ollama"); ok {
 		t.Fatal("engine still detected after uninstall")
 	}
 	if portServing(port) {
@@ -736,9 +736,9 @@ func TestUninstallTerminatesRunningInstance(t *testing.T) {
 }
 
 func TestUninstallDoesNotKillExternalSameNameProcess(t *testing.T) {
-	baseDir := t.TempDir()
+	baseDir := privateDir(t)
 	name := "fakeu" + strconv.Itoa(os.Getpid()) + exeExt()
-	managedBin := filepath.Join(baseDir, "fake", name)
+	managedBin := filepath.Join(baseDir, "ollama", name)
 	externalBin := filepath.Join(t.TempDir(), name)
 	if err := os.MkdirAll(filepath.Dir(managedBin), 0o755); err != nil {
 		t.Fatal(err)
@@ -804,8 +804,8 @@ func TestUninstallRefusesExternalProcessEngine(t *testing.T) {
 }
 
 func TestUninstallRefusesUnidentifiedLiveListener(t *testing.T) {
-	baseDir := t.TempDir()
-	managedBin := filepath.Join(baseDir, "fake", "fake"+exeExt())
+	baseDir := privateDir(t)
+	managedBin := filepath.Join(baseDir, "ollama", "fake"+exeExt())
 	if err := os.MkdirAll(filepath.Dir(managedBin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -871,7 +871,7 @@ func TestDownloadVerify(t *testing.T) {
 	ex := newTestExecutor(t, testEngineManifest(fakeEngineForTest(t)))
 	ctx := context.Background()
 
-	p, err := ex.download(ctx, "fake", &Fetch{URL: srv.URL + "/installer.ps1", SHA256: good})
+	p, err := ex.download(ctx, "ollama", &Fetch{URL: srv.URL + "/installer.ps1", SHA256: good})
 	if err != nil {
 		t.Fatalf("download (ok): %v", err)
 	}
@@ -884,7 +884,7 @@ func TestDownloadVerify(t *testing.T) {
 		t.Fatalf("downloaded content mismatch")
 	}
 
-	if _, err := ex.download(ctx, "fake", &Fetch{URL: srv.URL + "/installer.ps1", SHA256: "deadbeef"}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+	if _, err := ex.download(ctx, "ollama", &Fetch{URL: srv.URL + "/installer.ps1", SHA256: "deadbeef"}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("expected checksum mismatch, got %v", err)
 	}
 
@@ -892,7 +892,7 @@ func TestDownloadVerify(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer notFound.Close()
-	if _, err := ex.download(ctx, "fake", &Fetch{URL: notFound.URL, SHA256: good}); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+	if _, err := ex.download(ctx, "ollama", &Fetch{URL: notFound.URL, SHA256: good}); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
 		t.Fatalf("expected HTTP 404, got %v", err)
 	}
 }
@@ -906,7 +906,7 @@ func TestInstallRefusesAdmin(t *testing.T) {
 	m.Platforms[key] = p
 
 	ex := newTestExecutor(t, m)
-	err := ex.Install(context.Background(), "fake")
+	err := ex.Install(context.Background(), "ollama", false, startOpts{})
 	if err == nil || !strings.Contains(err.Error(), "refused") {
 		t.Fatalf("expected admin-install refusal, got %v", err)
 	}
@@ -915,8 +915,8 @@ func TestInstallRefusesAdmin(t *testing.T) {
 func TestEngineUninstall(t *testing.T) {
 	// Copy the fake engine so uninstall can delete the copy without
 	// disturbing the shared build artifact other tests rely on.
-	baseDir := t.TempDir()
-	binCopy := filepath.Join(baseDir, "fake", "fake"+exeExt())
+	baseDir := privateDir(t)
+	binCopy := filepath.Join(baseDir, "ollama", "fake"+exeExt())
 	if err := os.MkdirAll(filepath.Dir(binCopy), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -932,13 +932,13 @@ func TestEngineUninstall(t *testing.T) {
 	reg := NewRegistry()
 	reg.engines[m.Engine] = m
 	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, baseDir))
-	if ok, _ := ex.Detect("fake"); !ok {
+	if ok, _ := ex.Detect("ollama"); !ok {
 		t.Fatal("expected installed before uninstall")
 	}
-	if err := ex.Uninstall(context.Background(), "fake"); err != nil {
+	if err := ex.Uninstall(context.Background(), "ollama"); err != nil {
 		t.Fatalf("uninstall: %v", err)
 	}
-	if ok, _ := ex.Detect("fake"); ok {
+	if ok, _ := ex.Detect("ollama"); ok {
 		t.Fatal("expected not-installed after uninstall")
 	}
 }
@@ -946,7 +946,7 @@ func TestEngineUninstall(t *testing.T) {
 func TestUninstallNoOpWhenAbsent(t *testing.T) {
 	m := testEngineManifest(filepath.Join(t.TempDir(), "absent"+exeExt()))
 	ex := newTestExecutor(t, m)
-	if err := ex.Uninstall(context.Background(), "fake"); err != nil {
+	if err := ex.Uninstall(context.Background(), "ollama"); err != nil {
 		t.Fatalf("uninstall of an absent engine should be a no-op, got %v", err)
 	}
 }
@@ -997,7 +997,7 @@ func TestCommandModeLifecycle(t *testing.T) {
 
 	key := runtime.GOOS + "/" + runtime.GOARCH
 	m := &Manifest{
-		Engine: "daemon", DisplayName: "Daemon Engine", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Daemon Engine", ManifestVersion: 1,
 		Platforms: map[string]Platform{
 			key: {
 				Detect: []string{fakeEngineForTest(t)},
@@ -1014,24 +1014,24 @@ func TestCommandModeLifecycle(t *testing.T) {
 	}
 	ex := newTestExecutor(t, m)
 
-	if err := ex.Start(context.Background(), "daemon"); err != nil {
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if !fileExists(startMarker) {
 		t.Fatal("expected the start command to have run")
 	}
-	st, _ := ex.Status("daemon")
+	st, _ := ex.Status("ollama")
 	if !st.Running || !st.Healthy {
 		t.Fatalf("expected running+healthy, got %+v", st)
 	}
 
-	if err := ex.Stop("daemon"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 	if !fileExists(stopMarker) {
 		t.Fatal("expected the stop command to have run")
 	}
-	st, _ = ex.Status("daemon")
+	st, _ = ex.Status("ollama")
 	if st.Running {
 		t.Fatalf("expected stopped, got %+v", st)
 	}
@@ -1044,7 +1044,7 @@ func TestCmdAction(t *testing.T) {
 	m.Actions["echo"] = Action{Cmd: []string{fakeEngineForTest(t), "echo", "{model}"}}
 	ex := newTestExecutor(t, m)
 
-	res, err := ex.Action(context.Background(), "fake", "echo", json.RawMessage(`{"model":"llama3"}`))
+	res, err := ex.Action(context.Background(), "ollama", "echo", json.RawMessage(`{"model":"llama3"}`))
 	if err != nil {
 		t.Fatalf("cmd action: %v", err)
 	}
@@ -1067,7 +1067,7 @@ func TestStartAdoptsAlreadyRunning(t *testing.T) {
 
 	key := runtime.GOOS + "/" + runtime.GOARCH
 	m := &Manifest{
-		Engine: "adopt", DisplayName: "Adopt", ManifestVersion: 1,
+		Engine: "ollama", DisplayName: "Adopt", ManifestVersion: 1,
 		Platforms: map[string]Platform{
 			key: {
 				Detect: []string{filepath.Join(t.TempDir(), "missing"+exeExt())},
@@ -1080,14 +1080,14 @@ func TestStartAdoptsAlreadyRunning(t *testing.T) {
 		},
 	}
 	ex := newTestExecutor(t, m)
-	if err := ex.Start(context.Background(), "adopt"); err != nil {
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatalf("expected adoption of the already-serving instance, got: %v", err)
 	}
-	st, _ := ex.Status("adopt")
+	st, _ := ex.Status("ollama")
 	if !st.Installed || !st.Running || !st.Healthy {
 		t.Fatalf("expected running via adoption, got %+v", st)
 	}
-	state, _ := ex.state("adopt")
+	state, _ := ex.state("ollama")
 	state.mu.Lock()
 	binPath := state.binPath
 	state.mu.Unlock()

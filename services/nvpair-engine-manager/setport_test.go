@@ -46,7 +46,7 @@ func hostPort(t *testing.T, reg *Registry, engine string) int {
 func newBundledExecutor(t *testing.T, overrideDir string) *Executor {
 	t.Helper()
 	reg := loadWithOverrides(t, overrideDir)
-	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, t.TempDir()))
+	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, privateDir(t)))
 	ex.overrideDir = overrideDir
 	return ex
 }
@@ -486,11 +486,11 @@ func TestSetPortStillRejectsAdoptedProcessEngine(t *testing.T) {
 }
 
 func TestSetPortRejectsCommandEngineWithoutStopCommand(t *testing.T) {
-	ex := adoptedCommandEngineWithoutStopFixture(t, "external", 1234)
-	if _, err := ex.SetPort(context.Background(), "external", 1235); err == nil {
+	ex := adoptedCommandEngineWithoutStopFixture(t, "lmstudio", 1234)
+	if _, err := ex.SetPort(context.Background(), "lmstudio", 1235); err == nil {
 		t.Fatal("command engine without official stop unexpectedly moved")
 	}
-	if status, err := ex.Status("external"); err != nil || status.Port != 1234 || !status.Running {
+	if status, err := ex.Status("lmstudio"); err != nil || status.Port != 1234 || !status.Running {
 		t.Fatalf("rejected command engine changed: status=%+v err=%v", status, err)
 	}
 	if _, err := os.Stat(filepath.Join(ex.overrideDir, "external.json")); !os.IsNotExist(err) {
@@ -504,7 +504,15 @@ func TestSetPortRestartsOldPortWhenPersistenceFails(t *testing.T) {
 	if err := os.WriteFile(blocked, []byte("blocked"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ex.overrideDir = blocked
+	// Only the save fails: the settings are readable when the change begins.
+	old := installOpPoint
+	t.Cleanup(func() { installOpPoint = old })
+	installOpPoint = func(p string) {
+		old(p)
+		if p == "saving" {
+			ex.overrideDir = blocked
+		}
+	}
 
 	if _, err := ex.SetPort(context.Background(), "lmstudio", 1235); err == nil {
 		t.Fatal("expected persistence failure")

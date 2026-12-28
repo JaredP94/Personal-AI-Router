@@ -16,6 +16,8 @@ interface WelcomeEngineRowProps {
     installing: boolean
     /** When true, switch is off and disabled with a tooltip (engine already on disk). */
     alreadyInstalled: boolean
+    blocked: boolean
+    blockReason?: string
     onCheckedChange: (checked: boolean) => void
 }
 
@@ -25,6 +27,8 @@ export function WelcomeEngineRow({
     checked,
     installing,
     alreadyInstalled,
+    blocked,
+    blockReason,
     onCheckedChange
 }: WelcomeEngineRowProps) {
     const progress = useEngineProgressStore(s =>
@@ -49,6 +53,11 @@ export function WelcomeEngineRow({
                         </Button>
                     ) : null}
                 </Flex>
+                {blocked && blockReason && (
+                    <Text kind="body/regular/sm" className="text-subtle-color">
+                        {blockReason}
+                    </Text>
+                )}
                 {installing && checked ? (
                     <Flex align="center" gap="2" className="shrink-0 whitespace-nowrap">
                         <span
@@ -81,7 +90,7 @@ export function WelcomeEngineRow({
                 <Switch
                     checked={checked}
                     onCheckedChange={onCheckedChange}
-                    disabled={installing}
+                    disabled={installing || blocked}
                     size="small"
                     aria-label={`Install ${label}`}
                 />

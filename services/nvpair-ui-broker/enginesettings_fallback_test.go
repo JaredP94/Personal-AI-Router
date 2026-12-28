@@ -46,9 +46,7 @@ func TestSettingsRefreshPreservesConfiguredProxyPortOnFallback(t *testing.T) {
 				}
 				b.engineConfigMu.Lock()
 				b.engineSettings[engine].Explicit = explicit
-				if err := b.saveEngineSettingsLocked(); err != nil {
-					t.Fatal(err)
-				}
+				saveSettings(t, b)
 				b.engineConfigMu.Unlock()
 				path, err := b.engineSettingsPath()
 				if err != nil {
@@ -94,12 +92,11 @@ func TestSettingsRefreshPreservesConfiguredProxyPortOnFallback(t *testing.T) {
 				// A new broker generation must retain the desired configuration
 				// and choose that port again once the conflict has cleared.
 				restarted := &Broker{clusterDir: b.clusterDir}
-				restarted.engineConfigMu.Lock()
-				if err := restarted.loadEngineSettingsLocked(); err != nil {
+				view, err := readSettingsJournal(restarted.clusterManagerConfigDir())
+				if err != nil {
 					t.Fatal(err)
 				}
-				restored := restarted.engineSettings[engine].Snapshot
-				restarted.engineConfigMu.Unlock()
+				restored := view[engine].Snapshot
 				if restored.Settings != before.Settings || restored.Revision != before.Revision {
 					t.Errorf("restart lost saved configuration: %+v", restored)
 				}

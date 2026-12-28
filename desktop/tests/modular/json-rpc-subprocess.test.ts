@@ -269,7 +269,7 @@ readline.on('line', () => {
         try {
             const malformedLogged = new Promise<void>(resolve => {
                 rpc.on('log', entry => {
-                    if (entry.text.includes('valid json-rpc')) resolve()
+                    if (entry.text === 'Malformed JSON-RPC frame omitted') resolve()
                 })
             })
             await vi.advanceTimersByTimeAsync(30_000)

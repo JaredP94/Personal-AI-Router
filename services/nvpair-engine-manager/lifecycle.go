@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"nvpair-shared/enginecoord"
 	"nvpair-shared/httpcon"
 )
 
@@ -89,32 +90,13 @@ func (e *Executor) Start(ctx context.Context, engine string) error {
 	return e.StartWith(ctx, engine, startOpts{})
 }
 
-// StartWith is Start with per-call overrides. The overrides are not
-// persisted — a service restart reverts to the manifest.
-func (e *Executor) StartWith(ctx context.Context, engine string, opts startOpts) error {
-	st, err := e.state(engine)
-	if err != nil {
-		return err
-	}
-	ctx, err = e.prepareStart(ctx, engine)
-	if err != nil {
-		return err
-	}
-	st.lockOperation()
-	defer st.unlockOperation()
-	if err := e.doStart(ctx, st, engine, opts); err != nil {
-		return err
-	}
-	return e.setDesiredEnabled(engine, true)
-}
-
 // doStart performs the start. Callers must hold st.opMu.
 func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, opts startOpts) error {
 	if err := e.authorizeStart(ctx, engine); err != nil {
 		return err
 	}
 	if engine == "omlx" && opts.Port > 0 && opts.Port != st.plat.Runtime.Port {
-		return fmt.Errorf("oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed")
+		return userFail(fmt.Errorf("oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed"), "oMLX server settings are managed in the oMLX app; only the PAIR proxy port can be changed.")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	st.mu.Lock()
@@ -163,7 +145,7 @@ func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, 
 	presence := e.reconcilePresence(ctx, engine, st, pathInstalled, port, true)
 	if presence.Identified {
 		if opts.RequireOwned {
-			return fmt.Errorf("cannot apply launch settings: another process already owns the server port")
+			return userFail(fmt.Errorf("cannot apply launch settings: another process already owns the server port"), "PAIR could not apply the launch settings to %s: the port is occupied by another process. Stop it, then try again.", st.manifest.DisplayName)
 		}
 		slog.Info("adopting already-running external engine", "engine", engine, "port", port)
 		st.mu.Lock()
@@ -186,10 +168,10 @@ func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, 
 		return nil
 	}
 	if presence.Occupied && rt.modeOrDefault() == "process" {
-		return fmt.Errorf("cannot start engine %q on port %d: the port is occupied by a service that did not identify as %s", engine, port, st.manifest.DisplayName)
+		return userFail(fmt.Errorf("cannot start engine %q on port %d: the port is occupied by a service that did not identify as %s", engine, port, st.manifest.DisplayName), "PAIR could not start %s on port %d: the port is occupied by another service. Stop it or choose another port.", st.manifest.DisplayName, port)
 	}
 	if !pathInstalled {
-		return fmt.Errorf("engine %q is not installed", engine)
+		return userFail(fmt.Errorf("engine %q is not installed", engine), "%s is not installed. Install it first.", st.manifest.DisplayName)
 	}
 	vars := map[string]string{
 		"host":        effectiveBind(rt.Bind, opts.Bind),
@@ -253,7 +235,7 @@ func (e *Executor) bringUp(ctx context.Context, st *engineState, engine string, 
 // owns, then waits for readiness.
 func (e *Executor) bringUpProcess(ctx context.Context, st *engineState, engine string, rt Runtime, port int, vars map[string]string) error {
 	if inst := st.plat.Install; inst != nil && inst.Archive != nil {
-		if err := verifyArchivePlatform(ctx, st.installDir, inst.Archive); err != nil {
+		if err := installOpVerify(ctx, st.installDir, inst.Archive); err != nil {
 			return err
 		}
 	}
@@ -284,7 +266,7 @@ func (e *Executor) bringUpProcess(ctx context.Context, st *engineState, engine s
 		}
 	})
 	if err != nil {
-		werr := fmt.Errorf("start %s: %w", engine, err)
+		werr := userFail(fmt.Errorf("start %s: %w", engine, err), "PAIR could not start %s. Check its installation and launch options, then try again.", st.manifest.DisplayName)
 		e.reportStartFailedUnlessShuttingDown(ctx, engine, werr)
 		return werr
 	}
@@ -304,7 +286,7 @@ func (e *Executor) bringUpProcess(ctx context.Context, st *engineState, engine s
 	readyErr := e.waitReady(readyCtx, rt.Ready, port)
 	select {
 	case <-proc.done:
-		readyErr = fmt.Errorf("process exited before readiness; check the launch options")
+		readyErr = userFail(fmt.Errorf("process exited before readiness; check the launch options"), "%s exited before it was ready. Check its launch options, then try again.", st.manifest.DisplayName)
 	default:
 	}
 	if err := readyErr; err != nil {
@@ -322,7 +304,7 @@ func (e *Executor) bringUpProcess(ctx context.Context, st *engineState, engine s
 		if !rt.hasCustomLaunch() {
 			failure = diagnostics.failure(err)
 		}
-		werr := fmt.Errorf("engine %q did not become ready: %w", engine, failure)
+		werr := userFail(fmt.Errorf("engine %q did not become ready: %w", engine, failure), "%s did not become ready. Check its launch options and that the port is free, then try again.", st.manifest.DisplayName)
 		e.reportStartFailedUnlessShuttingDown(ctx, engine, werr)
 		e.emitState(engine)
 		return werr
@@ -382,7 +364,7 @@ func (e *Executor) bringUpCommand(ctx context.Context, st *engineState, engine s
 			if errors.As(err, &exitErr) {
 				started = true
 			}
-			werr := fmt.Errorf("start command failed: %w", err)
+			werr := userFail(fmt.Errorf("start command failed: %w", err), "PAIR could not start %s. Check its installation and launch options, then try again.", st.manifest.DisplayName)
 			e.reportStartFailedUnlessShuttingDown(ctx, engine, werr)
 			return cleanup(werr)
 		}
@@ -392,7 +374,7 @@ func (e *Executor) bringUpCommand(ctx context.Context, st *engineState, engine s
 		started = true
 	}
 	if err := e.waitReady(ctx, rt.Ready, port); err != nil {
-		werr := fmt.Errorf("engine %q did not become ready: %w", engine, err)
+		werr := userFail(fmt.Errorf("engine %q did not become ready: %w", engine, err), "%s did not become ready. Check its launch options and that the port is free, then try again.", st.manifest.DisplayName)
 		e.reportStartFailedUnlessShuttingDown(ctx, engine, werr)
 		e.emitState(engine)
 		return cleanup(werr)
@@ -417,7 +399,7 @@ func runPrivateLaunchCommand(ctx context.Context, argv []string, environment map
 	}
 	configureSysProcAttr(cmd)
 	if err := runOwnedCommandMode(cmd, isControlCommand(ctx)); err != nil {
-		failure := fmt.Errorf("launch command failed: %w", err)
+		failure := userFail(fmt.Errorf("launch command failed: %w", err), "PAIR could not run the launch command. Check the launch options, then try again.")
 		if len(privateArgs) > 0 || len(environment) > 0 {
 			return failure
 		}
@@ -453,26 +435,6 @@ func (e *Executor) watch(st *engineState, engine string, proc *managedProc) {
 			e.emitState(engine)
 		}
 	}()
-}
-
-// Stop terminates a running engine. In process mode it signals the
-// owned process (graceful then forced); in command mode it runs the
-// manifest's stop command. No-op if not running.
-func (e *Executor) Stop(engine string) error {
-	st, err := e.state(engine)
-	if err != nil {
-		return err
-	}
-	st.lockOperation()
-	defer st.unlockOperation()
-	stopErr := e.doStop(st, engine)
-	// A user-initiated Stop is explicit OFF intent. Persist it even when
-	// doStop declines a genuinely-foreign listener we can't terminate, so the
-	// health loop and RestoreEnabled honor the OFF instead of flipping the
-	// engine back on. Restart and StopAll call doStop directly and never
-	// rewrite intent — shutdown must not erase the user's saved choice.
-	setErr := e.setDesiredEnabled(engine, false)
-	return errors.Join(stopErr, setErr)
 }
 
 // doStop performs the stop. Callers must hold st.opMu.
@@ -532,12 +494,12 @@ func (e *Executor) doStop(st *engineState, engine string) error {
 			}
 			e.emitState(engine)
 			if ok {
-				return fmt.Errorf("cannot stop engine %q: it is running under external management (pid %d, %s); stop it in its own application, then retry", engine, pid, image)
+				return userFail(fmt.Errorf("cannot stop engine %q: it is running under external management (pid %d, %s); stop it in its own application, then retry", engine, pid, image), "%s is running under external management. Stop it in its own application, then try again.", st.manifest.DisplayName)
 			}
-			return fmt.Errorf("cannot stop engine %q: it is running under external management; stop it in its own application, then retry", engine)
+			return userFail(fmt.Errorf("cannot stop engine %q: it is running under external management; stop it in its own application, then retry", engine), "%s is running under external management. Stop it in its own application, then try again.", st.manifest.DisplayName)
 		}
 		e.emitState(engine)
-		return fmt.Errorf("cannot stop engine %q: no NVPAIR-owned process is available to stop", engine)
+		return userFail(fmt.Errorf("cannot stop engine %q: no NVPAIR-owned process is available to stop", engine), "PAIR did not start the running %s, so it cannot stop it. Stop it in its own application.", st.manifest.DisplayName)
 	}
 	st.stopping = true
 	if st.healthStop != nil {
@@ -815,60 +777,19 @@ func (e *Executor) reconcileFailedCommandStop(st *engineState, engine string, ru
 	return stopErr
 }
 
-// Restart stops then starts the engine, holding the op lock across both
-// so nothing can interleave between the stop and the start.
-func (e *Executor) Restart(ctx context.Context, engine string) error {
-	st, err := e.state(engine)
-	if err != nil {
-		return err
-	}
-	ctx, err = e.prepareStart(ctx, engine)
-	if err != nil {
-		return err
-	}
-	st.lockOperation()
-	defer st.unlockOperation()
-	if err := e.doStop(st, engine); err != nil {
-		return err
-	}
-	if err := e.doStart(ctx, st, engine, startOpts{}); err != nil {
-		return err
-	}
-	return e.setDesiredEnabled(engine, true)
-}
-
-// StopAll rejects new starts and terminates every running engine during
-// shutdown without changing the user's saved ON/OFF intent.
-//
-// Two entry points ask for it on an ordinary quit — the
-// engine:prepare-shutdown handler, which the broker calls from its own
-// teardown, and the stdin-EOF path in Run, which follows when the broker then
-// closes stdin — because each is the right trigger for a different way of
-// being shut down: a broker ordering its teardown, and a parent that simply
-// severed the pipe.
-//
-// One sweep runs per process, and every caller returns only once it has
-// finished. A caller that returned while the sweep was still running would
-// report engines stopped before they were: the broker would close stdin,
-// engine-manager would exit, and the engines it launched would be orphaned.
-// Repeating the sweep would re-pay doStop's readiness probe for every adopted
-// engine whose stop it declines, each time.
-//
-// A later caller does retry the engines whose stop failed through a process
-// handle or a stop command, such as an `lms server stop` that errored, because
-// another attempt can succeed where a declined stop cannot.
-func (e *Executor) StopAll() {
+// stopAll runs the one sweep, or retries it, stopping each engine with stop.
+func (e *Executor) stopAll(stop func(*engineState, string) error) {
 	swept := false
 	e.stopAllOnce.Do(func() {
 		swept = true
-		e.stopAllNow()
+		e.stopAllNow(stop)
 	})
 	if !swept {
-		e.retryFailedStops()
+		e.retryFailedStops(stop)
 	}
 }
 
-func (e *Executor) stopAllNow() {
+func (e *Executor) stopAllNow(stop func(*engineState, string) error) {
 	e.shuttingDown.Store(true)
 	e.mu.Lock()
 	names := make([]string, 0, len(e.engines))
@@ -876,24 +797,26 @@ func (e *Executor) stopAllNow() {
 		names = append(names, n)
 	}
 	e.mu.Unlock()
-	e.failedStops = e.stopEngines(names)
+	e.failedStops = e.stopEngines(names, stop)
 }
 
 // retryFailedStops tries again to stop the engines whose stop failed in the
 // sweep. Callers take turns, so two retries never stop one engine at once.
-func (e *Executor) retryFailedStops() {
+func (e *Executor) retryFailedStops(stop func(*engineState, string) error) {
 	e.retryMu.Lock()
 	defer e.retryMu.Unlock()
 	if len(e.failedStops) == 0 {
 		return
 	}
-	e.failedStops = e.stopEngines(e.failedStops)
+	e.failedStops = e.stopEngines(e.failedStops, stop)
 }
 
 // stopEngines stops the named engines and returns those whose stop failed
-// through a process handle or a stop command, the failures a later attempt can
-// fix. Without either, doStop declines a foreign listener or has already
-// escalated against PAIR's own orphan, and a retry would only repeat that.
+// through a process handle, a stop command, or a busy engine lock, the failures
+// a later attempt can fix. Without any of those, doStop declines a foreign
+// listener, has already escalated against PAIR's own orphan, or the engine lock
+// is blocked by an unfinished or uncertain record, and a retry would only
+// repeat that.
 //
 // Engines stop concurrently. Each doStop can wait up to the manifest grace
 // (default 5s) for its engine to exit, so a sequential sweep would take
@@ -902,7 +825,7 @@ func (e *Executor) retryFailedStops() {
 // being signaled. Running them in parallel bounds the whole sweep to ~one grace
 // and guarantees every engine gets its stop signal immediately. Each engine
 // still serializes on its own opMu, so this is safe.
-func (e *Executor) stopEngines(names []string) []string {
+func (e *Executor) stopEngines(names []string, stop func(*engineState, string) error) []string {
 	var wg sync.WaitGroup
 	// Each goroutine writes only its own index, so no lock is needed.
 	retry := make([]bool, len(names))
@@ -921,11 +844,10 @@ func (e *Executor) stopEngines(names []string) []string {
 			if cancel != nil {
 				cancel()
 			}
-			st.lockOperation()
-			defer st.unlockOperation()
-			if err := e.doStop(st, n); err != nil {
+			if err := stop(st, n); err != nil {
 				slog.Warn("engine stop during shutdown failed", "engine", n, "err", err)
-				retry[i] = retryable
+				blocked := errors.Is(err, enginecoord.ErrUnfinished) || errors.Is(err, enginecoord.ErrUncertain)
+				retry[i] = !blocked && (retryable || errors.Is(err, enginecoord.ErrBusy))
 			}
 		}(i, st, n)
 	}
@@ -963,7 +885,7 @@ func (e *Executor) runHealth(ctx context.Context, st *engineState, engine string
 			st.mu.Lock()
 			// Bail if stopped or if a newer start superseded this loop —
 			// a stale loop must never write health for a later run.
-			if !st.running || st.gen != gen {
+			if ctx.Err() != nil || st.stopping || !st.running || st.gen != gen {
 				st.mu.Unlock()
 				return
 			}
@@ -1085,7 +1007,7 @@ func (e *Executor) probeAnswer(ctx context.Context, p *Probe, port int) (identif
 
 func (e *Executor) reportStartFailed(engine string, err error) {
 	e.reporter.report(serviceError{
-		ID: startFailedID(engine), Message: err.Error(),
+		ID: startFailedID(engine), Message: e.lifecycleMessage(engine, err),
 		Severity: "error", Action: "retry", EngineType: engine, Operation: "start",
 	})
 }

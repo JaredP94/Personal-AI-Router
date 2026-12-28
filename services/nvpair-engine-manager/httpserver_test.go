@@ -67,7 +67,7 @@ func TestModelsHandler_EnforcesDeadlinesDuringEngineOperation(t *testing.T) {
 				m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = platform
 				ex := newTestExecutor(t, m)
 				enableModelInventory(t, ex)
-				st, err := ex.state("fake")
+				st, err := ex.state("ollama")
 				require.NoError(t, err)
 				_, err = ex.modelsResult(context.Background()) // prime the cache before the lifecycle transition
 				require.NoError(t, err)
@@ -112,7 +112,7 @@ func TestModelInventoryPartialRetriesAndCompleteExpires(t *testing.T) {
 		ex := newTestExecutor(t, m)
 		enableModelInventory(t, ex)
 		m.Actions["loaded_models"] = Action{HTTP: &ActionHTTP{Method: "GET", Path: "/loaded"}, Result: &ActionResult{Array: "models", Field: "name"}}
-		st, err := ex.state("fake")
+		st, err := ex.state("ollama")
 		require.NoError(t, err)
 		st.running, st.healthy, st.adopted = true, true, true
 		list, loaded := `{"models":[{"name":"first"}]}`, `{}`
@@ -130,10 +130,10 @@ func TestModelInventoryPartialRetriesAndCompleteExpires(t *testing.T) {
 		}
 		partial := read()
 		require.Equal(t, []string{"first"}, partial.Models)
-		require.NotContains(t, partial.LoadedByEngine, "fake")
+		require.NotContains(t, partial.LoadedByEngine, "ollama")
 		loaded = `{"models":[]}`
 		full := read()
-		require.Equal(t, []string{}, full.LoadedByEngine["fake"])
+		require.Equal(t, []string{}, full.LoadedByEngine["ollama"])
 		list = `{"models":[{"name":"second"}]}`
 		full.Models[0] = "caller mutation"
 		require.Equal(t, []string{"first"}, read().Models)
@@ -163,7 +163,7 @@ func TestModelsHandler_ReturnsModelsAfterEngineOperation(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(`{"models":[{"name":"fixture-model"}]}`)),
 			}, nil
 		})}
-		st, err := ex.state("fake")
+		st, err := ex.state("ollama")
 		require.NoError(t, err)
 		st.mu.Lock()
 		st.running = true
@@ -195,6 +195,6 @@ func TestModelsHandler_ReturnsModelsAfterEngineOperation(t *testing.T) {
 		var result ModelsResult
 		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))
 		require.Equal(t, []string{"fixture-model"}, result.Models)
-		require.Equal(t, map[string][]string{"fake": {"fixture-model"}}, result.ByEngine)
+		require.Equal(t, map[string][]string{"ollama": {"fixture-model"}}, result.ByEngine)
 	})
 }

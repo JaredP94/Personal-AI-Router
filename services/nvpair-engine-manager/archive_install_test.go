@@ -16,12 +16,12 @@ import (
 func archiveExecutor(t *testing.T) (*Executor, *engineState) {
 	t.Helper()
 	reg := NewRegistry()
-	raw := `{"engine":"archive-fixture","display_name":"Archive fixture","manifest_version":1,"platforms":{"` + runtime.GOOS + `/` + runtime.GOARCH + `":{"detect":["{install_dir}/llama-server"],"install":{"fetch":{"url":"https://example.test/engine.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"archive":{"required":["llama-server"],"codesign":"llama-server"}},"models_dir":"{install_dir}-models","uninstall":{"remove":["{install_dir}"]},"runtime":{"bin":"{install_dir}/llama-server","port":0}}}}`
+	raw := `{"engine":"ollama","display_name":"Archive fixture","manifest_version":1,"platforms":{"` + runtime.GOOS + `/` + runtime.GOARCH + `":{"detect":["{install_dir}/llama-server"],"install":{"fetch":{"url":"https://example.test/engine.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"archive":{"required":["llama-server"],"codesign":"llama-server"}},"models_dir":"{install_dir}-models","uninstall":{"remove":["{install_dir}"]},"runtime":{"bin":"{install_dir}/llama-server","port":0}}}}`
 	if _, err := reg.addManifest("fixture.json", []byte(raw)); err != nil {
 		t.Fatal(err)
 	}
-	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), nil, t.TempDir()))
-	st, err := ex.state("archive-fixture")
+	ex := reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), nil, privateDir(t)))
+	st, err := ex.state("ollama")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestArchiveChecksumMismatch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("wrong archive")) }))
 	defer srv.Close()
 	st.plat.Install.Fetch.URL = srv.URL + "/engine.tar.gz"
-	if err := ex.Install(context.Background(), "archive-fixture"); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+	if err := ex.Install(context.Background(), "ollama", false, startOpts{}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("got %v", err)
 	}
 	if _, err := os.Stat(st.installDir); !os.IsNotExist(err) {

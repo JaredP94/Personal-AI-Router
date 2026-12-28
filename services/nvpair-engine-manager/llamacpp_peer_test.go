@@ -36,19 +36,19 @@ func TestLoadedWatcherReusesValidatedDownloads(t *testing.T) {
 			if tc.partial {
 				mf.Actions["list_models"].Result.Array = "missing"
 			}
-			ex.reg.engines["fake"] = mf
+			ex.reg.engines["ollama"] = mf
 			reconciledTestExecutor(ex)
 			ctx := context.Background()
-			t.Cleanup(func() { _ = ex.Stop("fake") })
-			if err := ex.Start(ctx, "fake"); err != nil {
+			t.Cleanup(func() { _ = ex.Stop("ollama") })
+			if err := ex.Start(ctx, "ollama"); err != nil {
 				t.Fatal(err)
 			}
 			setLoaded(t, ex, nil)
 			_, baseline, initial := ex.sweepLoaded(ctx, nil)
-			if got, ok := baseline["fake"]; !ok || len(got) != 0 {
+			if got, ok := baseline["ollama"]; !ok || len(got) != 0 {
 				t.Fatalf("expected live engine with empty residency, got %v", baseline)
 			}
-			if _, ok := initial.ByEngine["fake"]; ok == tc.partial {
+			if _, ok := initial.ByEngine["ollama"]; ok == tc.partial {
 				t.Fatalf("unexpected served inventory: %v", initial.ByEngine)
 			}
 			if rows := initial.DownloadedByEngine["llamacpp"]; len(rows) != 1 || rows[0].ID != llamaTestID {
@@ -69,7 +69,7 @@ func TestLoadedWatcherReusesValidatedDownloads(t *testing.T) {
 			}
 			setLoaded(t, ex, []string{"now-resident"}) // external change, no mutation notification
 			changed, _, next := ex.sweepLoaded(ctx, baseline)
-			if len(changed) != 1 || changed[0] != "fake" || len(next.LoadedByEngine["fake"]) != 1 || next.LoadedByEngine["fake"][0] != "now-resident" {
+			if len(changed) != 1 || changed[0] != "ollama" || len(next.LoadedByEngine["ollama"]) != 1 || next.LoadedByEngine["ollama"][0] != "now-resident" {
 				t.Fatalf("watcher missed residency change: %+v", next)
 			}
 			if rows := next.DownloadedByEngine["llamacpp"]; len(rows) != 1 || rows[0].ID != llamaTestID {
@@ -78,7 +78,7 @@ func TestLoadedWatcherReusesValidatedDownloads(t *testing.T) {
 
 			ex.pokeLoaded() // same directory stamp, new inventory generation
 			_, _, partial := ex.sweepLoaded(ctx, baseline)
-			if partial.DownloadErrorsByEngine["llamacpp"] != "cache_unavailable" || len(partial.LoadedByEngine["fake"]) != 1 {
+			if partial.DownloadErrorsByEngine["llamacpp"] != "cache_unavailable" || len(partial.LoadedByEngine["ollama"]) != 1 {
 				t.Fatalf("mutation did not expose disk failure alongside live inventory: %+v", partial)
 			}
 			if err := os.WriteFile(path, original, 0600); err != nil {
@@ -218,14 +218,14 @@ func TestLlamaCacheFailurePreservesOtherEngineInventory(t *testing.T) {
 	}
 	mf := testEngineManifest(fakeEngineForTest(t))
 	mf.Actions["list_models"] = Action{HTTP: &ActionHTTP{Method: "GET", Path: "/api/tags"}, Result: &ActionResult{Array: "models", Field: "name"}}
-	ex.reg.engines["fake"] = mf
+	ex.reg.engines["ollama"] = mf
 	reconciledTestExecutor(ex)
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(context.Background(), "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(context.Background(), "ollama"); err != nil {
 		t.Fatal(err)
 	}
 	result, err := ex.modelsResult(context.Background())
-	if len(result.ByEngine["fake"]) != 1 || result.ByEngine["fake"][0] != "llama3.2:1b" {
+	if len(result.ByEngine["ollama"]) != 1 || result.ByEngine["ollama"][0] != "llama3.2:1b" {
 		t.Fatalf("cache failure erased served inventory: %+v %v", result, err)
 	}
 	selfCert, selfKey := mintLeaf(t, "inventory-owner")

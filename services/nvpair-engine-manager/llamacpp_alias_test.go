@@ -80,7 +80,7 @@ func TestLlamaModelAliasKeepsCacheRelativeSettings(t *testing.T) {
 		t.Fatalf("settings lost cache-relative selection: %+v", preview)
 	}
 	st.plat.Runtime.LaunchArgs = &preview.Args
-	current, err := ex.LaunchSettings("fake")
+	current, err := ex.LaunchSettings("ollama")
 	if err != nil || current.LaunchText != req.Settings.LaunchText {
 		t.Fatalf("settings round trip: %+v %v", current, err)
 	}

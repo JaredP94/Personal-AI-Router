@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nvpair-shared/applog"
@@ -42,6 +43,9 @@ type proxyProcess struct {
 	// Successful local-backend delivery belongs to this process, not its port.
 	backendMu      sync.Mutex
 	appliedBackend *proxyLocalBackend
+	// Orders pushes by when they were decided, not by when they are sent.
+	backendSeq  atomic.Uint64
+	backendSent uint64 // guarded by backendMu
 
 	readyMu           sync.Mutex
 	portWritesRetired bool

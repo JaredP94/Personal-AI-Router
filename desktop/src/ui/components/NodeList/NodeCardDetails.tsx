@@ -392,7 +392,10 @@ function PeerNodeCardDetails({ node }: NodeCardDetailsProps) {
                     >
                         {hasOpenedEngineSettings && (
                             <div className="mt-4">
-                                <NodeEngineSettings nodeId={node.id} />
+                                <NodeEngineSettings
+                                    nodeId={node.id}
+                                    inspectionActive={isEngineSettingsExpanded}
+                                />
                             </div>
                         )}
                     </div>

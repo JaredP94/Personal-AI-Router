@@ -69,6 +69,8 @@ func TestProcessHelpersRequireIsolation(t *testing.T) {
 			fn, isFunc := decl.(*ast.FuncDecl)
 			allowed := isFunc && path == "main_test.go" && (fn.Name.Name == "goBuild" || fn.Name.Name == "testCommandInDir")
 			envAllowed := allowed || (isFunc && path == "main_test.go" && fn.Name.Name == "addTestEnv")
+			// The cutover relay is a child process without a test; it passes on its own isolated Env.
+			relay := isFunc && path == "cutover_harness_test.go" && fn.Name.Name == "cutoverRelay"
 			ast.Inspect(decl, func(node ast.Node) bool {
 				if assign, ok := node.(*ast.AssignStmt); ok && !envAllowed {
 					for _, lhs := range assign.Lhs {
@@ -85,7 +87,7 @@ func TestProcessHelpersRequireIsolation(t *testing.T) {
 				if ok && osNames[pkg.Name] && sel.Sel.Name == "StartProcess" {
 					t.Errorf("%s: use testCommand instead of os.StartProcess", fset.Position(sel.Pos()))
 				}
-				if ok && execNames[pkg.Name] && !pointerTypes[sel] && !allowed {
+				if ok && execNames[pkg.Name] && !pointerTypes[sel] && !allowed && !(relay && sel.Sel.Name == "Command") {
 					t.Errorf("%s: use testCommand/testCommandInDir instead of os/exec.%s", fset.Position(sel.Pos()), sel.Sel.Name)
 				}
 				return true

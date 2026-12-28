@@ -14,8 +14,8 @@ import (
 )
 
 func TestPullProgressFromLine(t *testing.T) {
-	ev := pullProgressFromLine("ollama", []byte(`{"status":"pulling manifest","total":200,"completed":50}`))
-	if ev.Op != "pull" || ev.Engine != "ollama" {
+	ev := pullProgressFromLine("omlx", []byte(`{"status":"pulling manifest","total":200,"completed":50}`))
+	if ev.Op != "pull" || ev.Engine != "omlx" {
 		t.Fatalf("unexpected event meta: %+v", ev)
 	}
 	if ev.Percent != 25 {
@@ -26,7 +26,7 @@ func TestPullProgressFromLine(t *testing.T) {
 	}
 
 	// No total -> 0% (avoids divide-by-zero), still carries the status.
-	ev = pullProgressFromLine("ollama", []byte(`{"status":"verifying"}`))
+	ev = pullProgressFromLine("omlx", []byte(`{"status":"verifying"}`))
 	if ev.Percent != 0 || ev.Stage != "verifying" {
 		t.Fatalf("unexpected zero-total event: %+v", ev)
 	}
@@ -35,7 +35,7 @@ func TestPullProgressFromLine(t *testing.T) {
 func TestHandlePullRejectsMissingTarget(t *testing.T) {
 	s := &controlServer{exec: &Executor{progress: newProgressHub()}}
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", controlPullPath, strings.NewReader(`{"opId":"x","engine":"ollama"}`))
+	req := httptest.NewRequest("POST", controlPullPath, strings.NewReader(`{"opId":"x","engine":"omlx"}`))
 	s.handlePull(rec, req)
 	if rec.Code != 400 {
 		t.Fatalf("expected 400 when neither model nor params set, got %d", rec.Code)
@@ -66,6 +66,7 @@ func TestModelFromParams(t *testing.T) {
 // surface via engine:remote-progress.
 func TestActionPullModelStreamsProgress(t *testing.T) {
 	m := testEngineManifest(fakeEngineForTest(t))
+	m.Engine = "omlx" // its pull cannot be canceled
 	m.Actions["pull_model"] = Action{HTTP: &ActionHTTP{Method: "POST", Path: "/api/pull"}}
 
 	var mu sync.Mutex
@@ -80,11 +81,11 @@ func TestActionPullModelStreamsProgress(t *testing.T) {
 		mu.Lock()
 		pulls = append(pulls, mp)
 		mu.Unlock()
-	}, t.TempDir()))
+	}, privateDir(t)))
 
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(ctx, "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("omlx") })
+	if err := ex.Start(ctx, "omlx"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 
@@ -92,7 +93,7 @@ func TestActionPullModelStreamsProgress(t *testing.T) {
 	mgr := NewManager(NewCodec(&out), ex, nil)
 	id := json.RawMessage("7")
 	mgr.runAction(ctx, &Message{JSONRPC: "2.0", ID: &id, Method: "engine:action",
-		Params: json.RawMessage(`{"engine":"fake","action":"pull_model","params":{"name":"demo:1b"}}`)})
+		Params: json.RawMessage(`{"engine":"omlx","action":"pull_model","params":{"name":"demo:1b"}}`)})
 
 	if !strings.Contains(out.String(), "success") {
 		t.Fatalf("expected the pull's terminal result in the response, got %s", out.String())
@@ -124,6 +125,7 @@ func TestActionPullModelStreamsProgress(t *testing.T) {
 // path in TestActionPullModelStreamsProgress.
 func TestActionPullModelCmdMarkerAndResult(t *testing.T) {
 	m := testEngineManifest(fakeEngineForTest(t))
+	m.Engine = "omlx" // its pull cannot be canceled
 	m.Actions["pull_model"] = Action{Cmd: []string{fakeEngineForTest(t), "echo", "pulled:{model}"}}
 
 	var mu sync.Mutex
@@ -138,14 +140,14 @@ func TestActionPullModelCmdMarkerAndResult(t *testing.T) {
 		mu.Lock()
 		pulls = append(pulls, mp)
 		mu.Unlock()
-	}, t.TempDir()))
+	}, privateDir(t)))
 
 	// A Cmd action just runs a binary; the engine need not be started.
 	var out bytes.Buffer
 	mgr := NewManager(NewCodec(&out), ex, nil)
 	id := json.RawMessage("8")
 	mgr.runAction(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "engine:action",
-		Params: json.RawMessage(`{"engine":"fake","action":"pull_model","params":{"model":"demo:1b"}}`)})
+		Params: json.RawMessage(`{"engine":"omlx","action":"pull_model","params":{"model":"demo:1b"}}`)})
 
 	if !strings.Contains(out.String(), "pulled:demo:1b") {
 		t.Fatalf("expected the cmd pull's terminal result in the response, got %s", out.String())
@@ -170,6 +172,7 @@ func TestActionPullModelCmdMarkerAndResult(t *testing.T) {
 // converges off "pulling" instead of appearing stuck.
 func TestActionPullModelFailureEmitsTerminalError(t *testing.T) {
 	m := testEngineManifest(fakeEngineForTest(t))
+	m.Engine = "omlx" // its pull cannot be canceled
 	m.Actions["pull_model"] = Action{HTTP: &ActionHTTP{Method: "POST", Path: "/api/pull"}}
 
 	var mu sync.Mutex
@@ -186,14 +189,14 @@ func TestActionPullModelFailureEmitsTerminalError(t *testing.T) {
 		mu.Lock()
 		pulls = append(pulls, mp)
 		mu.Unlock()
-	}, t.TempDir()))
+	}, privateDir(t)))
 
 	// The engine is never started, so the HTTP pull path fails with "not running".
 	var out bytes.Buffer
 	mgr := NewManager(NewCodec(&out), ex, nil)
 	id := json.RawMessage("9")
 	mgr.runAction(context.Background(), &Message{JSONRPC: "2.0", ID: &id, Method: "engine:action",
-		Params: json.RawMessage(`{"engine":"fake","action":"pull_model","params":{"name":"demo:1b"}}`)})
+		Params: json.RawMessage(`{"engine":"omlx","action":"pull_model","params":{"name":"demo:1b"}}`)})
 
 	if !strings.Contains(out.String(), "Fake Engine experienced an error while downloading a model") {
 		t.Fatalf("expected a formatted JSON-RPC error for the failed pull, got %s", out.String())
@@ -215,7 +218,7 @@ func TestActionPullModelFailureEmitsTerminalError(t *testing.T) {
 	if !strings.Contains(msg, "Fake Engine experienced an error while downloading a model") {
 		t.Fatalf("expected formatted error on the progress frame, got %+v", pulls[0])
 	}
-	if !strings.Contains(msg, `engine "fake" is not running`) {
+	if !strings.Contains(msg, `engine "omlx" is not running`) {
 		t.Fatalf("expected engine detail in progress message, got %q", msg)
 	}
 

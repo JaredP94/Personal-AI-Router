@@ -34,6 +34,10 @@ func (e *Executor) observeLoadProfile(ctx context.Context, snap *settings.LoadPr
 	if e.reg == nil {
 		return
 	}
+	if record := engineRecord(e.baseDir, "lmstudio"); recoveryPending(record) {
+		snap.Reason, _ = recoveryBlock("lmstudio", record)
+		return
+	}
 	st, err := e.state("lmstudio")
 	if err != nil {
 		return

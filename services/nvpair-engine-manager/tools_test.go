@@ -95,7 +95,7 @@ func TestInstallToolHomebrewMissing(t *testing.T) {
 }
 
 func TestDefaultToolAllowlist(t *testing.T) {
-	ex := reconciledTestExecutor(NewExecutor(NewRegistry(), NewReporter(nil), func(string, any) {}, t.TempDir()))
+	ex := reconciledTestExecutor(NewExecutor(NewRegistry(), NewReporter(nil), func(string, any) {}, privateDir(t)))
 	want := toolEnv{
 		InstallTimeout: 15 * time.Minute,
 		Platform:       runtime.GOOS + "/" + runtime.GOARCH,

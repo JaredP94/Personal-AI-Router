@@ -6,67 +6,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	settings "nvpair-shared/enginesettings"
 )
-
-// A timed-out RPC is not evidence that the worker abandoned its operation.
-// Join cancellation on the captured worker before taking fallback/rollback.
-// If fencing cannot be confirmed, keep ownership gated rather than guessing.
-func (b *Broker) moveManagedOllamaPort(ctx context.Context, worker *rpcWorker, port int, expected ollamaPortReconcileState) (*RPCError, error, bool) {
-	id := settingsID()
-	b.engineConfigMu.Lock()
-	if expected != b.ollamaPortReconcileStateLocked() {
-		b.engineConfigMu.Unlock()
-		return &RPCError{Code: -32000, Message: "managed port state changed"}, nil, true
-	}
-	if b.managedPortOperations == nil {
-		b.managedPortOperations = make(map[string]managedPortAuthorization)
-	}
-	b.managedPortOperations[id] = managedPortAuthorization{Engine: "ollama", State: expected}
-	b.engineConfigMu.Unlock()
-	defer func() {
-		b.engineConfigMu.Lock()
-		delete(b.managedPortOperations, id)
-		b.engineConfigMu.Unlock()
-	}()
-	_, rpcErr, err := worker.Call(ctx, "internal:set-port", settingsJSON(struct {
-		Engine      string `json:"engine"`
-		Port        int    `json:"port"`
-		OperationID string `json:"operationId"`
-	}{"ollama", port, id}))
-	if err == nil {
-		return rpcErr, nil, true
-	}
-	return rpcErr, err, cancelManagedPortWrite(worker, id)
-}
-
-// LM Studio's startup move uses the same worker-owned cancellation join as
-// Ollama. It already owns LM Studio port-op, so only this captured worker may
-// authorize its prepare-start callback; it must never recursively recover.
-func (b *Broker) moveManagedLMStudioPort(ctx context.Context, worker *rpcWorker, port int) (json.RawMessage, *RPCError, error, bool) {
-	id := settingsID()
-	b.engineConfigMu.Lock()
-	if b.managedPortOperations == nil {
-		b.managedPortOperations = make(map[string]managedPortAuthorization)
-	}
-	b.managedPortOperations[id] = managedPortAuthorization{Engine: "lmstudio", Worker: worker}
-	b.engineConfigMu.Unlock()
-	defer func() {
-		b.engineConfigMu.Lock()
-		delete(b.managedPortOperations, id)
-		b.engineConfigMu.Unlock()
-	}()
-	result, rpcErr, err := worker.Call(ctx, "internal:set-port", settingsJSON(struct {
-		Engine      string `json:"engine"`
-		Port        int    `json:"port"`
-		OperationID string `json:"operationId"`
-	}{"lmstudio", port, id}))
-	if err == nil {
-		return result, rpcErr, nil, true
-	}
-	return result, rpcErr, err, cancelManagedPortWrite(worker, id)
-}
 
 func cancelManagedPortWrite(worker *rpcWorker, id string) bool {
 	fenceCtx, cancel := context.WithTimeout(context.Background(), portFenceTimeout)
@@ -82,26 +25,6 @@ func cancelManagedPortWrite(worker *rpcWorker, id string) bool {
 		_ = worker.cmd.Process.Kill()
 	}
 	return false
-}
-
-type managedPortAuthorization struct {
-	Engine string
-	Worker *rpcWorker
-	State  ollamaPortReconcileState
-}
-
-func (b *Broker) managedPortAuthorizedLocked(engine, id string) bool {
-	if id == "" {
-		return true
-	}
-	operation, ok := b.managedPortOperations[id]
-	if !ok || operation.Engine != engine {
-		return false
-	}
-	if engine == "lmstudio" {
-		return operation.Worker == b.getEngineMgr()
-	}
-	return operation.State == b.ollamaPortReconcileStateLocked()
 }
 
 // Only values that invalidate the plan belong here; snapshot sequence/health
@@ -138,8 +61,28 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 	defer finish()
 	for {
 		b.engineConfigMu.Lock()
-		if b.loadEngineSettingsLocked() != nil {
+		readGen := b.engineSettingsGenLocked("ollama")
+		b.engineConfigMu.Unlock()
+		var fresh map[string]*engineSettingsRecord
+		if err := b.retryJournalRead(func() error {
+			parent, err := b.engineSettingsJournalDir()
+			if err == nil {
+				fresh, err = readSettingsJournal(parent)
+			}
+			return err
+		}); err != nil {
+			if !b.isStopping() {
+				b.endUnreadableOllamaSetup(boundPort)
+			}
+			return
+		}
+		b.engineConfigMu.Lock()
+		// Another PAIR process may have saved a choice since the last read.
+		record := fresh["ollama"]
+		b.storeCachedSettingsIfUnchangedLocked("ollama", record, readGen)
+		if record != nil && (record.Managed != nil || !record.Explicit && !mirrorsConfiguration(record)) {
 			b.engineConfigMu.Unlock()
+			b.reconcileProxyPortOnReadyInOperation(boundPort)
 			return
 		}
 		state := b.ollamaPortReconcileStateLocked()
@@ -152,20 +95,21 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 			b.engineConfigMu.Unlock()
 			return
 		}
-		var result json.RawMessage
-		var rpcErr *RPCError
-		var err error
+		var status ollamaPortStatus
+		var known bool
 		current := b.ollamaPortIOUnlockedLocked(func() {
-			result, rpcErr, err = state.worker.Call(context.Background(), "engine:status", settingsJSON(map[string]string{"engine": "ollama"}))
+			status, known = b.enginePortStatusWithRetry(state.worker, "ollama", 0)
 		})
 		if !current {
 			b.engineConfigMu.Unlock()
 			continue
 		}
-		var status ollamaPortStatus
-		if err != nil || rpcErr != nil || json.Unmarshal(result, &status) != nil || status.Port <= 0 {
+		if !known {
 			b.engineConfigMu.Unlock()
-			return // no authoritative configuration: retain the ownership gate
+			if !b.isStopping() {
+				b.blockOllamaFacadeSetup("Ollama status could not be verified", boundPort)
+			}
+			return
 		}
 		if state.proxy != nil {
 			if ready, port := state.proxy.Status(); ready {
@@ -192,9 +136,41 @@ func (b *Broker) reconcileCurrentOllamaPorts(boundPort int) {
 	}
 }
 
-// Caller owns engineConfigMu, but never lends it to a worker round trip. Even
-// set-port's rollback can prepare-start back into this broker. Revalidate after
-// every call, and let a fresh pass use current state instead of stale results.
+// ollamaStatusBudget bounds all attempts together, calls included.
+const ollamaStatusBudget = 15 * time.Second
+
+// enginePortStatusWithRetry uses the same bounded cadence for both engines.
+// It gives up once the captured manager is replaced; probePort preserves
+// LM Studio's separate compatibility-listener probe during planning.
+func (b *Broker) enginePortStatusWithRetry(worker *rpcWorker, engine string, probePort int) (ollamaPortStatus, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), ollamaStatusBudget)
+	defer cancel()
+	params := settingsJSON(struct {
+		Engine string `json:"engine"`
+		Port   int    `json:"port,omitempty"`
+	}{engine, probePort})
+	for attempt := 0; ; attempt++ {
+		result, rpcErr, err := worker.Call(ctx, "engine:status", params)
+		var status ollamaPortStatus
+		if err == nil && rpcErr == nil && json.Unmarshal(result, &status) == nil && status.Port > 0 && b.getEngineMgr() == worker {
+			return status, true
+		}
+		if attempt == len(journalRetryDelays) || b.getEngineMgr() != worker {
+			return ollamaPortStatus{}, false
+		}
+		select {
+		case <-b.stopping:
+			return ollamaPortStatus{}, false
+		case <-ctx.Done():
+			return ollamaPortStatus{}, false
+		case <-time.After(journalRetryDelays[attempt]):
+		}
+	}
+}
+
+// Caller owns engineConfigMu, but never lends it to a worker round trip.
+// Revalidate observational reads and proxy writes; do not wrap journaled moves,
+// which can advance the settings revision as part of their own operation.
 func (b *Broker) ollamaPortIOUnlockedLocked(call func()) bool {
 	before := b.ollamaPortReconcileStateLocked()
 	b.engineConfigMu.Unlock()

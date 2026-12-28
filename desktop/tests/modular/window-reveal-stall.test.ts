@@ -43,6 +43,10 @@ const mocks = vi.hoisted(() => {
     class FakeBrowserWindow extends FakeEmitter {
         static instances: FakeBrowserWindow[] = []
 
+        static getAllWindows(): FakeBrowserWindow[] {
+            return FakeBrowserWindow.instances
+        }
+
         webContents = new FakeWebContents()
         show = vi.fn()
         focus = vi.fn()
@@ -89,6 +93,7 @@ vi.mock('@/shared/utils/log', () => {
 })
 
 import { createOverviewWindow } from '@/electron/window'
+import { getModularSupervisor } from '@/electron/service-bridge/modular-supervisor'
 
 /** The reveal reasons recorded so far, in order. */
 function shownReasons(): string[] {
@@ -210,5 +215,96 @@ describe('overview window reveal', () => {
 
         vi.advanceTimersByTime(60_000)
         expect(window.loadFile).toHaveBeenCalledTimes(2)
+    })
+})
+
+describe('Overview inspection lifetime', () => {
+    const supervisor = getModularSupervisor()
+    const inspect = 'broker:inspect-engine-updates'
+    const oldView = '924304ad-0095-4186-8514-d06f3bf9b05f'
+    const replacementView = '67060cf0-aad5-43a9-b5e7-d5d4f15c3437'
+    const requests: string[] = []
+
+    function ready(generation: number) {
+        supervisor['handleNotification']({
+            source: 'broker',
+            method: 'broker:engine-updates-source',
+            epoch: 'inspection',
+            params: { generation, ready: true }
+        })
+    }
+
+    function skipUnrelatedRecovery() {
+        supervisor['hydratedObservation'] = supervisor['epochObservation'] + 1
+    }
+
+    beforeEach(() => {
+        vi.useFakeTimers()
+        requests.length = 0
+        mocks.BrowserWindow.instances = []
+        vi.spyOn(supervisor, 'hasProcess').mockReturnValue(true)
+        vi.spyOn(supervisor, 'callProcess').mockImplementation(async (_name, method) => {
+            requests.push(method)
+            return method === 'engine:subscribe' ? { subscribed: true } : undefined
+        })
+        skipUnrelatedRecovery()
+        supervisor.noteEpoch('inspection')
+    })
+
+    afterEach(() => {
+        supervisor.setInspectionView({ action: 'close', viewId: oldView })
+        supervisor.setInspectionView({ action: 'close', viewId: replacementView })
+        supervisor['invalidateEpochRecovery']()
+        for (const window of mocks.BrowserWindow.instances) window.emit('closed')
+        vi.restoreAllMocks()
+        vi.useRealTimers()
+    })
+
+    it.each(['render-process-gone', 'destroyed', 'closed'])(
+        'does not hydrate from ready or epoch after %s without renderer cleanup',
+        async event => {
+            const window = openOverview()
+            supervisor.setInspectionView({ action: 'open', viewId: oldView })
+            await vi.advanceTimersByTimeAsync(0)
+            expect(requests).toEqual(['engine:subscribe', inspect])
+
+            if (event === 'closed') window.emit(event)
+            else window.webContents.emit(event, {}, { reason: 'killed', exitCode: 1 })
+            ready(1)
+            await vi.advanceTimersByTimeAsync(0)
+            skipUnrelatedRecovery()
+            supervisor.noteEpoch('inspection-reconnected')
+            await vi.advanceTimersByTimeAsync(0)
+            expect(requests).toEqual(['engine:subscribe', inspect])
+        }
+    )
+
+    it('drops the retired lease without clearing a replacement window when old events arrive', async () => {
+        const old = openOverview()
+        supervisor.setInspectionView({ action: 'open', viewId: oldView })
+        await vi.advanceTimersByTimeAsync(0)
+
+        old.isDestroyed.mockReturnValue(true)
+        const next = openOverview()
+        expect(next).not.toBe(old)
+        ready(1)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(requests).toEqual(['engine:subscribe', inspect])
+
+        supervisor.setInspectionView({ action: 'open', viewId: replacementView })
+        await vi.advanceTimersByTimeAsync(0)
+        old.webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 1 })
+        old.webContents.emit('destroyed')
+        old.emit('closed')
+        expect(openOverview()).toBe(next)
+        ready(2)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(requests).toEqual([
+            'engine:subscribe',
+            inspect,
+            'engine:subscribe',
+            inspect,
+            inspect
+        ])
     })
 })

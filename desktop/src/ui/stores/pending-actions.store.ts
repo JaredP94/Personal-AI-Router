@@ -57,8 +57,7 @@ const SWEEP_INTERVAL_MS = 1_000
 const LIFECYCLE_COMMANDS: ReadonlySet<EngineCommandType> = new Set<EngineCommandType>([
     'toggle',
     'install',
-    'uninstall',
-    'update'
+    'uninstall'
 ])
 
 /** Commands that act on a single named model. */

@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -195,12 +196,23 @@ type Broker struct {
 	settingsApplyWorkDeadline atomic.Int64         // shared by journal reads while Apply owns settingsApplyMu
 	settingsApplyMu           sync.Mutex
 	engineConfigMu            sync.Mutex
-	managedPortOperations     map[string]managedPortAuthorization // guarded by engineConfigMu
-	engineSettingsLoaded      bool
-	engineSettingsError       error
+	managedJournalOperations  map[string]*managedJournalOperation // guarded by settingsRelayMu
 	engineSettingsEpoch       string
 	engineSettings            map[string]*engineSettingsRecord
-	settingsRecoveryBlocked   map[string]bool // guarded by engineConfigMu
+	engineSettingsGen         map[string]uint64  // per-engine cache change counter, guarded by engineConfigMu
+	settingsRecoveryBlocked   map[string]bool    // guarded by engineConfigMu
+	settingsManagedBlocked    map[string]bool    // separate from read, configure and bind blocks; guarded by engineConfigMu
+	settingsManagedSeen       map[string]bool    // for an initial restore exclusion racing resolution; guarded by engineConfigMu
+	managedRecoveryActive     map[string]bool    // guarded by engineConfigMu
+	managedHandoffWork        sync.WaitGroup     // joined after the managed refresh loop exits
+	stopping                  <-chan struct{}    // closed at shutdown; set by Serve
+	settingsReadBlocked       map[string]bool    // blocked only by a failed read; guarded by engineConfigMu
+	savedPortMigrationPending atomic.Uint32      // pending per-engine bits; read within admission without a lock
+	savedPortCheckActive      map[string]bool    // guarded by engineConfigMu
+	restoreLeftOut            map[string]bool    // left out of the restore at start by a failed read; guarded by engineConfigMu
+	testBeforeBackendPush     func(healthy bool) // test barrier between a push decision and the push
+	testBeforeManagedHandoff  func(string)       // test barrier before acquiring the port operation
+	settingsJournalHook       atomic.Pointer[settingsJournalHook]
 	settingsRelayMu           sync.Mutex
 	settingsCancels           map[string]context.CancelFunc
 	activeSettings            map[string]activeSettingsOperation
@@ -252,11 +264,13 @@ type Broker struct {
 	// supervisor/reader goroutines. Ollama commits its pending backend move after
 	// its proxy reserves :11434; LM Studio moves through engine-manager first,
 	// then releases its gate after the proxy owns :1234 and has its backend.
-	managedOllamaFacade    atomic.Bool
-	managedOllamaBackend   atomic.Int32
-	ollamaMoveInFlight     atomic.Bool
-	ollamaBackendPort      atomic.Int32
-	ollamaProxyStartupPort atomic.Int32
+	managedOllamaFacade  atomic.Bool
+	managedOllamaBackend atomic.Int32
+	ollamaMoveInFlight   atomic.Bool
+	// Set when a move was given up and the engine port is not known.
+	ollamaBackendUnconfirmed atomic.Bool
+	ollamaBackendPort        atomic.Int32
+	ollamaProxyStartupPort   atomic.Int32
 	// ollamaHostAlias is one synchronized snapshot because engine-manager and
 	// proxy supervisors can respawn while startup is still committing (or
 	// rolling back) the inherited, local-http OLLAMA_HOST alias.
@@ -314,6 +328,8 @@ type Broker struct {
 	workloadMgr                *workloadManagerProcess
 	errorsProc                 *errorsProcess
 	engineMgr                  *rpcWorker
+	engineRestoreGeneration    uint64          // guarded by workersMu
+	engineRestoreClaims        map[string]bool // guarded by workersMu
 	manualNodes                *rpcWorker
 	settings                   *rpcWorker
 	clusterMgr                 *clusterManagerProcess
@@ -428,12 +444,11 @@ type Broker struct {
 	// second; NewBroker defaults it to nodeMetricsPushIntervalDefault.
 	nodeMetricsPushInterval time.Duration
 
-	// engineMu guards engineSubscribed. The engine:<event> stream is
-	// opt-in like proxy's: forwardEngineNotification (engine-manager reader
-	// goroutine) reads the flag while the engine:subscribe /
-	// engine:unsubscribe handlers (read-loop goroutine) flip it.
+	// engineMu guards the opt-in engine subscription and serializes the
+	// inspection source lifecycle with client queue admission.
 	engineMu         sync.Mutex
 	engineSubscribed bool
+	inspection       inspectionSlot
 
 	// engineRelayMu guards engineRelaySubID, the relay-directory subscription
 	// id for engine-manager's ec peer set (its upward discovery:subscribe). A
@@ -570,6 +585,7 @@ func NewBroker(codec *Codec, paths workerPaths) *Broker {
 		ollamaPortReady:         make(chan struct{}),
 		lmstudioPortReady:       make(chan struct{}),
 	}
+	b.initSavedPortMigration()
 	b.relayDir.Authorize = b.authorizedDirectoryNode
 	b.initWorkerRegistry()
 	return b
@@ -669,6 +685,7 @@ func (b *Broker) getErrors() *errorsProcess {
 
 func (b *Broker) setEngineMgr(w *rpcWorker) {
 	if w == nil {
+		b.retireInspection(nil)
 		b.interruptDownloads()
 	}
 	b.downloadMu.Lock()
@@ -677,6 +694,10 @@ func (b *Broker) setEngineMgr(w *rpcWorker) {
 	}
 	b.downloadMu.Unlock()
 	b.workersMu.Lock()
+	if b.engineMgr != w {
+		b.engineRestoreGeneration++
+		b.engineRestoreClaims = nil
+	}
 	b.engineMgr = w
 	b.workersMu.Unlock()
 	b.wakeEngineRefresh("")
@@ -689,20 +710,59 @@ func (b *Broker) getEngineMgr() *rpcWorker {
 }
 
 func (b *Broker) restoreEnabledEngines(w *rpcWorker) {
-	excluded := b.recoverEngineSettings()
-	if w == nil {
+	b.requestEngineRestore(w, b.recoverEngineSettings())
+}
+
+func (b *Broker) requestEngineRestore(w *rpcWorker, excluded []string) {
+	b.workersMu.Lock()
+	if w == nil || b.engineMgr != w {
+		b.workersMu.Unlock()
 		return
 	}
-	if err := w.Notify(restoreEnabledEnginesMethod, settings.RestoreEnabled{ExcludedEngines: excluded}); err != nil {
-		slog.Warn("failed to request enabled-engine restoration", "err", err)
+	generation := b.engineRestoreGeneration
+	if b.engineRestoreClaims == nil {
+		b.engineRestoreClaims = make(map[string]bool)
 	}
+	var claimed, skip []string
+	for _, engine := range managedSettingsEngines {
+		if slices.Contains(excluded, engine) || b.engineRestoreClaims[engine] {
+			skip = append(skip, engine)
+			continue
+		}
+		b.engineRestoreClaims[engine] = true
+		claimed = append(claimed, engine)
+	}
+	b.workersMu.Unlock()
+	if len(claimed) == 0 && len(excluded) != len(managedSettingsEngines) {
+		return
+	}
+	err := w.Notify(restoreEnabledEnginesMethod, settings.RestoreEnabled{ExcludedEngines: skip})
+	if err != nil {
+		slog.Warn("failed to request enabled-engine restoration")
+	}
+	b.engineConfigMu.Lock()
+	b.workersMu.Lock()
+	if b.engineRestoreGeneration == generation {
+		for _, engine := range claimed {
+			if err != nil {
+				delete(b.engineRestoreClaims, engine)
+			} else {
+				delete(b.restoreLeftOut, engine)
+			}
+		}
+	}
+	b.workersMu.Unlock()
+	b.engineConfigMu.Unlock()
 }
 
 func (b *Broker) restoreEnabledEnginesAfterPortGate(ctx context.Context) bool {
-	if !b.waitForManagedPortOwnership(ctx) {
+	if !b.waitForManagedPortOwnership(ctx) || ctx.Err() != nil {
 		return false
 	}
-	b.restoreEnabledEngines(b.getEngineMgr())
+	excluded := b.recoverEngineSettings()
+	b.noteLeftOutOfRestore(excluded)
+	b.requestEngineRestore(b.getEngineMgr(), excluded)
+	b.migrateSavedPorts(ctx)
 	return true
 }
 
@@ -1027,17 +1087,18 @@ func (b *Broker) spawnEngineMgr() (supervisedHandle, error) {
 		args = append(args, "--reserved-port", fmt.Sprintf("%d", aliasPort))
 	}
 	args = append(args, b.clusterDirArgs()...)
-	instance := b.beginDownloadInstance()
-	w, err := startRPCWorker("engine-manager", b.engineMgrPath, args, func(method string, params json.RawMessage) { b.forwardDownloadInstance(instance, method, params) })
+	w, err := b.launchEngineManager(func(notify func(string, json.RawMessage)) (*rpcWorker, error) {
+		return startRPCWorker("engine-manager", b.engineMgrPath, args, notify)
+	})
 	if err != nil {
 		return nil, err
 	}
-	b.setEngineMgr(w)
 	// Re-push the alias reservation before anything can drive this worker: a
 	// respawned engine-manager starts with an empty reservation and must not
 	// adopt or start a backend on the port the proxy alias owns.
 	b.syncCurrentEngineOllamaHostAliasReservation()
 	b.reconcileLMStudioProxyAfterEngineManagerReady()
+	b.reconcileOllamaAfterEngineManagerReady()
 	// Initial restore waits for both managed compatibility ports below. A later
 	// engine-manager respawn sees the already-open gates and restores here.
 	if b.managedPortOwnershipReady() {
@@ -1494,6 +1555,9 @@ func (b *Broker) pushSchedulingDemand(active bool) {
 // pipeline; the rest of each worker's notification stream is logged and
 // dropped until its control-plane relay is wired in.
 func (b *Broker) forwardEngineNotification(method string, params json.RawMessage) {
+	if reservedInspectionNotification(method) {
+		return
+	}
 	if method == "engine:settings-request" {
 		b.handleEngineSettingsRead(params)
 		return
@@ -2080,7 +2144,7 @@ func (b *Broker) runWorkloadHistoryFlusher(ctx context.Context) func() {
 
 func (b *Broker) Serve(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
-	b.cancel = cancel
+	b.cancel, b.stopping = cancel, ctx.Done()
 	defer cancel()
 	// Installed before heartbeat, worker callbacks or startup notifications:
 	// cancellation must not depend on reaching readLoop or an unwind defer.
@@ -2115,7 +2179,26 @@ func (b *Broker) Serve(ctx context.Context) error {
 	// Bound how long a lost terminal event can keep a remote workload displaying
 	// as in-flight. Independent of persistence above: it guards the live set.
 	go b.runStaleWorkloadSweep(ctx)
-	go b.refreshEngineSettings(ctx)
+	// The settings loops can open the journal even on an empty home. Join
+	// them before Serve returns so cancellation cannot race directory teardown.
+	var settingsWork sync.WaitGroup
+	settingsWork.Go(func() { b.refreshEngineSettings(ctx) })
+	defer func() {
+		cancel()
+		done := make(chan struct{})
+		go func() {
+			settingsWork.Wait() // no more managed handoffs may be launched
+			b.managedHandoffWork.Wait()
+			close(done)
+		}()
+		timer := time.NewTimer(teardownWait(portFenceTimeout))
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			slog.Warn("engine settings shutdown join timed out")
+		}
+	}()
 
 	// Push the per-node inference metrics on a coalescing cadence: at most
 	// one snapshot per second, however many completions arrived in between.
@@ -2151,6 +2234,11 @@ func (b *Broker) Serve(ctx context.Context) error {
 	b.startWorker("engine-manager")
 	b.prepareManagedOllamaFacade()
 	b.prepareManagedLMStudioFacade()
+	// Give the startup planners first ownership of leftover recovery so a
+	// successfully resolved record can be planned before the proxy binds.
+	settingsWork.Go(func() {
+		b.runEngineRefresh(ctx, "managed-settings", func() { b.refreshManagedJournalRecoveries(ctx) })
+	})
 	b.prepareOMLXProxyPort()
 
 	b.startWorker("node-info")
@@ -2179,7 +2267,9 @@ func (b *Broker) Serve(ctx context.Context) error {
 
 	// Ownership gates remain closed through retries and open only on readiness
 	// or terminal exhaustion/missing, never just a transient spawn failure.
-	go b.runEngineAvailabilityAfterPortGates(ctx, b.runAutoAdvertise, b.runAutoAdvertiseLMStudio, b.runAutoAdvertiseOMLX)
+	settingsWork.Go(func() {
+		b.runEngineAvailabilityAfterPortGates(ctx, b.runAutoAdvertise, b.runAutoAdvertiseLMStudio, b.runAutoAdvertiseOMLX)
+	})
 	b.startWorker("workload-manager")
 	b.startWorker("manual-nodes")
 	b.startWorker("cluster-manager")
@@ -2730,6 +2820,9 @@ func (b *Broker) forwardLogLevel(level string) {
 // errors:clear are routed into the nvpair-errors pipeline (the broker now
 // supervises it) rather than dropped.
 func (b *Broker) forwardClusterManagerNotification(method string, params json.RawMessage) {
+	if reservedInspectionNotification(method) {
+		return
+	}
 	if method == "cluster:pairing-completed" {
 		if err := b.associatePairedManualNodes(params); err != nil {
 			slog.Warn("failed to persist pairing cleanup association", "err", err)
@@ -3552,26 +3645,16 @@ func (b *Broker) handleMessage(msg *Message) {
 	case "engine:configure-launch":
 		_ = b.codec.RespondError(msg.ID, -32601, "use engine:apply-settings for launch configuration")
 
-	case "engine:set-reserved-port", "internal:set-reserved-port":
+	case inspectionRequest:
+		b.inspectEngineUpdates(msg)
+
+	case "engine:set-reserved-port", "internal:set-reserved-port", inspectionWorkerRequest, inspectionWorkerChanged:
 		if err := b.codec.RespondError(msg.ID, -32601, "method not found: "+msg.Method); err != nil {
 			log.Printf("failed to reject private engine method %s: %v", msg.Method, err)
 		}
 
-	case "engine:subscribe":
-		b.engineMu.Lock()
-		b.engineSubscribed = true
-		b.engineMu.Unlock()
-		if err := b.codec.Respond(msg.ID, SubscriptionResult{Subscribed: true}); err != nil {
-			log.Printf("failed to respond to engine:subscribe: %v", err)
-		}
-
-	case "engine:unsubscribe":
-		b.engineMu.Lock()
-		b.engineSubscribed = false
-		b.engineMu.Unlock()
-		if err := b.codec.Respond(msg.ID, SubscriptionResult{Subscribed: false}); err != nil {
-			log.Printf("failed to respond to engine:unsubscribe: %v", err)
-		}
+	case "engine:subscribe", "engine:unsubscribe":
+		b.setEngineSubscription(msg)
 
 	case methodErrorsGetInitial:
 		b.handleErrorsGetInitial(msg)
@@ -3705,6 +3788,8 @@ func (b *Broker) relayToEngine(msg *Message) {
 }
 
 func (b *Broker) relayToEngineNow(msg *Message) {
+	// Repair and intent RPCs do not probe a listener. The gate predicates
+	// cover only methods that can mistake the proxy for the engine.
 	if needsOllamaPortGate(msg.Method, msg.Params) && b.ollamaFacadeIsPendingBackend() {
 		go func() {
 			select {
@@ -3712,7 +3797,7 @@ func (b *Broker) relayToEngineNow(msg *Message) {
 				// Recovery opens the general port gate before a best-effort live
 				// rebind can finish. Never probe if the proxy still owns :11434.
 				if b.ollamaFacadeIsPendingBackend() {
-					_ = b.codec.RespondError(msg.ID, -32000, "Ollama port setup is still reconciling; retry")
+					_ = b.codec.RespondError(msg.ID, -32000, ollamaPendingRefusal)
 					return
 				}
 				b.relayToEngine(msg)
@@ -3739,17 +3824,11 @@ func (b *Broker) relayToEngineNow(msg *Message) {
 		finish := b.beginPortOperation(requestedEngine)
 		defer finish()
 	}
-	if isEnginePortAssignment || msg.Method == "engine:stop" || msg.Method == "engine:start" || msg.Method == "engine:restart" {
+	if isEnginePortAssignment || msg.Method == "engine:stop" || msg.Method == "engine:start" || msg.Method == "engine:restart" || msg.Method == "engine:repair" {
 		// The worker retries recovery before its engine lock and checks the
 		// broker's grant at doStart. Do not hold settings locks across worker
 		// lifecycle calls: their recovery callback needs those same locks.
-		defer func() {
-			b.settingsApplyMu.Lock()
-			defer b.settingsApplyMu.Unlock()
-			b.engineConfigMu.Lock()
-			defer b.engineConfigMu.Unlock()
-			b.reconcileLegacySettingsLocked()
-		}()
+		defer b.refreshCachedSettings()
 	}
 	isOllamaPortAssignment := isEnginePortAssignment && requestedEngine == "ollama"
 	if isEnginePortAssignment && b.rejectOllamaHostAliasPort(msg, requestedPort, requestedEngine) {

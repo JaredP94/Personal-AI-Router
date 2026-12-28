@@ -73,7 +73,10 @@ func controlCLIPath(plat *Platform, installDir, goos string) string {
 func resolveEngine(reg *Registry, engine, goos, goarch string) (Resolution, error) {
 	m, ok := reg.Get(engine)
 	if !ok {
-		return Resolution{}, fmt.Errorf("unknown engine %q", engine)
+		return Resolution{}, fmt.Errorf("unknown engine")
+	}
+	if _, err := engineResource(engine); err != nil {
+		return Resolution{}, err
 	}
 	plat, ok := m.PlatformFor(goos, goarch)
 	if !ok {
@@ -82,6 +85,10 @@ func resolveEngine(reg *Registry, engine, goos, goarch string) (Resolution, erro
 	_, base := userPaths()
 	if base == "" {
 		return Resolution{}, fmt.Errorf("cannot determine engine installation directory")
+	}
+	if record := engineRecord(base, engine); recoveryPending(record) {
+		reason, _ := recoveryBlock(engine, record)
+		return Resolution{}, fmt.Errorf("%s", reason)
 	}
 	installDir := filepath.Join(base, engine)
 	path := detectedExecutable(plat, installDir, goos)
@@ -100,18 +107,18 @@ func resolveEngine(reg *Registry, engine, goos, goarch string) (Resolution, erro
 	} else if plat.Runtime.CLI != "" {
 		cli, err := resolvePlaceholders(plat.Runtime.CLI, vars)
 		if err != nil {
-			return Resolution{}, err
+			return Resolution{}, fmt.Errorf("cannot resolve the engine’s configured command")
 		}
 		vars["cli"] = expandPathForOS(cli, goos)
 	}
 	if info, err := os.Stat(path); err != nil || info.IsDir() {
-		return Resolution{}, fmt.Errorf("%s is not installed (executable is missing: %s)", engine, path)
+		return Resolution{}, fmt.Errorf("%s is not installed (executable is missing)", engine)
 	}
 	env := make(map[string]string, len(plat.Runtime.Env))
 	for key, value := range plat.Runtime.Env {
 		resolved, err := resolvePlaceholders(value, vars)
 		if err != nil {
-			return Resolution{}, err
+			return Resolution{}, fmt.Errorf("cannot resolve the engine’s configured environment")
 		}
 		env[key] = resolved
 	}
@@ -124,11 +131,12 @@ func listEngines(reg *Registry, goos, goarch string) []listedEngine {
 	for _, name := range reg.Names() {
 		m, _ := reg.Get(name)
 		entry := listedEngine{Engine: name, DisplayName: m.DisplayName}
-		if plat, ok := m.PlatformFor(goos, goarch); ok {
-			entry.Supported = true
-			entry.Installed = base != "" && detectedExecutable(plat, filepath.Join(base, name), goos) != ""
-			if !entry.Installed {
-				entry.Installed = externallyAvailable(plat)
+		if _, err := engineResource(name); err == nil {
+			if plat, ok := m.PlatformFor(goos, goarch); ok {
+				entry.Supported = true
+				if !recoveryPending(engineRecord(base, name)) {
+					entry.Installed = (base != "" && detectedExecutable(plat, filepath.Join(base, name), goos) != "") || externallyAvailable(plat)
+				}
 			}
 		}
 		out = append(out, entry)

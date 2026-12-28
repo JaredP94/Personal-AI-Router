@@ -17,10 +17,10 @@ func TestSettingsFailureDoesNotEchoOpaqueArgument(t *testing.T) {
 	eachEngineMode(t, func(t *testing.T, e *Executor) {
 		p := settingsRequest(t, e)
 		p.Settings.LaunchText = "--fail-launch --private-launch-value"
-		if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: p.Settings}, func(context.Context, bool) error { return nil }); err != nil {
+		if _, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "ollama", Settings: p.Settings}, func(context.Context, bool) error { return nil }, allowAdmit, allowSettle); err != nil {
 			t.Fatal(err)
 		}
-		err := e.Start(context.Background(), "fake")
+		err := e.Start(context.Background(), "ollama")
 		if err == nil || strings.Contains(err.Error(), "private-launch-value") {
 			t.Fatal("private argument echoed in startup error")
 		}

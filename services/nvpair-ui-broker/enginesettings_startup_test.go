@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -103,6 +104,7 @@ func TestExplicitRestartRetriesSettingsRecoveryBeforeStarting(t *testing.T) {
 			record := h.b.engineSettings["ollama"]
 			record.Previous = record.Snapshot.Settings
 			record.Snapshot.Phase = "applying"
+			saveSettings(t, h.b)
 			h.fail.Store(true)
 			h.b.restoreEnabledEngines(h.b.getEngineMgr())
 			settingsRestoreNotification(t, h)
@@ -127,6 +129,7 @@ func TestExplicitStartBeforeStartupReconcilesSettings(t *testing.T) {
 	record := h.b.engineSettings["ollama"]
 	record.Previous = record.Snapshot.Settings
 	record.Snapshot.Phase = "applying"
+	saveSettings(t, h.b)
 	h.fail.Store(true)
 	id := json.RawMessage(`1`)
 	h.b.relayToEngineNow(&Message{JSONRPC: "2.0", ID: &id, Method: "engine:start", Params: json.RawMessage(`{"engine":"ollama"}`)})
@@ -141,6 +144,7 @@ func TestStartupWithoutManagerStillSuppressesUnreconciledEngine(t *testing.T) {
 	record := h.b.engineSettings["ollama"]
 	record.Previous = record.Snapshot.Settings
 	record.Snapshot.Phase = "applying"
+	saveSettings(t, h.b)
 	reports := captureSettingsRecoveryErrors(t, h)
 	h.b.setEngineMgr(nil)
 	h.b.restoreEnabledEngines(nil)
@@ -159,7 +163,14 @@ func TestStartupExcludesEngineWhenRecoveryResultCannotBeSaved(t *testing.T) {
 	record := h.b.engineSettings["ollama"]
 	record.Previous = record.Snapshot.Settings
 	record.Snapshot.Phase = "applying"
-	h.failResultSave.Store(true)
+	saveSettings(t, h.b)
+	// Only the result is lost; an unreadable journal would exclude every engine.
+	setSettingsJournalHook(h.b, func(op, _ string, run func() (*engineSettingsRecord, error)) (*engineSettingsRecord, error) {
+		if op == "settle" {
+			return nil, errors.New("result not saved")
+		}
+		return run()
+	})
 	h.b.restoreEnabledEngines(h.b.getEngineMgr())
 	if excluded := settingsRestoreNotification(t, h); !slices.Equal(excluded, []string{"ollama"}) {
 		t.Fatalf("unsaved reconciliation exclusions = %v", excluded)
@@ -217,9 +228,7 @@ func TestStartupExcludesUnreconciledEngineFromRestoration(t *testing.T) {
 				record.Snapshot.Settings.LaunchText += " --candidate"
 			}
 			record.Resume = true
-			if err := h.b.saveEngineSettingsLocked(); err != nil {
-				t.Fatal(err)
-			}
+			saveSettings(t, h.b)
 			h.fail.Store(true)
 			// Drive the actual broker startup orchestration, not recovery alone.
 			h.b.ollamaPortReady = make(chan struct{})
@@ -234,7 +243,7 @@ func TestStartupExcludesUnreconciledEngineFromRestoration(t *testing.T) {
 			if excluded := settingsRestoreNotification(t, h); !slices.Equal(excluded, []string{"ollama"}) {
 				t.Fatalf("startup restoration exclusions = %v, want only ollama (other engines must remain eligible)", excluded)
 			}
-			if other.Snapshot.Phase != "succeeded" {
+			if h.b.engineSettings["lmstudio"].Snapshot.Phase != "succeeded" {
 				t.Fatal("one engine's recovery failure prevented another engine's reconciliation")
 			}
 			assertSettingsRecoveryError(t, reports, "ollama")
@@ -245,10 +254,12 @@ func TestStartupExcludesUnreconciledEngineFromRestoration(t *testing.T) {
 			if len(h.b.regCache.Snapshot()) != 0 {
 				t.Fatal("unreconciled engine was advertised")
 			}
-			// The same caller is used after engine-manager worker respawn.
-			// Once reconciliation succeeds, the next startup can restore it.
+			// Publish a new generation over the same fixture transport. A
+			// respawn can restore all engines that now reconcile successfully.
 			h.fail.Store(false)
-			h.b.restoreEnabledEngines(h.b.getEngineMgr())
+			replacement := &rpcWorker{peer: h.b.getEngineMgr().peer}
+			h.b.setEngineMgr(replacement)
+			h.b.restoreEnabledEngines(replacement)
 			if excluded := settingsRestoreNotification(t, h); len(excluded) != 0 {
 				t.Fatalf("successful startup retry still excludes engines: %v", excluded)
 			}

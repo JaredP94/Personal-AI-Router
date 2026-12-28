@@ -41,13 +41,13 @@ func TestCommandStopAndRestartWithPersistentHost(t *testing.T) {
 	p.Runtime.Health = nil
 	m.Platforms[hostKey()] = p
 	ex := newTestExecutor(t, m)
-	st, _ := ex.state("fake")
+	st, _ := ex.state("ollama")
 	st.running, st.port = true, port
 
-	if err := ex.Stop("fake"); err != nil {
+	if err := ex.Stop("ollama"); err != nil {
 		t.Fatalf("stop must succeed when the server closes but its host stays alive: %v", err)
 	}
-	if status, _ := ex.Status("fake"); status.Running || status.Healthy || portServing(port) {
+	if status, _ := ex.Status("ollama"); status.Running || status.Healthy || portServing(port) {
 		t.Fatalf("stopped server must be reported down: %+v", status)
 	}
 	select {
@@ -57,13 +57,13 @@ func TestCommandStopAndRestartWithPersistentHost(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := ex.Start(ctx, "fake"); err != nil {
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start after stop: %v", err)
 	}
-	if err := ex.Restart(ctx, "fake"); err != nil {
+	if err := ex.Restart(ctx, "ollama"); err != nil {
 		t.Fatalf("restart with a persistent host: %v", err)
 	}
-	if status, _ := ex.Status("fake"); !status.Running || !status.Healthy || !portServing(port) {
+	if status, _ := ex.Status("ollama"); !status.Running || !status.Healthy || !portServing(port) {
 		t.Fatalf("restarted server must be healthy: %+v", status)
 	}
 	if pid, _, ok := pidOnPort(port); !ok || pid != cmd.Process.Pid {
@@ -107,10 +107,10 @@ func testCommandStopTail(t *testing.T, delay string, grace int, wantTimeout bool
 	p.Runtime.Health = nil
 	m.Platforms[hostKey()] = p
 	ex := newTestExecutor(t, m)
-	st, _ := ex.state("fake")
+	st, _ := ex.state("ollama")
 	st.running, st.port = true, port
 	started := time.Now()
-	err = ex.Stop("fake")
+	err = ex.Stop("ollama")
 	if wantTimeout {
 		if !errors.Is(err, errCommandStillRunning) {
 			t.Fatalf("expected bounded shutdown timeout, got %v", err)

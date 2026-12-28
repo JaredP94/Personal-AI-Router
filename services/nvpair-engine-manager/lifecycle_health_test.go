@@ -23,7 +23,7 @@ func TestHealthStartupConcurrentRuntimeRestore(t *testing.T) {
 		loops.Add(1)
 		go func() {
 			defer loops.Done()
-			e.runHealth(ctx, st, "fake", 0, 0)
+			e.runHealth(ctx, st, "ollama", 0, 0)
 		}()
 		st.mu.Lock()
 		st.plat.Runtime = previous

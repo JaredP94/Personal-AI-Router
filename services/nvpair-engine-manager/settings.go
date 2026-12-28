@@ -132,6 +132,14 @@ func launchForState(st *engineState, port int) (launchCommand, error) {
 	return resolveRuntimeCommand(rt, index, vars)
 }
 
+func launchTextForState(st *engineState, port int) (string, error) {
+	command, err := launchForState(st, port)
+	if err != nil {
+		return "", err
+	}
+	return command.argumentText(st.plat.Runtime.EditableLaunch)
+}
+
 func (e *Executor) launchStateLocked(engine string, st *engineState) settings.LaunchState {
 	st.mu.Lock()
 	result := settings.LaunchState{
@@ -150,10 +158,8 @@ func (e *Executor) launchStateLocked(engine string, st *engineState) settings.La
 		return result
 	}
 
-	command, err := launchForState(st, result.ServerPort)
-	if err == nil {
-		result.LaunchText, err = command.argumentText(st.plat.Runtime.EditableLaunch)
-	}
+	text, err := launchTextForState(st, result.ServerPort)
+	result.LaunchText = text
 	switch {
 	case err != nil:
 		result.Reason = "The engine launch configuration cannot be displayed."
@@ -323,19 +329,9 @@ func (e *Executor) previewLaunchLocked(st *engineState, request settings.Request
 	return result
 }
 
-// ConfigureLaunch owns the entire engine operation lock, including the narrow
-// parent rebind callback. The parent serializes settings operations, releasing
-// its journal lock during this call; the callback uses only its operation token.
-// Explicit ON/OFF intent is untouched.
-func (e *Executor) ConfigureLaunch(ctx context.Context, p settings.Configure, rebind func(context.Context, bool) error) (settings.LaunchState, error) {
-	st, err := e.state(p.Engine)
-	if err != nil {
-		return settings.LaunchState{}, err
-	}
-	// Invalidate passive observations across the entire settings operation,
-	// just like Start/Stop/SetPort; a stale probe cannot adopt a vacated port.
-	st.lockOperation()
-	defer st.unlockOperation()
+// configureLaunchLocked applies launch settings and compensation while the
+// caller holds st.opMu.
+func (e *Executor) configureLaunchLocked(ctx context.Context, st *engineState, p settings.Configure, rebind func(context.Context, bool) error, allowLaunch func(resume bool) bool) (settings.LaunchState, error) {
 	if err := ctx.Err(); err != nil {
 		return settings.LaunchState{}, err
 	}
@@ -398,7 +394,7 @@ func (e *Executor) ConfigureLaunch(ctx context.Context, p settings.Configure, re
 		}
 		failed := stopErr != nil || fileErr != nil || proxyErr != nil
 		if !failed && stopped {
-			failed = e.doStart(restoreCtx, st, p.Engine, startOpts{RequireOwned: true, Bind: previousBind}) != nil
+			failed = !allowLaunch(false) || e.doStart(restoreCtx, st, p.Engine, startOpts{RequireOwned: true, Bind: previousBind}) != nil
 		}
 		if failed && p.Engine != "omlx" {
 			if err := stopAttempt(); err != nil {
@@ -449,10 +445,13 @@ func (e *Executor) ConfigureLaunch(ctx context.Context, p settings.Configure, re
 		return rollback()
 	}
 	resume := p.Resume
-	if enabled, known, err := e.desired.get(p.Engine); err == nil && known && !enabled && !old.Running {
+	if resume && !old.Running && !allowLaunch(true) {
 		resume = false
 	}
 	if p.Engine != "omlx" && ((changed && old.Running) || resume) {
+		if !allowLaunch(false) {
+			return rollback()
+		}
 		startAttempted = true
 		opts := startOpts{RequireOwned: true}
 		if old.Running {

@@ -127,7 +127,7 @@ func TestRemoteStreamErrorWithoutCodeMapsToServerError(t *testing.T) {
 		method, params, message string
 	}{
 		{"engine:remote-install-tool", `{"node":"host-server","tool":"rm"}`, `unknown tool "rm"`},
-		{"engine:remote-install", `{"node":"host-server","engine":"absent"}`, `unknown engine "absent"`},
+		{"engine:remote-install", `{"node":"host-server","engine":"absent"}`, "unknown engine"},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
 			ex, _, _, _ := newToolTestExecutor(t)

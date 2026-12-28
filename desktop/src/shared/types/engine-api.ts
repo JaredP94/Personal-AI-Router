@@ -10,7 +10,76 @@
  * All state flows via push events, not command responses.
  */
 import type { EngineStatusData, EngineType } from '@/shared/types/engines'
-import type { EngineModels, EngineProgress, EngineUpdateAvailable } from '@/shared/types/engines'
+import type { EngineModels, EngineProgress } from '@/shared/types/engines'
+import type { JsonValue } from '@/shared/types/json'
+
+export interface EngineRepairRequest {
+    engineType: EngineType
+}
+
+export interface EngineRepairResult {
+    engine: string
+    outcome: 'not_needed' | 'done' | 'restart_needed' | 'reinstall'
+    restart_first?: boolean
+    message: string
+    status: Record<string, JsonValue>
+}
+
+export interface EngineIntentStatus {
+    state: 'ok' | 'damaged' | 'unsafe' | 'unsupported' | 'unreadable'
+    canReset: boolean
+    message?: string
+}
+
+export interface EngineIntentResetResult {
+    reset: boolean
+    message: string
+}
+
+export interface EngineInspectionEntry {
+    engine: 'ollama' | 'llamacpp' | 'lmstudio' | 'omlx'
+    state:
+        | 'blocked'
+        | 'external'
+        | 'not-installed'
+        | 'unknown'
+        | 'current'
+        | 'newer-than-bundle'
+        | 'available'
+    reason:
+        | 'unsupported'
+        | 'guidance-only'
+        | 'vendor-managed'
+        | 'override'
+        | 'busy'
+        | 'unstable'
+        | 'unreadable'
+        | 'unsafe'
+        | 'recovery-pending'
+        | 'ownership-changed'
+        | 'withdrawn'
+        | 'archive-verification-required'
+        | 'unreviewed'
+        | 'repack'
+        | 'not-owned'
+        | 'absent'
+        | 'no-proof'
+        | 'unmapped'
+        | 'same-artifact'
+        | 'no-downgrade'
+        | 'reviewed-newer'
+    installedVersion?: string
+    bundleVersion?: string
+}
+
+export type EngineInspectionView =
+    | { viewId: string; status: 'checking' | 'unavailable' }
+    | { viewId: string; status: 'ready'; entries: readonly EngineInspectionEntry[] }
+
+export interface EngineInspectionViewAction {
+    viewId: string
+    action: 'open' | 'refresh' | 'close'
+}
 
 /**
  * One normalized model row returned by an engine-owned hub source (Ollama
@@ -61,7 +130,6 @@ export type EngineCommandType =
     | 'install'
     | 'installAll'
     | 'uninstall'
-    | 'update'
     | 'setPorts'
     | 'pullModel'
     | 'cancelModelPull'
@@ -96,7 +164,6 @@ export interface EngineStateSnapshot {
     statuses: EngineStatusData[]
     models: EngineModels[]
     activeProgress: EngineProgress[]
-    updateAvailable: EngineUpdateAvailable[]
 }
 
 /** Patch stream for durable engine state keyed by node and engine. */
@@ -105,7 +172,6 @@ export interface EngineStatePatch {
     engineType: EngineType
     status?: EngineStatusData
     models?: EngineModels
-    updateAvailable?: EngineUpdateAvailable | null
 }
 
 export type EngineInitialState = EngineStateSnapshot

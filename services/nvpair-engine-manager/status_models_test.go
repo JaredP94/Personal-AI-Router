@@ -33,7 +33,7 @@ func TestModelsResult_CanceledCallerReturnsBeforeProbeCompletes(t *testing.T) {
 	// released, rather than merely letting the caller stop waiting.
 	awaitResult(t, fixture.probeCanceled)
 	fixture.releaseProbe()
-	status, err := ex.Status("fake")
+	status, err := ex.Status("ollama")
 	require.NoError(t, err)
 	require.True(t, status.Running)
 }
@@ -42,7 +42,7 @@ func TestModelsResult_CanceledCallerReturnsBeforeProbeCompletes(t *testing.T) {
 // to include this engine in an inventory sweep.
 func enableModelInventory(t *testing.T, ex *Executor) {
 	t.Helper()
-	m, ok := ex.reg.Get("fake")
+	m, ok := ex.reg.Get("ollama")
 	require.True(t, ok)
 	m.Actions["list_models"] = Action{
 		HTTP:   &ActionHTTP{Method: http.MethodGet, Path: "/api/tags"},

@@ -11,6 +11,8 @@ import (
 	settings "nvpair-shared/enginesettings"
 )
 
+const portSetupInProgress = "Engine port setup is still running; try again shortly."
+
 // handleSettingsPortRPC serves the port-only RPCs — engine:set-port,
 // proxy:set-port, and lmstudio-proxy:set-port — which nvpair-tui calls to move
 // a single port without rendering the full launch settings form. They keep
@@ -34,11 +36,25 @@ func (b *Broker) handleSettingsPortRPC(msg *Message, proxyEngine string) {
 	if proxyEngine != "" {
 		p.Engine = proxyEngine
 	}
+	if !b.portMigrationOver(p.Engine) || isManagedSettingsEngine(p.Engine) &&
+		(b.liveManagedMove(p.Engine) || b.managedJournalForEngine(p.Engine) != nil || b.liveManagedMove(p.Engine)) {
+		_ = b.codec.RespondError(msg.ID, -32000, portSetupInProgress)
+		return
+	}
 	if b.rejectOllamaHostAliasPort(msg, p.Port, p.Engine) {
+		return
+	}
+	// Refused before the read below, which may save a first record.
+	if p.Engine == "ollama" && b.ollamaMoveIsPending() {
+		_ = b.codec.RespondError(msg.ID, -32000, ollamaPendingRefusal)
 		return
 	}
 	target := settings.Request{Engine: p.Engine}
 	snapshot, err := b.getEngineSettings(context.Background(), target, "")
+	if err == nil && (snapshot.Revision == 0 || snapshot.Reason == portSetupInProgress) {
+		_ = b.codec.RespondError(msg.ID, -32000, portSetupInProgress)
+		return
+	}
 	if err == nil {
 		target.Settings = snapshot.Settings
 		target.ExpectedRevision = snapshot.Revision

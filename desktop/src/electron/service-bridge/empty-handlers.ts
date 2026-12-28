@@ -175,6 +175,20 @@ async function toggleLocalEngine(engine: string, engineType: EngineType): Promis
                     'error',
                     `engine-cmd:toggle:${engine}`
                 )
+                if (running) {
+                    // Stop can fail after stopping the process (for example if
+                    // persisting the off intent failed). Ask for fresh facts.
+                    const state = getModularBridgeState()
+                    const revision = state.getLocalEngineRevision(engineType)
+                    void supervisor
+                        .callProcess('broker', 'engine:status', { engine })
+                        .then(status => {
+                            if (state.getLocalEngineRevision(engineType) === revision) {
+                                state.applyEngineManagerStatus(status)
+                            }
+                        })
+                        .catch(() => {})
+                }
             },
             running
         )
@@ -506,40 +520,6 @@ function routeEngineManagerCommand(payload: WsInvokeRequest<'engine:command'>): 
                 true
             )
             break
-        case 'update':
-            if (payload.engineType === 'llamacpp') {
-                // Archive replacement/rollback belongs to Go. Never uninstall
-                // the working copy first; a running engine asks to stop first.
-                state.beginLocalEngineOp(payload.engineType, 'installing')
-                supervisor.sendProcess(
-                    'broker',
-                    'engine:install',
-                    { engine, start: true },
-                    failPendingOp('update', 'install'),
-                    true
-                )
-                break
-            }
-            // The engine-manager serializes per-engine ops via its lifecycle
-            // lock, so the queued install waits for the uninstall to finish. The
-            // uninstall's engine:state-changed briefly clears this, then the
-            // install's progress re-establishes `installing`.
-            state.beginLocalEngineOp(payload.engineType, 'installing')
-            supervisor.sendProcess(
-                'broker',
-                'engine:uninstall',
-                { engine },
-                failPendingOp('update', 'uninstall'),
-                true
-            )
-            supervisor.sendProcess(
-                'broker',
-                'engine:install',
-                { engine, start: true },
-                failPendingOp('update', 'install'),
-                true
-            )
-            break
         case 'toggle':
             void toggleLocalEngine(engine, payload.engineType)
             break
@@ -706,10 +686,7 @@ function routeRemoteEngineCommand(payload: WsInvokeRequest<'engine:command'>): v
             }
             break
         case 'uninstall':
-        case 'update':
-            refuseRemote(
-                `${payload.command} is only available on the local node — remote uninstall/update is not supported yet.`
-            )
+            refuseRemote('Uninstall is only available on the local node.')
             break
         case 'setPorts':
             refuseRemote(
@@ -740,6 +717,10 @@ function routeRemoteEngineCommand(payload: WsInvokeRequest<'engine:command'>): v
 
 async function handleEngineCommand(payload?: WsInvokeRequest<'engine:command'>): Promise<null> {
     if (!payload) return null
+    // IPC can still carry a command from an older renderer. Never reinterpret
+    // the retired destructive shortcut as either a lifecycle action or a read.
+    const command: string = payload.command
+    if (command === 'update') return null
     const supervisor = getModularSupervisor()
 
     // "Load" loads a model into the engine's memory/VRAM — never proxy routing.
@@ -1388,6 +1369,82 @@ const EMPTY_SERVICE_BRIDGE_HANDLERS: BridgeHandlerMap = {
     'cluster:abandon-if-solo': () => handleClusterAbandonIfSolo(),
 
     'engines:get-initial': () => getModularBridgeState().getEngineInitialState(),
+    'engines:repair': async payload => {
+        if (!payload) throw new Error('Engine required for repair.')
+        const engine = engineManagerEngineName(payload.engineType)
+        const reply = objectValue(
+            await getModularSupervisor().callProcess(
+                'broker',
+                'engine:repair',
+                { engine },
+                MODULAR_ENGINE_LIFECYCLE_CALL_TIMEOUT_MS
+            )
+        )
+        const status = objectValue(reply?.status)
+        const outcome = reply?.outcome
+        if (
+            !reply ||
+            reply.engine !== engine ||
+            !status ||
+            status.engine !== engine ||
+            typeof reply.message !== 'string' ||
+            (outcome !== 'not_needed' &&
+                outcome !== 'done' &&
+                outcome !== 'restart_needed' &&
+                outcome !== 'reinstall')
+        ) {
+            throw new Error('Invalid engine repair response.')
+        }
+        getModularBridgeState().applyEngineManagerStatus(status)
+        return {
+            engine,
+            outcome,
+            message: reply.message,
+            status,
+            restart_first:
+                typeof reply.restart_first === 'boolean' ? reply.restart_first : undefined
+        }
+    },
+    'engines:intent-status': async () => {
+        const reply = objectValue(
+            await getModularSupervisor().callProcess('broker', 'engine:intent-status', {})
+        )
+        const state = reply?.state
+        if (
+            state !== 'ok' &&
+            state !== 'damaged' &&
+            state !== 'unsafe' &&
+            state !== 'unsupported' &&
+            state !== 'unreadable'
+        ) {
+            throw new Error('Invalid engine on/off choices status.')
+        }
+        return {
+            state,
+            canReset: state === 'damaged' && reply?.can_reset === true,
+            message: typeof reply?.message === 'string' ? reply.message : undefined
+        }
+    },
+    'engines:reset-intent': async () => {
+        const reply = objectValue(
+            await getModularSupervisor().callProcess(
+                'broker',
+                'engine:reset-intent',
+                {},
+                MODULAR_ENGINE_LIFECYCLE_CALL_TIMEOUT_MS
+            )
+        )
+        if (typeof reply?.reset !== 'boolean' || typeof reply.message !== 'string') {
+            throw new Error('Invalid engine on/off choices reset response.')
+        }
+        return { reset: reply.reset, message: reply.message }
+    },
+    'engines:inspection-view': payload => {
+        // The renderer supplies only its view lifetime and intent, never a target or facts.
+        if (payload && typeof payload === 'object' && Object.keys(payload).length === 2)
+            getModularSupervisor().setInspectionView(payload)
+        return null
+    },
     'engines:get-load-profile': async payload =>
         parseLoadProfile(
             await getModularSupervisor().callProcess(

@@ -62,7 +62,7 @@ func TestEngineOperationLifetimes(t *testing.T) {
 				if tc.remote {
 					switchEnginePeer(t, v, c)
 				} else {
-					v.Update(engineRequest(t, v.loadCmd(), c, "engine:get-installed", `null`, peerEngines))
+					applyLocalEngineLoad(t, v, c, v.loadCmd(), peerEngines)
 				}
 				if tc.key == "p" {
 					e := v.byName["custom"]
@@ -125,7 +125,7 @@ func TestEngineOperationLifetimes(t *testing.T) {
 func TestEngineLocalLifecyclePendingPast35Seconds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v, c := engineWire(t)
-		v.Update(engineRequest(t, v.loadCmd(), c, "engine:get-installed", `null`, peerEngines))
+		applyLocalEngineLoad(t, v, c, v.loadCmd(), peerEngines)
 		cmd := v.Update(engineKey("s"))
 		done := make(chan tea.Msg, 1)
 		go func() { done <- cmd() }()

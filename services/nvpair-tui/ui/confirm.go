@@ -6,6 +6,7 @@ package ui
 import (
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 var (
@@ -74,14 +75,25 @@ func (p *confirmPrompt) Update(msg tea.Msg) tea.Cmd {
 // View renders the question over the caller's content, or nothing once it is
 // answered.
 func (p *confirmPrompt) View() string {
+	return p.viewAtWidth(0)
+}
+
+func renderAtWidth(style lipgloss.Style, width int, text string) string {
+	if width > 0 {
+		style = style.Width(width)
+	}
+	return style.Render(text)
+}
+
+func (p *confirmPrompt) viewAtWidth(width int) string {
 	if !p.open() {
 		return ""
 	}
-	out := statusErrStyle.Render(p.title)
+	out := renderAtWidth(statusErrStyle, width, p.title)
 	if p.detail != "" {
-		out += "\n" + p.detail
+		out += "\n" + renderAtWidth(lipgloss.NewStyle(), width, p.detail)
 	}
-	return out + "\n" + footerStyle.Render("y confirm / n, esc cancel")
+	return out + "\n" + renderAtWidth(footerStyle, width, "y confirm / n, esc cancel")
 }
 
 // Help reports the prompt's bindings while it is open, so the footer shows how

@@ -37,12 +37,12 @@ func TestLMStudioDeleteModelRemovePath(t *testing.T) {
 
 	ex := newTestExecutor(t, m)
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(ctx, "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 
-	_, err := ex.Action(ctx, "fake", "delete_model", []byte(`{"model":"`+modelRel+`"}`))
+	_, err := ex.Action(ctx, "ollama", "delete_model", []byte(`{"model":"`+modelRel+`"}`))
 	if err != nil {
 		t.Fatalf("delete_model: %v", err)
 	}
@@ -109,17 +109,17 @@ func TestDeleteModelRestartAfterBouncesRunningEngine(t *testing.T) {
 
 	ex := newTestExecutor(t, deleteModelRestartManifest(t, root, fakeEngineForTest(t)))
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(ctx, "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	before, _ := engineRun(t, ex, "fake")
+	before, _ := engineRun(t, ex, "ollama")
 
-	if _, err := ex.Action(ctx, "fake", "delete_model", []byte(`{"model":"`+modelRel+`"}`)); err != nil {
+	if _, err := ex.Action(ctx, "ollama", "delete_model", []byte(`{"model":"`+modelRel+`"}`)); err != nil {
 		t.Fatalf("delete_model: %v", err)
 	}
 
-	after, running := engineRun(t, ex, "fake")
+	after, running := engineRun(t, ex, "ollama")
 	if after <= before {
 		t.Fatalf("start generation = %d, want > %d (engine was not restarted)", after, before)
 	}
@@ -139,14 +139,14 @@ func TestDeleteModelRestartAfterLeavesStoppedEngineDown(t *testing.T) {
 	}
 
 	ex := newTestExecutor(t, deleteModelRestartManifest(t, root, fakeEngineForTest(t)))
-	if _, err := ex.Action(context.Background(), "fake", "delete_model", []byte(`{"model":"`+modelRel+`"}`)); err != nil {
+	if _, err := ex.Action(context.Background(), "ollama", "delete_model", []byte(`{"model":"`+modelRel+`"}`)); err != nil {
 		t.Fatalf("delete_model: %v", err)
 	}
 
 	if _, err := os.Stat(filepath.Join(root, modelRel)); !os.IsNotExist(err) {
 		t.Fatalf("model dir still exists: %v", err)
 	}
-	if _, running := engineRun(t, ex, "fake"); running {
+	if _, running := engineRun(t, ex, "ollama"); running {
 		t.Fatal("delete_model started a stopped engine")
 	}
 }
@@ -170,17 +170,17 @@ func TestDeleteModelWithoutRestartAfterDoesNotBounce(t *testing.T) {
 
 	ex := newTestExecutor(t, m)
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(ctx, "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	before, _ := engineRun(t, ex, "fake")
+	before, _ := engineRun(t, ex, "ollama")
 
-	if _, err := ex.Action(ctx, "fake", "delete_model", []byte(`{"model":"`+modelRel+`"}`)); err != nil {
+	if _, err := ex.Action(ctx, "ollama", "delete_model", []byte(`{"model":"`+modelRel+`"}`)); err != nil {
 		t.Fatalf("delete_model: %v", err)
 	}
 
-	after, running := engineRun(t, ex, "fake")
+	after, running := engineRun(t, ex, "ollama")
 	if after != before {
 		t.Fatalf("start generation = %d, want %d (engine was restarted without restart_after)", after, before)
 	}
@@ -205,8 +205,8 @@ func TestDeleteModelRestartFailureFailsTheAction(t *testing.T) {
 	bin := privateEngineBin(t)
 	ex := newTestExecutor(t, deleteModelRestartManifest(t, root, bin))
 	ctx := context.Background()
-	t.Cleanup(func() { _ = ex.Stop("fake") })
-	if err := ex.Start(ctx, "fake"); err != nil {
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	if err := ex.Start(ctx, "ollama"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 
@@ -218,7 +218,7 @@ func TestDeleteModelRestartFailureFailsTheAction(t *testing.T) {
 		t.Fatalf("move engine binary aside: %v", err)
 	}
 
-	_, err := ex.Action(ctx, "fake", "delete_model", []byte(`{"model":"`+modelRel+`"}`))
+	_, err := ex.Action(ctx, "ollama", "delete_model", []byte(`{"model":"`+modelRel+`"}`))
 	if err == nil {
 		t.Fatal("delete_model reported success although the engine never came back")
 	}
@@ -228,7 +228,7 @@ func TestDeleteModelRestartFailureFailsTheAction(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(root, modelRel)); !os.IsNotExist(statErr) {
 		t.Fatalf("model dir still exists: %v", statErr)
 	}
-	if _, running := engineRun(t, ex, "fake"); running {
+	if _, running := engineRun(t, ex, "ollama"); running {
 		t.Fatal("engine reports running after a failed restart")
 	}
 }

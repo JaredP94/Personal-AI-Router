@@ -6,10 +6,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 
-	"nvpair-shared/errors"
+	"nvpair-shared/enginecoord"
+	settings "nvpair-shared/enginesettings"
+	serviceerrors "nvpair-shared/errors"
 )
 
 const (
@@ -48,7 +51,10 @@ func planManagedLMStudioPorts(enabled bool, st ollamaPortStatus, available func(
 
 func (b *Broker) markLMStudioPortReady() {
 	if b.lmstudioPortReady != nil {
-		b.lmstudioPortReadyOnce.Do(func() { close(b.lmstudioPortReady) })
+		b.lmstudioPortReadyOnce.Do(func() {
+			close(b.lmstudioPortReady)
+			b.wakeEngineRefresh("lmstudio")
+		})
 	}
 }
 
@@ -114,7 +120,7 @@ func lmstudioSetPortRequest(method string, params json.RawMessage) (int, bool) {
 }
 
 func (b *Broker) reportLMStudioPortOwnershipBlocked(reason string) {
-	b.forwardErrorsReport(errors.ServiceError{
+	b.forwardErrorsReport(serviceerrors.ServiceError{
 		ID:        lmstudioPortOwnershipBlockedID,
 		Message:   fmt.Sprintf("NVPAIR could not safely reserve LM Studio port %d: %s. No unknown process was stopped.", managedLMStudioFacadePort, reason),
 		Timestamp: nowMillis(),
@@ -167,16 +173,8 @@ func (b *Broker) cacheLMStudioPortStatus() (ollamaPortStatus, bool) {
 	if em == nil {
 		return ollamaPortStatus{}, false
 	}
-	params, _ := json.Marshal(map[string]string{"engine": "lmstudio"})
-	result, rpcErr, err := em.Call(context.Background(), "engine:status", params)
-	if err != nil || rpcErr != nil {
-		return ollamaPortStatus{}, false
-	}
-	var st ollamaPortStatus
-	if json.Unmarshal(result, &st) != nil {
-		return ollamaPortStatus{}, false
-	}
-	if st.Port <= 0 {
+	st, ok := b.enginePortStatusWithRetry(em, "lmstudio", 0)
+	if !ok {
 		return st, false
 	}
 	b.lmstudioBackendPort.Store(int32(st.Port))
@@ -199,22 +197,54 @@ func (b *Broker) prepareManagedLMStudioFacade() {
 }
 
 func (b *Broker) prepareManagedLMStudioFacadeWithPortCheck(portAvailable func(int) bool) {
+	if b.skipPlannerForManagedJournal("lmstudio") {
+		return
+	}
 	finish := b.beginPortOperation("lmstudio")
 	defer finish()
-	if b.prepareExplicitEngineSettings("lmstudio") {
+	b.prepareManagedLMStudioFacadeInOperation(portAvailable)
+}
+
+func (b *Broker) prepareManagedLMStudioFacadeInOperation(portAvailable func(int) bool) {
+	const engine = "lmstudio"
+	parent, err := b.engineSettingsJournalDir()
+	var fresh map[string]*engineSettingsRecord
+	if err == nil {
+		fresh, err = readSettingsJournal(parent)
+	}
+	if err != nil {
+		// Keep the component stores; ordinary recovery reports the read error.
 		b.markLMStudioPortReady()
+		return
+	}
+	baseline := fresh[engine]
+	switch {
+	case baseline != nil && baseline.Explicit:
+		config := baseline.Snapshot.Settings
+		b.setExplicitSettings(engine, true)
+		b.disableManagedSettingsFacade(engine)
+		b.settingsStartupPort(engine, config.ProxyPort)
+		b.lmstudioBackendPort.Store(int32(config.ServerPort))
+		b.markLMStudioPortReady()
+		return
+	case baseline != nil && baseline.Managed != nil:
+		b.blockLMStudioForManagedJournal(baseline.Managed.From, baseline.Managed.To)
+		return
+	case baseline != nil && !mirrorsConfiguration(baseline):
+		b.cacheLMStudioPortStatus()
+		b.blockManagedLMStudioFacade(settingsRecoveryError, nil, baseline.Snapshot.Settings.ServerPort, baseline.Previous.ServerPort)
 		return
 	}
 	// Ollama's facade is prepared first, so an inherited OLLAMA_HOST alias is
 	// already reserved here and must stay out of LM Studio's backend search.
 	portAvailable = b.availableOffOllamaHostAlias(portAvailable)
-	settings := b.getSettings()
-	if settings == nil {
+	policyWorker := b.getSettings()
+	if policyWorker == nil {
 		b.cacheLMStudioPortStatus()
 		_, _ = b.blockManagedLMStudioFacade("managed-port policy is unavailable", nil)
 		return
 	}
-	result, rpcErr, err := settings.Call(context.Background(), "settings/get-force-ports", nil)
+	result, rpcErr, err := policyWorker.Call(context.Background(), "settings/get-force-ports", nil)
 	if err != nil || rpcErr != nil {
 		slog.Warn("failed to read managed LM Studio port setting", "err", err, "rpcErr", rpcErr)
 		b.cacheLMStudioPortStatus()
@@ -240,23 +270,13 @@ func (b *Broker) prepareManagedLMStudioFacadeWithPortCheck(portAvailable func(in
 		return
 	}
 
-	params, _ := json.Marshal(map[string]any{"engine": "lmstudio", "port": managedLMStudioFacadePort})
-	result, rpcErr, err = em.Call(context.Background(), "engine:status", params)
-	if err != nil || rpcErr != nil {
+	st, ok := b.enginePortStatusWithRetry(em, "lmstudio", managedLMStudioFacadePort)
+	if !ok {
 		if !policy.Value {
 			b.configureUnmanagedLMStudioFacade()
 			return
 		}
 		_, _ = b.blockManagedLMStudioFacade("LM Studio status could not be verified", nil)
-		return
-	}
-	var st ollamaPortStatus
-	if json.Unmarshal(result, &st) != nil {
-		if !policy.Value {
-			b.configureUnmanagedLMStudioFacade()
-			return
-		}
-		_, _ = b.blockManagedLMStudioFacade("LM Studio status could not be decoded", nil)
 		return
 	}
 	if st.Port > 0 {
@@ -272,33 +292,103 @@ func (b *Broker) prepareManagedLMStudioFacadeWithPortCheck(portAvailable func(in
 		_, _ = b.blockManagedLMStudioFacade(plan.Blocked, nil, st.Port)
 		return
 	}
+	excluded := []int{st.Port}
 	if plan.BackendPort != 0 {
-		var fenced bool
-		result, rpcErr, err, fenced = b.moveManagedLMStudioPort(context.Background(), em, plan.BackendPort)
-		if !fenced {
-			// Do not probe/reuse an uncertain backend or open its ownership gate.
-			_, _ = b.blockManagedLMStudioFacade("the backend move could not be canceled", nil, st.Port, plan.BackendPort)
+		const moveFailed = "the LM Studio engine could not be moved"
+		ctx, cancel := context.WithTimeout(context.Background(), rpcWorkerCallTimeout)
+		raw, rpcErr, err := em.Call(ctx, "engine:saved-port", settingsJSON(map[string]string{"engine": engine}))
+		cancel()
+		var saved struct{ Port int }
+		if err != nil || rpcErr != nil || json.Unmarshal(raw, &saved) != nil || !validManagedPort(saved.Port) {
+			b.blockManagedLMStudioFacade(moveFailed, nil, st.Port, plan.BackendPort)
 			return
 		}
-		if err != nil || rpcErr != nil {
-			b.cacheLMStudioPortStatus()
-			_, _ = b.blockManagedLMStudioFacade("the LM Studio backend could not be moved", nil, st.Port, plan.BackendPort)
+
+		ports := []int{st.Port, saved.Port, plan.BackendPort}
+		if baseline != nil && baseline.Snapshot.Settings.ServerPort != saved.Port {
+			updated, err := b.syncManagedMoveBaseline(parent, engine, baseline, saved.Port)
+			if err != nil {
+				fresh, readErr := readSettingsJournal(parent)
+				record := fresh[engine]
+				if !errors.Is(err, enginecoord.ErrUncertain) || readErr != nil || !mirrorsConfiguration(record) ||
+					record.Snapshot.Settings.ServerPort != saved.Port || record.Snapshot.Revision != baseline.Snapshot.Revision+1 {
+					b.finishRefusedLMStudioMove(record, readErr, moveFailed, ports...)
+					return
+				}
+				updated = record
+			}
+			baseline = updated
+		}
+		move := settings.ManagedPortMove{Engine: engine, Port: plan.BackendPort, ExpectedSourcePort: saved.Port}
+		if st.Running {
+			move.ExpectedListenerPort = st.Port
+		}
+		out := b.journaledManagedMove(context.Background(), em, baseline, move)
+		switch out.disposition {
+		case managedJournalSettled:
+			if out.savedPort > 0 {
+				b.lmstudioBackendPort.Store(int32(out.savedPort))
+				b.wakeEngineRefresh("settings")
+			}
+			if out.savedPort != plan.BackendPort || out.failure != "" {
+				reason := moveFailed
+				if out.failure == settings.ManagedPortRestartFailed {
+					reason = "the LM Studio engine could not be restarted"
+				} else {
+					b.cacheLMStudioPortStatus()
+				}
+				b.blockManagedLMStudioFacade(reason, nil, append(ports, out.savedPort)...)
+				return
+			}
+		case managedJournalNoop:
+			if out.savedPort != plan.BackendPort {
+				b.cacheLMStudioPortStatus()
+				b.blockManagedLMStudioFacade(moveFailed, nil, append(ports, out.savedPort)...)
+				return
+			}
+			b.lmstudioBackendPort.Store(int32(out.savedPort))
+		case managedJournalRefused:
+			fresh, err := readSettingsJournal(parent)
+			b.finishRefusedLMStudioMove(fresh[engine], err, managedMoveWarning(moveFailed, out), ports...)
+			return
+		case managedJournalUnresolved:
+			b.blockLMStudioForManagedJournal(ports...)
 			return
 		}
-		b.lmstudioBackendPort.Store(int32(plan.BackendPort))
-		var moved ollamaPortStatus
-		if json.Unmarshal(result, &moved) == nil && moved.Port > 0 {
-			b.lmstudioBackendPort.Store(int32(moved.Port))
-		}
+		excluded = append(excluded, saved.Port, out.savedPort)
 	}
 	if !portAvailable(managedLMStudioFacadePort) {
-		_, _ = b.blockManagedLMStudioFacade("the compatibility port is already in use", nil, st.Port)
+		b.blockManagedLMStudioFacade("the compatibility port is already in use", nil, excluded...)
 		return
 	}
 
 	b.managedLMStudioFacade.Store(plan.Enabled)
 	b.lmstudioProxyStartupPort.Store(managedLMStudioFacadePort)
 	b.forwardErrorsClear(lmstudioPortOwnershipBlockedID)
+}
+
+func (b *Broker) finishRefusedLMStudioMove(record *engineSettingsRecord, err error, reason string, excluded ...int) {
+	const engine = "lmstudio"
+	switch {
+	case err != nil || record != nil && record.Explicit:
+		b.prepareExplicitEngineSettings(engine)
+		b.markLMStudioPortReady()
+	case record != nil && record.Managed != nil:
+		b.blockLMStudioForManagedJournal(append(excluded, record.Managed.From, record.Managed.To)...)
+	default:
+		b.cacheLMStudioPortStatus()
+		b.blockManagedLMStudioFacade(reason, nil, excluded...)
+	}
+}
+
+func (b *Broker) blockLMStudioForManagedJournal(excluded ...int) {
+	b.engineConfigMu.Lock()
+	b.blockManagedJournalLocked("lmstudio")
+	b.engineConfigMu.Unlock()
+	b.lmstudioBackendPort.Store(0)
+	b.blockManagedLMStudioFacade(portSetupInProgress, nil, excluded...)
+	b.markLMStudioPortReady()
+	b.wakeEngineRefresh("lmstudio")
 }
 
 func (b *Broker) lmstudioProxyGenerationIsCurrent(generation uint64, p *proxyProcess) bool {
@@ -359,10 +449,13 @@ func (b *Broker) reconcileLMStudioProxyPortOnReadyForGeneration(generation uint6
 	defer b.wakeEngineRefresh("lmstudio")
 	finish := b.beginPortOperation("lmstudio")
 	defer finish()
-	b.engineConfigMu.Lock()
-	loadErr := b.loadEngineSettingsLocked()
-	_, explicit := b.explicitEngineSettingsLocked("lmstudio")
-	b.engineConfigMu.Unlock()
+	if b.liveManagedMove("lmstudio") {
+		return
+	}
+	_, explicit, loadErr := b.explicitEngineSettings("lmstudio")
+	if b.liveManagedMove("lmstudio") {
+		return
+	}
 	if loadErr != nil || explicit || b.lmstudioExplicitSettings.Load() {
 		if b.lmstudioProxyGeneration.Load() == generation {
 			b.markLMStudioPortReady()
@@ -457,7 +550,14 @@ func (b *Broker) reconcileLMStudioProxyPortOnReadyForGeneration(generation uint6
 	if !b.lmstudioProxyGenerationIsCurrent(generation, p) {
 		return
 	}
-	b.setProxyLocalBackend(p, "lmstudio", backend, healthy)
+	b.engineConfigMu.Lock()
+	if b.engineSettingsBlockedLocked("lmstudio") {
+		backend, healthy = 0, false
+	}
+	seq := p.backendSeq.Add(1)
+	b.engineConfigMu.Unlock()
+	b.beforeBackendPush(healthy)
+	b.pushProxyLocalBackend(p, "lmstudio", backend, healthy, seq)
 	if !b.lmstudioProxyGenerationIsCurrent(generation, p) {
 		return
 	}

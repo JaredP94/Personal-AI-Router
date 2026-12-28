@@ -117,7 +117,7 @@ func assertCommandPresence(t *testing.T, reg *Registry, base, engine, wantPath s
 		// run the real installer. Disable installation so a regression is safe.
 		st, _ := ex.state(engine)
 		st.plat.Install = nil
-		if err := ex.Install(context.Background(), engine); err != nil {
+		if err := ex.Install(context.Background(), engine, false, startOpts{}); err != nil {
 			t.Errorf("existing CLI must skip install: %v", err)
 		}
 	} else if err == nil || !strings.Contains(err.Error(), "is not installed") {
@@ -240,7 +240,7 @@ func TestLMStudioCLIResolutionUnchanged(t *testing.T) {
 func TestCommandLifecycleAndActionsExecuteResolvedCLI(t *testing.T) {
 	for _, override := range []bool{false, true} {
 		t.Run(map[bool]string{false: "detected candidate", true: "explicit override"}[override], func(t *testing.T) {
-			root := t.TempDir()
+			root := privateDir(t)
 			cli := filepath.Join(root, "control-cli"+exeExt())
 			copyFile(t, fakeEngineForTest(t), cli)
 			startMarker, stopMarker := filepath.Join(root, "started"), filepath.Join(root, "stopped")
@@ -256,30 +256,30 @@ func TestCommandLifecycleAndActionsExecuteResolvedCLI(t *testing.T) {
 				p.Detect = []string{alternate}
 				p.Runtime.CLI = "{install_dir}/control-cli" + exeExt()
 			}
-			m := &Manifest{Engine: "fake", DisplayName: "Fake", ManifestVersion: 1,
+			m := &Manifest{Engine: "ollama", DisplayName: "Fake", ManifestVersion: 1,
 				Platforms: map[string]Platform{runtime.GOOS + "/" + runtime.GOARCH: p},
 				Actions:   map[string]Action{"identity": {Cmd: []string{"{cli}", "echo", "resolved-cli"}}}}
 			ex := newTestExecutor(t, m)
 			if override {
 				// Expand the explicit CLI through the managed install directory.
 				ex.baseDir = root
-				if err := os.MkdirAll(filepath.Join(root, "fake"), 0o700); err != nil {
+				if err := os.MkdirAll(filepath.Join(root, "ollama"), 0o700); err != nil {
 					t.Fatal(err)
 				}
-				copyFile(t, fakeEngineForTest(t), filepath.Join(root, "fake", "control-cli"+exeExt()))
+				copyFile(t, fakeEngineForTest(t), filepath.Join(root, "ollama", "control-cli"+exeExt()))
 			}
 			t.Cleanup(ex.StopAll)
-			if err := ex.Start(context.Background(), "fake"); err != nil {
+			if err := ex.Start(context.Background(), "ollama"); err != nil {
 				t.Fatalf("start must execute resolved CLI: %v", err)
 			}
 			if !fileExists(startMarker) {
 				t.Fatal("resolved start CLI did not create its marker")
 			}
-			out, err := ex.Action(context.Background(), "fake", "identity", json.RawMessage(`{"cli":"/untrusted"}`))
+			out, err := ex.Action(context.Background(), "ollama", "identity", json.RawMessage(`{"cli":"/untrusted"}`))
 			if err != nil || string(out) != `"resolved-cli"` {
 				t.Fatalf("action = %s, %v", out, err)
 			}
-			if err := ex.Stop("fake"); err != nil {
+			if err := ex.Stop("ollama"); err != nil {
 				t.Fatalf("stop must execute resolved CLI: %v", err)
 			}
 			if !fileExists(stopMarker) {

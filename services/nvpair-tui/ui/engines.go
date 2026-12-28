@@ -4,7 +4,6 @@
 package ui
 
 import (
-	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -38,6 +37,10 @@ type engineStatus struct {
 	Healthy      bool               `json:"healthy"`
 	Port         int                `json:"port"`
 	Capabilities engineCapabilities `json:"capabilities"`
+
+	Blocked        bool   `json:"blocked"`
+	BlockReason    string `json:"block_reason"`
+	RecoveryAction string `json:"recovery_action"`
 }
 
 // enginesView manages inference engines on the selected node. Local state is
@@ -61,6 +64,11 @@ type enginesView struct {
 	confirm        *confirmPrompt
 	downloads      []engineDownload
 	downloadWorker *workerStatus
+	inspection     engineInspection
+
+	intentStatus       engineIntentStatus
+	intentGeneration   uint64
+	recoveryGeneration uint64
 
 	// Empty target means local; peers are always keyed by hostUuid, never name.
 	target         string
@@ -68,6 +76,7 @@ type enginesView struct {
 	members        []clusterNode
 	identity       clusterIdentity
 	loadGeneration uint64
+	stateGen       map[string]uint64
 
 	width, height int
 }
@@ -96,16 +105,23 @@ var (
 	engUninstallKey = key.NewBinding(key.WithKeys("u"), key.WithHelp("u", "uninstall"))
 	engPullKey      = key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pull model"))
 	engPortKey      = key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "engine server port"))
-	engUpdateKey    = key.NewBinding(key.WithKeys("U"), key.WithHelp("U", "update (reinstall)"))
+	engInspectKey   = key.NewBinding(key.WithKeys("U"), key.WithHelp("U", "refresh local bundle inspection"))
+
+	engRepairKey      = key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "repair"))
+	engResetIntentKey = key.NewBinding(key.WithKeys("Z"), key.WithHelp("Z", "reset on/off choices"))
 )
 
 func newEnginesView(client *rpc.Client) *enginesView {
 	ti := textinput.New()
 	ti.Placeholder = "model name (e.g. llama3.2)"
-	v := &enginesView{client: client, byName: map[string]engineStatus{}, input: ti}
+	v := &enginesView{client: client, byName: map[string]engineStatus{}, stateGen: map[string]uint64{}, input: ti}
 	v.table = newTable(nil)
 	v.models.table = newTable(nil)
 	return v
+}
+
+func (e engineStatus) canInstall() bool {
+	return e.Capabilities.Install && (!e.Blocked || e.RecoveryAction == "reinstall")
 }
 
 func (v *enginesView) Title() string {
@@ -123,7 +139,13 @@ func (v *enginesView) Init() tea.Cmd {
 }
 
 func (v *enginesView) loadCmd() tea.Cmd {
-	v.loadGeneration++
+	return tea.Batch(v.loadCommands()...)
+}
+
+// Keep individual commands available to the epoch recovery collector, which
+// awaits each snapshot before replaying intervening pushes.
+func (v *enginesView) loadCommands() []tea.Cmd {
+	v.invalidateStatusRefreshes()
 	node, generation := v.target, v.loadGeneration
 	method := "engine:get-installed"
 	var params any
@@ -131,7 +153,7 @@ func (v *enginesView) loadCmd() tea.Cmd {
 		method = "engine:remote-get-installed"
 		params = map[string]string{"node": node}
 	}
-	return call(v.client, method, params, func(msg *rpc.Message, err error) tea.Msg {
+	load := call(v.client, method, params, func(msg *rpc.Message, err error) tea.Msg {
 		var r struct {
 			Engines []engineStatus `json:"engines"`
 		}
@@ -140,6 +162,10 @@ func (v *enginesView) loadCmd() tea.Cmd {
 		}
 		return enginesLoadedMsg{node: node, generation: generation, engines: r.Engines, err: err}
 	})
+	if intent := v.loadIntentStatusCmd(); intent != nil {
+		return []tea.Cmd{load, intent}
+	}
+	return []tea.Cmd{load}
 }
 
 func (v *enginesView) SetSize(w, h int) {
@@ -156,23 +182,50 @@ func (v *enginesView) SetSize(w, h int) {
 		{Title: "PORT", Width: port},
 	})
 	v.table.SetWidth(w)
+	v.sizeEnginePanes()
+}
+
+func (v *enginesView) sizeEnginePanes() {
+	h := v.height
+	if v.localInspectionActive() {
+		h -= 6 // heading, four reported engine rows and vendor guidance
+	}
 	v.table.SetHeight(clampWidth(h-2, 1))
-	v.sizeModels(w, h)
+	v.sizeModels(v.width, h)
 }
 
 func (v *enginesView) Update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case epochChangedMsg:
-		v.loadGeneration++
+		v.setInspectionActive(false)
+		v.inspection.generation, v.inspection.ready = 0, false
+		v.invalidateStatusRefreshes()
 		v.enginePorts = nil
 		v.identity = clusterIdentity{}
 		v.models.selectionGeneration++
-		if v.selectedEngine() == "llamacpp" {
-			v.confirm = nil
-		}
+		v.confirm = nil
+		v.intentStatus = engineIntentStatus{}
+		v.intentGeneration++
+		v.recoveryGeneration++
 		v.interruptDownloads(nil)
 		v.downloadWorker = nil
 		return nil
+	case DisconnectedMsg:
+		v.invalidateStatusRefreshes()
+		v.inspection.offline = true
+		v.confirm = nil
+		v.intentStatus = engineIntentStatus{}
+		v.intentGeneration++
+		v.recoveryGeneration++
+		return v.setInspectionActive(false)
+	case inspectionSubscribedMsg:
+		if v.localInspectionActive() && msg.scope == v.inspection.scope && v.inspection.subscribing {
+			v.inspection.subscribing, v.inspection.subscribed = false, msg.ok
+			return v.hydrateInspection()
+		}
+		return nil
+	case inspectionResultMsg:
+		return v.finishInspection(msg)
 	case workersLoadedMsg:
 		if msg.err == nil {
 			v.applyDownloadWorkers(msg.workers)
@@ -196,6 +249,18 @@ func (v *enginesView) Update(msg tea.Msg) tea.Cmd {
 		}
 		if msg.err == nil {
 			v.identity = msg.id
+		}
+		return nil
+	case engineIntentStatusMsg:
+		if v.target == "" && msg.generation == v.intentGeneration {
+			v.intentStatus = msg.status
+		}
+		return nil
+	case engineRecoveryReplyMsg:
+		return v.applyRecoveryReply(msg)
+	case engineStatusRefreshMsg:
+		if v.target == "" && msg.loadGeneration == v.loadGeneration && msg.stateGen == v.stateGen[msg.status.Engine] {
+			v.merge(msg.status)
 		}
 		return nil
 	case enginesLoadedMsg:
@@ -278,6 +343,9 @@ func (v *enginesView) Update(msg tea.Msg) tea.Cmd {
 		}
 		if msg.err != nil {
 			v.status = fmt.Sprintf("%s %s failed: %s", msg.what, msg.engine, msg.err.Error())
+			if msg.node == "" && msg.what == "stop" {
+				return v.refreshAfterStopError(msg.engine)
+			}
 		} else {
 			v.status = fmt.Sprintf("%s %s ok", msg.what, msg.engine)
 			if msg.status != nil && msg.status.Engine == msg.engine {
@@ -290,6 +358,9 @@ func (v *enginesView) Update(msg tea.Msg) tea.Cmd {
 		return nil
 
 	case NotificationMsg:
+		if msg.Msg.Method == engineUpdatesChanged || msg.Msg.Method == engineUpdatesSource {
+			return v.inspectionNotification(msg.Msg)
+		}
 		if msg.Msg.Method == "engine:pull-progress" || msg.Msg.Method == "engine:remote-progress" {
 			var p downloadProgress
 			if decodeParams(msg.Msg.Params, &p) == nil && p.Model != "" {
@@ -352,8 +423,8 @@ func (v *enginesView) Update(msg tea.Msg) tea.Cmd {
 			}
 		case "engine:state-changed":
 			var e engineStatus
-			_ = decodeParams(msg.Msg.Params, &e)
-			if e.Engine != "" {
+			if decodeParams(msg.Msg.Params, &e) == nil && e.Engine != "" {
+				v.stateGen[e.Engine]++
 				v.merge(e)
 			}
 		case "engine:install-progress":
@@ -488,18 +559,16 @@ func (v *enginesView) handleKey(msg tea.KeyMsg) tea.Cmd {
 		v.input.Focus()
 		return textinput.Blink
 	}
-	if key.Matches(msg, engUpdateKey) {
-		engine := v.selectedEngine()
-		e := v.byName[engine]
-		if v.target != "" || engine == "" || !e.Capabilities.Install || !e.Capabilities.Uninstall {
-			return nil
-		}
-		warning := fmt.Sprintf("Update reinstalls %s: it is uninstalled, then installed and started. Inference stops meanwhile, and files the engine's uninstaller removes are deleted.", engine)
-		if engine == "llamacpp" {
-			warning = "Stop llama.cpp before updating. PAIR atomically replaces its owned engine files and keeps the model cache; failed validation leaves the previous install unchanged."
-		}
-		v.confirm = newConfirm("Update engine?", warning, v.updateCmd(engine))
+	if key.Matches(msg, engRepairKey) {
+		v.confirmRepair()
 		return nil
+	}
+	if key.Matches(msg, engResetIntentKey) {
+		v.confirmIntentReset()
+		return nil
+	}
+	if key.Matches(msg, engInspectKey) {
+		return v.refreshInspection()
 	}
 	if key.Matches(msg, engPullKey) {
 		engine := v.selectedEngine()
@@ -595,35 +664,6 @@ func (v *enginesView) submitPort() tea.Cmd {
 	return nil
 }
 
-// updateCmd is a destructive reinstall, not an in-place upgrade. One update
-// deadline bounds the sequence; uninstall also retains its shorter lifecycle
-// deadline. Do not dispatch install until uninstall has replied successfully.
-func (v *enginesView) updateCmd(engine string) tea.Cmd {
-	client := v.client
-	if engine == "llamacpp" {
-		return callWithTimeout(client, "engine:install", map[string]any{"engine": engine, "start": true}, longOpTimeout, func(_ *rpc.Message, err error) tea.Msg { return engineOpMsg{what: "update", engine: engine, err: err} })
-	}
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), longOpTimeout)
-		defer cancel()
-		uninstallCtx, uninstallCancel := context.WithTimeout(ctx, lifecycleOpTimeout)
-		_, err := client.Call(uninstallCtx, "engine:uninstall", map[string]string{"engine": engine})
-		uninstallCancel()
-		if err != nil {
-			return engineOpMsg{what: "update", engine: engine, err: fmt.Errorf("uninstall failed: %w", err)}
-		}
-		msg, err := client.Call(ctx, "engine:install", map[string]any{"engine": engine, "start": true})
-		var status engineStatus
-		if err == nil {
-			err = decodeParams(msg.Result, &status)
-		}
-		if err != nil {
-			return engineOpMsg{what: "update", engine: engine, err: fmt.Errorf("install failed: %w", err)}
-		}
-		return engineOpMsg{what: "update", engine: engine, status: &status}
-	}
-}
-
 func (v *enginesView) handleAction(msg tea.KeyMsg) (tea.Cmd, bool) {
 	var method, what string
 	switch {
@@ -645,7 +685,7 @@ func (v *enginesView) handleAction(msg tea.KeyMsg) (tea.Cmd, bool) {
 		return nil, true
 	}
 	e := v.byName[engine]
-	if (what == "install" && !e.Capabilities.Install) || (what == "uninstall" && !e.Capabilities.Uninstall) {
+	if (what == "install" && !e.canInstall()) || (what == "uninstall" && !e.Capabilities.Uninstall) {
 		return nil, true
 	}
 	node := v.target
@@ -718,19 +758,47 @@ func (v *enginesView) refreshRows() {
 }
 
 func (v *enginesView) View() string {
-	out := v.table.View()
-	if len(v.order) == 0 {
-		out = footerStyle.Render("No engines known on this host.")
+	details := v.engineDetailsView()
+	// A line added below the table must take a row from its viewport; Bubble
+	// Tea otherwise clips the top of the view (including the table header).
+	if v.height > 0 {
+		height := v.height - strings.Count(details, "\n")
+		const headerRows = 2 // table title row and underline from newTable
+		setHeight := func(t *table.Model, h int) {
+			if h = clampWidth(h, headerRows+1); t.Height() != h-headerRows {
+				t.SetHeight(h)
+				t.MoveDown(0) // SetHeight alone can leave the selected row outside the viewport.
+			}
+		}
+		setHeight(&v.table, height)
+		setHeight(&v.models.table, height-1) // models pane title
 	}
 	if v.models.open {
-		out = v.modelsView()
+		return v.modelsView() + details
 	}
+	if len(v.order) == 0 {
+		return footerStyle.Render("No engines known on this host.") + details
+	}
+	return v.table.View() + details
+}
+
+func (v *enginesView) engineDetailsView() string {
+	out := v.inspectionView()
 	out += v.enginePortNotes()
+	if e := v.byName[v.selectedEngine()]; e.Blocked && e.BlockReason != "" {
+		out += "\n" + renderAtWidth(statusErrStyle, v.width, "Engine blocked: "+e.BlockReason)
+	}
+	if v.target == "" && v.intentStatus.State != "ok" && v.intentStatus.Message != "" {
+		out += "\n" + renderAtWidth(statusErrStyle, v.width, v.intentStatus.Message)
+		if v.canResetIntent() {
+			out += "\n" + renderAtWidth(footerStyle, v.width, "Press Z to reset on/off choices.")
+		}
+	}
 	if v.selectedEngine() == "llamacpp" {
-		out += "\n" + footerStyle.Render("llama.cpp: macOS arm64 only; not notarized, like PAIR. Single-file Q4_K_M GGUF catalog.")
+		out += "\n" + renderAtWidth(footerStyle, v.width, "llama.cpp: macOS arm64 only; not notarized, like PAIR. Single-file Q4_K_M GGUF catalog.")
 	}
 	if v.confirm.open() {
-		out += "\n" + v.confirm.View()
+		out += "\n" + v.confirm.viewAtWidth(v.width)
 	}
 	if downloads := v.downloadsView(); downloads != "" {
 		out += "\n" + downloads
@@ -745,7 +813,7 @@ func (v *enginesView) View() string {
 		out += "\nengine server port: " + v.input.View()
 	}
 	if v.status != "" {
-		out += "\n" + footerStyle.Render(v.status)
+		out += "\n" + renderAtWidth(footerStyle, v.width, v.status)
 	}
 	return out
 }
@@ -767,9 +835,15 @@ func (v *enginesView) Help() []key.Binding {
 		bindings = append(bindings, engModelsKey)
 	}
 	if v.target == "" {
-		bindings = append(bindings, engRestartKey)
+		bindings = append(bindings, engRestartKey, engInspectKey)
 	}
-	if e.Capabilities.Install {
+	if v.canRepair() {
+		bindings = append(bindings, engRepairKey)
+	}
+	if v.canResetIntent() {
+		bindings = append(bindings, engResetIntentKey)
+	}
+	if e.canInstall() {
 		bindings = append(bindings, engInstallKey)
 	}
 	if v.target == "" {
@@ -778,9 +852,6 @@ func (v *enginesView) Help() []key.Binding {
 		}
 		if e.Capabilities.SetPort {
 			bindings = append(bindings, engPortKey)
-		}
-		if e.Capabilities.Install && e.Capabilities.Uninstall {
-			bindings = append(bindings, engUpdateKey)
 		}
 	}
 	if v.selectedEngine() == "llamacpp" {
@@ -832,7 +903,12 @@ func (v *enginesView) cycleTarget() tea.Cmd {
 			break
 		}
 	}
+	previous := v.target
 	v.target = next
+	var inspection tea.Cmd
+	if previous != next {
+		inspection = v.remountInspection()
+	}
 	v.enginePorts = nil
 	v.models.loading = false
 	v.models.searching = false
@@ -850,7 +926,11 @@ func (v *enginesView) cycleTarget() tea.Cmd {
 	v.refreshRows()
 	v.table.SetCursor(0)
 	v.status = "loading engines..."
-	return v.loadCmd()
+	load := v.loadCmd()
+	if inspection != nil {
+		return tea.Batch(load, inspection)
+	}
+	return load
 }
 
 func yesNo(b bool) string {

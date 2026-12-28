@@ -47,6 +47,11 @@ func (e *Executor) Action(ctx context.Context, engine, action string, params jso
 	if engine == "lmstudio" && (action == "load_model" || action == "unload_model" || action == "delete_model") {
 		return e.lmsModelAction(ctx, st, action, act, params)
 	}
+	if !residencyNeutralActions[action] && action != "chat" && action != "pull_model" {
+		if err := e.checkEngineFree(ctx, st, engine, act); err != nil {
+			return nil, err
+		}
+	}
 	res, err := e.dispatchAction(ctx, st, engine, action, act, params)
 	if err != nil {
 		return nil, err
@@ -61,45 +66,32 @@ func (e *Executor) Action(ctx context.Context, engine, action string, params jso
 	return res, nil
 }
 
-// restartAfterAction restarts a running engine after one of its actions
-// succeeded (see Action.RestartAfter). A stopped engine has no serving state to
-// reconcile, so it stays stopped. The restart failing is reported as the
-// action failing: the action's effect is only observable once the engine comes
-// back, and leaving it down silently would look like a successful no-op.
-//
-// This deliberately does not call Restart. Two reasons:
-//
-//   - Restart takes opMu itself, so the "is it running?" check would have to sit
-//     outside the lock, and a Stop landing in that window would be undone — the
-//     deletion would start an engine the user had just turned off. Holding opMu
-//     across both makes the two orderings the only possible ones: a Stop either
-//     wins the lock first (we observe stopped and leave it down) or waits and
-//     then stops the engine we brought back.
-//   - Restart ends with setDesiredEnabled(engine, true), which is the right
-//     thing for a user-initiated restart and the wrong thing here: deleting a
-//     model must not rewrite the engine's saved ON/OFF intent. doStop/doStart
-//     are the intent-neutral pair (StopAll uses them for the same reason).
-func (e *Executor) restartAfterAction(ctx context.Context, st *engineState, engine, action string) error {
-	ctx, err := e.prepareStart(ctx, engine)
-	if err != nil {
+// actionLockWait bounds the wait for this process's own operation. A caller
+// gives up after two minutes, and the action must not run long after that.
+var actionLockWait = time.Minute
+
+func errNotRunning(engine string) error {
+	return fmt.Errorf("engine %q is not running", engine)
+}
+
+// checkEngineFree refuses an action while another PAIR process changes the
+// engine, or after a change that did not finish. The lock is not kept: an
+// action may take minutes, and Stop must stay possible meanwhile. It waits for
+// this process's own operation, so two actions here do not refuse each other.
+func (e *Executor) checkEngineFree(ctx context.Context, st *engineState, engine string, act Action) error {
+	// A passive read deliberately does not adopt an unfinished engine.
+	// Prefer the authoritative recovery refusal to the default offline error.
+	if act.RemovePath == nil && len(act.Cmd) == 0 && !st.isRunning() && !recoveryPending(engineRecord(e.baseDir, engine)) {
+		return errNotRunning(engine)
+	}
+	ctx, cancel := context.WithTimeout(ctx, min(e.actionTimeout, actionLockWait))
+	defer cancel()
+	if err := waitOperationLock(ctx, st); err != nil {
 		return err
 	}
-	st.lockOperation()
-	defer st.unlockOperation()
-	st.mu.Lock()
-	running := st.running
-	st.mu.Unlock()
-	if !running {
-		return nil
-	}
-	slog.Info("restarting engine after action", "engine", engine, "action", action)
-	if err := e.doStop(st, engine); err != nil {
-		return fmt.Errorf("action %q: engine %q failed to restart: %w", action, engine, err)
-	}
-	if err := e.doStart(ctx, st, engine, startOpts{}); err != nil {
-		return fmt.Errorf("action %q: engine %q failed to restart: %w", action, engine, err)
-	}
-	return nil
+	// Not an operation for status: nothing about the engine changes here.
+	defer st.opMu.Unlock()
+	return e.underEngineLock(engine, blocked)
 }
 
 // dispatchAction invokes the action itself: a guarded filesystem removal, a CLI
@@ -125,7 +117,7 @@ func (e *Executor) dispatchAction(ctx context.Context, st *engineState, engine, 
 		return e.runCmdAction(ctx, st, act, port, params)
 	}
 	if !running {
-		return nil, fmt.Errorf("engine %q is not running", engine)
+		return nil, errNotRunning(engine)
 	}
 
 	vars := map[string]string{}

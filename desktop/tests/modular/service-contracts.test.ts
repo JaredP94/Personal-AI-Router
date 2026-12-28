@@ -10,20 +10,24 @@ import { afterEach, describe, expect, it } from 'vitest'
 const desktop = process.cwd()
 const directories: string[] = []
 
-function generate(source: string): string {
+function generate(source: string, component = 'nvpair-tui', constants?: string): string {
     const root = mkdtempSync(path.join(tmpdir(), 'pair-contract-test-'))
     directories.push(root)
-    const client = path.join(root, 'services/nvpair-tui')
+    const binary = path.join(root, 'services', component)
     const cwd = path.join(root, 'desktop')
-    mkdirSync(client, { recursive: true })
+    mkdirSync(binary, { recursive: true })
     mkdirSync(path.join(cwd, 'docs'), { recursive: true })
     mkdirSync(path.join(cwd, 'native/PrivilegedHelper'), { recursive: true })
-    writeFileSync(path.join(client, 'client.go'), source)
+    writeFileSync(path.join(binary, 'contract.go'), source)
+    if (constants) writeFileSync(path.join(binary, 'names.go'), constants)
     // Test-only methods must not become part of the published surface.
-    writeFileSync(path.join(client, 'client_test.go'), 'call(client, "test:only", nil)')
+    writeFileSync(
+        path.join(binary, 'contract_test.go'),
+        'func test() { call(client, "test:only", nil) }'
+    )
     writeFileSync(
         path.join(root, 'services/versions.json'),
-        JSON.stringify({ components: { 'nvpair-tui': '1.0.0' } })
+        JSON.stringify({ components: { [component]: '1.0.0' } })
     )
     writeFileSync(path.join(cwd, 'docs/service-contract-exceptions.json'), '{}')
     writeFileSync(
@@ -31,14 +35,15 @@ function generate(source: string): string {
         'static let networkedBinaries = []'
     )
     execFileSync(
-        path.join(desktop, 'node_modules/.bin/tsx'),
+        process.execPath,
         [
+            path.join(desktop, 'node_modules/tsx/dist/cli.mjs'),
             '--tsconfig',
             path.join(desktop, 'tsconfig.node.json'),
             path.join(desktop, 'scripts/verify-service-contracts.ts'),
             '--write'
         ],
-        { cwd, encoding: 'utf8' }
+        { cwd, encoding: 'utf8', timeout: 10_000 }
     )
     return readFileSync(path.join(cwd, 'docs/services-api.md'), 'utf8')
 }
@@ -73,20 +78,20 @@ func installed() {
 func (c *Client) Notify(method string, params any) { c.codec.Notify(method, params) }
 `)
         for (const method of [
+            'engine:action',
+            'engine:get-installed',
             'engine:models',
-            'ping',
-            'shutdown',
+            'engine:remote-delete-model',
+            'engine:remote-get-installed',
             'engine:set-port',
             'engine:uninstall',
-            'workers:get-status',
-            'engine:action',
-            'engine:remote-delete-model',
-            'engine:get-installed',
-            'engine:remote-get-installed'
+            'ping',
+            'shutdown',
+            'workers:get-status'
         ]) {
             expect(doc).toContain(`| \`${method}\` | request (TUI sends) |`)
-            expect(doc).not.toContain(`| \`${method}\` | notification`)
         }
+        expect(doc).not.toContain('| notification (TUI consumes) |')
         expect(doc).not.toContain('test:only')
     })
 
@@ -122,10 +127,106 @@ func proxy() { call(client, e.prefix+":get-status", nil, decode) }
 func logs() { call(client, applog.SetLevelMethod, params, decode) }
 `)
         expect(doc).toContain('| `engine:start` | request (TUI sends) |')
+        expect(doc).not.toContain('| notification (TUI consumes) |')
         expect(doc).toContain('Dynamic / unresolved request sites')
         expect(doc).toContain('engine:remote-*')
         expect(doc).toContain('e.prefix+":get-status"')
         expect(doc).toContain('applog.SetLevelMethod')
         expect(doc).not.toContain('| `engine:remote-` |')
+    })
+
+    it('resolves the TUI inspection constants at the request and notification sites', () => {
+        const doc = generate(
+            `package ui
+func inspect() { client.Call(ctx, inspectEngineUpdates, struct{}{}) }
+func update() {
+    switch msg.Method {
+    case engineUpdatesSource:
+    }
+    if msg.Msg.Method == engineUpdatesChanged || msg.Msg.Method == engineUpdatesSource {}
+}
+func unrelated() {
+    inspectEngineUpdates := "engine:wrong"
+}
+`,
+            'nvpair-tui',
+            `package ui
+const (
+    inspectEngineUpdates = "broker:inspect-engine-updates"
+    engineUpdatesChanged = "broker:engine-updates-changed"
+)
+const engineUpdatesSource = "broker:engine-updates-source"
+`
+        )
+        expect(doc).toContain('| `broker:inspect-engine-updates` | request (TUI sends) |')
+        for (const method of ['broker:engine-updates-changed', 'broker:engine-updates-source']) {
+            expect(doc).toContain(`| \`${method}\` | notification (TUI consumes) |`)
+            expect(doc).not.toContain(`| \`${method}\` | request`)
+        }
+        expect(doc).not.toContain('engine:wrong')
+        expect(doc).not.toContain('Dynamic / unresolved request sites')
+    })
+})
+
+describe('broker service contract generation', () => {
+    it('inventories supported inspection only, not reserved raw worker methods or notification cases as requests', () => {
+        const doc = generate(
+            `package main
+func reservedInspectionNotification(method string) bool {
+    switch method {
+    case inspectionWorkerRequest, inspectionWorkerChanged, inspectionChanged, inspectionSourceChanged:
+        return true
+    default:
+        return false
+    }
+}
+func (b *Broker) forwardEngineNotification(method string, params json.RawMessage) {
+    if reservedInspectionNotification(method) {
+        return
+    }
+}
+func (b *Broker) forwardDownloadInstance(owner *downloadInstance, method string, params json.RawMessage) {
+    switch method {
+    case inspectionWorkerChanged:
+        b.forwardInspectionSnapshot(owner, params)
+        return
+    case inspectionWorkerRequest:
+        return
+    }
+}
+func (b *Broker) handleMessage(msg *Message) {
+    switch msg.Method {
+    case inspectionRequest:
+        b.inspectEngineUpdates(msg)
+    case inspectionWorkerRequest, inspectionWorkerChanged:
+        if err := b.codec.RespondError(msg.ID, -32601, "method not found: "+msg.Method); err != nil {}
+    case "engine:subscribe":
+        b.setEngineSubscription(msg)
+    }
+}
+func (b *Broker) publishInspection() {
+    _ = b.codec.Notify(inspectionChanged, snapshot)
+    _ = b.codec.Notify(inspectionSourceChanged, source)
+}
+`,
+            'nvpair-ui-broker',
+            `package main
+const (
+    inspectionWorkerRequest = "engine:inspect-updates"
+    inspectionWorkerChanged = "engine:updates-changed"
+    inspectionRequest = "broker:inspect-engine-updates"
+    inspectionChanged = "broker:engine-updates-changed"
+    inspectionSourceChanged = "broker:engine-updates-source"
+)
+`
+        )
+        expect(doc).toContain('| `broker:inspect-engine-updates` | request (we call) |')
+        expect(doc).toContain('| `engine:subscribe` | request (we call) |')
+        for (const method of ['broker:engine-updates-changed', 'broker:engine-updates-source']) {
+            expect(doc).toContain(`| \`${method}\` | notification (we consume) |`)
+            expect(doc).not.toContain(`| \`${method}\` | request`)
+        }
+        expect(doc).not.toContain('`engine:inspect-updates`')
+        expect(doc).not.toContain('`engine:updates-changed`')
     })
 })

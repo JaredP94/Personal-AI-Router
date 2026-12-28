@@ -12,20 +12,20 @@ Report vulnerabilities privately as described in [Security](../SECURITY.md).
 
 ## Current Fork Release Is an Unsigned macOS Build
 
-The 1.2.0 fork build (2026-12-22, `1c368658`, service
-product/installer `3.3.0`) targets macOS arm64 only and is not an
+The 1.3.0 fork build (2026-12-28, `3767cdd9`, service
+product/installer `4.0.0`) targets macOS arm64 only and is not an
 NVIDIA-certified distribution. The app has an ad hoc integrity seal, no Team ID,
 and no Developer ID signature; the DMG is unsigned; and neither app nor DMG is
 notarized or stapled. Its privileged helper and helper-based firewall setup are
 unavailable. Downloading via `curl` or verifying `SHA256SUMS` does not change
 those trust restrictions. No Windows, Linux desktop or Intel Mac artifacts are
-included. The [1.2.0 checks](release-readiness.mdx#pair-120-qualification) used
-disposable profiles and synthetic traffic, not live engine inference. Automatic
-updates, clean-machine installation and quarantined Gatekeeper first open remain
-unqualified. PIN correction requires both peers to support it. When either
-Mac runs 1.1.3 or 1.1.4, ask for a new invitation after a mistake. If the
-service is unavailable, closing the form may leave a pending invitation in
-Settings → Cluster. Reopen it there to check its status.
+included. The [1.3.0 checks](release-readiness.mdx#pair-130-qualification) used
+disposable offline VM profiles and an idle comparative profile, not live engine
+inference or two-Mac pairing. Automatic updates, clean-machine installation,
+quarantined Gatekeeper first open and user-profile rollback remain unqualified.
+For pairing on supported peers, PIN correction requires both peers to support
+it; when either Mac runs 1.1.3 or 1.1.4, ask for a new invitation after a
+mistake.
 
 `nvpair-helper-ctl trust` checks the host app and the tool against helper code-signing
 requirements; when not satisfied, PAIR skips the helper explanation dialog and registration
@@ -33,6 +33,30 @@ entirely (avoiding repeated prompts). In the desktop application, navigate to
 **Settings → Service** to view the **Firewall setup: manual** card, which provides
 guidance on allowing inbound connections when macOS prompts appear so other nodes
 can reach this machine.
+
+## Engine Change Limits
+
+**Available in 1.3.0.** PAIR supports engine changes on Apple Silicon
+macOS with local APFS and ownership enabled, and on Linux with an EXT filesystem.
+Windows, Intel Macs and other filesystems get an explanation instead of changing
+an engine. This is separate from whether the rest of PAIR can run on that host.
+
+- **Linked home or config folders:** PAIR refuses symlinks in the engine data
+  path, including a linked home or config ancestor. Use a real data path on a
+  supported filesystem. PAIR makes only its own data and `engine-bin` folders
+  private (`0700`); it does not change ancestor permissions or check ACLs.
+- **Custom manifests and vendor destinations:** The per-engine lock under
+  `engine-bin` coordinates PAIR processes sharing that folder. It does not lock
+  external vendor install paths. Keep each engine's overrides in
+  `engines/<engine>.json`. If another valid `*.json` file there names the same
+  engine, PAIR processes do not check for each other's saved port changes.
+  PAIR manages only Ollama, LM Studio, oMLX, and llama.cpp; engines with other
+  names are refused.
+- **Downloads during uninstall:** PAIR does not drain in-flight model pulls
+  before uninstall. Wait for pulls to finish, or cancel them and wait for the
+  terminal result first.
+
+See [Recovering from an interrupted engine change](engine-lifecycle.mdx#recovering-from-an-interrupted-engine-change).
 
 ## llama.cpp Model Hub Limitations
 
@@ -191,7 +215,7 @@ cleanup, resume behavior or cancellation with standalone `llmster`.
 
 **Implemented in source, pending release testing.** `nvpair-tui` now shows
 workload destinations, lists models, offers supported model pull/delete and local
-engine port/update operations, and controls supported operations on paired peers.
+engine port settings and bundle inspection, and controls supported operations on paired peers.
 Actions follow the target engine-manager's reported capabilities; absent flags
 from older peers disable capability-gated actions. This does not certify the
 published release assets or live engine/cluster behavior.
@@ -200,8 +224,9 @@ It remains an operations tool for headless machines rather than a full
 replacement. It cannot:
 
 - Send inference requests (use `curl` or another inference client)
-- Uninstall, update or change the port of an engine on another node; these
-  operations are local-only (peer restart is also not offered)
+- Uninstall, inspect the bundle, repair, reset on/off choices, or change engine
+  ports on another node; these operations are local-only (peer restart is also
+  not offered)
 - Pull or delete oMLX models; the engine offers neither action
 
 Use the owning host for local-only engine operations. Refer to

@@ -16,6 +16,10 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
+	// The settings journal refuses symlinked paths, such as macOS's /var.
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		panic(err)
+	}
 	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"} {
 		if err := os.Setenv(name, filepath.Join(dir, name)); err != nil {
 			panic(err)
@@ -24,4 +28,14 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+// resolvedTempDir is t.TempDir for a test home, which holds the settings journal.
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

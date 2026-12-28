@@ -110,11 +110,14 @@ func (m *Model) beginRecovery() tea.Cmd {
 	// only decode; results are retained here, never applied off the update loop.
 	// Their error results go to the owning view like any other result: an
 	// optional worker that is unavailable is a steady state, not a dirty epoch.
+	// Bundle inspection instead mounts only in the active local Engines view.
+	// Its source and snapshot pushes go straight to that state machine, never
+	// into this recovery burst or its replay journal.
 	for _, view := range m.views {
 		var commands []tea.Cmd
 		switch v := view.(type) {
 		case *enginesView:
-			commands = append(commands, v.loadCmd())
+			commands = v.loadCommands()
 		case *proxiesView:
 			for i := range v.engines {
 				commands = append(commands, v.statusCmd(i), v.nodesCmd(i), v.selectedCmd(i))
