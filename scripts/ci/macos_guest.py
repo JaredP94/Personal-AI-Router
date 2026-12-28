@@ -63,6 +63,7 @@ def clean(root):
 def cross_summary(path):
     strict = 'TestStrictModelRoutingAcrossProcesses'
     terminal, skipped = {}, set()
+    llama_passed = False
     line_number = 0
     with path.open(encoding='utf-8') as events:
         for line_number, line in enumerate(events, 1):
@@ -72,12 +73,14 @@ def cross_summary(path):
             action = event.get('Action')
             if not isinstance(action, str) or not action:
                 raise ValueError(f'line {line_number}: missing or invalid Action')
+            if action in ('fail', 'build-fail'):
+                raise ValueError(f'line {line_number}: unexpected {action} event')
             # go test -json can also emit build events, which use ImportPath.
-            if action in ('build-output', 'build-fail'):
+            if action == 'build-output':
                 import_path = event.get('ImportPath')
                 if not isinstance(import_path, str) or not import_path:
                     raise ValueError(f'line {line_number}: missing or invalid ImportPath')
-                if action == 'build-output' and not isinstance(event.get('Output'), str):
+                if not isinstance(event.get('Output'), str):
                     raise ValueError(f'line {line_number}: missing or invalid build Output')
                 continue
             name, package = event.get('Test'), event.get('Package')
@@ -87,25 +90,37 @@ def cross_summary(path):
                 raise ValueError(f'line {line_number}: invalid Test')
             if action == 'skip':
                 skipped.add(f'services/{package}/{name or "(package)"}')
-            if package == 'tests' and name and action in ('pass', 'skip', 'fail'):
+            if package == 'tests' and name and action in ('pass', 'skip'):
                 terminal[name] = action
-    if not line_number:
-        raise ValueError('no JSON events in cross-process evidence')
+                if action == 'pass' and name == 'TestBrokerLlamaCPPProxyRoutesOpenAI':
+                    llama_passed = True
+    if not line_number or event.get('Action') != 'pass' or event.get('Package') != 'tests' or 'Test' in event:
+        raise ValueError('cross-process JSONL must end with a package pass for tests')
+    if not llama_passed:
+        raise ValueError('cross-process JSONL is missing the llama.cpp routing pass in package tests')
     cases = {name: outcome for name, outcome in terminal.items() if name.startswith(strict + '/')}
     return dict(strict_ran=terminal.get(strict) == 'pass' and bool(cases) and all(v == 'pass' for v in cases.values()),
                 strict_cases=cases, skipped=sorted(skipped))
 
 
-def module_skips(path):
+def completion_line(name, code):
+    return f'PAIR guest completed {name}: exit {code}\n'
+
+
+def module_skips(path, expected_end=None):
     module = None
     skipped = []
+    last_line = None
     with path.open(encoding='utf-8') as log:
         for line in log:
+            last_line = line
             if line.startswith('==> '):
                 module = line[4:].strip()
             match = re.match(r'^\s*--- SKIP: (\S+)', line)
             if match:
                 skipped.append(f'{module}/{match[1]}')
+    if expected_end is not None and last_line != expected_end:
+        raise ValueError(f'missing or invalid final completion line: expected {expected_end.rstrip()}')
     return skipped
 
 
@@ -127,11 +142,18 @@ def suite(name, args, minutes, source, evidence, env):
         proc = subprocess.Popen(['/bin/bash', CONTROL / 'scripts/ci/go-checks.sh', *args], cwd=source,
                                 env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            return proc.wait(timeout=minutes * 60)
+            code = proc.wait(timeout=minutes * 60)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-            return 124
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                # macOS can return EPERM for a group containing only zombies.
+                if proc.poll() is None:
+                    proc.kill()
+            proc.wait(timeout=5)  # If cleanup stalls, abort with the record still incomplete.
+            code = 124
+        log.write('\n' + completion_line(name, code))
+    return code
 
 
 def main():
@@ -193,15 +215,13 @@ def main():
     # Check the final evidence after all parts have run: a bad log must fail
     # qualification, but must not stop any later part from running.
     skips, evidence_errors = set(), {}
-    for name in record['suites']:
+    for name, code in record['suites'].items():
         log = evidence / f'{name}.log'
         try:
-            if name == 'cross-process':
-                # The JSONL is authoritative for coverage; still require a readable log.
-                log.read_text(encoding='utf-8')
-            else:
-                skips.update(module_skips(log))
-        except (OSError, UnicodeError) as exc:
+            found = module_skips(log, completion_line(name, code))
+            if name != 'cross-process':  # Use JSONL for cross-process coverage.
+                skips.update(found)
+        except (OSError, ValueError) as exc:
             evidence_errors[log.name] = str(exc)
     cross_log = evidence / 'cross-process.jsonl'
     record['module_skips'] = sorted(skips)

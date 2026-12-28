@@ -28,7 +28,8 @@ PARTS = [
 
 class GuestTest(unittest.TestCase):
     def run_guest(self, failure=0, unexpected_skip_phase=None, *, evidence_fault=None,
-                  fault_after=('cross-process',), extra_events=(), strict_package='tests'):
+                  fault_after=('cross-process',), extra_events=(), strict_package='tests',
+                  cross_tail='complete', group_error=None, unreapable=False):
         sha = 'a' * 40
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -49,13 +50,28 @@ class GuestTest(unittest.TestCase):
                 ('/usr/sbin/netstat', '-rn', '-f', 'inet6'): '',
                 ('sw_vers',): 'macOS 15',
             }
-            calls = []
+            calls, reap_timeouts, direct_kills = [], [], []
+            pending_fault = evidence_fault
+
+            def output(*args, **kwargs):
+                nonlocal pending_fault
+                if args == ('git', 'rev-parse', 'HEAD') and calls and calls[-1][0] == fault_after and pending_fault:
+                    name, data = pending_fault
+                    pending_fault = None
+                    path = evidence / name
+                    path.unlink()
+                    if data == 'directory':
+                        path.mkdir()
+                    elif data is not None:
+                        path.write_bytes(data)
+                return str(commands[args])
 
             class Child:
                 pid = 4820
 
                 def __init__(self, cmd, *, env, stdout, **kwargs):
                     self.part = tuple(cmd[2:])
+                    self.timed_out = False
                     if self.part == ('hosted-modules',):
                         stdout.write('==> services/omlx-proxy\n--- SKIP: TestLiveOMLXCacheAffinityConversation (0s)\n')
                     if self.part in (('engine-manager', 'plain'), ('engine-manager', 'race')):
@@ -63,44 +79,60 @@ class GuestTest(unittest.TestCase):
                     if self.part == ('engine-manager', unexpected_skip_phase) and '-v' in env.get('GOFLAGS', '').split():
                         stdout.write('--- SKIP: TestUnexpected (0s)\n')
                     if self.part == ('cross-process',):
-                        events = [dict(Package=strict_package, Test='TestStrictModelRoutingAcrossProcesses' + suffix,
-                                       Action='pass') for suffix in ('', '/ollama')]
-                        events.append(dict(Package='tests', Test='TestEngineInspection', Action='skip'))
-                        events.extend(extra_events)
+                        strict = 'TestStrictModelRoutingAcrossProcesses'
+                        llama = 'TestBrokerLlamaCPPProxyRoutesOpenAI'
+                        events = [dict(Package='tests', Action='start')]
+                        events += [dict(Package=strict_package, Test=strict + suffix, Action=action)
+                                   for action, suffix in [('run', ''), ('run', '/ollama'), ('pass', '/ollama'), ('pass', '')]]
+                        if cross_tail != 'truncated':
+                            events += [dict(Package='tests', Test='TestEngineInspection', Action=action) for action in ('run', 'skip')]
+                            if cross_tail != 'missing-llama':
+                                events += [dict(Package='tests', Test=llama, Action=action) for action in ('run', 'pass')]
+                            events.extend(extra_events)
+                            events.append(dict(Package='tests', Action='pass'))
                         (evidence / 'cross-process.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+                        stdout.write('ok\ttests\t1.000s')  # No trailing newline.
 
                 def wait(self, timeout=None):
-                    if timeout is None:
+                    if self.timed_out:
+                        reap_timeouts.append(timeout)
+                        if unreapable and timeout is not None:
+                            raise subprocess.TimeoutExpired(self.part, timeout)
                         return -signal.SIGKILL
                     calls.append((self.part, timeout))
-                    if self.part == fault_after and evidence_fault is not None:
-                        name, data = evidence_fault
-                        path = evidence / name
-                        path.unlink()
-                        if data == 'directory':
-                            path.mkdir()
-                        elif data is not None:
-                            path.write_bytes(data)
                     if self.part != ('hosted-modules',):
                         return 0
                     if failure == 124:
+                        self.timed_out = True
                         raise subprocess.TimeoutExpired(self.part, timeout)
                     return failure
 
+                def poll(self):
+                    return None
+
+                def kill(self):
+                    direct_kills.append(self.part)
+
             with (patch.object(sys, 'argv', ['guest', sha, str(guest.CONTROL), str(proof), str(evidence)]),
-                  patch.object(guest, 'output', side_effect=lambda *args, **kwargs: str(commands[args])),
+                  patch.object(guest, 'output', side_effect=output),
                   patch.object(guest, 'require_single_run'), patch.object(guest, 'validate', return_value=['Go modules (macos-15)']),
                   patch.object(guest.platform, 'system', return_value='Darwin'),
                   patch.object(guest.platform, 'machine', return_value='arm64'),
                   patch.object(guest.os, 'geteuid', return_value=501),
-                  patch.object(guest.subprocess, 'Popen', Child), patch.object(guest.os, 'killpg') as kill,
+                  patch.object(guest.subprocess, 'Popen', Child), patch.object(guest.os, 'killpg', side_effect=group_error) as kill,
                   redirect_stdout(io.StringIO())):
                 try:
                     status = guest.main()
+                except subprocess.TimeoutExpired:
+                    if not unreapable:
+                        raise
+                    status = None
                 except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                     self.fail(f'Guest did not finish after {[part for part, _ in calls]}: {exc}')
                 if failure == 124:
                     kill.assert_called_once_with(Child.pid, signal.SIGKILL)
+                    self.assertEqual(direct_kills, [('hosted-modules',)] if group_error else [])
+                    self.assertTrue(all(timeout is not None and 0 < timeout <= 10 for timeout in reap_timeouts), reap_timeouts)
                 else:
                     kill.assert_not_called()
             return status, calls, json.loads((evidence / 'result.json').read_text()), sorted(p.name for p in evidence.iterdir())
@@ -143,6 +175,57 @@ class GuestTest(unittest.TestCase):
             name = '-'.join(part) + '.log'
             with self.subTest(name=name):
                 self.assert_failed_evidence(name, None)
+
+    def test_empty_logs_are_refused(self):
+        for part, _ in PARTS:
+            name = '-'.join(part) + '.log'
+            with self.subTest(name=name):
+                self.assert_failed_evidence(name, b'')
+
+    def test_completion_line_must_match_part_and_exit_code_and_be_last(self):
+        for data in (b'PAIR guest completed hosted-modules: exit 0\n',
+                     b'PAIR guest completed engine-manager-vet: exit 1\n',
+                     b'PAIR guest completed engine-manager-vet: exit 0\nextra output\n'):
+            with self.subTest(data=data):
+                self.assert_failed_evidence('engine-manager-vet.log', data)
+
+    def test_truncated_race_log_cannot_hide_unexpected_skip(self):
+        status, calls, record, _ = self.run_guest(unexpected_skip_phase='race', evidence_fault=(
+            'engine-manager-race.log', b'==> services/nvpair-engine-manager\n--- SKI'))
+        self.assertEqual(calls, PARTS)
+        self.assertEqual(status, 1)
+        self.assertIn('engine-manager-race.log', record['evidence_errors'])
+
+    def test_cross_jsonl_requires_llama_and_final_package_pass(self):
+        for tail in ('truncated', 'missing-llama'):
+            with self.subTest(tail=tail):
+                status, calls, record, _ = self.run_guest(cross_tail=tail)
+                self.assertEqual(calls, PARTS)
+                self.assertEqual(status, 1)
+                self.assertIn('cross-process.jsonl', record['evidence_errors'])
+
+    def test_cross_jsonl_failure_disqualifies_even_with_zero_exit(self):
+        for event in (dict(Action='fail', Package='tests', Test='TestUnrelated'),
+                      dict(Action='build-fail', ImportPath='tests')):
+            with self.subTest(event=event):
+                status, _, record, _ = self.run_guest(extra_events=[event])
+                self.assertEqual(record['suites']['cross-process'], 0)
+                self.assertEqual(status, 1)
+                self.assertIn('cross-process.jsonl', record['evidence_errors'])
+
+    def test_gone_group_during_timeout_does_not_stop_remaining_parts(self):
+        for error in (ProcessLookupError, PermissionError):
+            with self.subTest(error=error):
+                status, calls, record, _ = self.run_guest(124, group_error=error)
+                self.assertEqual(calls, PARTS)
+                self.assertEqual(status, 1)
+                self.assertEqual(record['suites']['hosted-modules'], 124)
+
+    def test_unreapable_child_stops_before_later_parts(self):
+        status, calls, record, _ = self.run_guest(124, unreapable=True)
+        self.assertIsNone(status)
+        self.assertEqual(calls, PARTS[:1])
+        self.assertEqual(record['result'], 'incomplete')
 
     def test_early_log_evidence_fault_does_not_stop_remaining_parts(self):
         for data, failure in ((None, 0), (b'\xe2\x82', 124)):
@@ -194,7 +277,9 @@ class GuestTest(unittest.TestCase):
                       dict(Package='tests', Test=strict + '/ollama', Action='pass'),
                       dict(Package='tests', Test='TestEngineInspection', Action='skip'),
                       dict(Package='tests', Test='TestDiscovery', Action='skip'),
-                      dict(Package='tests', Test='TestDiscovery', Action='pass')]
+                      dict(Package='tests', Test='TestDiscovery', Action='pass'),
+                      dict(Package='tests', Test='TestBrokerLlamaCPPProxyRoutesOpenAI', Action='pass'),
+                      dict(Package='tests', Action='pass')]
             path.write_text(''.join(json.dumps(e) + '\n' for e in events))
             record = guest.cross_summary(path)
             self.assertTrue(record['strict_ran'])
