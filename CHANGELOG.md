@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-28
+
+Desktop 1.3.0 for Apple Silicon Macs; service product and installer 4.0.0. Relay protocol remains v2.
+
 - Settings preview and apply now allow an engine to keep its already saved server port when another configured engine shares that port (such as LM Studio and oMLX on port 1235), so proxy ports and other settings can still be changed. Moving a server port or proxy port to another configured engine's port is still refused, and live port-in-use checks are unchanged.
 
 - **Bundled engine inspection replaces Update.** Desktop and terminal compare recorded local engine information with this build's bundle. The check does not install anything, verify installed executables, or look for new vendor releases.
