@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+)
+
+const installedAppPath = "/Applications/PAIR.app"
+
+var (
+	updateID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	updateVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?(\+([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?$`)
+)
+
+// Record is the durable handoff from the desktop app to the updater.
+type Record struct {
+	Schema          int      `json:"schema"`
+	ID              string   `json:"id"`
+	Step            string   `json:"step"`
+	Reason          string   `json:"reason"`
+	FromVersion     string   `json:"fromVersion"`
+	ToVersion       string   `json:"toVersion"`
+	InstalledApp    string   `json:"installedApp"`
+	StagedApp       string   `json:"stagedApp"`
+	RequiredWorkers []string `json:"requiredWorkers"`
+}
+
+func (r Record) Ended() bool {
+	switch r.Step {
+	case "confirmed", "undone", "aborted", "needs-attention":
+		return true
+	default:
+		return false
+	}
+}
+
+func (r Record) validate() error {
+	if r.Schema != 1 {
+		return errors.New("invalid record schema")
+	}
+	switch r.Step {
+	case "prepared", "waiting-for-exit", "backing-up", "swapping", "opening", "confirming", "undo-stopping", "undo-swapping", "undo-restoring":
+	default:
+		if !r.Ended() {
+			return errors.New("invalid record step")
+		}
+	}
+	switch r.Reason {
+	case "", "did-not-quit", "backup-failed", "swap-failed", "interrupted", "not-confirmed", "restore-failed", "unexpected-app":
+	default:
+		return errors.New("invalid record reason")
+	}
+	if !updateID.MatchString(r.ID) {
+		return errors.New("invalid update id")
+	}
+	if !updateVersion.MatchString(r.FromVersion) || !updateVersion.MatchString(r.ToVersion) {
+		return errors.New("invalid update version")
+	}
+	if r.InstalledApp != installedAppPath || r.StagedApp != "/Applications/.PAIR-update-"+r.ID+".app" {
+		return errors.New("invalid app paths")
+	}
+	return nil
+}
+
+func loadRecord(dir string) (Record, error) {
+	f, err := openPlainFile(filepath.Join(dir, "record.json"))
+	if err != nil {
+		return Record{}, fmt.Errorf("open update record: %w", err)
+	}
+	defer f.Close()
+	const maxRecordSize = 1 << 16
+	b, err := io.ReadAll(io.LimitReader(f, maxRecordSize+1))
+	if err != nil {
+		return Record{}, fmt.Errorf("read update record: %w", err)
+	}
+	var r Record
+	if len(b) > maxRecordSize || json.Unmarshal(b, &r) != nil {
+		return Record{}, errors.New("invalid update record JSON")
+	}
+	if err := r.validate(); err != nil {
+		return Record{}, err
+	}
+	return r, nil
+}
+
+func saveRecord(dir string, r Record) error {
+	if err := r.validate(); err != nil {
+		return err
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return errors.New("encode update record")
+	}
+	return writeDurableFile(dir, "record.json", b)
+}
+
+func writeDurableFile(dir, name string, b []byte) error {
+	f, err := os.CreateTemp(dir, "."+name+"-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(b)
+	if writeErr == nil {
+		writeErr = syncFile(f)
+	}
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), filepath.Join(dir, name)); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(syncFile(dir), dir.Close())
+}
