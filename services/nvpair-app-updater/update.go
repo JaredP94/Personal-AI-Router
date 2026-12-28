@@ -269,7 +269,9 @@ func (r *updateRun) exchangeWithVersion(version string, deadline time.Time) erro
 		case checkUnknown:
 			return r.abort("swap-failed")
 		}
-		if r.checkStaged(deadline) != checkMatch {
+		// The versions were proven above. Only owners here, so that nothing slow
+		// runs between the last process scan and the exchange.
+		if r.checkOwner(r.staged, deadline) != checkMatch {
 			return r.abort("swap-failed")
 		}
 		if !r.sys.Now().Before(deadline) {

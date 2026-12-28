@@ -164,3 +164,50 @@ func TestDarwinRunningFromUsesBundleBoundary(t *testing.T) {
 	requireProcesses(app, inside, nil)
 	requireProcesses(moved, filepath.Join(moved, relative), want)
 }
+
+func TestDarwinBundleVersion(t *testing.T) {
+	const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>1.4.1</string></dict></plist>
+`
+	for _, c := range []struct {
+		name, version string
+		fails         bool
+		setup         func(t *testing.T, app string)
+	}{
+		{name: "missing app", setup: func(*testing.T, string) {}},
+		{name: "missing Contents", setup: func(t *testing.T, app string) {
+			if err := os.Mkdir(app, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "missing Info.plist", setup: func(t *testing.T, app string) {
+			if err := os.MkdirAll(filepath.Join(app, "Contents"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "unreadable plist", fails: true, setup: func(t *testing.T, app string) {
+			if os.Geteuid() == 0 {
+				t.Skip("root reads any file")
+			}
+			writeFixture(t, app, "Contents/Info.plist", plist, 0o000)
+		}},
+		{name: "broken plist", fails: true, setup: func(t *testing.T, app string) {
+			writeFixture(t, app, "Contents/Info.plist", "not a plist {", 0o600)
+		}},
+		{name: "good plist", version: "1.4.1", setup: func(t *testing.T, app string) {
+			writeFixture(t, app, "Contents/Info.plist", plist, 0o600)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			app := filepath.Join(t.TempDir(), "PAIR.app")
+			c.setup(t, app)
+			version, err := (darwinSystem{}).BundleVersion(app, time.Now().Add(10*time.Second))
+			if (err != nil) != c.fails {
+				t.Fatalf("error %v, want failure %t", err, c.fails)
+			}
+			if !c.fails && version != c.version {
+				t.Fatalf("version %q, want %q", version, c.version)
+			}
+		})
+	}
+}

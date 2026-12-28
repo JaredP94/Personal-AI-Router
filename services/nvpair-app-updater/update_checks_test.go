@@ -482,6 +482,87 @@ func TestSignalNewChecksVersionOncePerPass(t *testing.T) {
 	}
 }
 
+// Nothing slow may run between the last "is PAIR running" scan and the exchange.
+func TestNoVersionCommandBetweenLastScanAndExchange(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
+	slow := false
+	f.point = func(p string) {
+		switch {
+		case p == "after RunningFrom":
+			slow = false
+		case p == "before BundleVersion":
+			slow = true
+		case p == "before Swap" && slow:
+			t.Error("ran a version command between the last process scan and the exchange")
+		}
+	}
+	f.run(u)
+	f.expectEnding("confirmed", "")
+}
+
+func TestStagedOwnerChangeDuringSwappingWaitAborts(t *testing.T) {
+	for _, problem := range []string{"foreign", "unreadable"} {
+		t.Run(problem, func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			start := time.Time{}
+			changed := false
+			f.processes = func() []int {
+				if f.load().Step != "swapping" {
+					return nil
+				}
+				if start.IsZero() {
+					start = f.time
+				}
+				changed = true
+				if f.time.Sub(start) < 10*time.Second {
+					return []int{123}
+				}
+				return nil
+			}
+			f.ownsHook = func(dir string) (bool, bool, error) {
+				if !changed || dir != f.staged() {
+					return false, false, nil
+				}
+				if problem == "unreadable" {
+					return true, false, errFakeSystem
+				}
+				return true, false, nil
+			}
+			f.run(u)
+			f.expectEnding("aborted", "swap-failed")
+			f.actions("open-old")
+			assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
+		})
+	}
+}
+
+// The check before a signal pass has its own time budget, apart from the 10 s wait after it.
+func TestTimedOutVersionTryInKillPassIsRetried(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.completeBackup()
+	if err := f.exchangeFixture(); err != nil {
+		t.Fatal(err)
+	}
+	f.saveStep("undo-stopping")
+	f.newRunning, f.hung = true, true
+	stalled := false
+	f.versionHook = func(_ string, deadline time.Time) error {
+		if !stalled && !f.terminated.IsZero() && f.load().Step == "undo-stopping" {
+			stalled = true
+			return f.stall(deadline)
+		}
+		return nil
+	}
+	if err := u.resume(); err != nil {
+		t.Fatalf("resume failed: %v", err)
+	}
+	if !stalled || f.killed.IsZero() {
+		t.Fatalf("stalled=%t, killed=%t; want both", stalled, !f.killed.IsZero())
+	}
+	f.expectEnding("undone", "not-confirmed")
+}
+
 func TestStagedAppProblemBeforeExchangeReopensOldApp(t *testing.T) {
 	for _, scenario := range []string{"fresh", "exit-wait", "resume-backing-up", "resume-swapping"} {
 		for _, problem := range []string{"missing", "no-plist", "foreign"} {
