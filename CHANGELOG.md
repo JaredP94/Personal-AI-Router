@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Engine settings no longer wait for the next status poll to unlock after another PAIR process stops an adopted engine.
+
 ## [1.3.0] - 2026-12-28
 
 Desktop 1.3.0 for Apple Silicon Macs; service product and installer 4.0.0. Relay protocol remains v2.

@@ -308,6 +308,7 @@ type blockedReadinessFixture struct {
 	probeStarted  <-chan struct{}
 	probeCanceled <-chan struct{}
 	releaseProbe  func()
+	closeListener func()
 	requests      *atomic.Int32
 }
 
@@ -364,6 +365,7 @@ func newBlockedReadinessFixture(t *testing.T) blockedReadinessFixture {
 		probeStarted:  started,
 		probeCanceled: canceled,
 		releaseProbe:  unblock,
+		closeListener: srv.Close,
 		requests:      requests,
 	}
 }
