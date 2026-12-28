@@ -4,13 +4,39 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
 
 var Version = "dev"
+
+type appProcess struct {
+	PID  int    `json:"pid"`
+	UID  uint32 `json:"uid"`
+	Path string `json:"path"`
+}
+
+func writeAppProcesses(dst io.Writer, bundle string) error {
+	processes, err := appProcesses(bundle)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(dst)
+	self := os.Getpid()
+	for _, p := range processes {
+		if p.PID == self {
+			continue
+		}
+		if err := enc.Encode(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
@@ -24,6 +50,12 @@ func main() {
 }
 
 func runCommand(args []string) error {
+	if len(args) > 0 && args[0] == "processes" {
+		if len(args) != 3 || args[1] != "--app" || !filepath.IsAbs(args[2]) {
+			return errors.New("usage: nvpair-app-updater processes --app <absolute path>")
+		}
+		return writeAppProcesses(os.Stdout, args[2])
+	}
 	sys, err := appUpdateSystem()
 	if err != nil {
 		return err

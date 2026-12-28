@@ -5,10 +5,9 @@ package main
 
 import (
 	"errors"
-	"os/exec"
+	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
@@ -25,32 +24,20 @@ func appUpdateSystem() (system, error) {
 }
 
 func (darwinSystem) RunningFrom(bundle string) ([]int, error) {
-	output, err := exec.Command("/bin/ps", "-axwwo", "pid=,comm=").Output()
+	processes, err := appProcesses(bundle)
 	if err != nil {
 		return nil, err
 	}
-	prefix := filepath.Clean(bundle) + string(filepath.Separator)
-	var pids []int
-	for line := range strings.SplitSeq(string(output), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		split := strings.IndexAny(line, " \t")
-		if split < 0 {
-			return nil, errors.New("invalid app process list")
-		}
-		pid, err := strconv.Atoi(line[:split])
-		if err != nil {
-			return nil, errors.New("invalid app process id")
-		}
-		// Keep spaces in the executable path. Compare at a directory
-		// boundary so siblings such as PAIR.app.old are not included.
-		if pid > 0 && strings.HasPrefix(strings.TrimLeft(line[split:], " \t"), prefix) {
-			pids = append(pids, pid)
-		}
+	pids := make([]int, 0, len(processes))
+	for _, process := range processes {
+		pids = append(pids, process.PID)
 	}
 	return pids, nil
+}
+
+func (darwinSystem) OwnsDir(dir string) bool {
+	var st unix.Stat_t
+	return unix.Lstat(dir, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR && int(st.Uid) == os.Geteuid()
 }
 
 func (darwinSystem) Swap(a, b string) error {
@@ -73,7 +60,7 @@ func (darwinSystem) Swap(a, b string) error {
 	return nil
 }
 
-func (darwinSystem) BundleVersion(bundle string) (string, error) {
+func (darwinSystem) BundleVersion(bundle string, deadline time.Time) (string, error) {
 	if err := requireRealDir(bundle); err != nil {
 		return "", err
 	}
@@ -89,12 +76,13 @@ func (darwinSystem) BundleVersion(bundle string) (string, error) {
 	if err := f.Close(); err != nil {
 		return "", err
 	}
-	b, err := exec.Command("/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", plist).Output()
+	b, err := commandOutput(deadline, "/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", plist)
 	return strings.TrimSpace(string(b)), err
 }
 
-func (darwinSystem) Open(bundle string) error {
-	return exec.Command("/usr/bin/open", bundle).Run()
+func (darwinSystem) Open(bundle string, deadline time.Time) error {
+	_, err := commandOutput(deadline, "/usr/bin/open", bundle)
+	return err
 }
 
 func (darwinSystem) Terminate(pid int) error { return unix.Kill(pid, unix.SIGTERM) }

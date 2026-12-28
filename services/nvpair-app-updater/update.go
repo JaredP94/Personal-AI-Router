@@ -16,6 +16,9 @@ import (
 
 const (
 	pollInterval    = 200 * time.Millisecond
+	versionTimeout  = 10 * time.Second
+	openTimeout     = 30 * time.Second
+	openRetryDelay  = 5 * time.Second
 	exitTimeout     = 90 * time.Second
 	confirmTimeout  = 2 * time.Minute
 	terminateGrace  = 60 * time.Second
@@ -33,8 +36,9 @@ var (
 type system interface {
 	RunningFrom(bundle string) ([]int, error)
 	Swap(a, b string) error
-	BundleVersion(bundle string) (string, error)
-	Open(bundle string) error
+	BundleVersion(bundle string, deadline time.Time) (string, error)
+	Open(bundle string, deadline time.Time) error
+	OwnsDir(path string) bool
 	Terminate(pid int) error
 	Kill(pid int) error
 	Now() time.Time
@@ -80,6 +84,9 @@ func (u *updater) start(resume bool) error {
 		backupDir: filepath.Join(dir, rec.ID, "backup"),
 		installed: filepath.Join(u.applicationsDir, filepath.Base(rec.InstalledApp)),
 		staged:    filepath.Join(u.applicationsDir, filepath.Base(rec.StagedApp)),
+	}
+	if !r.ownsApps() {
+		return r.unexpectedApp()
 	}
 	if resume {
 		return r.resumeStep()
@@ -140,7 +147,8 @@ func (r *updateRun) step(step, reason string) error {
 func (r *updateRun) requireCurrent() error {
 	current, err := readUpdateRecord(r.dir)
 	if err != nil || current.ID != r.rec.ID || current.Step != r.rec.Step ||
-		current.Reason != r.rec.Reason || current.FromVersion != r.rec.FromVersion || current.ToVersion != r.rec.ToVersion {
+		current.Reason != r.rec.Reason || current.FromVersion != r.rec.FromVersion || current.ToVersion != r.rec.ToVersion ||
+		!slices.Equal(current.RequiredWorkers, r.rec.RequiredWorkers) {
 		return errInvalidRecord
 	}
 	return nil
@@ -164,7 +172,7 @@ func (r *updateRun) resumeStep() error {
 	case "opening":
 		return r.openNew()
 	case "confirming":
-		return r.confirm()
+		return r.confirm(r.sys.Now())
 	case "undo-stopping":
 		return r.stopNew()
 	case "undo-swapping":
@@ -181,10 +189,10 @@ func (r *updateRun) prepare() error {
 		return err
 	}
 	deadline := r.sys.Now().Add(exitTimeout)
-	if !r.waitForExit(deadline) {
+	if !r.waitForExit(deadline, r.installed) {
 		return r.abort("did-not-quit")
 	}
-	if !r.isVersion(r.installed, r.rec.FromVersion) {
+	if !r.isVersion(r.installed, r.rec.FromVersion, deadline) || !r.ownsApps() {
 		return r.unexpectedApp()
 	}
 	if err := r.step("backing-up", ""); err != nil {
@@ -203,17 +211,23 @@ func (r *updateRun) prepare() error {
 }
 
 func (r *updateRun) exchange(deadline time.Time) error {
-	version, err := r.sys.BundleVersion(r.installed)
+	version, err := r.bundleVersion(r.installed, deadline)
 	if err != nil {
 		return r.unexpectedApp()
 	}
 	switch version {
 	case r.rec.FromVersion:
-		if !r.isVersion(r.staged, r.rec.ToVersion) {
+		if !r.isVersion(r.staged, r.rec.ToVersion, deadline) {
 			return r.abort("swap-failed")
 		}
 		// The old app may have been launched during backup or recovery.
-		if !r.waitForExit(deadline) {
+		if !r.waitForExit(deadline, r.installed) {
+			return r.abort("did-not-quit")
+		}
+		if !r.ownsApps() {
+			return r.unexpectedApp()
+		}
+		if !r.sys.Now().Before(deadline) {
 			return r.abort("did-not-quit")
 		}
 		if err := r.requireCurrent(); err != nil {
@@ -239,27 +253,28 @@ func (r *updateRun) exchange(deadline time.Time) error {
 }
 
 func (r *updateRun) openNew() error {
-	if !r.isVersion(r.installed, r.rec.ToVersion) {
+	deadline := r.sys.Now().Add(openTimeout)
+	if !r.isVersion(r.installed, r.rec.ToVersion, deadline) || !r.ownsApps() {
 		return r.unexpectedApp()
 	}
+	lastOpen := r.sys.Now()
 	if err := r.requireCurrent(); err != nil {
 		return err
 	}
-	pids, err := r.sys.RunningFrom(r.installed)
-	if err != nil || len(pids) == 0 && r.sys.Open(r.installed) != nil {
-		return r.beginUndo()
-	}
+	// A bundled CLI or a desktop about to exit is not confirmation.
+	_ = r.sys.Open(r.installed, deadline)
 	if err := r.step("confirming", ""); err != nil {
 		return err
 	}
-	return r.confirm()
+	return r.confirm(lastOpen)
 }
 
-func (r *updateRun) confirm() error {
+func (r *updateRun) confirm(lastOpen time.Time) error {
 	deadline := r.sys.Now().Add(confirmTimeout)
-	for {
+	retryAt := lastOpen.Add(openRetryDelay)
+	for r.sys.Now().Before(deadline) {
 		if r.hasConfirmation() {
-			if !r.isVersion(r.installed, r.rec.ToVersion) {
+			if !r.isVersion(r.installed, r.rec.ToVersion, deadline) || !r.ownsApps() {
 				return r.unexpectedApp()
 			}
 			// Take the inventory before publishing the ending: once PAIR
@@ -269,17 +284,43 @@ func (r *updateRun) confirm() error {
 				return err
 			}
 			for _, old := range earlier {
-				err := r.protectedAction("remove earlier update", func() error { return removeUpdateDir(old.parent, old.name) })
+				err := r.removeUpdateDir("remove earlier update", old.parent, old.name)
 				if errors.Is(err, errInvalidRecord) {
 					return err
 				}
 			}
 			return nil
 		}
-		if !r.pollUntil(deadline) {
-			return r.beginUndo()
+		if !retryAt.IsZero() && !r.sys.Now().Before(retryAt) {
+			if err := r.retryOpen(deadline, &retryAt); err != nil || r.rec.Ended() {
+				return err
+			}
 		}
+		r.pollUntil(deadline)
 	}
+	return r.beginUndo()
+}
+
+func (r *updateRun) retryOpen(deadline time.Time, retryAt *time.Time) error {
+	pids, err := r.sys.RunningFrom(r.installed)
+	if err != nil || len(pids) != 0 || !r.sys.Now().Before(deadline) {
+		return nil
+	}
+	if !r.isVersion(r.installed, r.rec.ToVersion, deadline) || !r.ownsApps() {
+		return r.unexpectedApp()
+	}
+	// A launch may have completed while checking the bundle version.
+	pids, err = r.sys.RunningFrom(r.installed)
+	if err != nil || len(pids) != 0 {
+		return nil
+	}
+	commandDeadline := r.commandDeadline(deadline, openTimeout)
+	if err := r.requireCurrent(); err != nil {
+		return err
+	}
+	*retryAt = time.Time{} // An attempt counts even when open fails.
+	_ = r.sys.Open(r.installed, commandDeadline)
+	return nil
 }
 
 func (r *updateRun) hasConfirmation() bool {
@@ -307,14 +348,17 @@ func (r *updateRun) beginUndo() error {
 }
 
 func (r *updateRun) stopNew() error {
-	if err := r.signalNew(r.sys.Terminate); err != nil || r.rec.Ended() {
+	deadline := r.sys.Now().Add(terminateGrace)
+	if err := r.signalNew(r.sys.Terminate, deadline); err != nil || r.rec.Ended() {
 		return err
 	}
-	if !r.waitForExit(r.sys.Now().Add(terminateGrace)) {
-		if err := r.signalNew(r.sys.Kill); err != nil || r.rec.Ended() {
+	// Start the grace period after the signal pass, not before its queries.
+	if !r.waitForExit(r.sys.Now().Add(terminateGrace), r.installed) {
+		deadline = r.sys.Now().Add(killGrace)
+		if err := r.signalNew(r.sys.Kill, deadline); err != nil || r.rec.Ended() {
 			return err
 		}
-		if !r.waitForExit(r.sys.Now().Add(killGrace)) {
+		if !r.waitForExit(r.sys.Now().Add(killGrace), r.installed) {
 			return r.step("needs-attention", "did-not-quit")
 		}
 	}
@@ -324,24 +368,26 @@ func (r *updateRun) stopNew() error {
 	return r.exchangeBack()
 }
 
-func (r *updateRun) signalNew(signal func(int) error) error {
-	if !r.isVersion(r.installed, r.rec.ToVersion) {
+func (r *updateRun) signalNew(signal func(int) error, deadline time.Time) error {
+	if !r.isVersion(r.installed, r.rec.ToVersion, deadline) || !r.ownsApps() {
 		return r.unexpectedApp()
 	}
 	pids, err := r.sys.RunningFrom(r.installed)
 	if err != nil {
-		// An unsuccessful scan never authorizes a signal. The wait will retry.
 		return nil
-	}
+	} // Never authorize a signal on a failed scan.
 	for _, pid := range pids {
-		if err := r.requireCurrent(); err != nil {
-			return err
+		if !r.sys.Now().Before(deadline) {
+			break
 		}
-		if !r.isVersion(r.installed, r.rec.ToVersion) {
+		if !r.isVersion(r.installed, r.rec.ToVersion, deadline) || !r.ownsApps() {
 			return r.unexpectedApp()
 		}
 		current, err := r.sys.RunningFrom(r.installed)
-		if err == nil && pid > 0 && slices.Contains(current, pid) {
+		if err == nil && pid > 0 && slices.Contains(current, pid) && r.sys.Now().Before(deadline) {
+			if err := r.requireCurrent(); err != nil {
+				return err
+			}
 			// A process can exit before the signal. Decide by a fresh scan,
 			// not by the signal's result.
 			_ = signal(pid)
@@ -351,16 +397,23 @@ func (r *updateRun) signalNew(signal func(int) error) error {
 }
 
 func (r *updateRun) exchangeBack() error {
-	version, err := r.sys.BundleVersion(r.installed)
+	deadline := r.sys.Now().Add(exitTimeout)
+	version, err := r.bundleVersion(r.installed, deadline)
 	if err != nil {
 		return r.unexpectedApp()
 	}
 	switch version {
 	case r.rec.ToVersion:
-		if !r.isVersion(r.staged, r.rec.FromVersion) {
+		if !r.isVersion(r.staged, r.rec.FromVersion, deadline) {
 			return r.unexpectedApp()
 		}
-		if !r.waitForExit(r.sys.Now().Add(exitTimeout)) {
+		if !r.waitForExit(deadline, r.installed) {
+			return r.step("needs-attention", "did-not-quit")
+		}
+		if !r.ownsApps() {
+			return r.unexpectedApp()
+		}
+		if !r.sys.Now().Before(deadline) {
 			return r.step("needs-attention", "did-not-quit")
 		}
 		if err := r.requireCurrent(); err != nil {
@@ -388,17 +441,27 @@ func (r *updateRun) exchangeBack() error {
 func (r *updateRun) flushExchange() error {
 	// The prior helper may have stopped just after RENAME_SWAP, before
 	// syncing its directory. Never record the next step until it is flushed.
-	if err := r.action("sync exchange", func() error { return syncDirectory(r.applicationsDir) }); err != nil {
+	if err := r.protectedAction("sync exchange", func() error { return syncDirectory(r.applicationsDir) }); err != nil {
+		if errors.Is(err, errInvalidRecord) {
+			return err
+		}
 		return errSwapSync
 	}
 	return nil
 }
 
 func (r *updateRun) restore() error {
-	if !r.isVersion(r.installed, r.rec.FromVersion) {
+	deadline := r.sys.Now().Add(exitTimeout)
+	if !r.isVersion(r.installed, r.rec.FromVersion, deadline) {
 		return r.unexpectedApp()
 	}
-	if !r.waitForExit(r.sys.Now().Add(exitTimeout)) {
+	if !r.waitForExit(deadline, r.installed, r.staged) {
+		return r.step("needs-attention", "restore-failed")
+	}
+	if !r.ownsApps() {
+		return r.unexpectedApp()
+	}
+	if !r.sys.Now().Before(deadline) {
 		return r.step("needs-attention", "restore-failed")
 	}
 	if err := r.protectedAction("restore", func() error { return restoreSettings(r.dataDir, r.backupDir) }); err != nil {
@@ -407,25 +470,19 @@ func (r *updateRun) restore() error {
 		}
 		return r.finishAndReopen("needs-attention", "restore-failed")
 	}
-	if err := r.discardStaged(); err != nil {
-		return err
-	}
 	return r.finishAndReopen("undone", "not-confirmed")
 }
 
 func (r *updateRun) abort(reason string) error {
-	if !r.isVersion(r.installed, r.rec.FromVersion) {
+	if !r.isVersion(r.installed, r.rec.FromVersion, r.sys.Now().Add(versionTimeout)) {
 		return r.unexpectedApp()
-	}
-	if err := r.discardStaged(); err != nil {
-		return err
 	}
 	return r.finishAndReopen("aborted", reason)
 }
 
 func (r *updateRun) discardStaged() error {
-	if requireRealDir(r.staged) == nil && r.isVersion(r.staged, r.rec.ToVersion) {
-		err := r.protectedAction("remove staged", func() error { return removeUpdateDir(r.applicationsDir, filepath.Base(r.staged)) })
+	if r.sys.OwnsDir(r.staged) && r.isVersion(r.staged, r.rec.ToVersion, r.sys.Now().Add(versionTimeout)) {
+		err := r.removeUpdateDir("remove staged", r.applicationsDir, filepath.Base(r.staged))
 		if errors.Is(err, errInvalidRecord) {
 			return err
 		}
@@ -442,6 +499,12 @@ func (r *updateRun) finishAndReopen(step, reason string) error {
 	if err := r.step(step, reason); err != nil {
 		return err
 	}
+	// Once deletion starts, replay must never exchange a partial stage.
+	if step == "aborted" || step == "undone" {
+		if err := r.discardStaged(); err != nil {
+			return err
+		}
+	}
 	r.release()
 	limit := exitTimeout
 	if step == "aborted" && reason == "did-not-quit" {
@@ -454,15 +517,19 @@ func (r *updateRun) finishAndReopen(step, reason string) error {
 			return err
 		}
 		pids, err := r.sys.RunningFrom(r.installed)
-		if err == nil && len(pids) == 0 {
-			if !r.isVersion(r.installed, r.rec.FromVersion) {
+		if err == nil && len(pids) == 0 && r.sys.Now().Before(deadline) {
+			if !r.isVersion(r.installed, r.rec.FromVersion, deadline) || !r.sys.OwnsDir(r.installed) {
 				return errors.New("installed app changed before reopen")
 			}
+			commandDeadline := r.commandDeadline(deadline, openTimeout)
 			same, err := r.sameUpdate()
 			if err != nil || !same {
 				return err
 			}
-			if r.sys.Open(r.installed) != nil {
+			if err := r.requireCurrent(); err != nil {
+				return err
+			}
+			if r.sys.Open(r.installed, commandDeadline) != nil {
 				return errors.New("could not reopen installed app")
 			}
 			return nil
@@ -478,21 +545,40 @@ func (r *updateRun) sameUpdate() (bool, error) {
 	return current.ID == r.rec.ID, err
 }
 
-func (r *updateRun) isVersion(bundle, want string) bool {
-	got, err := r.sys.BundleVersion(bundle)
+func (r *updateRun) ownsApps() bool {
+	return r.sys.OwnsDir(r.installed) && r.sys.OwnsDir(r.staged)
+}
+
+func (r *updateRun) commandDeadline(phase time.Time, limit time.Duration) time.Time {
+	deadline := r.sys.Now().Add(limit)
+	if phase.Before(deadline) {
+		return phase
+	}
+	return deadline
+}
+
+func (r *updateRun) bundleVersion(bundle string, deadline time.Time) (string, error) {
+	return r.sys.BundleVersion(bundle, r.commandDeadline(deadline, versionTimeout))
+}
+
+func (r *updateRun) isVersion(bundle, want string, deadline time.Time) bool {
+	got, err := r.bundleVersion(bundle, deadline)
 	return err == nil && got == want
 }
 
-func (r *updateRun) waitForExit(deadline time.Time) bool {
-	for {
-		pids, err := r.sys.RunningFrom(r.installed)
-		if err == nil && len(pids) == 0 {
+func (r *updateRun) waitForExit(deadline time.Time, bundles ...string) bool {
+	for r.sys.Now().Before(deadline) {
+		clear := true
+		for _, bundle := range bundles {
+			pids, err := r.sys.RunningFrom(bundle)
+			clear = clear && err == nil && len(pids) == 0
+		}
+		if clear && r.sys.Now().Before(deadline) {
 			return true
 		}
-		if !r.pollUntil(deadline) {
-			return false
-		}
+		r.pollUntil(deadline)
 	}
+	return false
 }
 
 func (r *updateRun) pollUntil(deadline time.Time) bool {
@@ -537,7 +623,11 @@ func (r *updateRun) earlierUpdates() []cleanupDir {
 	return earlier
 }
 
-func removeUpdateDir(parent, name string) error {
+func (r *updateRun) removeUpdateDir(action, parent, name string) error {
+	return r.action(action, func() error { return r.removeOwnedDir(parent, name) })
+}
+
+func (r *updateRun) removeOwnedDir(parent, name string) error {
 	// Only exact directory entries are removed, including on case-folded
 	// volumes. RemoveAll does not descend into symlinks within the tree.
 	entries, err := os.ReadDir(parent)
@@ -547,7 +637,14 @@ func removeUpdateDir(parent, name string) error {
 	if !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == name && e.IsDir() }) {
 		return nil
 	}
-	if err := os.RemoveAll(filepath.Join(parent, name)); err != nil {
+	path := filepath.Join(parent, name)
+	if !r.sys.OwnsDir(path) {
+		return nil
+	}
+	if err := r.requireCurrent(); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(path); err != nil {
 		return err
 	}
 	return syncDirectory(parent)

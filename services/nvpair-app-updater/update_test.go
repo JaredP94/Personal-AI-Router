@@ -22,23 +22,28 @@ var errFakeSystem = errors.New("fake failure")
 var _ system = (*fakeUpdateSystem)(nil)
 
 type fakeUpdateSystem struct {
-	t              *testing.T
-	data, dir, app string
-	record         Record
-	time           time.Time
-	pollJump       time.Duration
-	trace          []string
-	point          func(string)
-	processes      func() []int
-	newRunning     bool
-	hung           bool
-	survivesKill   bool
-	swapFails      bool
-	confirmation   string
-	confirmVersion string
-	corruptBackup  bool
-	terminated     time.Time
-	killed         time.Time
+	t                 *testing.T
+	data, dir, app    string
+	record            Record
+	time              time.Time
+	pollJump          time.Duration
+	trace             []string
+	point             func(string)
+	processes         func() []int
+	stagedPIDs        []int
+	foreign           map[string]bool
+	openTimes         []time.Time
+	openHook          func(n int) (launch bool, err error)
+	swapSyncFailureAt string
+	newRunning        bool
+	hung              bool
+	survivesKill      bool
+	swapFails         bool
+	confirmation      string
+	confirmVersion    string
+	corruptBackup     bool
+	terminated        time.Time
+	killed            time.Time
 }
 
 func newUpdateFixture(t *testing.T) (*fakeUpdateSystem, *updater) {
@@ -82,10 +87,13 @@ func (f *fakeUpdateSystem) mark(point string) {
 func (f *fakeUpdateSystem) RunningFrom(app string) ([]int, error) {
 	f.mark("before RunningFrom")
 	defer f.mark("after RunningFrom")
+	f.trace = append(f.trace, "running")
+	if app == f.staged() {
+		return f.stagedPIDs, nil
+	}
 	if app != f.app {
 		f.t.Fatalf("wrong bundle in process query: %s", app)
 	}
-	f.trace = append(f.trace, "running")
 	if f.processes != nil {
 		if p := f.processes(); len(p) != 0 {
 			return p, nil
@@ -126,10 +134,26 @@ func (f *fakeUpdateSystem) Swap(a, b string) error {
 			f.t.Fatal(err)
 		}
 	}
+	if f.swapSyncFailureAt == f.load().Step {
+		return errSwapSync
+	}
 	return nil
 }
 
-func (f *fakeUpdateSystem) BundleVersion(bundle string) (string, error) {
+func (f *fakeUpdateSystem) OwnsDir(dir string) bool {
+	f.mark("before OwnsDir")
+	defer f.mark("after OwnsDir")
+	return !f.foreign[dir] && requireRealDir(dir) == nil
+}
+
+func (f *fakeUpdateSystem) BundleVersion(bundle string, deadline time.Time) (string, error) {
+	budget := deadline.Sub(f.time)
+	if budget <= 0 {
+		return "", errFakeSystem
+	}
+	if budget > 10*time.Second {
+		f.t.Fatalf("invalid version command budget: %s", budget)
+	}
 	f.mark("before BundleVersion")
 	defer f.mark("after BundleVersion")
 	b, err := os.ReadFile(filepath.Join(bundle, "version"))
@@ -145,14 +169,24 @@ func (f *fakeUpdateSystem) installedVersion() string {
 	return string(b)
 }
 
-func (f *fakeUpdateSystem) Open(bundle string) error {
+func (f *fakeUpdateSystem) Open(bundle string, deadline time.Time) error {
+	budget := deadline.Sub(f.time)
+	if budget <= 0 {
+		return errFakeSystem
+	}
+	if budget > 30*time.Second {
+		f.t.Fatalf("invalid open command budget: %s", budget)
+	}
 	f.mark("before Open")
 	defer f.mark("after Open")
-	if bundle != f.app || f.newRunning || f.processes != nil && len(f.processes()) != 0 {
-		f.t.Fatal("opened wrong bundle or one still running")
+	if bundle != f.app {
+		f.t.Fatal("opened wrong bundle")
 	}
 	r := f.load()
 	if f.installedVersion() == f.record.FromVersion {
+		if f.newRunning || f.processes != nil && len(f.processes()) != 0 {
+			f.t.Fatal("reopened while old app still running")
+		}
 		if !r.Ended() {
 			f.t.Fatalf("old app opened before recording ending: %s", r.Step)
 		}
@@ -164,10 +198,16 @@ func (f *fakeUpdateSystem) Open(bundle string) error {
 		f.trace = append(f.trace, "open-old")
 		return nil
 	}
-	if r.Step != "opening" {
+	if r.Step != "opening" && r.Step != "confirming" {
 		f.t.Fatalf("new app opened at step %s", r.Step)
 	}
 	f.trace = append(f.trace, "open-new")
+	f.openTimes = append(f.openTimes, f.time)
+	if f.openHook != nil {
+		if launch, err := f.openHook(len(f.openTimes)); err != nil || !launch {
+			return err
+		}
+	}
 	f.newRunning = true
 	writeFixture(f.t, f.data, "settings.json", "migrated", 0o600)
 	if f.corruptBackup {
@@ -314,6 +354,9 @@ func TestAppThatWillNotQuitIsNotReplaced(t *testing.T) {
 				f.actions()
 				if f.load().ID != previousID {
 					t.Fatal("overwrote a later record")
+				}
+				if f.time.Sub(start) > 100*time.Second+pollInterval {
+					t.Fatal("did not return promptly when ID changed")
 				}
 			} else {
 				f.expectEnding("aborted", "did-not-quit")
@@ -506,84 +549,156 @@ func TestConfirmedCleanupDoesNotDeleteNextStagedApp(t *testing.T) {
 func TestInterruptedAtEveryPoint(t *testing.T) {
 	for _, confirms := range []bool{true, false} {
 		t.Run(fmt.Sprintf("confirms=%t", confirms), func(t *testing.T) {
-			setup := func(t *testing.T) *fakeUpdateSystem {
+			setup := func() *fakeUpdateSystem {
 				f, _ := newUpdateFixture(t)
-				// Keep the entire matrix fast: each Sleep models a clock jump.
-				// Separate tests check all time limits and the poll interval.
+				// Poll timing has dedicated tests. Model clock jumps here to limit
+				// the equivalent before/after polls in the replay matrix.
 				f.pollJump = 30 * time.Second
-				writeFixture(t, f.dir, ".PAIR-update-"+previousID+".app/version", "1.3.1", 0o600)
-				writeFixture(t, f.stateDir(), previousID+"/backup/value", "earlier snapshot", 0o600)
+				writeFixture(t, f.dir, ".PAIR-update-"+previousID+".app/version", "1.3.1", 0600)
+				writeFixture(t, f.stateDir(), previousID+"/backup/value", "earlier snapshot", 0600)
 				if confirms {
 					f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
 				} else {
-					f.hung = true // Exercise both signals and both exchanges.
+					f.hung = true
 				}
 				return f
 			}
-			var points []string
-			observe := func(p string) { points = append(points, p) }
-			f := setup(t)
-			f.point = observe
-			f.run(f.updater(observe))
-			for _, required := range []string{"before save swapping", "after save opening", "before Swap", "after Open"} {
-				if !slices.Contains(points, required) {
-					t.Fatalf("missing interruption point %q", required)
-				}
-			}
-			for i, p := range points {
-				t.Run(fmt.Sprintf("%03d_%s", i, strings.ReplaceAll(p, " ", "_")), func(t *testing.T) {
-					f := setup(t)
-					stopped := false
-					var interrupted struct{}
-					n := 0
-					stopAt := func(point string) {
-						if n == i {
-							if point != p {
-								t.Fatalf("unstable trace: got %s; want %s", point, p)
-							}
-							panic(interrupted)
+
+			execute := func(f *fakeUpdateSystem, resume bool, cut int, wantPoint string) (points []string) {
+				t.Helper()
+				interrupted := new(int)
+				defer func() {
+					if got := recover(); got != nil {
+						if got != interrupted {
+							panic(got)
 						}
-						n++
-					}
-					func() {
-						defer func() {
-							if got := recover(); got != nil {
-								if got != interrupted {
-									panic(got)
-								}
-								stopped = true
-							}
-						}()
-						f.point = stopAt
-						f.run(f.updater(stopAt))
-					}()
-					if !stopped {
-						t.Fatal("never stopped at target point")
+					} else if cut >= 0 {
+						t.Fatalf("never stopped at point %d (%s)", cut, wantPoint)
 					}
 					f.point = nil
-					was := f.load()
-					if err := f.updater(nil).resume(); err != nil {
+				}()
+				mark := func(p string) {
+					if p == "before restore" && (f.newRunning || len(f.stagedPIDs) > 0 || f.processes != nil && len(f.processes()) > 0) {
+						t.Fatal("restored with a PAIR process running")
+					}
+					if cut >= 0 && len(points) == cut {
+						if p != wantPoint {
+							t.Fatalf("unstable trace at %d: got %s, want %s", cut, p, wantPoint)
+						}
+						panic(interrupted)
+					}
+					points = append(points, p)
+				}
+				f.point = mark
+				u := f.updater(mark)
+				start := u.run
+				if resume {
+					start = u.resume
+				}
+				if err := start(); err != nil {
+					t.Fatal(err)
+				}
+				return points
+			}
+
+			wantEnding := func(first Record) string {
+				switch first.Step {
+				case "prepared", "waiting-for-exit", "backing-up":
+					return "aborted"
+				}
+				if confirms {
+					return "confirmed"
+				}
+				return "undone"
+			}
+			check := func(f *fakeUpdateSystem, want string) {
+				t.Helper()
+				wantVersion, wantReason, swaps := f.record.FromVersion, "interrupted", 0
+				switch want {
+				case "confirmed":
+					wantVersion, wantReason, swaps = f.record.ToVersion, "", 1
+				case "undone":
+					wantReason, swaps = "not-confirmed", 2
+				}
+				f.expectEnding(want, wantReason)
+				if f.installedVersion() != wantVersion {
+					t.Fatalf("wrong installed version after %s", want)
+				}
+				got := 0
+				for _, action := range f.trace {
+					if action == "swap" {
+						got++
+					}
+				}
+				if got != swaps {
+					t.Fatalf("exchanged %d times after %s, want %d", got, want, swaps)
+				}
+				if want != "confirmed" {
+					assertFile(t, f.data, "settings.json", "original", 0640)
+					// Interruption after the ending can leave the unneeded stage behind.
+					if _, err := os.Lstat(f.staged()); err == nil {
+						assertFile(t, f.staged(), "version", f.record.ToVersion, 0600)
+					} else if !errors.Is(err, os.ErrNotExist) {
 						t.Fatal(err)
 					}
-					v, rec := f.installedVersion(), f.load()
-					if v != "1.4.0" && v != "1.4.1" {
-						t.Fatalf("no complete app: %q", v)
-					}
-					if !rec.Ended() || rec.Step == "needs-attention" {
-						t.Fatalf("unexpected ending: %s / %s", rec.Step, rec.Reason)
-					}
-					if rec.Step == "confirmed" && v != "1.4.1" {
-						t.Fatal("confirmed the wrong app")
-					}
-					if rec.Step == "undone" || rec.Step == "aborted" {
-						f.requireOldAppAndOriginalSettings()
-					}
-					if slices.Contains([]string{"prepared", "waiting-for-exit", "backing-up"}, was.Step) {
-						f.expectEnding("aborted", "interrupted")
-					}
-				})
+				} else {
+					assertFile(t, f.staged(), "version", f.record.FromVersion, 0600)
+				}
 			}
-			t.Logf("covered %d interruption points (confirms=%t)", len(points), confirms)
+
+			f := setup()
+			points := execute(f, false, -1, "")
+			for _, p := range []string{"after save swapping", "before Swap", "after Open", "before Sleep", "after save confirmed", "before restore"} {
+				if p == "after save confirmed" && !confirms || (p == "before Sleep" || p == "before restore") && confirms {
+					continue
+				}
+				if !slices.Contains(points, p) {
+					t.Fatalf("missing interruption point %q", p)
+				}
+			}
+
+			// Exhaust the second stops on each distinct replay trace and durable
+			// state. Other first cuts still replay and must have exactly that same
+			// second trace; re-running their identical second cuts costs O(polls²).
+			seen := make(map[string]bool)
+			pairs, total := 0, 0
+			exists := func(path string) bool {
+				_, err := os.Lstat(path)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				return err == nil
+			}
+			for i, p := range points {
+				f := setup()
+				execute(f, false, i, p)
+				first := f.load()
+				want := wantEnding(first)
+				key := fmt.Sprintf("%v/%s/%t/%t/%t/%t/%t/%t", first, f.installedVersion(), f.newRunning,
+					!f.terminated.IsZero(), !f.killed.IsZero(), exists(f.staged()),
+					exists(filepath.Join(f.backup(), "complete")), exists(filepath.Join(f.stateDir(), "confirmed.json")))
+				began := f.time
+				replay := execute(f, true, -1, "")
+				check(f, want)
+				if first.Step == "confirming" && !confirms && f.terminated.Sub(began) != confirmTimeout {
+					t.Fatalf("resumed confirmation window was %s; want %s", f.terminated.Sub(began), confirmTimeout)
+				}
+				key += strings.Join(replay, "\n")
+				total += len(replay)
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				for j, q := range replay {
+					f := setup()
+					execute(f, false, i, p)
+					execute(f, true, j, q)
+					execute(f, true, -1, "")
+					check(f, want)
+					pairs++
+				}
+			}
+			t.Logf("covered %d interruption points and %d/%d second-stop pairs (%d distinct replay outcomes/traces)", len(points), pairs, total, len(seen))
 		})
 	}
 }
@@ -686,6 +801,11 @@ func TestUndoFailuresPreserveBothAppsAndBackup(t *testing.T) {
 				}
 			}
 			assertFile(t, f.staged(), "version", staged, 0o600)
+			installed := f.record.ToVersion
+			if failure == "restore-failed" {
+				installed = f.record.FromVersion
+			}
+			assertFile(t, f.app, "version", installed, 0600)
 			assertFile(t, f.backup(), "settings.json", "original", 0o600)
 			assertFile(t, f.data, "settings.json", "migrated", 0o600)
 		})

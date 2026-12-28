@@ -4,6 +4,10 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,47 +46,121 @@ func TestDarwinSwap(t *testing.T) {
 	assertAbsent(t, dir, "missing")
 }
 
+func TestDarwinProcessQueryOmitsItself(t *testing.T) {
+	self := os.Getpid()
+	path, err := processPath(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := filepath.Dir(path)
+	pids, err := (darwinSystem{}).RunningFrom(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(pids, self) {
+		t.Fatal("the exchange guard incorrectly ignored its own location")
+	}
+	var out bytes.Buffer
+	if err := writeAppProcesses(&out, bundle); err != nil {
+		t.Fatal(err)
+	}
+	for dec := json.NewDecoder(&out); ; {
+		var p appProcess
+		if err := dec.Decode(&p); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if p.PID == self {
+			t.Fatal("the read-only command included itself")
+		}
+	}
+}
+
 func TestDarwinRunningFromUsesBundleBoundary(t *testing.T) {
-	dir := t.TempDir()
-	// The canonical executable path can differ from a spelling through /var.
-	dir, err := filepath.EvalSymlinks(dir)
+	if os.Getenv("PAIR_UPDATER_PROCESS_TEST") == "sleep" {
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	}
+	// The kernel reports a canonical executable path, not an alias through /var.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	sleep, err := os.ReadFile("/bin/sleep")
+	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := func(name string) int {
-		bundle := filepath.Join(dir, name)
-		writeFixture(t, bundle, "Contents/MacOS/copied sleep", string(sleep), 0o700)
-		cmd := exec.Command(filepath.Join(bundle, "Contents/MacOS/copied sleep"), "30")
+	binary, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := filepath.Join(dir, "PAIR.app")
+	sibling := filepath.Join(dir, "PAIR.app.old")
+	const relative = "./Contents/MacOS/nvpair copy"
+	inside := filepath.Join(app, relative)
+	outside := filepath.Join(sibling, relative)
+	writeFixture(t, app, relative, string(binary), 0700)
+	writeFixture(t, sibling, relative, string(binary), 0700)
+	link := filepath.Join(dir, "link")
+	linkFixture(t, inside, link)
+	start := func(path, cwd, argv0 string) int {
+		t.Helper()
+		cmd := exec.Command(path, "-test.run=^TestDarwinRunningFromUsesBundleBoundary$")
+		cmd.Dir = cwd
+		if argv0 != "" {
+			cmd.Args[0] = argv0
+		}
+		cmd.Env = append(os.Environ(), "PAIR_UPDATER_PROCESS_TEST=sleep")
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		})
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 		return cmd.Process.Pid
 	}
-	inside, outside := start("PAIR.app"), start("PAIR.app.old")
-	sys := darwinSystem{}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		pids, err := sys.RunningFrom(filepath.Join(dir, "PAIR.app"))
+	want := []int{start(inside, "", ""), start(relative, app, ""), start(inside, "", "nvpair"), start(link, "", "")}
+	unwanted := start(outside, "", "")
+	requireProcesses := func(bundle, path string, want []int) {
+		t.Helper()
+		sys := darwinSystem{}
+		pids, err := sys.RunningFrom(bundle)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if slices.Contains(pids, outside) {
-			t.Fatal("matched outside process whose path only shares the bundle prefix")
+		slices.Sort(want)
+		slices.Sort(pids)
+		if !slices.Equal(pids, want) {
+			t.Fatalf("%s: got %v; want %v (outside pid %d)", bundle, pids, want, unwanted)
 		}
-		if slices.Contains(pids, inside) {
-			return
+		// The read-only command path writes complete JSON lines with identity.
+		var out bytes.Buffer
+		if err := writeAppProcesses(&out, bundle); err != nil {
+			t.Fatal(err)
 		}
-		if !time.Now().Before(deadline) {
-			t.Fatalf("did not find copied sleep (pid %d): %v", inside, pids)
+		rows := json.NewDecoder(&out)
+		var got []int
+		for {
+			var p appProcess
+			if err := rows.Decode(&p); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if p.Path != path || int(p.UID) != os.Geteuid() {
+				t.Fatalf("wrong process metadata: %+v", p)
+			}
+			got = append(got, p.PID)
 		}
-		time.Sleep(20 * time.Millisecond)
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("JSON contains pids %v, want %v", got, want)
+		}
 	}
+	requireProcesses(app, inside, want)
+	moved := filepath.Join(dir, ".PAIR-update-0123456789abcdef.app")
+	if err := os.Rename(app, moved); err != nil {
+		t.Fatal(err)
+	}
+	requireProcesses(app, inside, nil)
+	requireProcesses(moved, filepath.Join(moved, relative), want)
 }
