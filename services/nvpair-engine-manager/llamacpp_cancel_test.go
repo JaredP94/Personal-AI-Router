@@ -26,7 +26,11 @@ func TestLlamaDownloadCancellationPhases(t *testing.T) {
 	for _, phase := range []string{"metadata", "free-space", "temp-creation", "streaming", "verification", "rename", "post-rename", "manifest"} {
 		t.Run(phase, func(t *testing.T) {
 			started := make(chan struct{})
-			ex, cache := llamaDownloadExecutor(t, nil, nil)
+			ex, cache := llamaDownloadExecutor(t, nil, func(repo *llamaHubRepo) {
+				if phase == "verification" {
+					repo.Siblings[0].LFS.SHA256 = strings.Repeat("b", 64)
+				}
+			})
 			cancel := func() {
 				if !ex.CancelModelPull("llamacpp", llamaTestID, "cancel-phase") {
 					t.Error("cancel refused")
@@ -54,21 +58,26 @@ func TestLlamaDownloadCancellationPhases(t *testing.T) {
 					t.Cleanup(func() { _ = os.Chmod(cache, 0700) })
 					return 1 << 40, nil
 				}
-			case "streaming", "verification":
+			case "streaming":
 				ex, cache = llamaDownloadExecutor(t, func(w http.ResponseWriter, r *http.Request) {
-					if phase == "streaming" {
-						_, _ = w.Write(llamaTestBytes()[:8])
-						w.(http.Flusher).Flush()
-						close(started)
-						<-r.Context().Done()
-						return
+					_, _ = w.Write(llamaTestBytes()[:8])
+					w.(http.Flusher).Flush()
+					close(started)
+					<-r.Context().Done()
+				}, nil)
+			case "verification":
+				metadata := ex.llamaHub.client.Transport
+				ex.llamaHub.client.Transport = llamaCauseTransport(func(r *http.Request) (*http.Response, error) {
+					if strings.HasPrefix(r.URL.Path, "/api/models/") {
+						return metadata.RoundTrip(r)
 					}
-					cancel()
-					_, _ = w.Write(llamaTestBytes())
-				}, func(repo *llamaHubRepo) {
-					if phase == "verification" {
-						repo.Siblings[0].LFS.SHA256 = strings.Repeat("b", 64)
-					}
+					data := llamaTestBytes()
+					body := llamaCauseBody{read: func(p []byte) (int, error) {
+						// Deliver the final bytes and EOF in the same read after cancellation.
+						cancel()
+						return copy(p, data), io.EOF
+					}, close: func() error { return nil }}
+					return &http.Response{StatusCode: http.StatusOK, Body: body, ContentLength: int64(len(data)), Request: r}, nil
 				})
 			case "rename", "post-rename", "manifest":
 				ex.llamaCommit = func(dir *os.File, from, to string) error {

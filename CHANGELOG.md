@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - Engine settings no longer wait for the next status poll to unlock after another PAIR process stops an adopted engine.
+- Cancelling a llama.cpp model download as the final bytes arrive now reports cancellation instead of a verification error.
 
 ## [1.3.0] - 2026-12-28
 
