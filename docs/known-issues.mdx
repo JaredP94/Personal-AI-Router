@@ -34,6 +34,26 @@ entirely (avoiding repeated prompts). In the desktop application, navigate to
 guidance on allowing inbound connections when macOS prompts appear so other nodes
 can reach this machine.
 
+## Engine Change Limits
+
+**Applies to Unreleased source.** PAIR supports engine changes on Apple Silicon
+macOS with local APFS and ownership enabled, and on Linux with an EXT filesystem.
+Windows, Intel Macs and other filesystems get an explanation instead of changing
+an engine. This is separate from whether the rest of PAIR can run on that host.
+
+- **Linked home or config folders:** PAIR refuses symlinks in the engine data
+  path, including a linked home or config ancestor. Use a real data path on a
+  supported filesystem. PAIR makes only its own data and `engine-bin` folders
+  private (`0700`); it does not change ancestor permissions or check ACLs.
+- **Custom manifests and vendor destinations:** The per-engine lock under
+  `engine-bin` coordinates PAIR processes sharing that folder. It does not lock
+  external vendor install paths or cover arbitrary manifest overrides.
+- **Downloads during uninstall:** PAIR does not drain in-flight model pulls
+  before uninstall. Wait for pulls to finish, or cancel them and wait for the
+  terminal result first.
+
+See [Recovering from an interrupted engine change](engine-lifecycle.mdx#recovering-from-an-interrupted-engine-change).
+
 ## llama.cpp Model Hub Limitations
 
 **Available in 0.10.0.** The managed
@@ -191,7 +211,7 @@ cleanup, resume behavior or cancellation with standalone `llmster`.
 
 **Implemented in source, pending release testing.** `nvpair-tui` now shows
 workload destinations, lists models, offers supported model pull/delete and local
-engine port/update operations, and controls supported operations on paired peers.
+engine port settings and bundle inspection, and controls supported operations on paired peers.
 Actions follow the target engine-manager's reported capabilities; absent flags
 from older peers disable capability-gated actions. This does not certify the
 published release assets or live engine/cluster behavior.
@@ -200,8 +220,9 @@ It remains an operations tool for headless machines rather than a full
 replacement. It cannot:
 
 - Send inference requests (use `curl` or another inference client)
-- Uninstall, update or change the port of an engine on another node; these
-  operations are local-only (peer restart is also not offered)
+- Uninstall, inspect the bundle, repair, reset on/off choices, or change engine
+  ports on another node; these operations are local-only (peer restart is also
+  not offered)
 - Pull or delete oMLX models; the engine offers neither action
 
 Use the owning host for local-only engine operations. Refer to

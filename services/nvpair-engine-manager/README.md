@@ -357,6 +357,9 @@ Requests (caller → service):
 | `engine:start` | `{ engine, port?, bind? }` | `EngineStatus` (after readiness) |
 | `engine:stop` | `{ engine }` | `EngineStatus` |
 | `engine:restart` | `{ engine }` | `EngineStatus` |
+| `engine:repair` | `{ engine }` | `{ engine, outcome, restart_first?, message, status: EngineStatus }` |
+| `engine:intent-status` | `{}` | `{ state, can_reset, message? }` |
+| `engine:reset-intent` | `{}` | `{ reset, message }` |
 | `engine:set-port` | `{ engine, port }` | `EngineStatus` (after rebind); oMLX server settings stay in its app |
 | `internal:set-port` | `{ engine, port, operationId }` | `EngineStatus` (broker-only managed move, fenced by captured configuration) |
 | `internal:cancel-set-port` | `{ operationId }` | `null` after canceling and joining that managed move |
@@ -468,6 +471,41 @@ a successful command must leave the tool detectable.
 | `-32010` | `homebrew-missing`: no executable Homebrew candidate was found. Install Homebrew, then run `brew install macmon`. |
 | `-32011` | `unsupported-platform`: the node is not `darwin/arm64`. |
 | `-32012` | `install-failed`: the install command failed or macmon was not detected afterwards. Command failures include only the last 20 stderr lines, capped to the last 4096 bytes; stdout is discarded. |
+
+### Engine coordination and recovery
+
+PAIR takes a per-engine OS lock for lifecycle changes in a shared data folder.
+A second process attempting a conflicting change gets a busy error. Install and
+uninstall record unfinished work durably with the OS boot identity, so a process
+exit releases the lock but cannot make partial engine files look installed.
+There is no automatic retry of the interrupted operation or force-unlock. Stop
+persists OFF before attempting to stop the engine; even a failed stop can leave
+it saved OFF. Startup restoration only considers engines explicitly saved ON.
+
+`EngineStatus` can include `blocked` (boolean), `block_reason` (display text),
+and `recovery_action` (`repair`, `restart_computer`, `reinstall`, `fix_folder`,
+or `unsupported`). Interrupted install/uninstall blocks the affected engine,
+not other engines. `engine:repair` is local and does not inspect or change any
+running listener. Its outcomes are `done`, `restart_needed`, `reinstall`, and
+`not_needed`. Repair saves OFF before clearing an interrupted-change block;
+it starts or stops nothing. Follow the reply if a restart or reinstall is
+required first.
+
+`engine:intent-status` reports `ok`, `damaged`, `unsafe`, `unsupported`, or
+`unreadable`; only proven damage sets `can_reset`. `engine:reset-intent` checks
+again before forgetting all four engines' saved ON/OFF choices. It does not
+start or stop engines, require a restart, or delete models or settings. It does
+not reset unsafe or unreadable files.
+
+The shared lock and stores require private folders without symlinks in their
+paths (including linked home or config folders). PAIR sets mode `0700` on its
+own data and `engine-bin` folders when owned by the current user, not on the
+home folder or other ancestors. Access control lists (ACLs) are not checked.
+Engine changes require Apple Silicon macOS on local APFS with ownership enabled,
+or Linux on an EXT filesystem. Windows, Intel Macs and other filesystems refuse
+engine changes with an explanatory reason. The `engine-bin` lock is not a lock
+on external vendor destinations or arbitrary custom manifests. Uninstall does
+not automatically drain in-flight model pulls.
 
 ### Enabled-engine startup gate
 
@@ -1046,7 +1084,14 @@ Each managed engine's stdout/stderr is captured into a bounded ring
 are recorded and surfaced as `errors:report` / `errors:clear`
 notifications using the `nvpair-shared/errors` wire shape. The broker
 (`nvpair-ui-broker`) forwards them to the `nvpair-errors` registry.
-Ids follow `engine-manager:<class>:<engine>`.
+IDs generally follow `engine-manager:<class>:<engine>`. Sticky recovery reports:
+
+| ID | Meaning |
+|---|---|
+| `engine-manager:repair-completed:<engine>` | An engine block cleared after the computer restarted; PAIR left the engine off. |
+| `engine-manager:complete-repairs-failed` | Startup could not complete one or more pending repairs. |
+| `engine-manager:folder-private-failed` | Startup could not make PAIR's data or engine folders private. |
+| `engine-manager:intent-damaged` | The saved engine ON/OFF choices file was proven damaged. |
 
 ## Security posture
 
@@ -1082,10 +1127,10 @@ with a loud warning.
 
 ## Cross-platform
 
-One binary compiles and runs on Windows, Linux, and macOS × amd64/arm64.
-Per-OS variance lives in the manifest first; OS primitives (process
-termination, console hiding) are the only build-tagged Go
-(`proc_windows.go` / `proc_unix.go`).
+Engine-manager builds for Windows, Linux, and macOS × amd64/arm64. Build
+support does not imply support for engine changes; see
+[Engine coordination and recovery](#engine-coordination-and-recovery) for the
+supported platforms and filesystems.
 
 ## Shutdown
 

@@ -147,6 +147,15 @@ Only the existing `engine:remote-start`, `engine:remote-stop`,
 `engine:remote-install` (`start:true`), `engine:remote-pull-model` and
 `engine:remote-delete-model` methods perform peer mutations.
 
+The selected engine shows its reported recovery block reason. Install (`i`)
+requires the reported capability and is disabled for blocked engines unless the
+recovery action is **Reinstall**. On **This node**, `R` confirms **Repair** when
+available and `Z` confirms **Reset on/off choices** only when the saved choices
+file is proven damaged. Press `y` to proceed or `n`/`esc`/`enter` to cancel.
+Neither action starts or stops an engine. A failed local Stop refreshes the
+selected engine's reported status without replacing the original error text.
+See [Engine coordination and recovery](../nvpair-engine-manager/README.md#engine-coordination-and-recovery).
+
 `m` toggles model inventory and moves table navigation to models. Local facts
 come from `engine:models` and `engine:models-changed`; peer facts come from
 cached discovery `modelsByEngine` / `loadedByEngine`, not a direct peer model

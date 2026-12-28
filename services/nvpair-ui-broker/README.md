@@ -150,6 +150,11 @@ allowlisted launch text, including a contained cached GGUF via `--model`/`-m`.
 Its dedicated worker has the same settings convergence, bounded port writer,
 health supervision and manual hang-restart policy as the other proxies.
 
+Managed port moves are journaled before changing live ports. The attempt's
+identity ties completion and recovery to the corresponding saved change; seeing
+a listener on a port is an observation, not authority to commit that move.
+Temporary fallback ports are not persisted as configured ports.
+
 ## Communication
 
 Bidirectional newline-delimited JSON-RPC 2.0 — same conventions as every other NVPAIR subprocess. By default the broker reads stdin and writes stdout; with `--ipc <path>` it dials a Unix domain socket or Windows named pipe instead. The parent UI process owns the endpoint in both cases: it either spawns the broker with piped stdio, or sets up the pipe / socket beforehand and points the broker at it via `--ipc`. The broker always talks to exactly one peer.
@@ -176,6 +181,13 @@ Bidirectional newline-delimited JSON-RPC 2.0 — same conventions as every other
 | `--log-level <lvl>` | _(env `NVPAIR_LOG_LEVEL` or `info`)_ | `debug` \| `info` \| `warn` \| `error` |
 | `--worker-health-interval <duration>` | `30s` | Diagnostic health interval, minimum `1s`; deadline is the smaller of `5s` and the interval |
 | `--version` | | Print version and exit |
+
+For `--cluster-dir <data>/cluster`, the parent `<data>` also holds the broker's
+engine settings journal. Give PAIR a dedicated, current-user-owned data folder
+with mode `0700` on a supported filesystem, not a shared directory. The journal
+refuses symlinks in the data path, including a linked home or config ancestor;
+do not use a linked directory for this layout. PAIR does not change permissions
+on ancestor folders or check their ACLs.
 
 Logs go to **stderr** (shared `applog` format, same as every other NVPAIR binary). stdout is reserved for JSON-RPC frames in stdio mode, so logging there would corrupt the protocol. Every spawned worker's stderr is forwarded to the broker's stderr unmodified, so `[nvpair-node-scanner]`, `[nvpair-node-info]`, `[ollama-proxy]`, `[nvpair-workload-manager]`, and `[nvpair-cluster-manager]` lines interleave with the broker's `[nvpair-ui-broker]` lines on a single stream.
 
@@ -846,6 +858,12 @@ cancel and remote methods also support PAIR-owned llama.cpp cache operations;
 see the engine-manager [cache contract](../nvpair-engine-manager/LLAMACPP.md#go-model-hub-and-owned-cache).
 
 Any other `engine:*` request is forwarded to `nvpair-engine-manager` verbatim and its response relayed straight back. This covers the whole engine control plane: `engine:get-installed`, `engine:describe`, `engine:status`, `engine:install`, `engine:uninstall`, `engine:start`, `engine:stop`, `engine:restart`, `engine:set-port`, `engine:action`, `engine:logs`, `engine:errors`, `engine:models`. (`engine:set-port` persists the engine's server port as a manifest override that survives a restart — see the `nvpair-engine-manager` README.) Lifecycle ops run for minutes (reporting progress via the `engine:install-progress` / `engine:state-changed` push events), so the relay imposes **no broker-side timeout** — fire the request and watch the event stream for the outcome. Error `-32000 "engine-manager not available"` when no engine-manager is supervised.
+
+`engine:repair`, `engine:intent-status`, and `engine:reset-intent` are relayed
+verbatim to the local engine-manager, bypassing the Ollama and LM Studio
+managed-port gates because they do not probe listeners. The broker refreshes
+cached settings after `engine:repair`. See the worker's
+[recovery contract](../nvpair-engine-manager/README.md#engine-coordination-and-recovery).
 
 The broker's prepare-shutdown request and subsequent stdin close join the same
 engine-manager shutdown sweep; the EOF backstop remains, without re-probing

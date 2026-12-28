@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Settings preview and apply now allow an engine to keep its already saved server port when another configured engine shares that port (such as LM Studio and oMLX on port 1235), so proxy ports and other settings can still be changed. Moving a server port or proxy port to another configured engine's port is still refused, and live port-in-use checks are unchanged.
 
+- **Bundled engine inspection replaces Update.** Desktop and terminal compare recorded local engine information with this build's bundle. The check does not install anything, verify installed executables, or look for new vendor releases.
+- PAIR processes sharing a data folder now lock engine changes per engine. An interrupted install or uninstall leaves a durable block on that engine rather than retrying automatically. Stop saves **Off** before attempting to stop the engine.
+- Desktop and terminal offer confirmed **Repair** and **Reset on/off choices** on the owning machine. Repair clears an engine's block and saves **Off**, with restart or reinstall guidance when needed. Reset is offered only for proven damage to the choices file and forgets all four engines' saved choices. Neither action starts or stops engines or deletes models or settings.
+- Managed port moves now record the attempt before moving ports so recovery can distinguish it from an observed listener. Temporary fallback ports are not saved as configured ports.
+- Engine recovery errors explain what to do without exposing local paths. Engine changes require Apple Silicon macOS on local APFS with ownership enabled, or Linux on an EXT filesystem; other platforms and filesystems refuse the change. PAIR makes its own data and `engine-bin` folders private and refuses symlinked paths, including linked home or config folders. ACLs are not checked.
+
 ## [1.2.0] - 2026-12-22
 
 Desktop 1.2.0 for Apple Silicon Macs; service product and installer 3.3.0. Relay protocol remains v2.
