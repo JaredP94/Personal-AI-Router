@@ -122,7 +122,7 @@ func TestModelStaleInventoryIgnoredAfterTargetCycle(t *testing.T) {
 	v.Update(engineKey("n"))
 	local := v.Update(engineKey("n"))
 	v.Update(engineRequest(t, old, c, "engine:models", `null`, modelInventory))
-	v.Update(engineRequest(t, local, c, "engine:get-installed", `null`, `{"engines":[{"engine":"lmstudio"}]}`))
+	applyLocalEngineLoad(t, v, c, local, `{"engines":[{"engine":"lmstudio"}]}`)
 	if cmd := v.Update(engineKey("m")); cmd == nil {
 		t.Fatal("local pane did not fetch inventory")
 	}

@@ -37,6 +37,10 @@ type engineStatus struct {
 	Healthy      bool               `json:"healthy"`
 	Port         int                `json:"port"`
 	Capabilities engineCapabilities `json:"capabilities"`
+
+	Blocked        bool   `json:"blocked"`
+	BlockReason    string `json:"block_reason"`
+	RecoveryAction string `json:"recovery_action"`
 }
 
 // enginesView manages inference engines on the selected node. Local state is
@@ -61,6 +65,10 @@ type enginesView struct {
 	downloads      []engineDownload
 	downloadWorker *workerStatus
 	inspection     engineInspection
+
+	intentStatus       engineIntentStatus
+	intentGeneration   uint64
+	recoveryGeneration uint64
 
 	// Empty target means local; peers are always keyed by hostUuid, never name.
 	target         string
@@ -97,6 +105,9 @@ var (
 	engPullKey      = key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pull model"))
 	engPortKey      = key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "engine server port"))
 	engInspectKey   = key.NewBinding(key.WithKeys("U"), key.WithHelp("U", "refresh local bundle inspection"))
+
+	engRepairKey      = key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "repair"))
+	engResetIntentKey = key.NewBinding(key.WithKeys("Z"), key.WithHelp("Z", "reset on/off choices"))
 )
 
 func newEnginesView(client *rpc.Client) *enginesView {
@@ -123,6 +134,12 @@ func (v *enginesView) Init() tea.Cmd {
 }
 
 func (v *enginesView) loadCmd() tea.Cmd {
+	return tea.Batch(v.loadCommands()...)
+}
+
+// Keep individual commands available to the epoch recovery collector, which
+// awaits each snapshot before replaying intervening pushes.
+func (v *enginesView) loadCommands() []tea.Cmd {
 	v.loadGeneration++
 	node, generation := v.target, v.loadGeneration
 	method := "engine:get-installed"
@@ -131,7 +148,7 @@ func (v *enginesView) loadCmd() tea.Cmd {
 		method = "engine:remote-get-installed"
 		params = map[string]string{"node": node}
 	}
-	return call(v.client, method, params, func(msg *rpc.Message, err error) tea.Msg {
+	load := call(v.client, method, params, func(msg *rpc.Message, err error) tea.Msg {
 		var r struct {
 			Engines []engineStatus `json:"engines"`
 		}
@@ -140,6 +157,10 @@ func (v *enginesView) loadCmd() tea.Cmd {
 		}
 		return enginesLoadedMsg{node: node, generation: generation, engines: r.Engines, err: err}
 	})
+	if intent := v.loadIntentStatusCmd(); intent != nil {
+		return []tea.Cmd{load, intent}
+	}
+	return []tea.Cmd{load}
 }
 
 func (v *enginesView) SetSize(w, h int) {
@@ -177,14 +198,19 @@ func (v *enginesView) Update(msg tea.Msg) tea.Cmd {
 		v.enginePorts = nil
 		v.identity = clusterIdentity{}
 		v.models.selectionGeneration++
-		if v.selectedEngine() == "llamacpp" {
-			v.confirm = nil
-		}
+		v.confirm = nil
+		v.intentStatus = engineIntentStatus{}
+		v.intentGeneration++
+		v.recoveryGeneration++
 		v.interruptDownloads(nil)
 		v.downloadWorker = nil
 		return nil
 	case DisconnectedMsg:
 		v.inspection.offline = true
+		v.confirm = nil
+		v.intentStatus = engineIntentStatus{}
+		v.intentGeneration++
+		v.recoveryGeneration++
 		return v.setInspectionActive(false)
 	case inspectionSubscribedMsg:
 		if v.localInspectionActive() && msg.scope == v.inspection.scope && v.inspection.subscribing {
@@ -217,6 +243,18 @@ func (v *enginesView) Update(msg tea.Msg) tea.Cmd {
 		}
 		if msg.err == nil {
 			v.identity = msg.id
+		}
+		return nil
+	case engineIntentStatusMsg:
+		if v.target == "" && msg.generation == v.intentGeneration {
+			v.intentStatus = msg.status
+		}
+		return nil
+	case engineRecoveryReplyMsg:
+		return v.applyRecoveryReply(msg)
+	case engineStatusRefreshMsg:
+		if v.target == "" && msg.generation == v.loadGeneration {
+			v.merge(msg.status)
 		}
 		return nil
 	case enginesLoadedMsg:
@@ -299,6 +337,9 @@ func (v *enginesView) Update(msg tea.Msg) tea.Cmd {
 		}
 		if msg.err != nil {
 			v.status = fmt.Sprintf("%s %s failed: %s", msg.what, msg.engine, msg.err.Error())
+			if msg.node == "" && msg.what == "stop" {
+				return v.refreshAfterStopError(msg.engine)
+			}
 		} else {
 			v.status = fmt.Sprintf("%s %s ok", msg.what, msg.engine)
 			if msg.status != nil && msg.status.Engine == msg.engine {
@@ -512,6 +553,14 @@ func (v *enginesView) handleKey(msg tea.KeyMsg) tea.Cmd {
 		v.input.Focus()
 		return textinput.Blink
 	}
+	if key.Matches(msg, engRepairKey) {
+		v.confirmRepair()
+		return nil
+	}
+	if key.Matches(msg, engResetIntentKey) {
+		v.confirmIntentReset()
+		return nil
+	}
 	if key.Matches(msg, engInspectKey) {
 		return v.refreshInspection()
 	}
@@ -712,6 +761,15 @@ func (v *enginesView) View() string {
 	}
 	out += v.inspectionView()
 	out += v.enginePortNotes()
+	if e := v.byName[v.selectedEngine()]; e.Blocked && e.BlockReason != "" {
+		out += "\n" + statusErrStyle.Render("Engine blocked: "+e.BlockReason)
+	}
+	if v.target == "" && v.intentStatus.State != "ok" && v.intentStatus.Message != "" {
+		out += "\n" + statusErrStyle.Render(v.intentStatus.Message)
+		if v.canResetIntent() {
+			out += "\n" + footerStyle.Render("Press Z to reset on/off choices.")
+		}
+	}
 	if v.selectedEngine() == "llamacpp" {
 		out += "\n" + footerStyle.Render("llama.cpp: macOS arm64 only; not notarized, like PAIR. Single-file Q4_K_M GGUF catalog.")
 	}
@@ -754,6 +812,12 @@ func (v *enginesView) Help() []key.Binding {
 	}
 	if v.target == "" {
 		bindings = append(bindings, engRestartKey, engInspectKey)
+	}
+	if v.canRepair() {
+		bindings = append(bindings, engRepairKey)
+	}
+	if v.canResetIntent() {
+		bindings = append(bindings, engResetIntentKey)
 	}
 	if e.Capabilities.Install {
 		bindings = append(bindings, engInstallKey)

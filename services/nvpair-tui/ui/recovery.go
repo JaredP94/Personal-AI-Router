@@ -117,7 +117,7 @@ func (m *Model) beginRecovery() tea.Cmd {
 		var commands []tea.Cmd
 		switch v := view.(type) {
 		case *enginesView:
-			commands = append(commands, v.loadCmd())
+			commands = v.loadCommands()
 		case *proxiesView:
 			for i := range v.engines {
 				commands = append(commands, v.statusCmd(i), v.nodesCmd(i), v.selectedCmd(i))

@@ -300,7 +300,7 @@ func TestInspectionTargetAndEpochFenceLateReplies(t *testing.T) {
 	}
 	rejectInspection(t, v, "v9.0.0")
 	back := inspectionBatch(t, inspectionTurn(m, engineKey("n")))
-	engineRequest(t, back[0], c, "engine:get-installed", `null`, `{"engines":[]}`)
+	applyLocalEngineLoad(t, v, c, back[0], `{"engines":[]}`)
 	read = inspectionMounted(t, m, c, back[1])
 	local = engineRequest(t, read, c, inspectionRPC, "{}", inspectionFixture(9, 1, inspectionInstanceA, "v9.0.1"))
 	// A still-pending general recovery burst must not prevent or replay the

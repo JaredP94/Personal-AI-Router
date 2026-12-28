@@ -19,7 +19,7 @@ const editableEngine = `{"engines":[{"engine":"custom","display_name":"Custom en
 func localEditableEngine(t *testing.T) (*enginesView, *rpc.Codec) {
 	t.Helper()
 	v, c := engineWire(t)
-	v.Update(engineRequest(t, v.loadCmd(), c, "engine:get-installed", `null`, editableEngine))
+	applyLocalEngineLoad(t, v, c, v.loadCmd(), editableEngine)
 	return v, c
 }
 
@@ -83,7 +83,7 @@ func TestEnginePortCapabilityGate(t *testing.T) {
 		{editableEngine, true},
 	} {
 		v, c := engineWire(t)
-		v.Update(engineRequest(t, v.loadCmd(), c, "engine:get-installed", `null`, tc.wire))
+		applyLocalEngineLoad(t, v, c, v.loadCmd(), tc.wire)
 		if tc.peer {
 			v.target = "peer-uuid"
 		}

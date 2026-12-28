@@ -76,6 +76,13 @@ func assertFixtureRequest(t *testing.T, q *rpc.Message, method, params string) {
 	}
 }
 
+func applyLocalEngineLoad(t *testing.T, v *enginesView, c *rpc.Codec, cmd tea.Cmd, result string) {
+	t.Helper()
+	batch := inspectionBatch(t, cmd)
+	v.Update(engineRequest(t, batch[0], c, "engine:get-installed", `null`, result))
+	v.Update(engineRequest(t, batch[1], c, "engine:intent-status", `{}`, `{"state":"ok","can_reset":false}`))
+}
+
 func switchEnginePeer(t *testing.T, v *enginesView, c *rpc.Codec) {
 	t.Helper()
 	msg := engineRequest(t, v.Update(engineKey("n")), c, "engine:remote-get-installed", `{"node":"peer-uuid"}`, peerEngines)
@@ -118,7 +125,7 @@ func TestEnginePeerTargetAndActions(t *testing.T) {
 		t.Fatalf("local notification leaked into peer: %v", v.order)
 	}
 	v.Update(engineRequest(t, v.Update(engineKey("n")), c, "engine:remote-get-installed", `{"node":"offline-uuid"}`, `{"engines":[]}`))
-	v.Update(engineRequest(t, v.Update(engineKey("n")), c, "engine:get-installed", `null`, `{"engines":[{"engine":"local-only"}]}`))
+	applyLocalEngineLoad(t, v, c, v.Update(engineKey("n")), `{"engines":[{"engine":"local-only"}]}`)
 	if !strings.Contains(v.Title(), "This node") || v.selectedEngine() != "local-only" {
 		t.Fatalf("local cycle: %s %v", v.Title(), v.order)
 	}
@@ -266,6 +273,7 @@ func TestEngineRootRecoveryRetainsPeerTarget(t *testing.T) {
 	snapshots := map[string]json.RawMessage{
 		"engine:get-installed":        json.RawMessage(`{"engines":[{"engine":"local-only"}]}`),
 		"engine:remote-get-installed": json.RawMessage(peerEngines),
+		"engine:intent-status":        json.RawMessage(`{"state":"damaged","can_reset":true}`),
 		"discovery:get-nodes":         json.RawMessage(`{"nodes":[{"hostUuid":"peer-uuid","name":"GPU-box","trusted":true}]}`),
 		"nodes:get-initial":           json.RawMessage(`{"nodes":[{"nodeUuid":"peer-uuid","name":"Member name"}]}`),
 		"cluster:get-node-id":         json.RawMessage(`{"nodeUuid":"self","name":"Local"}`),
@@ -295,7 +303,7 @@ func TestEngineRootRecoveryRetainsPeerTarget(t *testing.T) {
 	l.until(t, func() bool { return l.m.connectionSetup })
 	b.push(t, "A", 1, "heartbeat", nil)
 	l.until(t, func() bool { return l.m.hydratedEpoch == "A" })
-	if v.selectedEngine() != "local-only" || v.byName["local-only"].Capabilities.Install {
+	if v.selectedEngine() != "local-only" || v.byName["local-only"].Capabilities.Install || !v.canResetIntent() {
 		t.Fatalf("local recovery or missing capabilities: %v", v.byName)
 	}
 	l.turn(t, engineKey("n"))
@@ -310,7 +318,7 @@ func TestEngineRootRecoveryRetainsPeerTarget(t *testing.T) {
 		t.Fatalf("peer recovery: %s %v", v.Title(), v.order)
 	}
 	// Both the target switch and epoch recovery must query the peer, not local.
-	peerReads, localReads := 0, 0
+	peerReads, localReads, intentReads := 0, 0, 0
 	for len(requests) > 0 {
 		q := <-requests
 		switch q.Method {
@@ -321,10 +329,12 @@ func TestEngineRootRecoveryRetainsPeerTarget(t *testing.T) {
 			}
 		case "engine:get-installed":
 			localReads++
+		case "engine:intent-status":
+			intentReads++
 		}
 	}
-	if peerReads != 2 || localReads != 1 {
-		t.Fatalf("engine recovery requests: peer=%d local=%d", peerReads, localReads)
+	if peerReads != 2 || localReads != 1 || intentReads != 1 {
+		t.Fatalf("engine recovery requests: peer=%d local=%d intent=%d", peerReads, localReads, intentReads)
 	}
 }
 
@@ -353,7 +363,7 @@ func TestEnginePeerNamesTrackValidNotifications(t *testing.T) {
 
 func TestEngineLocalActionsKeepWireContract(t *testing.T) {
 	v, c := engineWire(t)
-	v.Update(engineRequest(t, v.loadCmd(), c, "engine:get-installed", `null`, peerEngines))
+	applyLocalEngineLoad(t, v, c, v.loadCmd(), peerEngines)
 	for _, a := range []struct{ key, method string }{{"s", "engine:start"}, {"x", "engine:stop"}, {"r", "engine:restart"}, {"i", "engine:install"}, {"u", "engine:uninstall"}} {
 		cmd := v.Update(engineKey(a.key))
 		if a.key == "u" {
