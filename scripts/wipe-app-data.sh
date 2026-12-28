@@ -159,7 +159,10 @@ PAIR_PROCS=(
   nvpair-job-scheduler
   nvpair-errors
   nvpair-tui
+  nvpair-app-updater
 )
+# The detached macOS updater runs under this managed path, not its bundled name.
+UPDATER_COPY_PATTERN='^/.*/Library/Application Support/Nvidia Corporation/Personal AI Router/app-update/helper (run|resume) --data-dir '
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] Would remove ${#TARGETS[@]} path(s):"
@@ -193,6 +196,10 @@ for proc in "${PAIR_PROCS[@]}"; do
   fi
 done
 
+if [[ "$PLATFORM" == "darwin" ]] && command -v pgrep >/dev/null 2>&1 && pgrep -f "$UPDATER_COPY_PATTERN" >/dev/null 2>&1; then
+  running_procs+=("app-update/helper")
+fi
+
 if [[ ${#running_procs[@]} -gt 0 && "$FORCE_KILL" -eq 0 ]]; then
   echo "Personal AI Router appears to be running (${running_procs[*]})." >&2
   echo "Quit the app first, or pass --force-kill to stop processes before wiping." >&2
@@ -204,6 +211,9 @@ if [[ ${#running_procs[@]} -gt 0 && "$FORCE_KILL" -eq 1 ]]; then
   for proc in "${PAIR_PROCS[@]}"; do
     pkill -TERM -x "$proc" 2>/dev/null || true
   done
+  if [[ "$PLATFORM" == "darwin" ]]; then
+    pkill -TERM -f "$UPDATER_COPY_PATTERN" 2>/dev/null || true
+  fi
   sleep 1
 fi
 

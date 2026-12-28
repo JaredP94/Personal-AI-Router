@@ -56,6 +56,7 @@ echo "Stopping Personal AI Router processes..."
 for proc in \
   "PAIR" \
   "nvpair-tui" \
+  "nvpair-app-updater" \
   "ollama-proxy" \
   "lmstudio-proxy" \
   "omlx-proxy" \
@@ -72,6 +73,8 @@ for proc in \
   "nvpair-ui-broker"; do
   pkill -TERM -x "$proc" 2>/dev/null || true
 done
+# The detached updater runs as app-update/helper, not its bundled name.
+pkill -TERM -f '^/.*/Library/Application Support/Nvidia Corporation/Personal AI Router/app-update/helper (run|resume) --data-dir ' 2>/dev/null || true
 sleep 1
 
 FW=/usr/libexec/ApplicationFirewall/socketfilterfw
@@ -98,6 +101,11 @@ fi
 
 echo "Removing $APP_PATH ..."
 rm -rf "$APP_PATH" 2>/dev/null || true
+# Remove staged or retained PAIR bundles, not unrelated hidden apps.
+for staged in /Applications/.PAIR-update-*.app; do
+  [[ "${staged##*/}" =~ ^\.PAIR-update-[0-9a-f]{16}\.app$ ]] || continue
+  rm -rf "$staged" 2>/dev/null || true
+done
 
 # The generated `nvpair` launcher points into the bundle we just deleted, so it
 # goes whether or not data is kept. See src/electron/nvpair-command.ts.

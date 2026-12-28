@@ -4,7 +4,7 @@
 
 # build.sh — NVIDIA Personal AI Router build script for Linux and macOS.
 #
-# Mirrors build.bat. Reads versions.json with jq, builds the thirteen worker
+# Mirrors build.bat. Reads versions.json with jq, builds all sixteen
 # binaries with -X main.Version=... ldflags, then copies them into the
 # repo-root staging bundle at:
 #
@@ -68,6 +68,7 @@ V_BROKER=$( jq -r --arg k 'nvpair-ui-broker'    '.components[$k]' "$VERSIONS_FIL
 V_CLUMGR=$( jq -r --arg k 'nvpair-cluster-manager' '.components[$k]' "$VERSIONS_FILE")
 V_SCHED=$(  jq -r --arg k 'nvpair-job-scheduler' '.components[$k]' "$VERSIONS_FILE")
 V_TUI=$(    jq -r --arg k 'nvpair-tui'          '.components[$k]' "$VERSIONS_FILE")
+V_UPDATER=$(jq -r --arg k 'nvpair-app-updater'  '.components[$k]' "$VERSIONS_FILE")
 V_OMPROXY=$(jq -r --arg k 'omlx-proxy'          '.components[$k]' "$VERSIONS_FILE")
 V_LCPROXY=$(jq -r --arg k 'llamacpp-proxy'          '.components[$k]' "$VERSIONS_FILE")
 
@@ -92,6 +93,7 @@ printf '  nvpair-ui-broker     = %s\n' "$V_BROKER"
 printf '  nvpair-cluster-mgr   = %s\n' "$V_CLUMGR"
 printf '  nvpair-job-scheduler = %s\n' "$V_SCHED"
 printf '  nvpair-tui           = %s\n' "$V_TUI"
+printf '  nvpair-app-updater   = %s\n' "$V_UPDATER"
 echo
 
 echo "========================================"
@@ -101,7 +103,7 @@ echo
 
 build_subbinary() {
     local idx="$1" name="$2" version="$3"
-    echo "[$idx/15] Building $name (v$version)..."
+    echo "[$idx/16] Building $name (v$version)..."
     (cd "$ROOT/$name" && go build -ldflags "-X main.Version=$version" -o "$name" .)
     echo "      OK"
 }
@@ -120,6 +122,7 @@ build_subbinary 12 nvpair-cluster-manager "$V_CLUMGR"
 build_subbinary 13 nvpair-job-scheduler   "$V_SCHED"
 build_subbinary 14 nvpair-tui            "$V_TUI"
 build_subbinary 15 llamacpp-proxy        "$V_LCPROXY"
+build_subbinary 16 nvpair-app-updater    "$V_UPDATER"
 
 BIN_OUT="$ROOT/build/bin"
 
@@ -151,6 +154,7 @@ cp "$ROOT/nvpair-ui-broker/nvpair-ui-broker"       "$BIN_OUT/nvpair-ui-broker"
 cp "$ROOT/nvpair-cluster-manager/nvpair-cluster-manager" "$BIN_OUT/nvpair-cluster-manager"
 cp "$ROOT/nvpair-job-scheduler/nvpair-job-scheduler" "$BIN_OUT/nvpair-job-scheduler"
 cp "$ROOT/nvpair-tui/nvpair-tui"                   "$BIN_OUT/nvpair-tui"
+cp "$ROOT/nvpair-app-updater/nvpair-app-updater"   "$BIN_OUT/nvpair-app-updater"
 
 echo
 echo "========================================"
@@ -172,4 +176,5 @@ printf '  UI Broker:    %s\n' "$BIN_OUT/nvpair-ui-broker"
 printf '  Cluster Mgr:  %s\n' "$BIN_OUT/nvpair-cluster-manager"
 printf '  Job Scheduler:%s\n' " $BIN_OUT/nvpair-job-scheduler"
 printf '  TUI:          %s\n' "$BIN_OUT/nvpair-tui"
+printf '  App Updater:  %s\n' "$BIN_OUT/nvpair-app-updater"
 echo
