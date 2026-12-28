@@ -114,7 +114,9 @@ function onMacUpdateAvailable(info: UpdateInfo): void {
         // One at a time, so that a download can wait for all of them.
         const next = macRelease
         const generation = macGeneration
-        macCacheCheck = macCacheCheck.then(() => offerCachedMacDownload(next, generation))
+        macCacheCheck = macCacheCheck
+            .then(() => offerCachedMacDownload(next, generation))
+            .catch(err => log.warn(`[updater] Cache check failed: ${getErrorString(err)}`))
     }
 }
 

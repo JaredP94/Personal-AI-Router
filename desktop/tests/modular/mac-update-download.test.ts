@@ -67,13 +67,17 @@ const finalPath = (): string => path.join(dir, NAME)
 const download = (patch: Partial<MacRelease> = {}): Promise<string> =>
     downloadMacRelease(release(patch), dir, () => {})
 
-async function expectReason(promise: Promise<string>, reason: string): Promise<void> {
+async function expectReason(
+    promise: Promise<string>,
+    reason: string,
+    message = ''
+): Promise<void> {
     const error = await promise.then(
         () => null,
         (err: Error) => err
     )
     expect(error).toBeInstanceOf(MacUpdateError)
-    expect(error).toMatchObject({ reason })
+    expect(error).toMatchObject({ reason, message: expect.stringContaining(message) })
 }
 
 describe('accepts only the expected disk image', () => {
@@ -121,6 +125,10 @@ describe('accepts only the expected disk image', () => {
         ['hex sha512', info([file({ sha512: 'ab'.repeat(64) })])],
         ['base64url sha512', info([file({ sha512: `${'_'.repeat(85)}w==` })])],
         ['a pre-release', info([file({ url: 'NVPAIR-Setup-1.4.1-beta-arm64.dmg' })], '1.4.1-beta')],
+        [
+            'a newer pre-release',
+            info([file({ url: 'NVPAIR-Setup-2.0.0-beta-arm64.dmg' })], '2.0.0-beta')
+        ],
         ['a path as version', info([file()], '../1')],
         ['the same version', info([file()]), '1.4.1'],
         ['an older version', info([file()]), '1.5.0'],
@@ -151,6 +159,41 @@ describe('downloads', () => {
         await downloadMacRelease(release(), dir, percent => seen.push(percent))
         expect(seen.at(-1)).toBe(100)
         expect(seen.every(p => p >= 0 && p <= 100)).toBe(true)
+    })
+
+    it('reports each whole percent once', async () => {
+        handler = (_req, res) => {
+            res.write(BODY.subarray(0, 10))
+            setTimeout(() => res.write(BODY.subarray(10, 20)), 30)
+            setTimeout(() => res.end(BODY.subarray(20)), 60)
+        }
+        const seen: number[] = []
+        await downloadMacRelease(release(), dir, percent => seen.push(percent))
+        expect(seen).toEqual([...new Set(seen)])
+        expect(seen[0]).toBe(0)
+        expect(seen.at(-1)).toBe(100)
+    })
+
+    it('counts the stall limit from the last data', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        let response: http.ServerResponse | undefined
+        let arrived = (): void => {}
+        const next = (): Promise<void> => new Promise(resolve => (arrived = resolve))
+        handler = (_req, res) => {
+            response = res
+            res.write(BODY.subarray(0, 10_000))
+        }
+        let waiting = next()
+        const result = downloadMacRelease(release(), dir, () => arrived())
+        result.catch(() => {})
+        await waiting
+        await vi.advanceTimersByTimeAsync(59_000)
+        waiting = next()
+        response?.write(BODY.subarray(10_000, 20_000))
+        await waiting
+        await vi.advanceTimersByTimeAsync(59_000)
+        response?.end(BODY.subarray(20_000))
+        await expect(result).resolves.toBe(finalPath())
     })
 
     const changed = Buffer.from(BODY)
@@ -215,7 +258,8 @@ describe('downloads', () => {
         let settled = false
         const result = expectReason(
             downloadMacRelease(release(), dir, () => arrived()),
-            'download-failed'
+            'download-failed',
+            'No data arrived for 60 seconds'
         ).finally(() => (settled = true))
         await waiting
         await vi.advanceTimersByTimeAsync(59_999)

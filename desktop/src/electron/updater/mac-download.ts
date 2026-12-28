@@ -128,6 +128,7 @@ async function receive(
         const response = await openResponse(release.url, stall.signal, alive)
         const hash = createHash('sha512')
         let received = 0
+        let reported = -1
         // Reading only after each write keeps a slow disk from buffering the image.
         for await (const chunk of response) {
             alive()
@@ -135,11 +136,18 @@ async function receive(
             if (received > release.size) throw mismatch()
             hash.update(chunk)
             await file.writeFile(chunk)
-            onProgress(Math.floor((received / release.size) * 100))
+            const percent = Math.floor((received / release.size) * 100)
+            if (percent !== reported) {
+                reported = percent
+                onProgress(percent)
+            }
         }
         if (received !== release.size || hash.digest('base64') !== release.sha512) {
             throw mismatch()
         }
+    } catch (err) {
+        if (!stall.signal.aborted) throw err
+        throw new MacUpdateError('download-failed', 'No data arrived for 60 seconds')
     } finally {
         clearTimeout(timer)
         stall.abort()

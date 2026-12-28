@@ -13,6 +13,7 @@ import {
     initializeUpdater,
     quitAndInstallUpdate
 } from '@/electron/updater'
+import log from 'electron-log'
 import { notifyUpdateAvailable } from '@/electron/updater/update-notification'
 import { DEFAULT_UPDATE_BASE_URL } from '@/shared/utils/update-feed'
 import pkg from '@/../package.json'
@@ -23,13 +24,16 @@ const mocks = vi.hoisted(() => {
         userData: '',
         handlers,
         setFeedURL: vi.fn(),
+        send: vi.fn((_channel: string, _status: { phase: string }): void => {}),
         install: vi.fn((_dmgPath: string): Promise<void> => Promise.resolve())
     }
 })
 
 vi.mock('electron', () => ({
     app: { isPackaged: true, getPath: () => mocks.userData },
-    BrowserWindow: { getAllWindows: () => [] }
+    BrowserWindow: {
+        getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: mocks.send } }]
+    }
 }))
 vi.mock('electron-log', () => ({
     default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
@@ -133,14 +137,19 @@ async function settle(): Promise<void> {
 }
 
 const phase = (): string => getUpdateStatus().phase
+const sentDownloaded = (): number =>
+    mocks.send.mock.calls.filter(([, status]) => status.phase === 'downloaded').length
 const reaches = (want: string) => vi.waitFor(() => expect(phase()).toBe(want))
 
 describe('the cached download at startup', () => {
     it('is not offered on the marker alone, then is offered once verified', async () => {
         cache(BODY)
         mark()
-        start()
-        expect(phase()).toBe('not-available')
+        initializeUpdater()
+        await settle()
+        await quitAndInstallUpdate()
+        expect(mocks.install).not.toHaveBeenCalled()
+        expect(sentDownloaded()).toBe(0)
         offer()
         await reaches('downloaded')
         expect(requests).toBe(0)
@@ -172,10 +181,10 @@ describe('the cached download at startup', () => {
         mark()
         start()
         offer()
-        const downloading = downloadUpdate()
-        await downloading
+        await downloadUpdate()
         await settle()
         expect(phase()).toBe('downloaded')
+        expect(sentDownloaded()).toBe(1)
         expect(requests).toBe(1)
     })
 })
@@ -214,6 +223,27 @@ describe('downloading', () => {
         await Promise.all([first, second, third])
         expect(requests).toBe(1)
         expect(phase()).toBe('downloaded')
+    })
+})
+
+describe('a failed cache check', () => {
+    it('is logged and blocks no later check or download', async () => {
+        cache(BODY)
+        mark()
+        start()
+        mocks.send.mockImplementation((_channel, status) => {
+            if (status.phase === 'downloaded') throw new Error('window gone')
+        })
+        offer()
+        await settle()
+        expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('window gone'))
+        mocks.send.mockImplementation(() => {})
+        offer()
+        await reaches('downloaded')
+        offer()
+        await downloadUpdate()
+        expect(phase()).toBe('downloaded')
+        expect(requests).toBe(1)
     })
 })
 
