@@ -31,8 +31,14 @@ type engineRecoveryReplyMsg struct {
 }
 
 type engineStatusRefreshMsg struct {
-	generation uint64
-	status     engineStatus
+	loadGeneration uint64
+	stateGen       uint64
+	status         engineStatus
+}
+
+func (v *enginesView) invalidateStatusRefreshes() {
+	v.loadGeneration++
+	clear(v.stateGen)
 }
 
 func (v *enginesView) canRepair() bool {
@@ -111,12 +117,12 @@ func (v *enginesView) applyRecoveryReply(msg engineRecoveryReplyMsg) tea.Cmd {
 }
 
 func (v *enginesView) refreshAfterStopError(engine string) tea.Cmd {
-	generation := v.loadGeneration
+	generation, stateGen := v.loadGeneration, v.stateGen[engine]
 	return call(v.client, "engine:status", map[string]string{"engine": engine}, func(msg *rpc.Message, err error) tea.Msg {
 		var status engineStatus
 		if err != nil || decodeParams(msg.Result, &status) != nil || status.Engine != engine {
 			return nil
 		}
-		return engineStatusRefreshMsg{generation: generation, status: status}
+		return engineStatusRefreshMsg{loadGeneration: generation, stateGen: stateGen, status: status}
 	})
 }
