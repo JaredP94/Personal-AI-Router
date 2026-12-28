@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -148,18 +149,55 @@ func startNodeInfo(t *testing.T, instanceName string, extraArgs ...string) (clea
 	}
 }
 
-// freePort probes an OS-allocated TCP port, then closes the listener. It does
-// not reserve the port for a subprocess: use retryPortBind when the worker's
-// bind result is available so a competing bind can trigger a fresh selection.
-func freePort(t *testing.T) int {
+// portPicker finds free ports for workers that tests have yet to start. It never
+// returns a port twice, because the OS can offer the same one again until a
+// worker binds it.
+type portPicker struct {
+	probe  func() (int, error)
+	mu     sync.Mutex
+	issued map[int]bool
+}
+
+var testPorts = portPicker{probe: probeLoopbackPort}
+
+func (p *portPicker) pick(t *testing.T) int {
 	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for range 100 {
+		port, err := p.probe()
+		if err != nil {
+			t.Fatalf("find a free port: %v", err)
+		}
+		if p.issued[port] {
+			continue
+		}
+		if p.issued == nil {
+			p.issued = map[int]bool{}
+		}
+		p.issued[port] = true
+		return port
+	}
+	t.Fatal("no unused port after 100 probes")
+	return 0
+}
+
+func probeLoopbackPort() (int, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen: %v", err)
+		return 0, err
 	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
-	return port
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+// freePort returns a port that was free when probed and that no earlier freePort
+// call in this run returned. It does not reserve the
+// port for a subprocess: use retryPortBind when the worker's bind result is
+// available so a competing bind can trigger a fresh selection.
+func freePort(t *testing.T) int {
+	t.Helper()
+	return testPorts.pick(t)
 }
 
 // httpsClientWithCert builds an *http.Client that trusts the test

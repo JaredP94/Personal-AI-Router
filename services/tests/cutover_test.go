@@ -197,8 +197,8 @@ func TestCutoverOtherBrokerBuildsOnAnApply(t *testing.T) {
 	two := h.start("two")
 	two.editable("ollama")
 
-	server := cutoverFreePort(t)
-	one.apply(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = server, cutoverFreePort(t) })
+	server := freePort(t)
+	one.apply(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = server, freePort(t) })
 	first := one.editable("ollama")
 	if first.Settings.ServerPort != server {
 		t.Fatalf("applied server port = %d, want %d", first.Settings.ServerPort, server)
@@ -209,7 +209,7 @@ func TestCutoverOtherBrokerBuildsOnAnApply(t *testing.T) {
 	if seen.Revision != first.Revision {
 		t.Fatalf("revision seen by the other broker = %d, want %d", seen.Revision, first.Revision)
 	}
-	proxy := cutoverFreePort(t)
+	proxy := freePort(t)
 	two.apply(seen, func(c *settings.Config) { c.ProxyPort = proxy })
 	second := two.editable("ollama")
 	if second.Settings.ServerPort != server || second.Settings.ProxyPort != proxy || second.Revision <= first.Revision {
@@ -225,13 +225,13 @@ func TestCutoverAppliesToOneEngineDoNotMix(t *testing.T) {
 	two := h.start("two")
 	two.editable("ollama")
 
-	wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+	wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = freePort(t), freePort(t) })
 	one.holdAt("admit-attempt")
 	first := one.send("engine:apply-settings", wanted)
 	one.reached("admit-attempt")
 
 	refused := two.applied(two.call("engine:apply-settings",
-		two.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })))
+		two.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = freePort(t), freePort(t) })))
 	if refused == "" {
 		t.Fatal("a second apply to the same engine succeeded while the first was under way")
 	}
@@ -257,11 +257,11 @@ func TestCutoverAppliesToDifferentEnginesAreBothSaved(t *testing.T) {
 	two := h.start("two")
 	llama := two.editable("llamacpp")
 
-	first := one.applyRequest(ollama, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+	first := one.applyRequest(ollama, func(c *settings.Config) { c.ServerPort, c.ProxyPort = freePort(t), freePort(t) })
 	one.holdAt("admit-attempt")
 	reply := one.send("engine:apply-settings", first)
 	one.reached("admit-attempt")
-	second := two.applyRequest(llama, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+	second := two.applyRequest(llama, func(c *settings.Config) { c.ServerPort, c.ProxyPort = freePort(t), freePort(t) })
 	if failure := two.applied(two.call("engine:apply-settings", second)); failure != "" {
 		t.Fatalf("apply to another engine failed: %s", failure)
 	}
@@ -288,7 +288,7 @@ func TestCutoverStartWaitsForOrRefusesAnApply(t *testing.T) {
 		return failure == "" && seen.Revision == current.Revision
 	})
 
-	wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+	wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = freePort(t), freePort(t) })
 	one.holdAt("settle-attempt")
 	reply := one.send("engine:apply-settings", wanted)
 	one.reached("settle-attempt")
@@ -331,7 +331,7 @@ func TestCutoverKilledDuringAnApply(t *testing.T) {
 				if hasLlama() {
 					one.editable("llamacpp")
 				}
-				wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+				wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = freePort(t), freePort(t) })
 				one.holdAt(at)
 				reply := one.send("engine:apply-settings", wanted)
 				one.reached(at)
@@ -396,7 +396,7 @@ func TestCutoverSetPortSurvivesRestart(t *testing.T) {
 	one.configured()
 	two := h.start("two")
 	two.editable("ollama")
-	port := cutoverFreePort(t)
+	port := freePort(t)
 	one.ok("engine:set-port", map[string]any{"engine": "ollama", "port": port}, nil)
 	one.eventually("the new port saved", func() bool { return h.savedPort("ollama") == port })
 	one.stop()
@@ -432,7 +432,7 @@ func TestCutoverStoppedEngineStaysOff(t *testing.T) {
 	}
 
 	current = two.configured()
-	two.apply(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+	two.apply(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = freePort(t), freePort(t) })
 	applied := two.editable("ollama")
 	if applied.Running || h.desired("ollama") || cutoverServes(applied.Settings.ServerPort) {
 		t.Fatal("an apply started an engine that was saved off")
@@ -500,7 +500,7 @@ func TestCutoverLinkedSettingsFolder(t *testing.T) {
 		t.Fatal("engine start succeeded without a readable journal")
 	}
 	cutoverClear(t, msg.Error.Message)
-	if one.call("engine:set-port", map[string]any{"engine": "ollama", "port": cutoverFreePort(t)}).Error == nil {
+	if one.call("engine:set-port", map[string]any{"engine": "ollama", "port": freePort(t)}).Error == nil {
 		t.Fatal("a port change was accepted without a readable journal")
 	}
 	if _, err := os.Lstat(filepath.Join(h.base, "engine-settings-operations.json")); !os.IsNotExist(err) {
@@ -531,9 +531,9 @@ func TestCutoverResolvesManagedMoveFromDisk(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			h := newCutoverHome(t)
-			source, target := cutoverFreePort(t), cutoverFreePort(t)
+			source, target := freePort(t), freePort(t)
 			if source == target {
-				target = cutoverFreePort(t)
+				target = freePort(t)
 			}
 			if source == target {
 				t.Fatal("fixture needs distinct saved ports")
@@ -684,7 +684,7 @@ func TestCutoverManagedMoveKeepsTheSavedRecordCurrent(t *testing.T) {
 	})
 	moved := h.savedPort("ollama")
 	two.apply(two.configured(), func(c *settings.Config) { c.LaunchText = "OLLAMA_NUM_PARALLEL=2 " + c.LaunchText })
-	two.ok("proxy:set-port", map[string]any{"port": cutoverFreePort(t)}, nil)
+	two.ok("proxy:set-port", map[string]any{"port": freePort(t)}, nil)
 	if got := two.editable("ollama").Settings.ServerPort; got != moved || h.savedPort("ollama") != moved {
 		t.Fatalf("server port after the changes = %d saved %d, want %d", got, h.savedPort("ollama"), moved)
 	}
@@ -838,7 +838,7 @@ func TestCutoverSecondBrokerStartsAroundForeignApply(t *testing.T) {
 			if !active {
 				finishSetup()
 			}
-			wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = cutoverFreePort(t), cutoverFreePort(t) })
+			wanted := one.applyRequest(current, func(c *settings.Config) { c.ServerPort, c.ProxyPort = freePort(t), freePort(t) })
 			one.holdAt("settle-attempt")
 			reply := one.send("engine:apply-settings", wanted)
 			one.reached("settle-attempt")
