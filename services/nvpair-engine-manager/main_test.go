@@ -26,10 +26,18 @@ func TestMain(m *testing.M) {
 	if handleDownloadProcess() {
 		os.Exit(0)
 	}
-	// A re-executed fixture command needs none of the builds, and a command
-	// bound must not be spent on them.
-	if slices.Contains(os.Args, "-test.run=^TestInstallOpChild$") && slices.Contains(os.Args, "child") {
-		os.Exit(m.Run())
+	// These re-executed fixtures use the test binary itself, not the builds
+	// below. They can run with a fresh HOME and within a parent's deadline.
+	for _, fixture := range []struct{ run, mode string }{
+		{"-test.run=^TestInstallOpChild$", "child"},
+		{"-test.run=^TestInstallOpManager$", "manager"},
+		{"-test.run=^TestInstallOpEngine$", "engine"},
+		{"-test.run=^TestInstallOpPeer$", "peer"},
+		{"-test.run=^TestSettingsOpPeer$", "settingsop-peer"},
+	} {
+		if slices.Contains(os.Args, fixture.run) && slices.Contains(os.Args, fixture.mode) {
+			os.Exit(m.Run())
+		}
 	}
 	tmp, err := os.MkdirTemp("", "nvpair-em-test-*")
 	if err != nil {

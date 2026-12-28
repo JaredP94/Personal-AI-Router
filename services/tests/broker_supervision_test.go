@@ -579,7 +579,11 @@ func TestBrokerProxySurvivesRejectedSettings(t *testing.T) {
 	foreignPort := foreignLn.Addr().(*net.TCPAddr).Port
 	_ = origLn.Close()
 
-	root, clusterParent := t.TempDir(), t.TempDir()
+	root := t.TempDir()
+	clusterParent := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(clusterParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cluster := filepath.Join(clusterParent, "cluster")
 	base := root
 	if runtime.GOOS == "darwin" {

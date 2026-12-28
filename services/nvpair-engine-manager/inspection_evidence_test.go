@@ -201,7 +201,7 @@ func TestInspectionEvidencePersistedLaunchSettings(t *testing.T) {
 		{"custom arguments", "--custom-argument", "override"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base, overrides := t.TempDir(), t.TempDir()
+			base, overrides := privateDir(t), privateDir(t)
 			inspectionWrite(t, filepath.Join(base, "ollama", "bin", "ollama"), "synthetic", 0700)
 			deny := &inspectionDenyTransport{}
 			newExecutor := func() *Executor {
