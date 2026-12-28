@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -148,18 +149,30 @@ func startNodeInfo(t *testing.T, instanceName string, extraArgs ...string) (clea
 	}
 }
 
-// freePort probes an OS-allocated TCP port, then closes the listener. It does
-// not reserve the port for a subprocess: use retryPortBind when the worker's
-// bind result is available so a competing bind can trigger a fresh selection.
+// heldPorts are the ports freePort has given to tests that are still running.
+var heldPorts sync.Map
+
+// freePort probes an OS-allocated TCP port, then closes the listener. The OS may
+// offer a closed port again, so freePort never repeats one until the test that
+// got it ends. It does not reserve the port against other processes: use
+// retryPortBind when the worker's bind result is available so a competing bind
+// can trigger a fresh selection.
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
+	for range 100 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		l.Close()
+		if _, held := heldPorts.LoadOrStore(port, true); !held {
+			t.Cleanup(func() { heldPorts.Delete(port) })
+			return port
+		}
 	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
-	return port
+	t.Fatal("the OS offered only ports that running tests already hold")
+	return 0
 }
 
 // httpsClientWithCert builds an *http.Client that trusts the test

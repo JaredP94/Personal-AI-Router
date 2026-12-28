@@ -50,6 +50,20 @@ func TestRetryPortBind(t *testing.T) {
 	}
 }
 
+// Two workers given the same port cannot both listen, so a test must never be
+// handed one port twice. The operating system alone does repeat a closed port:
+// on Linux, 1,000 picks repeat dozens of times.
+func TestFreePortIsNotHandedOutTwice(t *testing.T) {
+	seen := make(map[int]bool)
+	for range 1000 {
+		port := freePort(t)
+		if seen[port] {
+			t.Fatalf("port %d was handed out twice after %d picks", port, len(seen))
+		}
+		seen[port] = true
+	}
+}
+
 func TestPortBindCollision(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
