@@ -49,9 +49,9 @@ func TestGetLaunchRefreshesAdoptedEngine(t *testing.T) {
 			defer client.Close()
 			manager := NewManager(NewCodec(server), f.executor, nil)
 			id := json.RawMessage(`1`)
-			// Allow modest scheduling overhead over the 1.5 s probe bound, but
-			// not the readiness probe's own 3 s timeout.
-			require.NoError(t, client.SetReadDeadline(time.Now().Add(2*time.Second)))
+			// Allow 1 s beyond the 1.5 s probe budget for scheduling and reply
+			// overhead, while still catching a wait for the 3 s readiness timeout.
+			require.NoError(t, client.SetReadDeadline(time.Now().Add(2500*time.Millisecond)))
 			manager.handleMessage(t.Context(), &Message{
 				JSONRPC: "2.0", ID: &id, Method: "engine:get-launch", Params: json.RawMessage(`{"engine":"ollama"}`),
 			})

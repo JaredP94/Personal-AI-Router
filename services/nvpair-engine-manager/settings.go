@@ -108,8 +108,7 @@ func resolveRuntimeCommand(rt Runtime, index int, vars map[string]string) (launc
 	return command, nil
 }
 
-// launchForState is read-only; callers hold opMu, and neither preview nor a
-// settings read probes ports, starts processes or writes configuration.
+// launchForState is called with opMu held and does not itself probe ports.
 func launchForState(st *engineState, port int) (launchCommand, error) {
 	rt := st.plat.Runtime
 	vars := map[string]string{"host": effectiveBind(rt.Bind, ""), "port": strconv.Itoa(port), "install_dir": st.installDir}
