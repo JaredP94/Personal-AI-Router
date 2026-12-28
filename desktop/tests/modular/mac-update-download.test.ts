@@ -158,15 +158,42 @@ describe('downloads', () => {
     })
 
     it('reports each whole percent once', async () => {
-        handler = (_req, res) => {
+        const halfway = BODY.length / 2
+        const first = Promise.withResolvers<void>()
+        const second = Promise.withResolvers<void>()
+        const middle = Promise.withResolvers<void>()
+        const open = fs.promises.open
+        const spy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+            const file = await open(...args)
+            const writeFile = file.writeFile.bind(file)
+            vi.spyOn(file, 'writeFile').mockImplementation(async (...writeArgs) => {
+                await writeFile(...writeArgs)
+                // Acknowledge a chunk even if it did not generate a progress event.
+                const { size } = await file.stat()
+                if (size === 10) first.resolve()
+                if (size === 20) second.resolve()
+                if (size === halfway) middle.resolve()
+            })
+            return file
+        })
+        handler = async (_req, res) => {
             res.write(BODY.subarray(0, 10))
-            setTimeout(() => res.write(BODY.subarray(10, 20)), 30)
-            setTimeout(() => res.end(BODY.subarray(20)), 60)
+            await first.promise
+            res.write(BODY.subarray(10, 20))
+            await second.promise
+            res.write(BODY.subarray(20, halfway))
+            await middle.promise
+            res.end(BODY.subarray(halfway))
         }
         const seen: number[] = []
-        await downloadMacRelease(release(), dir, percent => seen.push(percent))
+        try {
+            await downloadMacRelease(release(), dir, percent => seen.push(percent))
+        } finally {
+            spy.mockRestore()
+        }
         expect(seen).toEqual([...new Set(seen)])
         expect(seen[0]).toBe(0)
+        expect(seen).toContain(50)
         expect(seen.at(-1)).toBe(100)
     })
 
