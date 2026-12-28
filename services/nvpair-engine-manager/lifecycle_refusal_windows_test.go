@@ -52,7 +52,9 @@ func TestWindowsEngineLifecycleRefusesChanges(t *testing.T) {
 
 	// An already-serving engine is external to the manager. Adopt it through
 	// Status, then verify the same process continues to own the same port.
-	cmd := exec.Command(bin, "persistent-host", marker, "127.0.0.1:"+strconv.Itoa(port))
+	// The host consumes markers under its own prefix, so give it another one:
+	// a refused command that ran anyway must leave its marker behind.
+	cmd := exec.Command(bin, "persistent-host", marker+"-host", "127.0.0.1:"+strconv.Itoa(port))
 	configureSysProcAttr(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
