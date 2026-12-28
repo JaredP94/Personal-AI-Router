@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -135,29 +136,35 @@ func TestWaitForStdinCloseKillsWorkerThatIgnoresShutdown(t *testing.T) {
 // cannot add up past the shared budget even if called sequentially. Production
 // joins fan out; this exercises the deadline's worst-case accounting directly.
 func TestTeardownBudgetCapsAggregateWait(t *testing.T) {
-	resetTeardownClock()
-	beginTeardown()
+	synctest.Test(t, func(t *testing.T) {
+		resetTeardownClock()
+		defer resetTeardownClock()
+		beginTeardown()
 
-	// Never closed: every worker hangs, the worst case.
-	done := make(chan struct{})
-	defer close(done)
+		// Never closed: every worker hangs, the worst case.
+		done := make(chan struct{})
+		defer close(done)
 
-	const workers = 11
-	started := time.Now()
-	for i := 0; i < workers; i++ {
-		waitForStdinClose("scanner", nil, &closeRecorder{}, done)
-	}
-	elapsed := time.Since(started)
+		const workers = 11
+		started := time.Now()
+		for i := 0; i < workers; i++ {
+			waitForStdinClose("scanner", nil, &closeRecorder{}, done)
+		}
+		elapsed := time.Since(started)
 
-	unbounded := workers * workerStopGrace
-	if elapsed >= unbounded {
-		t.Fatalf("aggregate wait %v did not improve on the unbounded %v", elapsed, unbounded)
-	}
-	// No per-worker floor extends the deadline once the budget is spent.
-	ceiling := teardownBudget + time.Second
-	if elapsed > ceiling {
-		t.Fatalf("aggregate wait %v exceeded the budgeted ceiling %v", elapsed, ceiling)
-	}
+		unbounded := workers * workerStopGrace
+		if elapsed >= unbounded {
+			t.Fatalf("aggregate wait %v did not improve on the unbounded %v", elapsed, unbounded)
+		}
+		// No per-worker floor extends the deadline once the budget is spent.
+		ceiling := teardownBudget + time.Second
+		if elapsed > ceiling {
+			t.Fatalf("aggregate wait %v exceeded the budgeted ceiling %v", elapsed, ceiling)
+		}
+		if elapsed != teardownBudget {
+			t.Fatalf("aggregate wait %v, want the full budget %v", elapsed, teardownBudget)
+		}
+	})
 }
 
 // TestGraceForClipsToRemainingBudget checks a worker still gets its own grace when

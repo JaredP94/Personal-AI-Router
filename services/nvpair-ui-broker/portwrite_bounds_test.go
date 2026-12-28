@@ -8,135 +8,148 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	settings "nvpair-shared/enginesettings"
 )
 
 func TestProxyPortUnacknowledgedCancellationRetiresWorker(t *testing.T) {
-	worker, codec := newTestRPCWorkerPipe(t)
-	proxy := &proxyProcess{peer: worker.peer, ready: true, port: 11435}
-	entered := make(chan struct{})
-	canceled := make(chan string, 1)
-	go func() {
-		msg, err := codec.Read()
-		if err != nil {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		worker, codec := newTestRPCWorkerPipe(t)
+		proxy := &proxyProcess{peer: worker.peer, ready: true, port: 11435}
+		entered := make(chan struct{})
+		canceled := make(chan string, 1)
+		go func() {
+			msg, err := codec.Read()
+			if err != nil {
+				return
+			}
+			var request struct {
+				OperationID string `json:"operationId"`
+			}
+			_ = json.Unmarshal(msg.Params, &request)
+			close(entered)
+			msg, err = codec.Read()
+			if err != nil {
+				return
+			}
+			var cancel struct {
+				OperationID string `json:"operationId"`
+			}
+			_ = json.Unmarshal(msg.Params, &cancel)
+			if msg.Method == "internal:cancel-set-port" && request.OperationID != "" && cancel.OperationID == request.OperationID {
+				canceled <- request.OperationID
+			}
+			// Never acknowledge cancellation: the captured peer must be retired.
+		}()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := writeProxyPort(ctx, proxy, settingsJSON(map[string]int{"port": 11436}))
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("write not entered")
 		}
-		var request struct {
-			OperationID string `json:"operationId"`
+		started := time.Now()
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("unfenced write succeeded")
+			}
+			if elapsed := time.Since(started); elapsed != portFenceTimeout {
+				t.Fatalf("cancellation join took %v, want %v", elapsed, portFenceTimeout)
+			}
+		case <-time.After(portFenceTimeout + time.Second):
+			t.Fatal("cancellation join exceeded its bound")
 		}
-		_ = json.Unmarshal(msg.Params, &request)
-		close(entered)
-		msg, err = codec.Read()
-		if err != nil {
-			return
+		select {
+		case <-canceled:
+		default:
+			t.Fatal("write was not canceled by operation ID")
 		}
-		var cancel struct {
-			OperationID string `json:"operationId"`
+		proxy.handleNotify("ready", settingsJSON(map[string]int{"port": 11436}))
+		if ready, port := proxy.Status(); ready || port != 11435 {
+			t.Fatalf("retired worker revived: ready=%v port=%d", ready, port)
 		}
-		_ = json.Unmarshal(msg.Params, &cancel)
-		if msg.Method == "internal:cancel-set-port" && request.OperationID != "" && cancel.OperationID == request.OperationID {
-			canceled <- request.OperationID
+		if _, _, err := writeProxyPort(context.Background(), proxy, settingsJSON(map[string]int{"port": 11435})); err == nil {
+			t.Fatal("retired worker accepted a following write")
 		}
-		// Never acknowledge cancellation: the captured peer must be retired.
-	}()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, _, err := writeProxyPort(ctx, proxy, settingsJSON(map[string]int{"port": 11436}))
-		done <- err
-	}()
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		t.Fatal("write not entered")
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("unfenced write succeeded")
-		}
-	case <-time.After(portFenceTimeout + time.Second):
-		t.Fatal("cancellation join exceeded its bound")
-	}
-	select {
-	case <-canceled:
-	default:
-		t.Fatal("write was not canceled by operation ID")
-	}
-	proxy.handleNotify("ready", settingsJSON(map[string]int{"port": 11436}))
-	if ready, port := proxy.Status(); ready || port != 11435 {
-		t.Fatalf("retired worker revived: ready=%v port=%d", ready, port)
-	}
-	if _, _, err := writeProxyPort(context.Background(), proxy, settingsJSON(map[string]int{"port": 11435})); err == nil {
-		t.Fatal("retired worker accepted a following write")
-	}
+	})
 }
 
 func TestManagedMoveCancellationAcknowledgementIsBounded(t *testing.T) {
 	for _, engine := range []string{"ollama", "lmstudio"} {
 		t.Run(engine, func(t *testing.T) {
-			worker, codec := newTestRPCWorkerPipe(t)
-			b := &Broker{}
-			b.setEngineMgr(worker)
-			entered := make(chan struct{})
-			cancelSeen := make(chan struct{})
-			go func() {
-				msg, err := codec.Read()
-				if err != nil {
-					return
+			synctest.Test(t, func(t *testing.T) {
+				worker, codec := newTestRPCWorkerPipe(t)
+				b := &Broker{}
+				b.setEngineMgr(worker)
+				entered := make(chan struct{})
+				cancelSeen := make(chan struct{})
+				go func() {
+					msg, err := codec.Read()
+					if err != nil {
+						return
+					}
+					var request struct {
+						OperationID string `json:"operationId"`
+					}
+					_ = json.Unmarshal(msg.Params, &request)
+					close(entered)
+					msg, err = codec.Read()
+					if err != nil {
+						return
+					}
+					var cancel struct {
+						OperationID string `json:"operationId"`
+					}
+					_ = json.Unmarshal(msg.Params, &cancel)
+					if msg.Method == "internal:cancel-set-port" && request.OperationID != "" && cancel.OperationID == request.OperationID {
+						close(cancelSeen)
+					}
+				}()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				done := make(chan bool, 1)
+				go func() {
+					out := b.journaledManagedMove(ctx, worker, nil, settings.ManagedPortMove{Engine: engine, Port: 1235, ExpectedSourcePort: 1234})
+					done <- out.disposition != managedJournalUnresolved || out.joined
+				}()
+				select {
+				case <-entered:
+				case <-time.After(time.Second):
+					t.Fatal("move not entered")
 				}
-				var request struct {
-					OperationID string `json:"operationId"`
+				started := time.Now()
+				cancel()
+				select {
+				case fenced := <-done:
+					if fenced {
+						t.Fatal("unacknowledged cancellation was not reported as unresolved")
+					}
+					if elapsed := time.Since(started); elapsed != portFenceTimeout {
+						t.Fatalf("managed cancellation join took %v, want %v", elapsed, portFenceTimeout)
+					}
+				case <-time.After(portFenceTimeout + time.Second):
+					t.Fatal("managed cancellation join is unbounded")
 				}
-				_ = json.Unmarshal(msg.Params, &request)
-				close(entered)
-				msg, err = codec.Read()
-				if err != nil {
-					return
+				select {
+				case <-cancelSeen:
+				default:
+					t.Fatal("missing operation-ID cancellation")
 				}
-				var cancel struct {
-					OperationID string `json:"operationId"`
+				select {
+				case <-worker.peer.Done():
+				default:
+					t.Fatal("unfenced manager remains usable")
 				}
-				_ = json.Unmarshal(msg.Params, &cancel)
-				if msg.Method == "internal:cancel-set-port" && request.OperationID != "" && cancel.OperationID == request.OperationID {
-					close(cancelSeen)
-				}
-			}()
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			done := make(chan bool, 1)
-			go func() {
-				out := b.journaledManagedMove(ctx, worker, nil, settings.ManagedPortMove{Engine: engine, Port: 1235, ExpectedSourcePort: 1234})
-				done <- out.disposition != managedJournalUnresolved || out.joined
-			}()
-			select {
-			case <-entered:
-			case <-time.After(time.Second):
-				t.Fatal("move not entered")
-			}
-			cancel()
-			select {
-			case fenced := <-done:
-				if fenced {
-					t.Fatal("unacknowledged cancellation was not reported as unresolved")
-				}
-			case <-time.After(portFenceTimeout + time.Second):
-				t.Fatal("managed cancellation join is unbounded")
-			}
-			select {
-			case <-cancelSeen:
-			default:
-				t.Fatal("missing operation-ID cancellation")
-			}
-			select {
-			case <-worker.peer.Done():
-			default:
-				t.Fatal("unfenced manager remains usable")
-			}
+			})
 		})
 	}
 }

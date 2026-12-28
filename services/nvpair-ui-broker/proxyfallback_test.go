@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nvpair-shared/appdir"
@@ -224,48 +225,55 @@ func TestProxyFallbackWhenManagerPeerCloses(t *testing.T) {
 		{"live-timeout", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			isolateOllamaHostTestConfig(t)
-			worker, codec := newTestRPCWorkerPipe(t)
-			worker.done = make(chan struct{}) // The process has not been reaped.
-			b := &Broker{regCache: relay.NewRegistrationCache(), engineSettings: map[string]*engineSettingsRecord{
-				"omlx": {Snapshot: settings.Snapshot{Settings: settings.Config{ServerPort: 12401, ProxyPort: 12402}},
-					Previous: settings.Config{ServerPort: 12403}},
-			}}
-			b.regCache.Register(noderec.RegisterParams{Service: noderec.ServiceNodeInfo, Port: 12404})
-			b.setEngineMgr(worker)
-			ready := make(chan error, 1)
-			if tc.name == "already-closed" {
-				worker.peer.Close()
-				ready <- nil
-			} else {
-				go func() {
-					msg, err := codec.Read()
-					if err == nil && msg.Method != "engine:configured-ports" {
-						err = fmt.Errorf("unexpected manager method %s", msg.Method)
-					}
-					if err == nil {
-						switch tc.name {
-						case "closes-during-inventory":
-							worker.peer.Close()
-						case "live-RPC-error":
-							err = codec.RespondError(msg.ID, -32603, "inventory unavailable")
+			synctest.Test(t, func(t *testing.T) {
+				isolateOllamaHostTestConfig(t)
+				worker, codec := newTestRPCWorkerPipe(t)
+				worker.done = make(chan struct{}) // The process has not been reaped.
+				b := &Broker{regCache: relay.NewRegistrationCache(), engineSettings: map[string]*engineSettingsRecord{
+					"omlx": {Snapshot: settings.Snapshot{Settings: settings.Config{ServerPort: 12401, ProxyPort: 12402}},
+						Previous: settings.Config{ServerPort: 12403}},
+				}}
+				b.regCache.Register(noderec.RegisterParams{Service: noderec.ServiceNodeInfo, Port: 12404})
+				b.setEngineMgr(worker)
+				ready := make(chan error, 1)
+				if tc.name == "already-closed" {
+					worker.peer.Close()
+					ready <- nil
+				} else {
+					go func() {
+						msg, err := codec.Read()
+						if err == nil && msg.Method != "engine:configured-ports" {
+							err = fmt.Errorf("unexpected manager method %s", msg.Method)
 						}
-					}
-					ready <- err
-				}()
-			}
-			got := b.nextProxyFallbackPort("lmstudio", 12400, []int{12400}, func(int) bool { return true })
-			select {
-			case err := <-ready:
-				if err != nil {
-					t.Fatal(err)
+						if err == nil {
+							switch tc.name {
+							case "closes-during-inventory":
+								worker.peer.Close()
+							case "live-RPC-error":
+								err = codec.RespondError(msg.ID, -32603, "inventory unavailable")
+							}
+						}
+						ready <- err
+					}()
 				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("manager did not receive the inventory request")
-			}
-			if got != tc.want {
-				t.Fatalf("fallback port = %d, want %d", got, tc.want)
-			}
+				started := time.Now()
+				got := b.nextProxyFallbackPort("lmstudio", 12400, []int{12400}, func(int) bool { return true })
+				elapsed := time.Since(started)
+				select {
+				case err := <-ready:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("manager did not receive the inventory request")
+				}
+				if got != tc.want {
+					t.Fatalf("fallback port = %d, want %d", got, tc.want)
+				}
+				if tc.name == "live-timeout" && elapsed != rpcWorkerCallTimeout {
+					t.Fatalf("inventory timeout took %v, want %v", elapsed, rpcWorkerCallTimeout)
+				}
+			})
 		})
 	}
 }

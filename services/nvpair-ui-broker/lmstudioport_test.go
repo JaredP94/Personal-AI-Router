@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	settings "nvpair-shared/enginesettings"
@@ -1019,66 +1020,76 @@ func TestUnknownLMStudioBackendMovesProxyBeforeStatusProbe(t *testing.T) {
 }
 
 func TestUnknownCustomBackendStatusFailuresKeepRestoreGated(t *testing.T) {
-	var logs lockedBuffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
-	proxyClient, proxyServer := net.Pipe()
-	t.Cleanup(func() {
-		_ = proxyClient.Close()
-		_ = proxyServer.Close()
+	synctest.Test(t, func(t *testing.T) {
+		var logs lockedBuffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		defer slog.SetDefault(previous)
+		proxyClient, proxyServer := net.Pipe()
+		t.Cleanup(func() {
+			_ = proxyClient.Close()
+			_ = proxyServer.Close()
+		})
+		proxy := &proxyProcess{peer: NewPeer(NewCodec(proxyClient))}
+		go proxy.peer.Serve(nil, nil)
+		engine, engineCodec := newTestRPCWorkerPipe(t)
+
+		b := &Broker{lmstudioPortReady: make(chan struct{})}
+		b.setLMStudioProxy(proxy)
+		b.setEngineMgr(engine)
+
+		statusCalls := make(chan struct{}, 2)
+		perReady := 1 + len(journalRetryDelays)
+		go func() {
+			for i := 0; i < 2*perReady; i++ {
+				msg, err := engineCodec.Read()
+				if err != nil {
+					return
+				}
+				_ = engineCodec.RespondError(msg.ID, -32000, "status unavailable")
+				if (i+1)%perReady == 0 {
+					statusCalls <- struct{}{}
+				}
+			}
+		}()
+		// Let the pre-fix local-backend call finish so an incorrect gate close is
+		// observable instead of blocking on the test pipe.
+		go func() {
+			codec := NewCodec(proxyServer)
+			for {
+				msg, err := codec.Read()
+				if err != nil {
+					return
+				}
+				_ = codec.Respond(msg.ID, map[string]bool{"ok": true})
+			}
+		}()
+
+		var retryWait time.Duration
+		for _, delay := range journalRetryDelays {
+			retryWait += delay
+		}
+		for i := 0; i < 2; i++ {
+			started := time.Now()
+			b.forwardLMStudioProxyNotification("ready", json.RawMessage(`{"port":12400}`))
+			select {
+			case <-statusCalls:
+				if elapsed := time.Since(started); elapsed != retryWait {
+					t.Fatalf("status attempt %d took %v, want %v in retry delays", i+1, elapsed, retryWait)
+				}
+			case <-time.After(ollamaStatusBudget + time.Second):
+				t.Fatalf("missing status attempt %d", i+1)
+			}
+			select {
+			case <-b.lmstudioPortReady:
+				t.Fatalf("status failure %d released restore with unknown custom backend", i+1)
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		if !bytes.Contains(logs.Bytes(), []byte(`level=WARN msg="LM Studio backend port remains unknown; keeping ownership gate closed"`)) {
+			t.Fatalf("missing expected gated-restore warning: %s", logs.Bytes())
+		}
 	})
-	proxy := &proxyProcess{peer: NewPeer(NewCodec(proxyClient))}
-	go proxy.peer.Serve(nil, nil)
-	engine, engineCodec := newTestRPCWorkerPipe(t)
-
-	b := &Broker{lmstudioPortReady: make(chan struct{})}
-	b.setLMStudioProxy(proxy)
-	b.setEngineMgr(engine)
-
-	statusCalls := make(chan struct{}, 2)
-	perReady := 1 + len(journalRetryDelays)
-	go func() {
-		for i := 0; i < 2*perReady; i++ {
-			msg, err := engineCodec.Read()
-			if err != nil {
-				return
-			}
-			_ = engineCodec.RespondError(msg.ID, -32000, "status unavailable")
-			if (i+1)%perReady == 0 {
-				statusCalls <- struct{}{}
-			}
-		}
-	}()
-	// Let the pre-fix local-backend call finish so an incorrect gate close is
-	// observable instead of blocking on the test pipe.
-	go func() {
-		codec := NewCodec(proxyServer)
-		for {
-			msg, err := codec.Read()
-			if err != nil {
-				return
-			}
-			_ = codec.Respond(msg.ID, map[string]bool{"ok": true})
-		}
-	}()
-
-	for i := 0; i < 2; i++ {
-		b.forwardLMStudioProxyNotification("ready", json.RawMessage(`{"port":12400}`))
-		select {
-		case <-statusCalls:
-		case <-time.After(ollamaStatusBudget + time.Second):
-			t.Fatalf("missing status attempt %d", i+1)
-		}
-		select {
-		case <-b.lmstudioPortReady:
-			t.Fatalf("status failure %d released restore with unknown custom backend", i+1)
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	if !bytes.Contains(logs.Bytes(), []byte(`level=WARN msg="LM Studio backend port remains unknown; keeping ownership gate closed"`)) {
-		t.Fatalf("missing expected gated-restore warning: %s", logs.Bytes())
-	}
 }
 
 func TestEngineManagerRespawnReconcilesUnknownCustomBackendBeforeRestore(t *testing.T) {
