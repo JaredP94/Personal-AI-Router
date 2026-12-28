@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	settings "nvpair-shared/enginesettings"
@@ -58,6 +59,71 @@ func TestRefreshEngineSettingsOnProxyChange(t *testing.T) {
 	if projectedPort() != 0 {
 		t.Fatal("projection retained removed proxy")
 	}
+}
+
+func TestRefreshCachedSettingsPublishesFourthEngine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const oldPort, newPort = 12345, 12346
+		b := &Broker{
+			nodeID:         "target",
+			clusterDir:     filepath.Join(privateDir(t), "cluster"),
+			engineSettings: make(map[string]*engineSettingsRecord),
+		}
+		for _, engine := range []string{"ollama", "lmstudio", "omlx", "llamacpp"} {
+			record := firstSettingsRecord(b.nodeID, engine, settings.Config{ServerPort: oldPort, ProxyPort: 12347})
+			record.Snapshot.EffectiveServerPort = oldPort
+			b.engineSettings[engine] = record
+		}
+		saveSettings(t, b)
+		worker, codec := newTestRPCWorkerPipe(t)
+		b.setEngineMgr(worker)
+		published := make(chan *Message, 1)
+		go func() {
+			for {
+				msg, err := codec.Read()
+				if err != nil {
+					return
+				}
+				switch msg.Method {
+				case "engine:get-launch":
+					var req settings.Request
+					if err := json.Unmarshal(msg.Params, &req); err != nil {
+						t.Error("invalid fixture launch request")
+						return
+					}
+					delay := 1500 * time.Millisecond
+					if req.Engine == "llamacpp" {
+						delay = 700 * time.Millisecond
+					}
+					time.Sleep(delay) // Simulate worker latency using the bubble's virtual clock.
+					_ = codec.Respond(msg.ID, settings.LaunchState{Engine: req.Engine, ServerPort: oldPort, EffectivePort: newPort, Running: true, Adopted: true})
+				case "engine:settings-projection":
+					published <- msg
+					return
+				}
+			}
+		}()
+
+		b.refreshCachedSettings()
+		select {
+		case msg := <-published:
+			var snapshots []settings.Snapshot
+			if err := json.Unmarshal(msg.Params, &snapshots); err != nil {
+				t.Fatal("invalid settings publication")
+			}
+			for _, snapshot := range snapshots {
+				if snapshot.Engine == "llamacpp" {
+					if got := snapshot.EffectiveServerPort; got != newPort {
+						t.Fatalf("fourth engine published port %d, want %d", got, newPort)
+					}
+					return
+				}
+			}
+			t.Fatal("fourth engine missing from settings publication")
+		case <-time.After(time.Second):
+			t.Fatal("settings projection was not published")
+		}
+	})
 }
 
 type settingsHarness struct {
