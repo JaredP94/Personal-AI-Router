@@ -85,10 +85,15 @@ manually.
   The old app is never signaled. At `opening`, the helper asks LaunchServices to
   launch the installed app even if a process is already running from it. An
   `open` error or timeout still leads to `confirming`. Starting five seconds
-  after the last launch request, the helper can retry once if no process is
-  running from the installed app. Confirmation has two minutes on a monotonic
-  clock; the retry does not extend it. Resuming `confirming` starts a new
-  two-minute window and waits at least five seconds before a retry.
+  after the first launch request returns, the helper can retry once if no
+  process is running from the installed app; if the retry's version or ownership
+  check cannot be completed, the optional retry is skipped instead of ending the
+  update. Confirmation has two minutes on a monotonic clock; the retry does not
+  extend it. After the two-minute cutoff, the helper checks for `confirmed.json`
+  one final time before starting undo. Verifying a confirmation that arrived in
+  time gets a fresh 30-second budget (at most 10 seconds per `plutil` try).
+  Resuming `confirming` starts a new two-minute window and waits at least five
+  seconds before a retry.
 - `undo-stopping` → `undo-swapping` → `undo-restoring` → `undone`. The helper
   asks only processes from the installed **new** app to terminate, waits up to
   60 seconds, then can force-stop remaining new-app processes and waits up to
@@ -96,6 +101,17 @@ manually.
   Before restoring settings it waits up to 90 seconds for **both** bundles
   to be idle. The kernel path of a running process can follow a moved bundle.
   The helper never signals a process from the staging path.
+- Version and ownership checks distinguish three outcomes: matches, proven
+  different (wrong version, non-directory, or different owner), and could not
+  tell (timeout, start error, or I/O error). Only proven differences record
+  `needs-attention` / `unexpected-app`. Transient errors retry within the
+  running phase and never permit an exchange, signal, restore, deletion, or
+  launch. If a phase expires before any exchange, the helper stops forward work,
+  runs a fresh 30-second abort check (at most 10 seconds per try) including
+  ownership of both apps, and records `aborted` only when the old app and both
+  owners are proven. If a resumed `swapping` or post-exchange check cannot be
+  established, the record is left unchanged and an error is returned so the next
+  start can resume.
 - On resume, steps before `swapping` end `aborted` with reason `interrupted`.
   At `swapping` and `undo-swapping`, the installed version determines whether
   the exchange already occurred. An unrecognized version isn't exchanged.
@@ -104,14 +120,30 @@ manually.
   `not-confirmed`, `restore-failed`, or `unexpected-app`.
 - Before cleaning up an aborted or undone stage, the helper persists the ending
   so no recovery can exchange a partially deleted stage. Cleanup is best effort,
-  checks the staged version, and happens while the lock is held. A stop after the
-  ending may leave a leftover stage or skip reopening; terminal records do not replay.
+  checks the staged version and ownership, and happens while the lock is held. A
+  stop after the ending may leave a leftover stage or skip reopening; terminal
+  records do not replay.
 - Polls are 200 ms apart; external commands have bounded waits: `plutil` at most
   10 seconds and `open` at most 30 seconds, also capped by the phase's remaining
-  time. When reopening the old app, the helper releases the lock and waits up to
-  90 seconds for the installed app to finish exiting, or up to 10 minutes after
-  aborting because the old app did not quit. It skips reopening if the app is
-  still running or a later record has replaced this update.
+  time (never given an expired deadline). When reopening the old app, the helper
+  releases the lock and waits up to 90 seconds for the installed app to finish
+  exiting, or up to 10 minutes after aborting because the old app did not quit.
+  Transient verification errors retry within that reopen window. It skips
+  reopening if the app is still running, ownership or version is not proven, or
+  a later record has replaced this update.
+
+### Endings and reopening
+
+| Ending | Reason | PAIR reopened? | Why |
+| --- | --- | --- | --- |
+| `confirmed` | *(empty)* | Already launched | New app confirmed before cutoff. |
+| `aborted` | `did-not-quit` | Yes (after up to 10 min idle wait) | Old app stayed installed; reopen once idle and verified. |
+| `aborted` | `backup-failed`, `swap-failed`, `interrupted` | Yes (after up to 90 s idle wait) | Old app stayed installed; reopen once idle and verified. |
+| `undone` | `not-confirmed` | Yes (after up to 90 s idle wait) | Old app and settings were restored. |
+| `needs-attention` | `restore-failed` (restore call error) | Yes (after up to 90 s idle wait) | Old app is installed; backup copy is kept for recovery. |
+| `needs-attention` | `restore-failed` (idle timeout) | No | Process may still be running at installed or staged path; starting another writer is unsafe. |
+| `needs-attention` | `did-not-quit`, `swap-failed` (during undo) | No | Unconfirmed new app may still be installed; relaunching it would defeat rollback. |
+| `needs-attention` | `unexpected-app` | No | Version or ownership mismatch was proven; refusing to launch or delete avoids acting on the wrong bundle. |
 
 ## Remaining races
 

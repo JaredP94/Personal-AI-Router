@@ -1,0 +1,430 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+)
+
+func (f *fakeUpdateSystem) swaps() int {
+	n := 0
+	for _, a := range f.trace {
+		if a == "swap" {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fakeUpdateSystem) opened(action string) bool { return slices.Contains(f.trace, action) }
+
+func (f *fakeUpdateSystem) confirmNow() {
+	b, err := json.Marshal(map[string]string{"id": f.record.ID, "version": f.record.ToVersion})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	writeFixture(f.t, f.stateDir(), "confirmed.json", string(b), 0o600)
+}
+
+func (f *fakeUpdateSystem) confirmed() ([]byte, bool) {
+	b, err := os.ReadFile(filepath.Join(f.stateDir(), "confirmed.json"))
+	return b, err == nil
+}
+
+func (f *fakeUpdateSystem) saveStep(step string) {
+	r := f.record
+	r.Step = step
+	if step == "undo-stopping" || step == "undo-swapping" || step == "undo-restoring" {
+		r.Reason = "not-confirmed"
+	}
+	if err := saveRecord(f.stateDir(), r); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fakeUpdateSystem) completeBackup() {
+	if err := backupSettings(f.data, f.backup()); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fakeUpdateSystem) exchangeFixture() error {
+	temp := f.app + ".temp"
+	return errors.Join(os.Rename(f.app, temp), os.Rename(f.staged(), f.app), os.Rename(temp, f.staged()))
+}
+
+// stall makes a version command use its whole budget and fail.
+func (f *fakeUpdateSystem) stall(deadline time.Time) error {
+	f.time = deadline
+	return context.DeadlineExceeded
+}
+
+func TestSlowBackupAfterSlowExitReopensOldApp(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	start := f.time
+	f.processes = func() []int {
+		if f.time.Sub(start) < 89*time.Second {
+			return []int{123}
+		}
+		return nil
+	}
+	u.checkpoint = func(p string) {
+		if p == "before backup" {
+			f.time = f.time.Add(2 * time.Second)
+		}
+	}
+	f.run(u)
+	f.expectEnding("aborted", "swap-failed")
+	f.actions("open-old")
+	f.requireOldAppAndOriginalSettings()
+}
+
+func TestUnreadableVersionBeforeExchange(t *testing.T) {
+	type outcome struct {
+		step, reason string // Saved record.
+		fails        bool
+		reopens      bool
+		swaps        int
+	}
+	for _, c := range []struct {
+		name string
+		// inPhase reports whether a version check belongs to the phase under test.
+		inPhase func(f *fakeUpdateSystem) bool
+		setup   func(f *fakeUpdateSystem)
+		resume  bool
+		once    outcome
+		never   outcome
+	}{
+		{
+			name:    "prepare",
+			inPhase: func(f *fakeUpdateSystem) bool { return f.load().Step == "waiting-for-exit" },
+			once:    outcome{step: "confirmed", swaps: 1},
+			never:   outcome{step: "waiting-for-exit", fails: true},
+		},
+		{
+			name: "prepare-phase-only",
+			inPhase: func(f *fakeUpdateSystem) bool {
+				return f.load().Step == "waiting-for-exit" && f.time.Before(time.Unix(90, 0))
+			},
+			once:  outcome{step: "confirmed", swaps: 1},
+			never: outcome{step: "aborted", reason: "swap-failed", reopens: true},
+		},
+		{
+			name: "exchange",
+			inPhase: func(f *fakeUpdateSystem) bool {
+				return f.load().Step == "swapping" && f.time.Before(time.Unix(90, 0))
+			},
+			once:  outcome{step: "confirmed", swaps: 1},
+			never: outcome{step: "aborted", reason: "swap-failed", reopens: true},
+		},
+		{
+			name:    "abort",
+			setup:   func(f *fakeUpdateSystem) { writeFixture(f.t, f.stateDir(), f.record.ID, "obstruct", 0o600) },
+			inPhase: func(f *fakeUpdateSystem) bool { return f.load().Step == "backing-up" },
+			once:    outcome{step: "aborted", reason: "backup-failed", reopens: true},
+			never:   outcome{step: "backing-up", fails: true},
+		},
+		{
+			name:    "resume-swapping",
+			resume:  true,
+			setup:   func(f *fakeUpdateSystem) { f.saveStep("swapping"); f.completeBackup() },
+			inPhase: func(f *fakeUpdateSystem) bool { return f.load().Step == "swapping" },
+			once:    outcome{step: "confirmed", swaps: 1},
+			never:   outcome{step: "swapping", fails: true},
+		},
+		{
+			name:    "final-reopen",
+			setup:   func(f *fakeUpdateSystem) { writeFixture(f.t, f.stateDir(), f.record.ID, "obstruct", 0o600) },
+			inPhase: func(f *fakeUpdateSystem) bool { return f.load().Ended() },
+			once:    outcome{step: "aborted", reason: "backup-failed", reopens: true},
+			never:   outcome{step: "aborted", reason: "backup-failed", fails: true},
+		},
+	} {
+		for _, mode := range []string{"once", "never"} {
+			t.Run(c.name+"/"+mode, func(t *testing.T) {
+				f, u := newUpdateFixture(t)
+				f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
+				if c.setup != nil {
+					c.setup(f)
+				}
+				failed := false
+				f.versionHook = func(bundle string, deadline time.Time) error {
+					if !c.inPhase(f) || mode == "once" && failed {
+						return nil
+					}
+					failed = true
+					return f.stall(deadline)
+				}
+				start := u.run
+				if c.resume {
+					start = u.resume
+				}
+				err := start()
+				want := c.once
+				if mode == "never" {
+					want = c.never
+				}
+				if !failed {
+					t.Fatal("no version check was made to fail")
+				}
+				if (err != nil) != want.fails {
+					t.Fatalf("error %v, want failure %t", err, want.fails)
+				}
+				f.expectEnding(want.step, want.reason)
+				if f.opened("open-old") != want.reopens {
+					t.Fatalf("reopened old app: %v", f.trace)
+				}
+				if f.swaps() != want.swaps {
+					t.Fatalf("exchanged %d times, want %d", f.swaps(), want.swaps)
+				}
+			})
+		}
+	}
+}
+
+func TestUnreadableVersionAfterExchangeChangesNothing(t *testing.T) {
+	for _, step := range []string{"opening", "confirming", "undo-stopping", "undo-swapping", "undo-restoring"} {
+		t.Run(step, func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			f.completeBackup()
+			if step != "undo-restoring" {
+				if err := f.exchangeFixture(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.saveStep(step)
+			if step == "confirming" {
+				f.confirmNow()
+			}
+			f.newRunning = step == "undo-stopping"
+			f.versionHook = func(_ string, deadline time.Time) error { return f.stall(deadline) }
+			u.checkpoint = func(p string) {
+				if p == "before restore" {
+					t.Fatal("restored without reading the version")
+				}
+			}
+			if err := u.resume(); err == nil {
+				t.Fatal("unreadable version was not reported")
+			}
+			if f.load().Step != step {
+				t.Fatalf("changed the record to %s", f.load().Step)
+			}
+			f.actions()
+		})
+	}
+}
+
+func TestConfirmationJustBeforeCutoffIsAccepted(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	start := f.time
+	written := false
+	f.point = func(p string) {
+		if p == "before Sleep" && !written && f.time.Sub(start) == 2*time.Minute-pollInterval {
+			written = true
+			f.confirmNow()
+		}
+	}
+	f.run(u)
+	if !written {
+		t.Fatal("never reached the last poll")
+	}
+	f.expectEnding("confirmed", "")
+}
+
+func TestConfirmationDuringBlockedSecondOpen(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	start := f.time
+	f.openHook = func(n int) (bool, error) {
+		if n == 2 {
+			f.time = start.Add(2*time.Minute - 100*time.Millisecond)
+			f.confirmNow()
+		}
+		return n == 2, nil
+	}
+	f.run(u)
+	f.expectEnding("confirmed", "")
+	f.actions("swap", "open-new", "open-new")
+}
+
+func TestSecondOpenCountsFromFirstOpensReturn(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.openHook = func(n int) (bool, error) {
+		if n == 1 {
+			f.time = f.time.Add(20 * time.Second)
+			return false, nil
+		}
+		f.confirmNow()
+		return true, nil
+	}
+	f.run(u)
+	f.expectEnding("confirmed", "")
+	if got := f.openTimes[1].Sub(f.openTimes[0]); got != 25*time.Second {
+		t.Fatalf("second Open %s after the first started, want 25s", got)
+	}
+}
+
+func TestVersionTimeoutDuringSecondOpenAndConfirmation(t *testing.T) {
+	for _, confirms := range []bool{true, false} {
+		t.Run(map[bool]string{true: "confirms", false: "silent"}[confirms], func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			start := f.time
+			f.openHook = func(int) (bool, error) { return false, nil }
+			var secondOpen, confirmation bool
+			f.versionHook = func(_ string, deadline time.Time) error {
+				if f.load().Step != "confirming" {
+					return nil
+				}
+				if !secondOpen {
+					secondOpen = true
+					return f.stall(deadline)
+				}
+				if _, ok := f.confirmed(); ok && !confirmation {
+					confirmation = true
+					return f.stall(deadline)
+				}
+				return nil
+			}
+			f.point = func(p string) {
+				if p == "before Sleep" && confirms && f.time.Sub(start) == 60*time.Second {
+					f.confirmNow()
+				}
+			}
+			f.run(u)
+			if !secondOpen {
+				t.Fatal("no version check before the second Open")
+			}
+			if confirms {
+				f.expectEnding("confirmed", "")
+				f.actions("swap", "open-new")
+				if !confirmation {
+					t.Fatal("confirmation check did not time out")
+				}
+			} else {
+				f.expectEnding("undone", "not-confirmed")
+				f.actions("swap", "open-new", "swap", "open-old")
+			}
+		})
+	}
+}
+
+func TestConfirmationAfterFinalLookIsUndone(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	u.checkpoint = func(p string) {
+		if p == "before save undo-stopping" {
+			f.confirmNow()
+		}
+	}
+	f.run(u)
+	f.expectEnding("undone", "not-confirmed")
+}
+
+func TestOwnerChangeDuringExitWaitDeletesNothing(t *testing.T) {
+	for _, which := range []string{"installed", "staged"} {
+		t.Run(which, func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			start := f.time
+			f.processes = func() []int {
+				if f.time.Sub(start) >= 40*time.Second {
+					path := f.app
+					if which == "staged" {
+						path = f.staged()
+					}
+					f.foreign = map[string]bool{path: true}
+				}
+				return []int{123}
+			}
+			f.run(u)
+			f.expectEnding("needs-attention", "unexpected-app")
+			f.actions()
+			assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
+		})
+	}
+}
+
+func TestOwnershipErrorIsNotUnexpectedApp(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.ownsHook = func(string) (bool, bool, error) {
+		return true, false, errFakeSystem
+	}
+	if err := u.run(); !errors.Is(err, errCheckFailed) {
+		t.Fatalf("error %v, want %v", err, errCheckFailed)
+	}
+	f.expectEnding("prepared", "")
+	f.actions()
+	assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
+}
+
+func resumeFingerprint(f *fakeUpdateSystem) string {
+	f.t.Helper()
+	exists := func(path string) bool {
+		_, err := os.Lstat(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			f.t.Fatal(err)
+		}
+		return err == nil
+	}
+	fileState := func(path string) string {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return "missing"
+		}
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		return fmt.Sprintf("%o:%x", info.Mode().Perm(), b)
+	}
+	return fmt.Sprintf("%v/%s/%s/%t/%t/%t/%t/%t/%s/%s/%s",
+		f.load(),
+		f.installedVersion(),
+		fileState(filepath.Join(f.staged(), "version")),
+		f.newRunning,
+		!f.terminated.IsZero(),
+		!f.killed.IsZero(),
+		exists(f.staged()),
+		exists(filepath.Join(f.backup(), "complete")),
+		fileState(filepath.Join(f.stateDir(), "confirmed.json")),
+		fileState(filepath.Join(f.data, "settings.json")),
+		fileState(filepath.Join(f.backup(), "settings.json")),
+	)
+}
+
+func isDarwinDoubleStop(point string) bool {
+	switch point {
+	case "after save swapping", "before Swap", "after Swap",
+		"before sync exchange", "after sync exchange",
+		"before save undo-swapping", "after save undo-swapping",
+		"before save undo-restoring", "after save undo-restoring",
+		"before restore", "after restore",
+		"before remove staged", "after remove staged",
+		"before remove earlier update", "after remove earlier update":
+		return true
+	default:
+		return false
+	}
+}
+
+func TestRestoreStopsHaveDistinctFingerprints(t *testing.T) {
+	f, _ := newUpdateFixture(t)
+	f.completeBackup()
+	f.saveStep("undo-restoring")
+	writeFixture(t, f.data, "settings.json", "migrated", 0o600)
+	before := resumeFingerprint(f)
+	writeFixture(t, f.data, "settings.json", "original", 0o640)
+	after := resumeFingerprint(f)
+	if before == after {
+		t.Fatalf("stops before and after restore produced identical fingerprint: %s", before)
+	}
+}

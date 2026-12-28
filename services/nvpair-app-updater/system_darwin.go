@@ -35,9 +35,15 @@ func (darwinSystem) RunningFrom(bundle string) ([]int, error) {
 	return pids, nil
 }
 
-func (darwinSystem) OwnsDir(dir string) bool {
+func (darwinSystem) OwnsDir(dir string) (bool, error) {
 	var st unix.Stat_t
-	return unix.Lstat(dir, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR && int(st.Uid) == os.Geteuid()
+	if err := unix.Lstat(dir, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+			return false, nil
+		}
+		return false, err
+	}
+	return st.Mode&unix.S_IFMT == unix.S_IFDIR && int(st.Uid) == os.Geteuid(), nil
 }
 
 func (darwinSystem) Swap(a, b string) error {

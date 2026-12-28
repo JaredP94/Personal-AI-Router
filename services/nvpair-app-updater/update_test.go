@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -32,8 +33,10 @@ type fakeUpdateSystem struct {
 	processes         func() []int
 	stagedPIDs        []int
 	foreign           map[string]bool
+	ownsHook          func(dir string) (bool, bool, error)
 	openTimes         []time.Time
 	openHook          func(n int) (launch bool, err error)
+	versionHook       func(bundle string, deadline time.Time) error
 	swapSyncFailureAt string
 	newRunning        bool
 	hung              bool
@@ -140,22 +143,32 @@ func (f *fakeUpdateSystem) Swap(a, b string) error {
 	return nil
 }
 
-func (f *fakeUpdateSystem) OwnsDir(dir string) bool {
+func (f *fakeUpdateSystem) OwnsDir(dir string) (bool, error) {
 	f.mark("before OwnsDir")
 	defer f.mark("after OwnsDir")
-	return !f.foreign[dir] && requireRealDir(dir) == nil
+	if f.ownsHook != nil {
+		if handled, owned, err := f.ownsHook(dir); handled {
+			return owned, err
+		}
+	}
+	return !f.foreign[dir] && requireRealDir(dir) == nil, nil
 }
 
 func (f *fakeUpdateSystem) BundleVersion(bundle string, deadline time.Time) (string, error) {
 	budget := deadline.Sub(f.time)
 	if budget <= 0 {
-		return "", errFakeSystem
+		f.t.Fatalf("version command given an expired deadline: %s", budget)
 	}
 	if budget > 10*time.Second {
 		f.t.Fatalf("invalid version command budget: %s", budget)
 	}
 	f.mark("before BundleVersion")
 	defer f.mark("after BundleVersion")
+	if f.versionHook != nil {
+		if err := f.versionHook(bundle, deadline); err != nil {
+			return "", err
+		}
+	}
 	b, err := os.ReadFile(filepath.Join(bundle, "version"))
 	return string(b), err
 }
@@ -172,7 +185,7 @@ func (f *fakeUpdateSystem) installedVersion() string {
 func (f *fakeUpdateSystem) Open(bundle string, deadline time.Time) error {
 	budget := deadline.Sub(f.time)
 	if budget <= 0 {
-		return errFakeSystem
+		f.t.Fatalf("open given an expired deadline: %s", budget)
 	}
 	if budget > 30*time.Second {
 		f.t.Fatalf("invalid open command budget: %s", budget)
@@ -282,7 +295,7 @@ func (f *fakeUpdateSystem) load() Record {
 func (f *fakeUpdateSystem) expectEnding(step, reason string) {
 	f.t.Helper()
 	if r := f.load(); r.Step != step || r.Reason != reason {
-		f.t.Fatalf("ended %s / %s; want %s / %s", r.Step, r.Reason, step, reason)
+		f.t.Fatalf("ended %s / %s, want %s / %s", r.Step, r.Reason, step, reason)
 	}
 }
 
@@ -311,7 +324,7 @@ func (f *fakeUpdateSystem) actions(want ...string) {
 		}
 	}
 	if !slices.Equal(got, want) {
-		f.t.Fatalf("actions %v; want %v", got, want)
+		f.t.Fatalf("actions %q, want %q", strings.Join(got, ", "), strings.Join(want, ", "))
 	}
 }
 
@@ -660,23 +673,18 @@ func TestInterruptedAtEveryPoint(t *testing.T) {
 			// Exhaust the second stops on each distinct replay trace and durable
 			// state. Other first cuts still replay and must have exactly that same
 			// second trace; re-running their identical second cuts costs O(polls²).
+			// The full second-stop matrix substitutes fake Swap, process, clock,
+			// ownership and launch calls, so it runs on Linux; macOS keeps every
+			// single stop plus double stops around exchange, restore and deletion
+			// to exercise APFS persistence there.
 			seen := make(map[string]bool)
 			pairs, total := 0, 0
-			exists := func(path string) bool {
-				_, err := os.Lstat(path)
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
-					t.Fatal(err)
-				}
-				return err == nil
-			}
 			for i, p := range points {
 				f := setup()
 				execute(f, false, i, p)
 				first := f.load()
 				want := wantEnding(first)
-				key := fmt.Sprintf("%v/%s/%t/%t/%t/%t/%t/%t", first, f.installedVersion(), f.newRunning,
-					!f.terminated.IsZero(), !f.killed.IsZero(), exists(f.staged()),
-					exists(filepath.Join(f.backup(), "complete")), exists(filepath.Join(f.stateDir(), "confirmed.json")))
+				key := resumeFingerprint(f)
 				began := f.time
 				replay := execute(f, true, -1, "")
 				check(f, want)
@@ -689,6 +697,9 @@ func TestInterruptedAtEveryPoint(t *testing.T) {
 					continue
 				}
 				seen[key] = true
+				if runtime.GOOS != "linux" && !isDarwinDoubleStop(p) {
+					continue
+				}
 				for j, q := range replay {
 					f := setup()
 					execute(f, false, i, p)
