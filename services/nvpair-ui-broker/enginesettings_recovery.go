@@ -332,15 +332,15 @@ func (b *Broker) recoverReadBlockedEngines() {
 	b.engineConfigMu.Lock()
 	defer b.engineConfigMu.Unlock()
 	for engine := range b.settingsReadBlocked {
-		go func() {
+		b.managedHandoffWork.Go(func() {
 			if b.tryRecoverEngineSettingsForStart(engine) {
 				b.restoreLeftOutEngine(engine)
 			}
-		}()
+		})
 	}
 	for engine := range b.restoreLeftOut {
 		if !b.settingsReadBlocked[engine] {
-			go b.restoreLeftOutEngine(engine)
+			b.managedHandoffWork.Go(func() { b.restoreLeftOutEngine(engine) })
 		}
 	}
 }
