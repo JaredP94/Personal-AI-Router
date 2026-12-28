@@ -3,7 +3,7 @@
 
 import { app, BrowserWindow } from 'electron'
 import log from 'electron-log'
-import electronUpdater from 'electron-updater'
+import electronUpdater, { type UpdateInfo } from 'electron-updater'
 import { destroyConnector } from '@/electron/connector'
 import type { UpdateStatus } from '@/shared/types/update'
 import pkg from '../../../package.json'
@@ -27,12 +27,21 @@ import {
 } from '@/electron/updater/pending-update-store'
 import {
     cleanOldMacDmgs,
-    downloadMacUpdate,
-    getCachedMacDmgPath,
+    getMacUpdatesDir,
     quitAndInstallMacUpdate
 } from '@/electron/updater/mac-updater'
+import {
+    type MacRelease,
+    downloadMacRelease,
+    macReleaseFrom,
+    verifiedCachedDmg
+} from '@/electron/updater/mac-download'
+import { DEFAULT_UPDATE_BASE_URL } from '@/shared/utils/update-feed'
 
 const { autoUpdater } = electronUpdater
+
+// Set by electron.vite.config.ts.
+declare const __PAIR_UPDATE_BASE_URL__: string
 
 let status: UpdateStatus = {
     phase: 'idle',
@@ -51,6 +60,114 @@ let activeUpdateOperation: UpdateOperation | null = null
  * "Restart & install" button reappears without a fresh download.
  */
 let pendingDownloadedVersion: string | null = null
+
+/** macOS: the release of the last `update-available` event. */
+let macRelease: MacRelease | null = null
+/** macOS: the release behind the offered Restart & install. */
+let readyRelease: MacRelease | null = null
+let macDownloading = false
+let macInstalling = false
+/** A cache check's result counts only if no event, download or install followed. */
+let macGeneration = 0
+let macCacheCheck: Promise<void> = Promise.resolve()
+
+async function offerCachedMacDownload(release: MacRelease, generation: number): Promise<void> {
+    const cached = await verifiedCachedDmg(release, getMacUpdatesDir())
+    if (generation !== macGeneration) return
+    if (!cached) {
+        forgetDownload()
+        // Held back while the marker promised a download.
+        notifyUpdateAvailable(release.version)
+        return
+    }
+    readyRelease = release
+    setStatus({
+        phase: 'downloaded',
+        latestVersion: release.version,
+        downloadPercent: 100,
+        error: null
+    })
+}
+
+function forgetDownload(): void {
+    clearPendingUpdate()
+    pendingDownloadedVersion = null
+    readyRelease = null
+}
+
+function onMacUpdateAvailable(info: UpdateInfo): void {
+    readyRelease = null
+    try {
+        macRelease = macReleaseFrom(info, pkg.version, __PAIR_UPDATE_BASE_URL__)
+    } catch (err) {
+        macRelease = null
+        failUpdate(err, 'check')
+        return
+    }
+    setStatus({
+        phase: 'available',
+        latestVersion: info.version,
+        downloadPercent: null,
+        error: null
+    })
+    if (!macDownloading && pendingDownloadedVersion === info.version) {
+        // One at a time, so that a download can wait for all of them.
+        const next = macRelease
+        const generation = macGeneration
+        macCacheCheck = macCacheCheck.then(() => offerCachedMacDownload(next, generation))
+    }
+}
+
+async function downloadMac(): Promise<void> {
+    const release = macRelease
+    if (!release) {
+        failUpdate(new Error('No update release available to download'), 'download')
+        return
+    }
+    macDownloading = true
+    macGeneration++
+    try {
+        // A cache check still running could delete the file we are about to write.
+        await macCacheCheck
+        await downloadMacRelease(release, getMacUpdatesDir(), percent => {
+            setStatus({ phase: 'downloading', downloadPercent: percent })
+        })
+        activeUpdateOperation = null
+        writePendingUpdateVersion(release.version)
+        pendingDownloadedVersion = release.version
+        readyRelease = release
+        setStatus({
+            phase: 'downloaded',
+            latestVersion: release.version,
+            downloadPercent: 100,
+            error: null
+        })
+    } catch (err) {
+        failUpdate(err, 'download')
+    } finally {
+        macDownloading = false
+    }
+}
+
+async function installMac(): Promise<void> {
+    const release = readyRelease
+    if (!release || macInstalling) return
+    macInstalling = true
+    macGeneration++
+    activeUpdateOperation = 'install'
+    try {
+        const dmg = await verifiedCachedDmg(release, getMacUpdatesDir())
+        if (!dmg) {
+            forgetDownload()
+            throw new Error('The downloaded disk image no longer matches the release')
+        }
+        await quitAndInstallMacUpdate(dmg)
+        activeUpdateOperation = null
+    } catch (err) {
+        macInstalling = false
+        failUpdate(err, 'install')
+    }
+}
 
 function failUpdate(err: unknown, operation: UpdateOperation): void {
     log.error(`[updater] ${userFacingUpdateError(operation)}: ${getErrorString(err)}`)
@@ -125,21 +242,15 @@ function startPeriodicUpdateCheck(): void {
  */
 function loadPendingDownloadedVersion(): void {
     const marker = readPendingUpdateVersion()
-    if (!marker) return
-    if (marker === pkg.version) {
-        clearPendingUpdate()
-        return
-    }
-    if (process.platform === 'darwin' && !getCachedMacDmgPath(marker)) {
-        clearPendingUpdate()
-        return
-    }
-    pendingDownloadedVersion = marker
+    pendingDownloadedVersion = marker === pkg.version ? null : marker
+    if (marker === pkg.version) clearPendingUpdate()
 }
 
 export function initializeUpdater(): void {
     if (devMockUpdaterEnabled()) {
-        loadPendingDownloadedVersion()
+        // The mock writes no disk image, so on macOS there is nothing to resume.
+        if (process.platform === 'darwin') clearPendingUpdate()
+        else loadPendingDownloadedVersion()
         initializeDevMockUpdater(setStatus, pendingDownloadedVersion)
         scheduleStartupUpdateCheck()
         startPeriodicUpdateCheck()
@@ -156,37 +267,41 @@ export function initializeUpdater(): void {
     autoUpdater.autoDownload = false
     autoUpdater.autoInstallOnAppQuit = false
 
-    autoUpdater.setFeedURL({
-        provider: 'github',
-        owner: 'JaredP94',
-        repo: 'Personal-AI-Router'
-    })
+    if (process.platform === 'darwin' && __PAIR_UPDATE_BASE_URL__ !== DEFAULT_UPDATE_BASE_URL) {
+        autoUpdater.setFeedURL({ provider: 'generic', url: __PAIR_UPDATE_BASE_URL__ })
+    } else {
+        autoUpdater.setFeedURL({
+            provider: 'github',
+            owner: 'JaredP94',
+            repo: 'Personal-AI-Router'
+        })
+    }
 
     autoUpdater.on('checking-for-update', () => {
+        macGeneration++
         setStatus({ phase: 'checking', error: null })
     })
     autoUpdater.on('update-available', info => {
+        macGeneration++
         activeUpdateOperation = null
+        if (process.platform === 'darwin') {
+            onMacUpdateAvailable(info)
+            return
+        }
         setStatus({
             phase: 'available',
             latestVersion: info.version,
             downloadPercent: null,
             error: null
         })
-        if (process.platform === 'darwin') {
-            if (pendingDownloadedVersion === info.version && getCachedMacDmgPath(info.version)) {
-                setStatus({
-                    phase: 'downloaded',
-                    latestVersion: info.version,
-                    downloadPercent: 100,
-                    error: null
-                })
-            }
-        } else if (pendingDownloadedVersion === info.version) {
+        if (pendingDownloadedVersion === info.version) {
             void downloadUpdate()
         }
     })
     autoUpdater.on('update-not-available', info => {
+        macGeneration++
+        macRelease = null
+        readyRelease = null
         activeUpdateOperation = null
         setStatus({
             phase: 'not-available',
@@ -213,6 +328,7 @@ export function initializeUpdater(): void {
         })
     })
     autoUpdater.on('error', err => {
+        macGeneration++
         const operation = activeUpdateOperation ?? 'check'
         failUpdate(err, operation)
     })
@@ -243,32 +359,13 @@ export async function downloadUpdate(): Promise<void> {
     }
     if (!app.isPackaged) return
     // Re-entrancy guard: a second click while a download is in flight is a no-op.
-    if (status.phase === 'downloading') return
+    if (status.phase === 'downloading' || macDownloading || macInstalling) return
     activeUpdateOperation = 'download'
     // Emit the downloading state immediately so the UI gives deterministic
     // feedback before electron-updater's first download-progress event.
     setStatus({ phase: 'downloading', downloadPercent: null, error: null })
     if (process.platform === 'darwin') {
-        const targetVersion = status.latestVersion
-        if (!targetVersion) {
-            failUpdate(new Error('No update version available to download'), 'download')
-            return
-        }
-        try {
-            await downloadMacUpdate(targetVersion, percent => {
-                setStatus({ phase: 'downloading', downloadPercent: percent })
-            })
-            activeUpdateOperation = null
-            pendingDownloadedVersion = targetVersion
-            setStatus({
-                phase: 'downloaded',
-                latestVersion: targetVersion,
-                downloadPercent: 100,
-                error: null
-            })
-        } catch (err) {
-            failUpdate(err, 'download')
-        }
+        await downloadMac()
         return
     }
     try {
@@ -285,18 +382,11 @@ export async function quitAndInstallUpdate(): Promise<void> {
         return
     }
     if (!app.isPackaged) return
-    activeUpdateOperation = 'install'
     if (process.platform === 'darwin') {
-        const targetVersion = status.latestVersion ?? pendingDownloadedVersion
-        if (!targetVersion) return
-        try {
-            await quitAndInstallMacUpdate(targetVersion)
-            activeUpdateOperation = null
-        } catch (err) {
-            failUpdate(err, 'install')
-        }
+        await installMac()
         return
     }
+    activeUpdateOperation = 'install'
     try {
         await destroyConnector({ force: true })
         autoUpdater.quitAndInstall()

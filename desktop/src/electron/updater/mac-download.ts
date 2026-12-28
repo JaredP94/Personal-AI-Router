@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+import { createHash } from 'crypto'
+import fs from 'fs'
+import http from 'http'
+import https from 'https'
+import path from 'path'
+import type { UpdateInfo } from 'electron-updater'
+import { isLoopbackHost } from '@/shared/utils/update-feed'
+
+export interface MacRelease {
+    version: string
+    url: string
+    size: number
+    sha512: string
+}
+
+type MacUpdateReason =
+    | 'bad-release'
+    | 'download-failed'
+    | 'checksum'
+    | 'location'
+    | 'disk-space'
+    | 'terminal-open'
+    | 'other-process'
+    | 'bad-app'
+    | 'helper-failed'
+
+export class MacUpdateError extends Error {
+    readonly reason: MacUpdateReason
+
+    constructor(reason: MacUpdateReason, message: string) {
+        super(message)
+        this.name = 'MacUpdateError'
+        this.reason = reason
+    }
+}
+
+const VERSION = /^\d+\.\d+\.\d+$/
+const MAX_REDIRECTS = 5
+const REDIRECT_STATUSES = [301, 302, 303, 307, 308]
+const STALL_TIMEOUT_MS = 60_000
+
+const dmgName = (version: string): string => `NVPAIR-Setup-${version}-arm64.dmg`
+
+function isNewer(version: string, current: string): boolean {
+    const [a, b] = [version, current].map(v => v.split('.').map(Number))
+    const differs = a.findIndex((part, i) => part !== b[i])
+    return differs >= 0 && a[differs] > b[differs]
+}
+
+/** Takes the disk image for Apple Silicon from the release's `latest-mac.yml`. */
+export function macReleaseFrom(
+    info: UpdateInfo,
+    currentVersion: string,
+    baseUrl: string
+): MacRelease {
+    const bad = (why: string): MacUpdateError => new MacUpdateError('bad-release', why)
+    const { version } = info
+    if (!VERSION.test(version) || !VERSION.test(currentVersion)) throw bad('Unexpected version')
+    if (!isNewer(version, currentVersion)) throw bad('Not a newer version')
+    const name = dmgName(version)
+    const file = info.files.find(candidate => candidate.url === name)
+    if (!file) throw bad(`The release has no ${name}`)
+    const { size, sha512 } = file
+    if (size === undefined || !Number.isSafeInteger(size) || size <= 0) throw bad('Bad size')
+    const digest = Buffer.from(String(sha512), 'base64')
+    if (digest.length !== 64 || digest.toString('base64') !== sha512) throw bad('Bad checksum')
+    return { version, url: `${baseUrl}/v${version}/${name}`, size, sha512 }
+}
+
+const isLoopbackHttp = (url: URL): boolean =>
+    url.protocol === 'http:' && isLoopbackHost(url.hostname)
+
+function get(url: URL, signal: AbortSignal): Promise<http.IncomingMessage> {
+    const client = url.protocol === 'https:' ? https : http
+    const headers = {
+        'User-Agent': 'Personal-AI-Router-Updater',
+        Accept: 'application/octet-stream'
+    }
+    return new Promise((resolve, reject) => {
+        client.get(url, { signal, headers }, resolve).on('error', reject)
+    })
+}
+
+// Errors here never name a redirect address: it holds a signed link.
+async function openResponse(
+    start: string,
+    signal: AbortSignal,
+    alive: () => void
+): Promise<http.IncomingMessage> {
+    const failed = (why: string): MacUpdateError => new MacUpdateError('download-failed', why)
+    let url = new URL(start)
+    const testFeed = isLoopbackHttp(url)
+    for (let redirects = 0; ; redirects++) {
+        if (url.protocol !== 'https:' && !(testFeed && isLoopbackHttp(url))) {
+            throw failed('Refused an insecure download address')
+        }
+        const response = await get(url, signal)
+        alive()
+        const status = response.statusCode ?? 0
+        if (status === 200) return response
+        response.destroy()
+        const { location } = response.headers
+        if (!REDIRECT_STATUSES.includes(status) || !location) {
+            throw failed(`Download failed: HTTP ${status}`)
+        }
+        if (redirects === MAX_REDIRECTS) throw failed('Too many redirects')
+        url = new URL(location, url)
+    }
+}
+
+async function receive(
+    release: MacRelease,
+    file: fs.promises.FileHandle,
+    onProgress: (percent: number) => void
+): Promise<void> {
+    const mismatch = (): MacUpdateError =>
+        new MacUpdateError('checksum', 'The download does not match the published release')
+    const stall = new AbortController()
+    let timer = setTimeout(() => stall.abort(), STALL_TIMEOUT_MS)
+    const alive = (): void => {
+        clearTimeout(timer)
+        timer = setTimeout(() => stall.abort(), STALL_TIMEOUT_MS)
+    }
+    try {
+        const response = await openResponse(release.url, stall.signal, alive)
+        const hash = createHash('sha512')
+        let received = 0
+        // Reading only after each write keeps a slow disk from buffering the image.
+        for await (const chunk of response) {
+            alive()
+            received += chunk.length
+            if (received > release.size) throw mismatch()
+            hash.update(chunk)
+            await file.writeFile(chunk)
+            onProgress(Math.floor((received / release.size) * 100))
+        }
+        if (received !== release.size || hash.digest('base64') !== release.sha512) {
+            throw mismatch()
+        }
+    } finally {
+        clearTimeout(timer)
+        stall.abort()
+    }
+}
+
+const remove = (target: string): Promise<void> =>
+    fs.promises.rm(target, { recursive: true, force: true })
+
+/** Downloads the disk image. Only a file that matches the release gets its final name. */
+export async function downloadMacRelease(
+    release: MacRelease,
+    dir: string,
+    onProgress: (percent: number) => void
+): Promise<string> {
+    const finalPath = path.join(dir, dmgName(release.version))
+    const partPath = `${finalPath}.downloading`
+    try {
+        await fs.promises.mkdir(dir, { recursive: true })
+        await remove(partPath)
+        const file = await fs.promises.open(partPath, 'wx', 0o600)
+        try {
+            await receive(release, file, onProgress)
+        } finally {
+            await file.close()
+        }
+        await fs.promises.rename(partPath, finalPath)
+        return finalPath
+    } catch (err) {
+        await remove(partPath).catch(() => {})
+        if (err instanceof MacUpdateError) throw err
+        const code = err instanceof Error && 'code' in err ? String(err.code) : 'unknown'
+        throw new MacUpdateError('download-failed', `Download failed: ${code}`)
+    }
+}
+
+/** The cached disk image, if it still matches the release. Anything else is deleted. */
+export async function verifiedCachedDmg(release: MacRelease, dir: string): Promise<string | null> {
+    const cached = path.join(dir, dmgName(release.version))
+    try {
+        const stat = await fs.promises.lstat(cached)
+        if (stat.isFile() && stat.size === release.size) {
+            const hash = createHash('sha512')
+            for await (const chunk of fs.createReadStream(cached)) hash.update(chunk)
+            if (hash.digest('base64') === release.sha512) return cached
+        }
+        await remove(cached)
+        return null
+    } catch {
+        return null
+    }
+}

@@ -4,29 +4,14 @@
 import { app } from 'electron'
 import { spawn } from 'child_process'
 import fs from 'fs'
-import http from 'http'
-import https from 'https'
 import path from 'path'
 import log from 'electron-log'
 import getErrorString from '@/shared/utils/get-error-string'
 import { destroyConnector } from '@/electron/connector'
-import {
-    clearPendingUpdate,
-    writePendingUpdateVersion
-} from '@/electron/updater/pending-update-store'
+import { clearPendingUpdate } from '@/electron/updater/pending-update-store'
 
-function getMacDmgFileName(version: string): string {
-    const arch = process.arch === 'arm64' ? 'arm64' : 'x64'
-    return `NVPAIR-Setup-${version}-${arch}.dmg`
-}
-
-function getMacUpdatesDir(): string {
+export function getMacUpdatesDir(): string {
     return path.join(app.getPath('userData'), 'updates')
-}
-
-export function getCachedMacDmgPath(version: string): string | null {
-    const dmgPath = path.join(getMacUpdatesDir(), getMacDmgFileName(version))
-    return fs.existsSync(dmgPath) ? dmgPath : null
 }
 
 export function cleanOldMacDmgs(currentVersion: string): void {
@@ -46,111 +31,8 @@ export function cleanOldMacDmgs(currentVersion: string): void {
     }
 }
 
-function fetchBinaryFile(
-    urlString: string,
-    destPath: string,
-    onProgress: (percent: number) => void,
-    maxRedirects = 5
-): Promise<void> {
-    return new Promise((resolve, reject) => {
-        if (maxRedirects < 0) {
-            reject(new Error('Too many redirects while downloading update'))
-            return
-        }
-
-        const parsedUrl = new URL(urlString)
-        const client = parsedUrl.protocol === 'http:' ? http : https
-
-        const req = client.get(
-            urlString,
-            {
-                headers: {
-                    'User-Agent': 'Personal-AI-Router-Updater',
-                    Accept: 'application/octet-stream'
-                }
-            },
-            res => {
-                const code = res.statusCode ?? 0
-                if (code >= 300 && code < 400 && res.headers.location) {
-                    res.resume()
-                    const nextUrl = new URL(res.headers.location, parsedUrl).toString()
-                    fetchBinaryFile(nextUrl, destPath, onProgress, maxRedirects - 1)
-                        .then(resolve)
-                        .catch(reject)
-                    return
-                }
-
-                if (code !== 200) {
-                    res.resume()
-                    reject(new Error(`Failed to download update: HTTP ${code}`))
-                    return
-                }
-
-                const totalBytes = Number(res.headers['content-length'] ?? '0')
-                let receivedBytes = 0
-                const fileStream = fs.createWriteStream(destPath)
-
-                res.on('data', (chunk: Buffer) => {
-                    receivedBytes += chunk.length
-                    if (totalBytes > 0) {
-                        const pct = Math.min(100, Math.round((receivedBytes / totalBytes) * 100))
-                        onProgress(pct)
-                    }
-                })
-
-                res.pipe(fileStream)
-
-                fileStream.on('finish', () => {
-                    fileStream.close(() => resolve())
-                })
-
-                fileStream.on('error', err => {
-                    fs.rmSync(destPath, { force: true })
-                    reject(err)
-                })
-
-                res.on('error', err => {
-                    fs.rmSync(destPath, { force: true })
-                    reject(err)
-                })
-            }
-        )
-
-        req.on('error', err => {
-            fs.rmSync(destPath, { force: true })
-            reject(err)
-        })
-    })
-}
-
-export async function downloadMacUpdate(
-    version: string,
-    onProgress: (percent: number) => void
-): Promise<string> {
-    const fileName = getMacDmgFileName(version)
-    const downloadUrl = `https://github.com/JaredP94/Personal-AI-Router/releases/download/v${version}/${fileName}`
-    const updatesDir = getMacUpdatesDir()
-
-    fs.mkdirSync(updatesDir, { recursive: true })
-    const destPath = path.join(updatesDir, fileName)
-    const tmpPath = `${destPath}.downloading`
-
-    log.info(`[mac-updater] Downloading update from ${downloadUrl} to ${destPath}`)
-    await fetchBinaryFile(downloadUrl, tmpPath, onProgress)
-
-    fs.renameSync(tmpPath, destPath)
-    writePendingUpdateVersion(version)
-    log.info(`[mac-updater] Download complete: ${destPath}`)
-
-    return destPath
-}
-
-export async function quitAndInstallMacUpdate(version: string): Promise<void> {
-    const dmgPath = getCachedMacDmgPath(version)
-    if (!dmgPath) {
-        throw new Error(`Downloaded disk image for version ${version} not found.`)
-    }
-
+/** The caller verifies the disk image against its release first. */
+export async function quitAndInstallMacUpdate(dmgPath: string): Promise<void> {
     const appPath = path.resolve(process.execPath, '../../..')
     if (!appPath.endsWith('.app') || !fs.existsSync(appPath)) {
         throw new Error(`Unable to resolve application bundle from ${process.execPath}`)

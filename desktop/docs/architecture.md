@@ -344,6 +344,19 @@ overwriting backend files already present there.
 Uninstalling keeps user data by default or requires an explicit removal action.
 The Electron updater cache is separate from the shared root.
 
+### macOS update download
+
+`electron-updater` only reads `latest-mac.yml`. PAIR downloads the arm64 disk
+image itself (`src/electron/updater/mac-download.ts`) into `updates/` under
+Electron's user-data folder. The image gets its final name only after its size
+and SHA-512 match the feed, and a cached image is checked again before it is
+offered and before it is installed.
+
+To point a test build at a local feed, set `PAIR_UPDATE_BASE_URL` to a loopback
+address when building. The build then reads `<base>/latest-mac.yml` and
+`<base>/v<version>/<file name>`. Any other address stops the build, and the
+packaged app reads no environment variable.
+
 ### Resetting app data without uninstalling
 
 PAIR exposes a canonical, **append-only** wipe inventory in the repo-root scripts

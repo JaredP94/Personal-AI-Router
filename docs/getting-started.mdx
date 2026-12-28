@@ -696,6 +696,14 @@ A finished download you have not installed yet is remembered, so
 **Restart & install** is waiting for you the next time you start PAIR instead of
 downloading again.
 
+On macOS, PAIR keeps a download only if its size and SHA-512 checksum match the
+ones the release publishes, and it follows no redirect to an unencrypted
+address. It checks a remembered download again before offering **Restart &
+install**, and once more when you click it. If the file no longer matches, PAIR
+deletes it and you can download it again. The checksum comes from the same
+GitHub release as the download, so it detects damage and changes on your Mac,
+not a release that was itself tampered with.
+
 Updating keeps your settings, logs, cluster identity, and cluster membership, so
 a node stays paired across an update. Model weights are untouched as well,
 because they belong to the engine rather than to PAIR. Updating PAIR does not
