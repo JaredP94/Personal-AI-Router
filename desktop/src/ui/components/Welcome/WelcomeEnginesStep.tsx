@@ -13,6 +13,7 @@ interface WelcomeEnginesStepProps {
     installing: boolean
     onEngineToggle: (engineType: EngineType, checked: boolean) => void
     isEngineInstalled: (engineType: EngineType) => boolean
+    getInstallBlock: (engineType: EngineType) => { blocked: boolean; blockReason?: string }
 }
 
 export function WelcomeEnginesStep({
@@ -21,7 +22,8 @@ export function WelcomeEnginesStep({
     engineSelections,
     installing,
     onEngineToggle,
-    isEngineInstalled
+    isEngineInstalled,
+    getInstallBlock
 }: WelcomeEnginesStepProps) {
     return (
         <>
@@ -31,21 +33,29 @@ export function WelcomeEnginesStep({
                     : 'Choose which engines to install before continuing.'}
             </Text>
             <Stack gap="3" className="mb-1">
-                {candidates.map((t, i) => (
-                    <Fragment key={t}>
-                        {i > 0 ? <Divider /> : null}
-                        <WelcomeEngineRow
-                            engineType={t}
-                            nodeId={nodeId}
-                            checked={
-                                isEngineInstalled(t) ? false : (engineSelections?.[t] ?? false)
-                            }
-                            installing={installing}
-                            alreadyInstalled={isEngineInstalled(t)}
-                            onCheckedChange={v => onEngineToggle(t, v)}
-                        />
-                    </Fragment>
-                ))}
+                {candidates.map((t, i) => {
+                    const alreadyInstalled = isEngineInstalled(t)
+                    const { blocked, blockReason } = getInstallBlock(t)
+                    return (
+                        <Fragment key={t}>
+                            {i > 0 ? <Divider /> : null}
+                            <WelcomeEngineRow
+                                engineType={t}
+                                nodeId={nodeId}
+                                checked={
+                                    !alreadyInstalled &&
+                                    !blocked &&
+                                    (engineSelections?.[t] ?? false)
+                                }
+                                installing={installing}
+                                alreadyInstalled={alreadyInstalled}
+                                blocked={blocked}
+                                blockReason={blockReason}
+                                onCheckedChange={v => onEngineToggle(t, v)}
+                            />
+                        </Fragment>
+                    )
+                })}
             </Stack>
         </>
     )

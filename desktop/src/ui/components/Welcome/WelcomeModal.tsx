@@ -10,6 +10,7 @@ import { useEngineStatusStore } from '@/ui/stores/engine-status.store'
 import { useErrorsStore } from '@/ui/stores/errors.store'
 import { useOverviewUiStore } from '@/ui/stores/overview-ui.store'
 import type { EngineType } from '@/shared/types/engines'
+import { canInstallEngine } from '@/shared/utils/engines'
 import {
     getWelcomeEngineCandidates,
     WELCOME_ENGINE_DEFAULT_SELECTED,
@@ -93,6 +94,14 @@ export function WelcomeModal({ open, onOpenChange, selfId }: WelcomeModalProps) 
         },
         [statusByNode, selfId]
     )
+
+    const getInstallBlock = (t: EngineType) => {
+        const status = statusByNode.get(selfId)?.get(t)
+        return {
+            blocked: status !== undefined && !canInstallEngine(status),
+            blockReason: status?.blockReason
+        }
+    }
 
     /**
      * Release `open` in the same tick the close is requested. The modal's
@@ -223,6 +232,7 @@ export function WelcomeModal({ open, onOpenChange, selfId }: WelcomeModalProps) 
                                 installing={installing}
                                 onEngineToggle={handleEngineToggle}
                                 isEngineInstalled={isEngineInstalled}
+                                getInstallBlock={getInstallBlock}
                             />
                         )}
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"nvpair-shared/engineinspection"
 	"nvpair-tui/rpc"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -81,6 +82,35 @@ func TestEngineRecoveryTextFitsTerminal(t *testing.T) {
 	v.Update(engineKey("n"))
 	v.Update(engineRecoveryReplyMsg{message: strings.Repeat("Recovery completed successfully. ", 4) + "Receipt ends here."})
 	assertFits("Receipt ends here.")
+}
+
+func TestEngineRecoveryKeepsSelectedRowVisible(t *testing.T) {
+	v := newEnginesView(nil)
+	v.SetSize(80, 24)
+	v.inspection.active = true
+	var snapshot inspectionSnapshot
+	for i, name := range []string{"ollama", "lmstudio", "omlx", "llamacpp"} {
+		v.merge(engineStatus{Engine: name})
+		snapshot.Entries[i] = engineinspection.Entry{Engine: name, State: "unavailable", Reason: "no bundle"}
+	}
+	v.inspection.last = &snapshot
+	v.merge(engineStatus{
+		Engine: "llamacpp", DisplayName: "Selected engine row", Blocked: true, RecoveryAction: "repair",
+		BlockReason: "An engine install or uninstall is in progress in another PAIR process, or an earlier change did not finish. Wait if another PAIR window is active; otherwise use Repair before starting it again.",
+	})
+	v.intentStatus = engineIntentStatus{State: "damaged", CanReset: true, Message: "PAIR could not read the saved engine on/off choices. Reset on/off choices to forget the damaged settings."}
+	v.table.SetCursor(3)
+	if !strings.Contains(v.View(), "Selected engine row") {
+		t.Fatal("selected fourth row was not visible before opening Repair")
+	}
+	v.Update(engineKey("R"))
+	view := v.View()
+	if !v.CapturingInput() || v.table.Height() >= 4 {
+		t.Fatalf("Repair open: %t, viewport height: %d; expected an open confirmation and fewer than four rows", v.CapturingInput(), v.table.Height())
+	}
+	if !strings.Contains(view, "Selected engine row") {
+		t.Fatalf("Repair hid the selected fourth row: %q", view)
+	}
 }
 
 func TestEngineRecoveryInvalidatedOnConnectionChange(t *testing.T) {

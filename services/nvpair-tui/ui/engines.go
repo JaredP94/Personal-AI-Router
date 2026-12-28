@@ -767,6 +767,7 @@ func (v *enginesView) View() string {
 		setHeight := func(t *table.Model, h int) {
 			if h = clampWidth(h, headerRows+1); t.Height() != h-headerRows {
 				t.SetHeight(h)
+				t.MoveDown(0) // SetHeight alone can leave the selected row outside the viewport.
 			}
 		}
 		setHeight(&v.table, height)
