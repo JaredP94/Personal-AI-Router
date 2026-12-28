@@ -162,6 +162,7 @@ PAIR_PROCS=(
   nvpair-ui-broker
   ollama-proxy
   lmstudio-proxy
+  omlx-proxy
   llamacpp-proxy
   nvpair-node-info
   nvpair-node-scanner
@@ -173,6 +174,7 @@ PAIR_PROCS=(
   nvpair-job-scheduler
   nvpair-errors
   nvpair-tui
+  nvpair-app-updater
 )
 
 # Use the same user as the data being wiped when invoked via sudo on macOS.
@@ -220,7 +222,7 @@ fi
 
 running_procs=()
 for proc in "${PAIR_PROCS[@]}"; do
-  if command -v pgrep >/dev/null 2>&1 && user_processes pgrep -x "$proc" >/dev/null 2>&1; then
+  if command -v pgrep >/dev/null 2>&1 && pgrep -x "$proc" >/dev/null 2>&1; then
     running_procs+=("$proc")
   fi
 done
@@ -242,7 +244,7 @@ fi
 if [[ ${#running_procs[@]} -gt 0 && "$FORCE_KILL" -eq 1 ]]; then
   echo "Stopping PAIR processes (--force-kill)..."
   for proc in "${PAIR_PROCS[@]}"; do
-    user_processes pkill -TERM -x "$proc" 2>/dev/null || true
+    pkill -TERM -x "$proc" 2>/dev/null || true
   done
   if [[ "$PLATFORM" == "darwin" ]]; then
     user_processes pkill -TERM -f "$UPDATER_COPY_PATTERN" 2>/dev/null || true

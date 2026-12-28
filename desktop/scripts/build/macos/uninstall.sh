@@ -56,10 +56,12 @@ APP_SUPPORT="$target_home/Library/Application Support"
 echo "Stopping Personal AI Router processes..."
 # Keep this list in sync with MODULAR_RUNTIME_BINARIES and
 # MODULAR_BUNDLED_BINARIES in src/shared/constants/modular-binaries.ts, plus the
-# Electron app process. The app updater is matched separately by path.
+# Electron app process. Keep nvpair-app-updater here too so a bundled
+# invocation is stopped alongside the detached helper matched below.
 for proc in \
   "PAIR" \
   "nvpair-tui" \
+  "nvpair-app-updater" \
   "ollama-proxy" \
   "lmstudio-proxy" \
   "omlx-proxy" \
@@ -74,7 +76,7 @@ for proc in \
   "nvpair-job-scheduler" \
   "nvpair-errors" \
   "nvpair-ui-broker"; do
-  pkill -TERM -U "$target_uid" -u "$target_uid" -x "$proc" 2>/dev/null || true
+  pkill -TERM -x "$proc" 2>/dev/null || true
 done
 # Quote the path as ERE text for both argv[0] and --data-dir.
 updater_root="$APP_SUPPORT/Nvidia Corporation/Personal AI Router"
