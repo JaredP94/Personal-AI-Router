@@ -89,7 +89,8 @@ class GuestTest(unittest.TestCase):
                             if cross_tail != 'missing-llama':
                                 events += [dict(Package='tests', Test=llama, Action=action) for action in ('run', 'pass')]
                             events.extend(extra_events)
-                            events.append(dict(Package='tests', Action='pass'))
+                            if cross_tail != 'missing-package-pass':
+                                events.append(dict(Package='tests', Action='pass'))
                         (evidence / 'cross-process.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
                         stdout.write('ok\ttests\t1.000s')  # No trailing newline.
 
@@ -197,7 +198,7 @@ class GuestTest(unittest.TestCase):
         self.assertIn('engine-manager-race.log', record['evidence_errors'])
 
     def test_cross_jsonl_requires_llama_and_final_package_pass(self):
-        for tail in ('truncated', 'missing-llama'):
+        for tail in ('truncated', 'missing-llama', 'missing-package-pass'):
             with self.subTest(tail=tail):
                 status, calls, record, _ = self.run_guest(cross_tail=tail)
                 self.assertEqual(calls, PARTS)
