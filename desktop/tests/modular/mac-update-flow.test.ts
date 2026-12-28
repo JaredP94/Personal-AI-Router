@@ -260,12 +260,19 @@ describe('a failed cache check', () => {
         cache(BODY)
         mark()
         start()
+        const sentinel = 'private-cache-folder-sentinel'
         mocks.send.mockImplementation((_channel, status) => {
-            if (status.phase === 'downloaded') throw new Error('window gone')
+            if (status.phase === 'downloaded') {
+                throw Object.assign(new Error(`Window gone: /${sentinel}/record.json`), {
+                    code: 'EACCES'
+                })
+            }
         })
         offer()
         await settle()
-        expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('window gone'))
+        expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('Cache check failed'))
+        expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('EACCES'))
+        expect(JSON.stringify(vi.mocked(log.warn).mock.calls)).not.toContain(sentinel)
         mocks.send.mockImplementation(() => {})
         offer()
         await reaches('downloaded')

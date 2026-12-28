@@ -38,6 +38,7 @@ import {
     verifiedCachedDmg
 } from '@/electron/updater/mac-download'
 import { checkMacInstall, checkMacLocation, macStageHost } from '@/electron/updater/mac-stage'
+import { systemErrorCode } from '@/electron/updater/system-error-code'
 import { DEFAULT_UPDATE_BASE_URL } from '@/shared/utils/update-feed'
 
 const { autoUpdater } = electronUpdater
@@ -118,7 +119,7 @@ function onMacUpdateAvailable(info: UpdateInfo): void {
         const generation = macGeneration
         macCacheCheck = macCacheCheck
             .then(() => offerCachedMacDownload(next, generation))
-            .catch(err => log.warn(`[updater] Cache check failed: ${getErrorString(err)}`))
+            .catch(err => log.warn(`[updater] Cache check failed: ${systemErrorCode(err)}`))
     }
 }
 
