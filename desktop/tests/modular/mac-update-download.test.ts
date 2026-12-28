@@ -67,11 +67,7 @@ const finalPath = (): string => path.join(dir, NAME)
 const download = (patch: Partial<MacRelease> = {}): Promise<string> =>
     downloadMacRelease(release(patch), dir, () => {})
 
-async function expectReason(
-    promise: Promise<string>,
-    reason: string,
-    message = ''
-): Promise<void> {
+async function expectReason(promise: Promise<string>, reason: string, message = ''): Promise<void> {
     const error = await promise.then(
         () => null,
         (err: Error) => err
