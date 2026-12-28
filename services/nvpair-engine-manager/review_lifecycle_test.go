@@ -81,6 +81,28 @@ func TestActionableLifecycleMessages(t *testing.T) {
 			}
 			return f.e, err
 		}},
+		{"saved-port-turned-off", "port 12345 was saved, but the engine was left stopped. ollama was turned off", func(t *testing.T) (*Executor, error) {
+			f := newLifeFix(t)
+			f.e.overrideDir = privateDir(t)
+			f.ready("ollama")
+			if err := f.e.Start(ctx, "ollama"); err != nil {
+				t.Fatal("start fixture failed")
+			}
+			st := f.state("ollama")
+			startCtx, err := f.e.prepareStart(ctx, "ollama")
+			if err != nil {
+				t.Fatal("prepare fixture failed")
+			}
+			st.lockOperation()
+			defer st.unlockOperation()
+			_, allow, err := f.e.readIntentGate("ollama")
+			if err != nil {
+				t.Fatal("read intent")
+			}
+			f.want("ollama", "off")
+			_, err = f.e.setPortLocked(startCtx, st, "ollama", 12345, allow, func() {})
+			return f.e, err
+		}},
 		{"installed-but-not-started", "was installed, but its start did not complete", func(t *testing.T) (*Executor, error) {
 			f := newLifeFix(t)
 			f.set("crash-ollama")
@@ -90,6 +112,25 @@ func TestActionableLifecycleMessages(t *testing.T) {
 			e := &Executor{}
 			_, err := e.SetPort(ctx, "omlx", 12345)
 			return e, err
+		}},
+		{"unmarked-install-folder", "no record of installing", func(t *testing.T) (*Executor, error) {
+			f := newLifeFix(t)
+			dir := f.state("llamacpp").installDir
+			if os.MkdirAll(dir, 0o700) != nil || os.WriteFile(filepath.Join(dir, "other"), nil, 0o600) != nil {
+				t.Fatal("prepare unmarked folder")
+			}
+			err := f.e.Install(ctx, "llamacpp", false, startOpts{})
+			if err != nil && strings.Contains(f.e.lifecycleMessage("llamacpp", err), dir) {
+				t.Error("lifecycle message exposed the install folder")
+			}
+			return f.e, err
+		}},
+		{"corrupt-archive", "verify or unpack", func(t *testing.T) (*Executor, error) {
+			f := newLifeFix(t)
+			f.archive = []byte("not an archive")
+			f.writeManifests()
+			f.load()
+			return f.e, f.e.Install(ctx, "llamacpp", false, startOpts{})
 		}},
 		{"generic", "PAIR could not complete the engine operation", func(t *testing.T) (*Executor, error) {
 			return &Executor{}, privateErr
@@ -155,6 +196,33 @@ func TestDeleteModelRPCPreservesCoordinationRestartFailure(t *testing.T) {
 	}
 	if text := response.String(); !strings.Contains(text, "failed to restart:") || !strings.Contains(text, "symbolic link") || strings.Contains(text, intent) {
 		t.Error("completed delete RPC did not preserve the restart prefix and safe coordination cause")
+	}
+}
+
+func TestBlockedRestartAfterActionNamesEngine(t *testing.T) {
+	f := newLifeFix(t)
+	f.ready("ollama")
+	markUnfinished(t, f.base, enginecoord.Ollama)
+	err := f.e.restartAfterAction(context.Background(), f.state("ollama"), "ollama", "custom_restart")
+	if !errors.Is(err, enginecoord.ErrUnfinished) || !strings.Contains(err.Error(), `action "custom_restart": engine "ollama" failed to restart:`) {
+		t.Error("blocked restart lost the engine-named prefix:", plain(err))
+	}
+}
+
+func TestLMSDeleteRestartFailureNamesEngine(t *testing.T) {
+	f := newSettingsFix(t)
+	f.installLMSActions(true)
+	f.mustStartLMS()
+	t.Cleanup(func() { f.stopEnginesOnPorts("lmstudio", f.ports["lmstudio"]) })
+	st := f.state("lmstudio")
+	// The delete writes OFF, so the restart after it is refused.
+	st.manifest.Actions["delete_model"] = Action{
+		Cmd:          []string{"/bin/sh", "-c", "printf '{\"engines\":{\"lmstudio\":false}}' > '" + f.base + "/engine-state.json'", "sh", "{model}"},
+		RestartAfter: true,
+	}
+	_, err := f.e.lmsModelAction(context.Background(), st, "delete_model", st.manifest.Actions["delete_model"], json.RawMessage(`{"model":"demo/m"}`))
+	if err == nil || !strings.Contains(err.Error(), `action "delete_model": engine "lmstudio" failed to restart:`) {
+		t.Error("refused restart lost the engine-named prefix:", plain(err))
 	}
 }
 

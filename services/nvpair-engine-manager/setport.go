@@ -87,8 +87,11 @@ func (e *Executor) setPortLocked(ctx context.Context, st *engineState, engine st
 		if err := allowStart(); err != nil {
 			e.emitState(engine)
 			msg := fmt.Sprintf("The port %d was saved, but the engine was left stopped.", port)
+			var known *userError
 			if why := e.coordinationMessage(engine, err); why != "" {
 				msg += " " + why
+			} else if errors.As(err, &known) {
+				msg += " " + known.msg
 			}
 			return EngineStatus{}, &userError{msg: msg, cause: fmt.Errorf("port %d was saved, but the engine was left stopped: %w", port, err), partial: true}
 		}

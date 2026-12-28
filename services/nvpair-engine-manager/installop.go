@@ -129,7 +129,7 @@ func (e *Executor) installLocked(ctx context.Context, held *enginecoord.EngineLo
 				return err
 			}
 			if !op.Retry() {
-				if r.exists, r.oldID, err = archiveTarget(st.installDir); err != nil {
+				if r.exists, r.oldID, err = archiveTarget(st.installDir, st.manifest.DisplayName); err != nil {
 					return err
 				}
 			}
@@ -335,7 +335,11 @@ func (r *installRun) applyArchive(ctx context.Context) error {
 	}
 	r.stage = stage
 	if err := buildArchiveStage(ctx, r.download, stage, r.inst.Archive, installOpVerify); err != nil {
-		return err
+		var known *userError
+		if errors.As(err, &known) {
+			return err
+		}
+		return userFail(err, "PAIR could not verify or unpack the %s download. Check free disk space, then try again.", st.manifest.DisplayName)
 	}
 	if err := publishArchiveStage(stage, st.installDir, r.engine, r.inst.Fetch.SHA256, r.exists, r.oldID); err != nil {
 		return err

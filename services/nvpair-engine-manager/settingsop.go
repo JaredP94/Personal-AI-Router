@@ -342,11 +342,11 @@ func (e *Executor) restartUnderLock(ctx context.Context, st *engineState, engine
 func (e *Executor) restartAfterAction(ctx context.Context, st *engineState, engine, action string) error {
 	ctx, err := e.prepareStart(ctx, engine)
 	if err != nil {
-		return err
+		return fmt.Errorf("action %q: engine %q failed to restart: %w", action, engine, err)
 	}
 	return e.withEngine(st, engine, func(held *enginecoord.EngineLock, err error) error {
 		if err := blocked(held, err); err != nil {
-			return err
+			return fmt.Errorf("action %q: engine %q failed to restart: %w", action, engine, err)
 		}
 		if !st.isRunning() {
 			return nil
@@ -433,7 +433,7 @@ func (e *Executor) lmsModelAction(ctx context.Context, st *engineState, action s
 		}
 		if restart {
 			if err := e.restartUnderLock(ctx, st, "lmstudio", allowStart); err != nil {
-				return fmt.Errorf("action %q: engine failed to restart: %w", action, err)
+				return fmt.Errorf("action %q: engine %q failed to restart: %w", action, "lmstudio", err)
 			}
 		}
 		return nil

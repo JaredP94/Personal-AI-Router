@@ -220,7 +220,7 @@ func installArchive(ctx context.Context, source, target, engine, digest string, 
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		return err
 	}
-	exists, oldID, err := archiveTarget(target)
+	exists, oldID, err := archiveTarget(target, "")
 	if err != nil {
 		return err
 	}
@@ -241,10 +241,14 @@ func installArchive(ctx context.Context, source, target, engine, digest string, 
 }
 
 // archiveTarget reports whether target holds an earlier install that PAIR may replace.
-func archiveTarget(target string) (exists bool, oldID string, err error) {
+func archiveTarget(target, displayName string) (exists bool, oldID string, err error) {
 	if _, err := os.Lstat(target); err == nil {
 		if !installedByPAIR(target, target) {
-			return false, "", userFail(fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", target), "PAIR has no record of installing this copy of %s, so it was left unchanged.", target)
+			cause := fmt.Errorf("PAIR has no identity-bound record of installing %s; leaving it unchanged", target)
+			if displayName == "" {
+				return false, "", userFail(cause, "PAIR has no record of installing this copy, so it was left unchanged.")
+			}
+			return false, "", userFail(cause, "PAIR has no record of installing this copy of %s, so it was left unchanged.", displayName)
 		}
 		return true, fileIdentity(target), nil
 	} else if !os.IsNotExist(err) {
