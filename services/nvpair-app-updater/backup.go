@@ -391,12 +391,12 @@ func restoreSettingsWithHook(dataDir, backupDir string, afterPath func(string) e
 	if err != nil {
 		return err
 	}
-	if err := clearRestoreScratch(dataDir); err != nil {
+	if err := clearRestoreScratch(dataDir, true); err != nil {
 		return err
 	}
 	engineBin := filepath.Join(dataDir, "engine-bin")
 	if info, err := os.Lstat(engineBin); err == nil && info.IsDir() {
-		if err := clearRestoreScratch(engineBin); err != nil {
+		if err := clearRestoreScratch(engineBin, false); err != nil {
 			return err
 		}
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -447,7 +447,7 @@ func restorePath(dataDir, backupDir, name string, snap settingSnapshot) (err err
 	if err := os.Mkdir(scratch, 0o700); err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, clearRestoreScratch(parent)) }()
+	defer func() { err = errors.Join(err, clearRestoreScratch(parent, true)) }()
 	replacement := filepath.Join(scratch, "replacement")
 	if snap.State == present {
 		if err := copyTree(filepath.Join(backupDir, name), replacement, snap.Modes, true); err != nil {
@@ -499,12 +499,16 @@ func restorePath(dataDir, backupDir, name string, snap settingSnapshot) (err err
 	return syncDirectory(parent)
 }
 
-func clearRestoreScratch(parent string) error {
+func clearRestoreScratch(parent string, syncIfAbsent bool) error {
 	scratch := filepath.Join(parent, restoreScratch)
 	if err := requireRealDir(scratch); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			// Flush a removal that an interrupted restore may not have synced.
-			return syncDirectory(parent)
+			// Flush a possible interrupted removal, except in engine-bin:
+			// an untouched engine-bin may be searchable but unreadable.
+			if syncIfAbsent {
+				return syncDirectory(parent)
+			}
+			return nil
 		}
 		return fmt.Errorf("check settings restore scratch: %w", err)
 	}
@@ -517,24 +521,52 @@ func clearRestoreScratch(parent string) error {
 	if !slices.ContainsFunc(entries, func(entry fs.DirEntry) bool { return entry.Name() == restoreScratch }) {
 		return errors.New("settings restore scratch name is not exact")
 	}
-	// Walk top down: a retired tree can contain read-only directories at
-	// any depth. Links aren't traversed or chmodded, only unlinked by RemoveAll.
-	if err := filepath.WalkDir(scratch, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || !entry.IsDir() {
-			return err
-		}
-		info, err := entry.Info()
-		if err != nil || info.Mode()&0o700 == 0o700 {
-			return err
-		}
-		return setDirectoryMode(path, info.Mode()&restorableMode|0o700)
-	}); err != nil {
+	// Retirement lengthens every descendant's path. Walk from open
+	// directories so a valid live path stays removable after the rename.
+	dir, err := openPlainDir(scratch)
+	if err != nil {
 		return err
 	}
+	if err := errors.Join(makeRestoreScratchWritable(dir), dir.Close()); err != nil {
+		return err
+	}
+	// RemoveAll on macOS and Linux also uses descriptor-relative traversal;
+	// links are only unlinked, never traversed or chmodded.
 	if err := os.RemoveAll(scratch); err != nil {
 		return err
 	}
 	return syncDirectory(parent)
+}
+
+func makeRestoreScratchWritable(dir *os.File) error {
+	info, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Mode()&0o700 != 0o700 {
+		if err := dir.Chmod(info.Mode()&restorableMode | 0o700); err != nil {
+			return err
+		}
+		if err := syncFile(dir); err != nil {
+			return err
+		}
+	}
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		child, err := openChildDir(dir, name)
+		if err != nil {
+			return err
+		}
+		if child != nil {
+			if err := errors.Join(makeRestoreScratchWritable(child), child.Close()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func setDirectoryMode(path string, mode fs.FileMode) error {

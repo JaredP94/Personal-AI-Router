@@ -17,3 +17,5 @@ func acquireLock(string) (func(), bool, error) { return nil, false, errUnsupport
 func openPlainFile(string) (*os.File, error) { return nil, errUnsupportedPlatform }
 
 func openPlainDir(string) (*os.File, error) { return nil, errUnsupportedPlatform }
+
+func openChildDir(*os.File, string) (*os.File, error) { return nil, errUnsupportedPlatform }

@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -205,6 +207,74 @@ func TestBackupAndRestoreRefuseLinkedUpdateDirs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRestoreRetiredTreeBeyondPathLimit(t *testing.T) {
+	limit := 4096
+	if runtime.GOOS == "darwin" {
+		limit = 1024
+	} else if runtime.GOOS != "linux" {
+		t.Skip("test requires the Linux or macOS pathname limit")
+	}
+	dataDir := t.TempDir()
+	backupDir := filepath.Join(dataDir, "app-update", "0123456789abcdef", "backup")
+	writeFixture(t, dataDir, "cluster/value", "original", 0o640)
+	if err := backupSettings(dataDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(dataDir, "cluster")
+	deep := live
+	for limit-16-len(deep) > 200 {
+		deep = filepath.Join(deep, strings.Repeat("d", 180))
+	}
+	deep = filepath.Join(deep, strings.Repeat("d", limit-16-len(deep)-1))
+	writeFixture(t, deep, "value", "updated", 0o640)
+	chmodFixture(t, deep, 0o555)
+	writeFixture(t, dataDir, replayScratch+"/replacement/value", "original", 0o640)
+	previous := filepath.Join(dataDir, replayScratch, "previous")
+	if err := os.Rename(live, previous); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// On a red run, put the fixture back under its reachable name.
+		if _, err := os.Lstat(previous); err == nil {
+			if err := os.Rename(previous, live); err != nil {
+				t.Error(err)
+				return
+			}
+			chmodFixture(t, deep, 0o700)
+		}
+	})
+	if err := restoreSettings(dataDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, live, "value", "original", 0o640)
+	assertAbsent(t, dataDir, replayScratch)
+	assertAbsent(t, live, strings.Repeat("d", 180))
+}
+
+func TestRestoreLeavesSearchOnlyEngineBinUntouched(t *testing.T) {
+	if uid := os.Geteuid(); uid <= 0 {
+		t.Fatalf("search-only restore must run as an ordinary user (euid=%d)", uid)
+	}
+	dataDir := t.TempDir()
+	backupDir := filepath.Join(dataDir, "app-update", "0123456789abcdef", "backup")
+	writeFixture(t, dataDir, "settings.json", "original", 0o640)
+	writeFixture(t, dataDir, "engine-bin/keep", "unrelated", 0o640)
+	engineBin := filepath.Join(dataDir, "engine-bin")
+	t.Cleanup(func() { chmodFixture(t, engineBin, 0o700) })
+	chmodFixture(t, engineBin, 0o111)
+	if err := backupSettings(dataDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, dataDir, "settings.json", "updated", 0o600)
+	if err := restoreSettings(dataDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	assertMode(t, engineBin, 0o111)
+	assertFile(t, dataDir, "settings.json", "original", 0o640)
+	assertFile(t, engineBin, "keep", "unrelated", 0o640)
+	assertAbsent(t, engineBin, replayScratch)
 }
 
 func chmodFixture(t *testing.T, path string, mode fs.FileMode) {

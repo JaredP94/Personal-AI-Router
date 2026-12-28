@@ -60,6 +60,18 @@ func openPlainDir(path string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), path), nil
 }
 
+// Open one child without following a link, irrespective of the full path length.
+func openChildDir(parent *os.File, name string) (*os.File, error) {
+	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+		return nil, nil // Files and links are not traversed.
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open restore scratch child: %w", err)
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
 func openPlainFile(path string) (*os.File, error) {
 	return openRegular(path, unix.O_RDONLY)
 }
