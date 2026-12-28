@@ -16,10 +16,16 @@ import (
 const (
 	installedAppPath = "/Applications/PAIR.app"
 	maxRecordSize    = 1 << 16
+	maxWorkers       = 32
+	maxWorkerLength  = 64
+	// Versions and worker names use unescaped ASCII. Reserve room for the
+	// maximum worker list, fixed fields, and every possible step and reason.
+	maxVersionBytes = maxRecordSize - 4096
 )
 
 var (
 	updateID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	updateWorker  = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
 	updateVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?(\+([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?$`)
 )
 
@@ -64,8 +70,16 @@ func (r Record) validate() error {
 	if !updateID.MatchString(r.ID) {
 		return errors.New("invalid update id")
 	}
-	if !updateVersion.MatchString(r.FromVersion) || !updateVersion.MatchString(r.ToVersion) {
+	if len(r.FromVersion)+len(r.ToVersion) > maxVersionBytes || !updateVersion.MatchString(r.FromVersion) || !updateVersion.MatchString(r.ToVersion) {
 		return errors.New("invalid update version")
+	}
+	if len(r.RequiredWorkers) > maxWorkers {
+		return errors.New("too many required workers")
+	}
+	for _, name := range r.RequiredWorkers {
+		if len(name) > maxWorkerLength || !updateWorker.MatchString(name) {
+			return errors.New("invalid required worker name")
+		}
 	}
 	if r.InstalledApp != installedAppPath || r.StagedApp != "/Applications/.PAIR-update-"+r.ID+".app" {
 		return errors.New("invalid app paths")
