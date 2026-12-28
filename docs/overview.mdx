@@ -36,7 +36,10 @@ These terms have specific meanings in PAIR:
 - **Cluster** — the set of nodes you have paired together. A node belongs to at
   most one cluster, and it must leave before it can join another.
 - **Engine** — the local inference server that runs models: Ollama, LM Studio,
-  or oMLX. PAIR manages engine lifecycle or adopts an existing installation.
+  or oMLX. PAIR can adopt an existing installation. Engine changes through PAIR
+  require Apple Silicon macOS on local APFS with ownership enabled, or Linux on EXT;
+  other systems, including Windows and Intel Macs, refuse these changes. See
+  [Engine Change Limits](known-issues.mdx#engine-change-limits).
   Operations vary by engine: the bundled oMLX manifest supports macOS arm64 and
   does not provide model pull/delete actions.
 - **Model** — what you prepare on each node. Nodes do not share models, so a
@@ -64,8 +67,9 @@ Running PAIR follows five steps:
    network. Discovery only finds candidates. Seeing a machine grants it nothing.
 3. **Pair.** You invite a node, and someone enters the six-digit PIN on the other
    machine. Pairing is what establishes trust between two nodes.
-4. **Prepare.** On each node, you enable an engine and download the models that
-   node should be able to serve.
+4. **Prepare.** On each node that will serve requests, run an engine and download
+   the models it should serve. Start the engine outside PAIR if the node does not
+   support engine changes through PAIR.
 5. **Serve.** Applications send requests to the local endpoint and PAIR routes
    each one.
 

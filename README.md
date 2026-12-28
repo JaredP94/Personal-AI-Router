@@ -117,6 +117,7 @@ See [Apple Silicon compatibility](docs/v1-support.mdx) for engine OS requirement
 | **Packaging targets** | Windows `.exe`; Linux `.deb`; macOS `.dmg`. Published assets vary by release; this fork's current release ships **macOS arm64 only**. For other targets, [build from source](docs/building.mdx). |
 | **Mixing nodes** | Windows, Linux, and macOS nodes can all be paired with each other |
 | **Inference engines** | Ollama, LM Studio, oMLX (Apple Silicon MLX), and llama.cpp (macOS arm64, starting with 0.10.0) |
+| **Engine changes** | Starting, stopping, installing, uninstalling, and changing engine settings through PAIR requires Apple Silicon macOS on local APFS with ownership enabled, or Linux on EXT. Other systems, including Windows and Intel Macs, refuse these changes. See [Engine Change Limits](docs/known-issues.mdx#engine-change-limits). |
 
 **PAIR running on a machine does not mean an engine will.** PAIR itself runs on
 any supported Windows, Linux, or macOS machine. Each engine sets its own requirements
