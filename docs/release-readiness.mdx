@@ -11,6 +11,22 @@ firewall setup, updates and rollback are in scope; Developer ID signing,
 notarization and new platforms are not. Evidence below applies only to the
 stated build and scenario.
 
+## PAIR 1.3.1 qualification
+
+The Apple Silicon package was built from [`9329f831`](https://github.com/JaredP94/Personal-AI-Router/commit/9329f831a65529d97b1f523c56324c6a71af7559) with Node 24.13.0 and Go 1.27.5. Service product and installer are 4.0.1; relay remains v2. Changed service component versions are `nvpair-ui-broker` 2.8.1 and `nvpair-engine-manager` 1.7.1. The staged app, ZIP and DMG passed ad hoc resource seal and executable parity checks (`verify-arm64.py`). All 15 service binaries matched `arm64`, `services/versions.json` and byte-identical parity with `service-binaries-mac-arm64.zip`. The app is ad hoc signed (no Team ID or Developer ID signature). The DMG is unsigned. Neither is notarized or stapled. SHA-256:
+
+- DMG: `6fceb9ad8df28be1b7e2319d0e6a7a6662997b02617bfaac3875a873a813da78`
+- App ZIP: `cd54a85e3b5c9c0731b9ba6a8e87deb30ec349e632fdab5991711604f5ebbdc8`
+- Service ZIP: `c90aa714baeecc207658e64f66eacababccf058b0f075314b8159766136edc68`
+
+In a disposable macOS 27.3.1 arm64 VM with no IPv4 gateway and temporary profiles, the packaged `nvpair-ui-broker` started all 13 supervised workers over JSON-RPC v2 (`broker:resync` reported `protocol: 2`, 0 restarts), handled `engine:get-installed`, `engine:intent-status` (`ok`) and `engine:repair` (`not_needed`), and shut down cleanly with zero stray processes. The packaged `nvpair-engine-manager` reported a damaged `engine-state.json` as `damaged` with `can_reset: true`, cleared it via `engine:reset-intent` and returned `ok` afterward. With a symlinked `HOME` it blocked all four engines with `recovery_action: fix_folder` without exposing local paths. All 15 packaged binaries reported their expected versions, and `nvpair-tui --help` exited `0`.
+
+No new energy or idle profile was run for `1.3.1`. The [PAIR 1.3.0 comparative profile](performance-release-summary.mdx#pair-130-comparative-profile-2026-12-28) measured `1.3.0` only.
+
+Local checks at the build commit passed: desktop suite (1,129 unit tests, typecheck, lint, dead-code, service-contracts), attribution (`licenses:check`: 296 dependencies, 54 Go modules), SPDX headers (1,811 checked, 0 missing) and Python packaging/profiling tests (138 tests). Before the version bump, the Go suites ran at `68128909` in disposable offline Linux and macOS arm64 guests: engine-manager, broker and cross-process (plain and race) passed. In the `services/tests` module, 14 tests that depend on mDNS discovery failed in the offline macOS guest, so macOS discovery is not covered by these runs. The Go service source is unchanged between that commit and the build.
+
+These checks do **not** qualify two-Mac pairing or Bonjour on `1.3.1`, live inference engines, automatic updates, clean-machine installation, quarantined Gatekeeper first open, user-profile backup/rollback rehearsal, or Windows, Linux desktop and Intel Mac runtime locking or artifacts.
+
 ## PAIR 1.3.0 qualification
 
 The Apple Silicon package was built from [`3767cdd9`](https://github.com/JaredP94/Personal-AI-Router/commit/3767cdd9044af3ca13187ec131ddd5337b1bbd11) with Node 24.13.0 and Go 1.27.5. Service product and installer are 4.0.0; relay remains v2. Changed service component versions are `nvpair-ui-broker` 2.8.0, `nvpair-engine-manager` 1.7.0 and `nvpair-tui` 1.7.0. The staged app, ZIP and DMG passed ad hoc resource seal and executable parity checks (`verify-arm64.py`). All 15 service binaries matched `arm64`, `services/versions.json` and byte-identical parity with `service-binaries-mac-arm64.zip`. The app is ad hoc signed (no Team ID or Developer ID signature). The DMG is unsigned. Neither is notarized or stapled. SHA-256:
