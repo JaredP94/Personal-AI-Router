@@ -40,23 +40,26 @@ PACKAGE_ID="com.nvidia.nvpair"
 # home from $SUDO_USER and target that instead.
 real_user="${SUDO_USER:-}"
 if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
-  target_home="$(dscl . -read "/Users/$real_user" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-  [ -n "$target_home" ] || target_home="$(eval echo "~$real_user" 2>/dev/null || true)"
+  target_uid="$(id -u "$real_user")"
+  target_home="$(dscl . -read "/Users/$real_user" NFSHomeDirectory 2>/dev/null | awk 'sub(/^NFSHomeDirectory: /, "") {print; exit}')"
 else
+  target_uid="$(id -u)"
   target_home="$HOME"
 fi
-[ -n "$target_home" ] || target_home="$HOME"
+case "$target_home" in
+  /*) ;;
+  *) echo "Could not resolve the invoking user's home directory." >&2; exit 1 ;;
+esac
 
 APP_SUPPORT="$target_home/Library/Application Support"
 
 echo "Stopping Personal AI Router processes..."
 # Keep this list in sync with MODULAR_RUNTIME_BINARIES and
 # MODULAR_BUNDLED_BINARIES in src/shared/constants/modular-binaries.ts, plus the
-# Electron app process.
+# Electron app process. The app updater is matched separately by path.
 for proc in \
   "PAIR" \
   "nvpair-tui" \
-  "nvpair-app-updater" \
   "ollama-proxy" \
   "lmstudio-proxy" \
   "omlx-proxy" \
@@ -71,10 +74,13 @@ for proc in \
   "nvpair-job-scheduler" \
   "nvpair-errors" \
   "nvpair-ui-broker"; do
-  pkill -TERM -x "$proc" 2>/dev/null || true
+  pkill -TERM -U "$target_uid" -u "$target_uid" -x "$proc" 2>/dev/null || true
 done
-# The detached updater runs as app-update/helper, not its bundled name.
-pkill -TERM -f '^/.*/Library/Application Support/Nvidia Corporation/Personal AI Router/app-update/helper (run|resume) --data-dir ' 2>/dev/null || true
+# Quote the path as ERE text for both argv[0] and --data-dir.
+updater_root="$APP_SUPPORT/Nvidia Corporation/Personal AI Router"
+updater_root_re="$(printf '%s\n' "$updater_root" | LC_ALL=C sed 's/[][\\.^$*+?(){}|]/\\&/g')"
+updater_pattern="^${updater_root_re}/app-update/helper (run|resume) --data-dir ${updater_root_re}$"
+pkill -TERM -U "$target_uid" -u "$target_uid" -f "$updater_pattern" 2>/dev/null || true
 sleep 1
 
 FW=/usr/libexec/ApplicationFirewall/socketfilterfw
@@ -102,10 +108,14 @@ fi
 echo "Removing $APP_PATH ..."
 rm -rf "$APP_PATH" 2>/dev/null || true
 # Remove staged or retained PAIR bundles, not unrelated hidden apps.
-for staged in /Applications/.PAIR-update-*.app; do
-  [[ "${staged##*/}" =~ ^\.PAIR-update-[0-9a-f]{16}\.app$ ]] || continue
-  rm -rf "$staged" 2>/dev/null || true
-done
+(
+  export LC_ALL=C
+  for staged in /Applications/.PAIR-update-*.app; do
+    [ -d "$staged" ] && [ ! -L "$staged" ] || continue
+    [[ "${staged##*/}" =~ ^\.PAIR-update-[0-9a-f]{16}\.app$ ]] || continue
+    rm -rf "$staged" 2>/dev/null || true
+  done
+)
 
 # The generated `nvpair` launcher points into the bundle we just deleted, so it
 # goes whether or not data is kept. See src/electron/nvpair-command.ts.

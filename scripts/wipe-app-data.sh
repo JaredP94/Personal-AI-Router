@@ -94,6 +94,21 @@ case "$uname_s" in
 esac
 
 HOME_DIR="${HOME:-}"
+USERNAME="${USER:-user}"
+TARGET_UID=""
+if [[ "$PLATFORM" == "darwin" ]]; then
+  if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+    USERNAME="$SUDO_USER"
+    TARGET_UID="$(id -u "$USERNAME")" || exit 1
+    HOME_DIR="$(dscl . -read "/Users/$USERNAME" NFSHomeDirectory 2>/dev/null | awk 'sub(/^NFSHomeDirectory: /, "") {print; exit}')"
+  else
+    TARGET_UID="$(id -u)" || exit 1
+  fi
+  if [[ "$HOME_DIR" != /* ]]; then
+    echo "error: could not resolve the invoking user's home directory" >&2
+    exit 1
+  fi
+fi
 if [[ -z "$HOME_DIR" ]]; then
   echo "error: HOME is unset" >&2
   exit 1
@@ -113,7 +128,6 @@ fi
 CURRENT_ROOT="$CONFIG_BASE/$APP_ORG/$APP_DATA_DIR_NAME"
 LEGACY_ROOT="$CONFIG_BASE/$APP_PREVIOUS_ORG/$APP_PREVIOUS_DATA_DIR_NAME"
 
-USERNAME="${USER:-user}"
 if command -v sha256sum >/dev/null 2>&1; then
   SCOPE="$(printf '%s' "${APP_ID}:${USERNAME}" | sha256sum | awk '{print substr($1,1,16)}')"
 elif command -v shasum >/dev/null 2>&1; then
@@ -159,10 +173,25 @@ PAIR_PROCS=(
   nvpair-job-scheduler
   nvpair-errors
   nvpair-tui
-  nvpair-app-updater
 )
-# The detached macOS updater runs under this managed path, not its bundled name.
-UPDATER_COPY_PATTERN='^/.*/Library/Application Support/Nvidia Corporation/Personal AI Router/app-update/helper (run|resume) --data-dir '
+
+# Use the same user as the data being wiped when invoked via sudo on macOS.
+user_processes() {
+  local command="$1"
+  shift
+  if [[ "$PLATFORM" == "darwin" ]]; then
+    "$command" -U "$TARGET_UID" -u "$TARGET_UID" "$@"
+  else
+    "$command" "$@"
+  fi
+}
+
+# Quote the path as ERE text for both argv[0] and --data-dir.
+updater_copy_pattern() {
+  local root_re
+  root_re="$(printf '%s\n' "$1" | LC_ALL=C sed 's/[][\\.^$*+?(){}|]/\\&/g')" || return
+  printf '^%s/app-update/helper (run|resume) --data-dir %s$\n' "$root_re" "$root_re"
+}
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] Would remove ${#TARGETS[@]} path(s):"
@@ -191,13 +220,17 @@ fi
 
 running_procs=()
 for proc in "${PAIR_PROCS[@]}"; do
-  if command -v pgrep >/dev/null 2>&1 && pgrep -x "$proc" >/dev/null 2>&1; then
+  if command -v pgrep >/dev/null 2>&1 && user_processes pgrep -x "$proc" >/dev/null 2>&1; then
     running_procs+=("$proc")
   fi
 done
 
-if [[ "$PLATFORM" == "darwin" ]] && command -v pgrep >/dev/null 2>&1 && pgrep -f "$UPDATER_COPY_PATTERN" >/dev/null 2>&1; then
-  running_procs+=("app-update/helper")
+UPDATER_COPY_PATTERN=""
+if [[ "$PLATFORM" == "darwin" ]]; then
+  UPDATER_COPY_PATTERN="$(updater_copy_pattern "$CURRENT_ROOT")" || exit 1
+  if command -v pgrep >/dev/null 2>&1 && user_processes pgrep -f "$UPDATER_COPY_PATTERN" >/dev/null 2>&1; then
+    running_procs+=("app-update/helper")
+  fi
 fi
 
 if [[ ${#running_procs[@]} -gt 0 && "$FORCE_KILL" -eq 0 ]]; then
@@ -209,10 +242,10 @@ fi
 if [[ ${#running_procs[@]} -gt 0 && "$FORCE_KILL" -eq 1 ]]; then
   echo "Stopping PAIR processes (--force-kill)..."
   for proc in "${PAIR_PROCS[@]}"; do
-    pkill -TERM -x "$proc" 2>/dev/null || true
+    user_processes pkill -TERM -x "$proc" 2>/dev/null || true
   done
   if [[ "$PLATFORM" == "darwin" ]]; then
-    pkill -TERM -f "$UPDATER_COPY_PATTERN" 2>/dev/null || true
+    user_processes pkill -TERM -f "$UPDATER_COPY_PATTERN" 2>/dev/null || true
   fi
   sleep 1
 fi
