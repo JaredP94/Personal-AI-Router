@@ -386,7 +386,7 @@ describe('staging', () => {
         await expectRejected()
     })
 
-    it.each(['Contents/MacOS/PAIR', BROKER, UPDATER])('rejects non-executable %s', async name => {
+    it.skipIf(process.platform === 'win32').each(['Contents/MacOS/PAIR', BROKER, UPDATER])('rejects non-executable %s', async name => {
         image = mount => {
             makeApp(path.join(mount, 'PAIR.app'))
             fs.chmodSync(path.join(mount, 'PAIR.app', name), 0o644)
@@ -421,9 +421,22 @@ describe('staging', () => {
         await expectRejected()
     })
 
-    it.each(['codesign', 'plutil'])('rejects when %s fails', async what => {
-        fail = (command, args) => path.basename(command) === what || args[0] === what
-        await expectRejected()
+    it.each([
+        ['hdiutil', 'opening the image'],
+        ['ditto', 'copying'],
+        ['codesign', 'checking the seal'],
+        ['plutil', "reading the app's information"]
+    ])('names the step when %s fails without leaking command output', async (tool, step) => {
+        const runWithFailure: StageHost['run'] = (command, args) =>
+            path.basename(command) === tool && (tool !== 'hdiutil' || args[0] === 'attach')
+                ? Promise.reject(new Error(SENTINEL))
+                : run(command, args)
+        const error = await expectReason(
+            stageMacApp(host({ run: runWithFailure }), RELEASE, dmg, ID), 'bad-app'
+        )
+        expect(error.message).toContain(step)
+        expect(error.message).not.toContain(SENTINEL)
+        expect(error.message).not.toContain(root)
     })
 
     it.each([

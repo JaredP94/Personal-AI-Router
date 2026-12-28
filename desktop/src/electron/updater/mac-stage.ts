@@ -254,15 +254,19 @@ async function copyFromImage(host: StageHost, dmgPath: string, staged: string): 
     const mount = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pair-dmg-'))
     let attached = false
     try {
-        await host.run('/usr/bin/hdiutil', [
-            'attach',
-            '-nobrowse',
-            '-readonly',
-            '-noautoopen',
-            '-mountpoint',
-            mount,
-            dmgPath
-        ])
+        try {
+            await host.run('/usr/bin/hdiutil', [
+                'attach',
+                '-nobrowse',
+                '-readonly',
+                '-noautoopen',
+                '-mountpoint',
+                mount,
+                dmgPath
+            ])
+        } catch (err) {
+            throw new StageError('bad-app', `Failed while opening the image: ${systemErrorCode(err)}`)
+        }
         attached = true
         // readdir, because lstat would also accept another spelling of the name.
         const source = path.join(mount, APP_NAME)
@@ -273,7 +277,7 @@ async function copyFromImage(host: StageHost, dmgPath: string, staged: string): 
         try {
             await host.run('/usr/bin/ditto', [source, staged])
         } catch (err) {
-            throw new DittoError('bad-app', `Could not copy the new app: ${systemErrorCode(err)}`)
+            throw new DittoError('bad-app', `Failed while copying the new app: ${systemErrorCode(err)}`)
         }
     } finally {
         await detach(host, mount, attached)
@@ -300,10 +304,19 @@ async function isArm64(executable: string): Promise<boolean> {
 
 async function checkStagedApp(host: StageHost, release: MacRelease, staged: string): Promise<void> {
     const bad = (why: string): StageError => new StageError('bad-app', why)
-    await host.run('/usr/bin/codesign', ['--verify', '--deep', '--strict', staged])
+    try {
+        await host.run('/usr/bin/codesign', ['--verify', '--deep', '--strict', staged])
+    } catch (err) {
+        throw bad(`Failed while checking the seal: ${systemErrorCode(err)}`)
+    }
     const plist = path.join(staged, 'Contents/Info.plist')
-    const read = async (key: string): Promise<string> =>
-        (await host.run('/usr/bin/plutil', ['-extract', key, 'raw', plist])).trim()
+    const read = async (key: string): Promise<string> => {
+        try {
+            return (await host.run('/usr/bin/plutil', ['-extract', key, 'raw', plist])).trim()
+        } catch (err) {
+            throw bad(`Failed while reading the app's information: ${systemErrorCode(err)}`)
+        }
+    }
     if ((await read('CFBundleIdentifier')) !== APP_ID) throw bad('Another app ID')
     if ((await read('CFBundleShortVersionString')) !== release.version) {
         throw bad('Another version')
