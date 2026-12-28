@@ -183,10 +183,14 @@ func openStoreEntry(dir int, name string) (*os.File, error) {
 // A peek can read either side of an atomic rename. It validates the opened
 // inode without demanding that the name still identify that version.
 func openReadStoreEntry(dir int, name string, verifyName bool) (*os.File, error) {
-	return openReadStoreEntryOnce(dir, name, verifyName, !verifyName)
+	retries := 0
+	if !verifyName {
+		retries = 16
+	}
+	return openReadStoreEntryOnce(dir, name, verifyName, retries)
 }
 
-func openReadStoreEntryOnce(dir int, name string, verifyName, retryUnlinked bool) (*os.File, error) {
+func openReadStoreEntryOnce(dir int, name string, verifyName bool, retries int) (*os.File, error) {
 	var named, opened unix.Stat_t
 	if err := unix.Fstatat(dir, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -195,8 +199,8 @@ func openReadStoreEntryOnce(dir int, name string, verifyName, retryUnlinked bool
 		return nil, namespaceError("stat store entry", err)
 	}
 	// Fstatat can also pin the old inode just before an atomic replacement.
-	if retryUnlinked && named.Nlink == 0 {
-		return openReadStoreEntryOnce(dir, name, false, false)
+	if retries > 0 && named.Nlink == 0 {
+		return openReadStoreEntryOnce(dir, name, false, retries-1)
 	}
 	if err := lockFile.validate(&named); err != nil {
 		return nil, err
@@ -206,10 +210,10 @@ func openReadStoreEntryOnce(dir int, name string, verifyName, retryUnlinked bool
 		return nil, namespaceOpenError(dir, name, "open store entry", err)
 	}
 	if err = unix.Fstat(fd, &opened); err == nil {
-		if retryUnlinked && opened.Nlink == 0 {
+		if retries > 0 && opened.Nlink == 0 {
 			// An atomic replacement can unlink the opened inode before Fstat.
 			_ = unix.Close(fd)
-			return openReadStoreEntryOnce(dir, name, false, false)
+			return openReadStoreEntryOnce(dir, name, false, retries-1)
 		}
 		err = lockFile.validate(&opened)
 	}
