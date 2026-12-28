@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"log/slog"
 	"net"
 	"path/filepath"
@@ -1021,10 +1022,19 @@ func TestUnknownLMStudioBackendMovesProxyBeforeStatusProbe(t *testing.T) {
 
 func TestUnknownCustomBackendStatusFailuresKeepRestoreGated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		parent, supported := journalFixture(t)
+		if !supported {
+			return // journalFixture verified refusal without mutation.
+		}
 		var logs lockedBuffer
 		previous := slog.Default()
+		writer, flags := log.Writer(), log.Flags()
 		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-		defer slog.SetDefault(previous)
+		defer func() {
+			slog.SetDefault(previous)
+			log.SetOutput(writer)
+			log.SetFlags(flags)
+		}()
 		proxyClient, proxyServer := net.Pipe()
 		t.Cleanup(func() {
 			_ = proxyClient.Close()
@@ -1034,7 +1044,10 @@ func TestUnknownCustomBackendStatusFailuresKeepRestoreGated(t *testing.T) {
 		go proxy.peer.Serve(nil, nil)
 		engine, engineCodec := newTestRPCWorkerPipe(t)
 
-		b := &Broker{lmstudioPortReady: make(chan struct{})}
+		b := &Broker{
+			clusterDir:        filepath.Join(parent, "cluster"),
+			lmstudioPortReady: make(chan struct{}),
+		}
 		b.setLMStudioProxy(proxy)
 		b.setEngineMgr(engine)
 
