@@ -47,7 +47,11 @@ an engine. This is separate from whether the rest of PAIR can run on that host.
   private (`0700`); it does not change ancestor permissions or check ACLs.
 - **Custom manifests and vendor destinations:** The per-engine lock under
   `engine-bin` coordinates PAIR processes sharing that folder. It does not lock
-  external vendor install paths or cover arbitrary manifest overrides.
+  external vendor install paths. Keep each engine's overrides in
+  `engines/<engine>.json`. If another valid `*.json` file there names the same
+  engine, PAIR processes do not check for each other's saved port changes.
+  PAIR manages only Ollama, LM Studio, oMLX, and llama.cpp; engines with other
+  names are refused.
 - **Downloads during uninstall:** PAIR does not drain in-flight model pulls
   before uninstall. Wait for pulls to finish, or cancel them and wait for the
   terminal result first.

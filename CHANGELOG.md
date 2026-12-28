@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Desktop and terminal offer confirmed **Repair** and **Reset on/off choices** on the owning machine. Repair clears an engine's block and saves **Off**, with restart or reinstall guidance when needed. Reset is offered only for proven damage to the choices file and forgets all four engines' saved choices. Neither action starts or stops engines or deletes models or settings.
 - Managed port moves now record the attempt before moving ports so recovery can distinguish it from an observed listener. Temporary fallback ports are not saved as configured ports.
 - Engine recovery errors explain what to do without exposing local paths. Engine changes require Apple Silicon macOS on local APFS with ownership enabled, or Linux on an EXT filesystem; other platforms and filesystems refuse the change. PAIR makes its own data and `engine-bin` folders private and refuses symlinked paths, including linked home or config folders. ACLs are not checked.
+- PAIR manages only Ollama, LM Studio, oMLX, and llama.cpp. Manifest entries with other engine names are refused.
 
 ## [1.2.0] - 2026-12-22
 

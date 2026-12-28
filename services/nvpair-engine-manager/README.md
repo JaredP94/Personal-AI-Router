@@ -28,11 +28,12 @@ Deletion reuses `engine:remote-delete-model` and authenticated ec
 engine refuses deletion with its stop-engine reason.
 
 
-A config-driven control plane for local inference engines (Ollama today;
-Intel/others via a dropped-in manifest). It manages everything about an
-engine **except serving inference**: detect, user-mode install,
-start/stop/restart, health, and config-declared actions. Adding an engine
-is a JSON manifest, not code.
+A config-driven control plane for Ollama, LM Studio, oMLX, and llama.cpp.
+Engines with other names are refused. It handles detection, user-mode install,
+start/stop/restart, health, and manifest-declared actions, not inference serving.
+Keep each engine's overrides in `engines/<engine>.json`. If another valid
+`*.json` file there names the same engine, PAIR processes do not check for each
+other's saved port changes.
 
 [llama.cpp](LLAMACPP.md) is supported on macOS arm64, pinned to b12171. Its
 macOS build is not notarized, like PAIR itself. The dedicated `llamacpp-proxy`
@@ -503,9 +504,12 @@ own data and `engine-bin` folders when owned by the current user, not on the
 home folder or other ancestors. Access control lists (ACLs) are not checked.
 Engine changes require Apple Silicon macOS on local APFS with ownership enabled,
 or Linux on an EXT filesystem. Windows, Intel Macs and other filesystems refuse
-engine changes with an explanatory reason. The `engine-bin` lock is not a lock
-on external vendor destinations or arbitrary custom manifests. Uninstall does
-not automatically drain in-flight model pulls.
+engine changes with an explanatory reason. The `engine-bin` lock does not cover
+external vendor install paths. Keep each engine's overrides in
+`engines/<engine>.json`. If another valid `*.json` file there names the same
+engine, PAIR processes do not check for each other's saved port changes.
+PAIR manages only Ollama, LM Studio, oMLX, and llama.cpp; engines with other
+names are refused. Uninstall does not automatically drain in-flight model pulls.
 
 ### Enabled-engine startup gate
 
