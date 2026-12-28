@@ -121,7 +121,10 @@ func TestIncompleteBackupIsNotRestored(t *testing.T) {
 
 func TestIncompleteBackupRefusesSymlinkParent(t *testing.T) {
 	dataDir, outside := t.TempDir(), t.TempDir()
-	backupDir := t.TempDir()
+	backupDir := filepath.Join(dataDir, "app-update", "0123456789abcdef", "backup")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	writeFixture(t, outside, "engine-state.json", "outside engine", 0o644)
 	linkFixture(t, outside, filepath.Join(backupDir, "engine-bin"))
 	if err := backupSettings(dataDir, backupDir); err == nil {
@@ -132,7 +135,7 @@ func TestIncompleteBackupRefusesSymlinkParent(t *testing.T) {
 
 func TestSymlinksAreLeftAlone(t *testing.T) {
 	dataDir, outside := t.TempDir(), t.TempDir()
-	backupDir := filepath.Join(t.TempDir(), "backup")
+	backupDir := filepath.Join(dataDir, "app-update", "0123456789abcdef", "backup")
 	writeFixture(t, outside, "settings.json", "outside", 0o644)
 	writeFixture(t, outside, "engine-state.json", "outside engine", 0o644)
 	link := filepath.Join(dataDir, "settings.json")
@@ -160,7 +163,8 @@ func TestSymlinksAreLeftAlone(t *testing.T) {
 
 func restoreFixture(t *testing.T) (dataDir, backupDir string) {
 	t.Helper()
-	dataDir, backupDir = t.TempDir(), filepath.Join(t.TempDir(), "backup")
+	dataDir = t.TempDir()
+	backupDir = filepath.Join(dataDir, "app-update", "0123456789abcdef", "backup")
 	for _, path := range sampleSettings {
 		if path != "proxy-port.json" {
 			writeFixture(t, dataDir, path, path, 0o640)

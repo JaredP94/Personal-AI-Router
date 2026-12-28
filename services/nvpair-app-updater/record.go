@@ -13,7 +13,10 @@ import (
 	"regexp"
 )
 
-const installedAppPath = "/Applications/PAIR.app"
+const (
+	installedAppPath = "/Applications/PAIR.app"
+	maxRecordSize    = 1 << 16
+)
 
 var (
 	updateID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
@@ -71,12 +74,15 @@ func (r Record) validate() error {
 }
 
 func loadRecord(dir string) (Record, error) {
+	dir = filepath.Clean(dir)
+	if err := requireRealDir(dir); err != nil {
+		return Record{}, fmt.Errorf("open update record directory: %w", err)
+	}
 	f, err := openPlainFile(filepath.Join(dir, "record.json"))
 	if err != nil {
 		return Record{}, fmt.Errorf("open update record: %w", err)
 	}
 	defer f.Close()
-	const maxRecordSize = 1 << 16
 	b, err := io.ReadAll(io.LimitReader(f, maxRecordSize+1))
 	if err != nil {
 		return Record{}, fmt.Errorf("read update record: %w", err)
@@ -99,7 +105,25 @@ func saveRecord(dir string, r Record) error {
 	if err != nil {
 		return errors.New("encode update record")
 	}
+	if len(b) > maxRecordSize {
+		return errors.New("update record exceeds size limit")
+	}
+	dir = filepath.Clean(dir)
+	if err := requireRealDir(dir); err != nil {
+		return fmt.Errorf("open update record directory: %w", err)
+	}
 	return writeDurableFile(dir, "record.json", b)
+}
+
+func requireRealDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("not a real directory")
+	}
+	return nil
 }
 
 func writeDurableFile(dir, name string, b []byte) error {

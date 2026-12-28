@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -24,6 +25,7 @@ var settingsPaths = []string{
 const (
 	manifestName   = "manifest.json"
 	completeName   = "complete"
+	restoreScratch = ".pair-settings-restore"
 	present        = "present"
 	absent         = "absent"
 	skipped        = "skipped"
@@ -41,7 +43,8 @@ type backupManifest map[string]settingSnapshot
 func backupSettings(dataDir, backupDir string) error {
 	// PAIR is stopped and the updater lock is held by the caller. Never
 	// replace a completed snapshot: recovery may already depend on it.
-	if err := prepareBackupDir(dataDir, backupDir); err != nil {
+	dataDir, backupDir = filepath.Clean(dataDir), filepath.Clean(backupDir)
+	if err := checkBackupDir(dataDir, backupDir, true); err != nil {
 		return err
 	}
 	if err := checkComplete(backupDir); err == nil {
@@ -49,7 +52,7 @@ func backupSettings(dataDir, backupDir string) error {
 		if err != nil {
 			return err
 		}
-		return syncBackupPublication(backupDir)
+		return syncBackupPublication(dataDir, backupDir)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -100,10 +103,12 @@ func backupSettings(dataDir, backupDir string) error {
 	if err := writeDurableFile(backupDir, completeName, nil); err != nil {
 		return err
 	}
-	return syncBackupPublication(backupDir)
+	return syncBackupPublication(dataDir, backupDir)
 }
 
-func prepareBackupDir(dataDir, backupDir string) error {
+// Check each component below the trusted root before accessing the next.
+// Only one helper operates here, while PAIR and its settings writers are stopped.
+func checkBackupDir(dataDir, backupDir string, create bool) error {
 	dataPath, err := filepath.Abs(dataDir)
 	if err != nil {
 		return err
@@ -116,19 +121,32 @@ func prepareBackupDir(dataDir, backupDir string) error {
 	if err != nil {
 		return err
 	}
-	if rel == "." {
-		return errors.New("backup directory overlaps settings")
+	sep := string(filepath.Separator)
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+sep) {
+		return errors.New("backup directory must be below the data directory")
+	}
+	top, _, _ := strings.Cut(rel, sep)
+	if strings.EqualFold(top, restoreScratch) {
+		return errors.New("backup directory overlaps restore scratch")
 	}
 	for _, name := range settingsPaths {
-		top, _, _ := strings.Cut(name, "/")
-		if rel == top || strings.HasPrefix(rel, top+string(filepath.Separator)) {
+		setting, _, _ := strings.Cut(name, "/")
+		if top == setting {
 			return errors.New("backup directory overlaps settings")
 		}
 	}
-	if err := os.MkdirAll(backupDir, 0o700); err != nil {
-		return err
+	dir := dataPath
+	for _, part := range strings.Split(rel, sep) {
+		dir = filepath.Join(dir, part)
+		err := requireRealDir(dir)
+		if create && errors.Is(err, os.ErrNotExist) {
+			err = os.Mkdir(dir, 0o700)
+		}
+		if err != nil {
+			return fmt.Errorf("check settings backup directory: %w", err)
+		}
 	}
-	return requirePrivateDir(backupDir)
+	return requirePrivateDir(backupPath)
 }
 
 func requirePrivateDir(dir string) error {
@@ -142,17 +160,23 @@ func requirePrivateDir(dir string) error {
 	return nil
 }
 
-func syncBackupPublication(backupDir string) error {
-	// Include the ID and app-update directories that may have been created
-	// with the snapshot. The data directory itself already exists.
-	dir := filepath.Clean(backupDir)
-	for range 4 {
+func syncBackupPublication(dataDir, backupDir string) error {
+	// Include all directories created with the snapshot, up to the trusted root.
+	root, err := filepath.Abs(dataDir)
+	if err != nil {
+		return err
+	}
+	dir, err := filepath.Abs(backupDir)
+	if err != nil {
+		return err
+	}
+	for dir != root {
 		if err := syncDirectory(dir); err != nil {
 			return err
 		}
 		dir = filepath.Dir(dir)
 	}
-	return nil
+	return syncDirectory(root)
 }
 
 func checkComplete(backupDir string) error {
@@ -310,11 +334,13 @@ func copyTree(src, dst string, modes map[string]fs.FileMode, originalModes bool)
 	// or flushing that parent's directory entries.
 	for i := len(dirs) - 1; i >= 0; i-- {
 		rel := dirs[i]
-		f, err := os.Open(filepath.Join(dst, rel))
+		f, err := openPlainDir(filepath.Join(dst, rel))
 		if err != nil {
 			return err
 		}
-		if originalModes {
+		// Leave a staged root writable for the cross-parent rename.
+		// Restore its final mode at the live name after publication.
+		if originalModes && rel != "." {
 			err = f.Chmod(modes[rel] & restorableMode)
 		}
 		if err == nil {
@@ -354,7 +380,8 @@ func restoreSettings(dataDir, backupDir string) error {
 // The hook runs after each path (including skipped paths) and its durability
 // barriers. It belongs to this call, not global state.
 func restoreSettingsWithHook(dataDir, backupDir string, afterPath func(string) error) error {
-	if err := requirePrivateDir(backupDir); err != nil {
+	dataDir, backupDir = filepath.Clean(dataDir), filepath.Clean(backupDir)
+	if err := checkBackupDir(dataDir, backupDir, false); err != nil {
 		return err
 	}
 	if err := checkComplete(backupDir); err != nil {
@@ -362,6 +389,17 @@ func restoreSettingsWithHook(dataDir, backupDir string, afterPath func(string) e
 	}
 	manifest, err := readManifest(backupDir)
 	if err != nil {
+		return err
+	}
+	if err := clearRestoreScratch(dataDir); err != nil {
+		return err
+	}
+	engineBin := filepath.Join(dataDir, "engine-bin")
+	if info, err := os.Lstat(engineBin); err == nil && info.IsDir() {
+		if err := clearRestoreScratch(engineBin); err != nil {
+			return err
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	for _, name := range settingsPaths {
@@ -405,11 +443,11 @@ func restorePath(dataDir, backupDir, name string, snap settingSnapshot) (err err
 			return err
 		}
 	}
-	scratch, err := os.MkdirTemp(parent, ".pair-settings-restore-*")
-	if err != nil {
+	scratch := filepath.Join(parent, restoreScratch)
+	if err := os.Mkdir(scratch, 0o700); err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(scratch), syncDirectory(parent)) }()
+	defer func() { err = errors.Join(err, clearRestoreScratch(parent)) }()
 	replacement := filepath.Join(scratch, "replacement")
 	if snap.State == present {
 		if err := copyTree(filepath.Join(backupDir, name), replacement, snap.Modes, true); err != nil {
@@ -429,6 +467,11 @@ func restorePath(dataDir, backupDir, name string, snap settingSnapshot) (err err
 			return err
 		}
 		if snap.State == absent || info.IsDir() || snap.Modes["."].IsDir() {
+			if info.IsDir() && info.Mode()&0o200 == 0 {
+				if err := setDirectoryMode(target, info.Mode()&restorableMode|0o200); err != nil {
+					return err
+				}
+			}
 			if err := os.Rename(target, filepath.Join(scratch, "previous")); err != nil {
 				return err
 			}
@@ -444,9 +487,64 @@ func restorePath(dataDir, backupDir, name string, snap settingSnapshot) (err err
 		if err := os.Rename(replacement, target); err != nil {
 			return err
 		}
+		if mode := snap.Modes["."]; mode.IsDir() {
+			if err := setDirectoryMode(target, mode&restorableMode); err != nil {
+				return err
+			}
+		}
 		if err := syncDirectory(scratch); err != nil {
 			return err
 		}
 	}
 	return syncDirectory(parent)
+}
+
+func clearRestoreScratch(parent string) error {
+	scratch := filepath.Join(parent, restoreScratch)
+	if err := requireRealDir(scratch); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// Flush a removal that an interrupted restore may not have synced.
+			return syncDirectory(parent)
+		}
+		return fmt.Errorf("check settings restore scratch: %w", err)
+	}
+	// On a case-insensitive volume, Lstat can also succeed for a lookalike.
+	// Only delete a directory entry with the exact reserved spelling.
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(entries, func(entry fs.DirEntry) bool { return entry.Name() == restoreScratch }) {
+		return errors.New("settings restore scratch name is not exact")
+	}
+	// Walk top down: a retired tree can contain read-only directories at
+	// any depth. Links aren't traversed or chmodded, only unlinked by RemoveAll.
+	if err := filepath.WalkDir(scratch, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil || info.Mode()&0o700 == 0o700 {
+			return err
+		}
+		return setDirectoryMode(path, info.Mode()&restorableMode|0o700)
+	}); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(scratch); err != nil {
+		return err
+	}
+	return syncDirectory(parent)
+}
+
+func setDirectoryMode(path string, mode fs.FileMode) error {
+	f, err := openPlainDir(path)
+	if err != nil {
+		return err
+	}
+	err = f.Chmod(mode)
+	if err == nil {
+		err = syncFile(f)
+	}
+	return errors.Join(err, f.Close())
 }

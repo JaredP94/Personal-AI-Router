@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -105,6 +106,71 @@ func TestLockIsExclusive(t *testing.T) {
 	}
 	defer release2()
 	assertMode(t, filepath.Join(dir, "lock"), 0o600)
+}
+
+func TestRecordAndLockRefuseLinkedUpdateDir(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	link := filepath.Join(dir, "app-update")
+	linkFixture(t, outside, link)
+	r := preparedRecord()
+	if err := saveRecord(outside, r); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadRecord(link + string(filepath.Separator)); err == nil {
+		t.Error("read record through linked update directory")
+	}
+	r.Step = "waiting-for-exit"
+	if err := saveRecord(link, r); err == nil {
+		t.Error("wrote record through linked update directory")
+	}
+	if release, _, err := acquireLock(link); err == nil {
+		if release != nil {
+			release()
+		}
+		t.Error("opened lock through linked update directory")
+	}
+	got, err := loadRecord(outside)
+	if err != nil || !reflect.DeepEqual(got, preparedRecord()) {
+		t.Errorf("outside record changed: %#v, %v", got, err)
+	}
+	assertAbsent(t, outside, "lock")
+}
+
+func TestRecordEncodedSizeLimit(t *testing.T) {
+	const limit = 1 << 16
+	dir := t.TempDir()
+	r := preparedRecord()
+	r.RequiredWorkers = []string{""}
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.RequiredWorkers[0] = strings.Repeat("x", limit-len(b))
+	if err := saveRecord(dir, r); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "record.json")
+	before, err := os.ReadFile(path)
+	if err != nil || len(before) != limit {
+		t.Fatalf("record length = %d, want %d: %v", len(before), limit, err)
+	}
+	if got, err := loadRecord(dir); err != nil || !reflect.DeepEqual(got, r) {
+		t.Fatalf("record at limit did not round-trip: %v", err)
+	}
+	r.RequiredWorkers[0] += "x"
+	if err := saveRecord(dir, r); err == nil {
+		t.Error("saved record one byte over limit")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Errorf("old record was replaced (size=%d, err=%v)", len(after), err)
+	}
+	if err := os.WriteFile(path, append(before, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadRecord(dir); err == nil {
+		t.Error("read record one byte over limit")
+	}
 }
 
 func TestRecordEnded(t *testing.T) {

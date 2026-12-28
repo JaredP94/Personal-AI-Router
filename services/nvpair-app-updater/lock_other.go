@@ -15,3 +15,5 @@ var errUnsupportedPlatform = errors.New("app update is unsupported on this platf
 func acquireLock(string) (func(), bool, error) { return nil, false, errUnsupportedPlatform }
 
 func openPlainFile(string) (*os.File, error) { return nil, errUnsupportedPlatform }
+
+func openPlainDir(string) (*os.File, error) { return nil, errUnsupportedPlatform }

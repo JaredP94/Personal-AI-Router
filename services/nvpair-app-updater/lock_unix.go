@@ -16,6 +16,10 @@ import (
 )
 
 func acquireLock(dir string) (release func(), held bool, err error) {
+	dir = filepath.Clean(dir)
+	if err := requireRealDir(dir); err != nil {
+		return nil, false, fmt.Errorf("open update lock directory: %w", err)
+	}
 	f, err := openRegular(filepath.Join(dir, "lock"), unix.O_RDWR|unix.O_CREAT)
 	if err != nil {
 		return nil, false, err
@@ -45,6 +49,15 @@ func acquireLock(dir string) (release func(), held bool, err error) {
 		return nil, false, fmt.Errorf("lock updater: %w", err)
 	}
 	return sync.OnceFunc(func() { _ = f.Close() }), false, nil
+}
+
+// Open a directory for a mode change without following a link at its name.
+func openPlainDir(path string) (*os.File, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 func openPlainFile(path string) (*os.File, error) {
