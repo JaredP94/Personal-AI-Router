@@ -9,8 +9,9 @@ import subprocess
 from pathlib import Path
 
 REPO = 'JaredP94/Personal-AI-Router'
-MAC = {'Go modules (macos-15)', 'Cross-process tests (macos-15)'}
-CI_JOBS = MAC | {'Desktop checks', 'SPDX headers', 'Go modules (ubuntu-latest)', 'Cross-process tests (ubuntu-latest)'}
+MAC = {'Go modules (macos-15)', 'Engine manager (macos-15)', 'Cross-process tests (macos-15)'}
+CI_JOBS = MAC | {'Desktop checks', 'SPDX headers', 'Go modules (ubuntu-latest)', 'Engine manager (ubuntu-latest)',
+                 'Cross-process tests (ubuntu-latest)'}
 ACQUISITION = 'The job was not acquired by Runner of type hosted even after multiple attempts'
 
 

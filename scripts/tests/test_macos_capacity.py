@@ -19,13 +19,42 @@ class CapacityTest(unittest.TestCase):
                      runner_name='', steps=[], messages=['The job was not acquired by Runner of type hosted even after multiple attempts'])
                 for i, name in enumerate(('Go modules (macos-15)', 'Cross-process tests (macos-15)'))]
         jobs.extend(dict(name=name, head_sha=self.sha, status='completed', conclusion='success')
-                    for name in ('Desktop checks', 'SPDX headers', 'Go modules (ubuntu-latest)', 'Cross-process tests (ubuntu-latest)'))
+                    for name in ('Desktop checks', 'SPDX headers', 'Go modules (ubuntu-latest)', 'Engine manager (ubuntu-latest)',
+                                 'Cross-process tests (ubuntu-latest)', 'Engine manager (macos-15)'))
         return dict(run=run, jobs=jobs)
 
     def test_only_after_retry(self):
         with self.assertRaises(ValueError):
             gate.validate(self.sha, 22, [self.attempt(1)])
         self.assertTrue(gate.validate(self.sha, 22, [self.attempt(1), self.attempt(2)]))
+
+    def engine_manager_unavailable(self, n):
+        attempt = self.attempt(n)
+        mac, cross = attempt['jobs'][:2]
+        manager = next(j for j in attempt['jobs'] if j['name'] == 'Engine manager (macos-15)')
+        manager.update(mac, name='Engine manager (macos-15)', id=3)
+        mac['conclusion'] = cross['conclusion'] = 'success'
+        return attempt
+
+    def test_engine_manager_capacity_cancellation_qualifies(self):
+        try:
+            missing = gate.validate(self.sha, 22, [self.engine_manager_unavailable(n) for n in (1, 2)])
+        except ValueError as exc:
+            self.fail(f'Engine manager cancellation should qualify: {exc}')
+        self.assertEqual(missing, ['Engine manager (macos-15)'])
+
+    def test_engine_manager_that_ran_and_failed_never_qualifies(self):
+        first, second = [self.engine_manager_unavailable(n) for n in (1, 2)]
+        mac = next(j for j in first['jobs'] if j['name'] == 'Engine manager (macos-15)')
+        mac.update(conclusion='failure', runner_id=7, runner_name='GitHub Actions 7', steps=[{'name': 'Vet engine manager'}])
+        with self.assertRaisesRegex(ValueError, r'not a hosted capacity cancellation: Engine manager \(macos-15\)'):
+            gate.validate(self.sha, 22, [first, second])
+
+    def test_engine_manager_ubuntu_check_is_required(self):
+        first, second = [self.engine_manager_unavailable(n) for n in (1, 2)]
+        second['jobs'] = [j for j in second['jobs'] if j['name'] != 'Engine manager (ubuntu-latest)']
+        with self.assertRaisesRegex(ValueError, 'attempt 2: missing expected'):
+            gate.validate(self.sha, 22, [first, second])
 
     def test_fail_closed(self):
         for field, value in [('steps', [{'name': 'setup'}]), ('runner_id', 7), ('messages', ['cancelled by user']),
