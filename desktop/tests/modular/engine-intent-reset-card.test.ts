@@ -61,6 +61,21 @@ describe('engine intent reset card', () => {
         expect(resetButton(container)).toBeUndefined()
     })
 
+    it('does not reopen the confirmation when Reset becomes available again', async () => {
+        getIntentStatus
+            .mockResolvedValueOnce({ state: 'damaged', canReset: true })
+            .mockRejectedValueOnce(new Error('Disconnected'))
+            .mockResolvedValueOnce({ state: 'damaged', canReset: true })
+        await render()
+        act(() => resetButton(container)?.click())
+        expect(document.querySelector('dialog[open]')).not.toBeNull()
+        await act(async () => useErrorsStore.getState().addLocalError('Disconnected'))
+        expect(document.querySelector('dialog[open]')).toBeNull()
+        await act(async () => useErrorsStore.getState().addLocalError('Reconnected'))
+        expect(resetButton(container)).toBeDefined()
+        expect(document.querySelector('dialog[open]')).toBeNull()
+    })
+
     it('requires confirmation and refreshes after resetting damaged choices', async () => {
         getIntentStatus
             .mockResolvedValueOnce({

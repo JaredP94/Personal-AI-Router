@@ -6,6 +6,7 @@ import { Button, Flex, Stack, Switch, Text } from '@nvidia/foundations-react-cor
 import { Check, ContentCopy, ExpandMore, OpenInNew } from '@/ui/components/icons'
 import type { BackendInfo } from '@/ui/types/engine-info'
 import type { PlatformDisplayName } from '@/shared/types/platform'
+import { canInstallEngine } from '@/shared/utils/engines'
 import { InstallButton } from './InstallButton'
 import { DismissibleTooltip } from '@/ui/components/DismissibleTooltip/DismissibleTooltip'
 import {
@@ -251,7 +252,7 @@ export function BackendHeader({
                 })()}
 
             {canInstall &&
-                (!backend.blocked || backend.recoveryAction === 'reinstall') &&
+                canInstallEngine(backend) &&
                 !isUnavailable &&
                 !isTransitioning &&
                 backend.processStatus === 'not-installed' && (

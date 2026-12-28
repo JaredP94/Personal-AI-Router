@@ -3,6 +3,7 @@
 
 import { EnabledEngineTypes, EngineDisplayNames } from '@/shared/constants/engines'
 import { EngineType } from '@/shared/types/engines'
+import { canInstallEngine } from '@/shared/utils/engines'
 import { useEngineStatusStore } from '@/ui/stores/engine-status.store'
 import { useConnectionStore } from '@/ui/stores/connection.store'
 import { useNodesStore } from '@/ui/stores/nodes.store'
@@ -51,7 +52,9 @@ export default function NodeEnginesInline({ nodeId }: { nodeId: string }) {
                 {
                     type,
                     name: EngineDisplayNames[type],
-                    status: backend.processStatus
+                    status: backend.processStatus,
+                    blocked: backend.blocked,
+                    recoveryAction: backend.recoveryAction
                 }
             ]
         })
@@ -85,6 +88,13 @@ export default function NodeEnginesInline({ nodeId }: { nodeId: string }) {
                     b.status === 'stopping'
 
                 if (b.status === 'not-installed' && !pending) {
+                    if (!canInstallEngine(b)) {
+                        return (
+                            <Text key={b.name} kind="body/regular/sm" className="shrink-0">
+                                {b.name}
+                            </Text>
+                        )
+                    }
                     return (
                         <Button
                             key={b.name}

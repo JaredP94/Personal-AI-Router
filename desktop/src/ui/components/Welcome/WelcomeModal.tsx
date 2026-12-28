@@ -89,8 +89,7 @@ export function WelcomeModal({ open, onOpenChange, selfId }: WelcomeModalProps) 
 
     const isEngineInstallable = useCallback(
         (t: EngineType) => {
-            const status = statusByNode.get(selfId)?.get(t)?.processStatus
-            return isWelcomeEngineInstallable(status)
+            return isWelcomeEngineInstallable(statusByNode.get(selfId)?.get(t))
         },
         [statusByNode, selfId]
     )

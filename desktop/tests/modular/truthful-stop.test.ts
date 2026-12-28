@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { JsonValue } from '@/shared/types/json'
 
 const mocks = vi.hoisted(() => ({
     state: {
         getSelfId: vi.fn(() => 'local-node'),
         beginLocalEngineOp: vi.fn(),
         clearPendingEngineOp: vi.fn(),
+        getLocalEngineRevision: vi.fn(() => 0),
         applyEngineManagerStatus: vi.fn()
     },
     supervisor: {
@@ -91,6 +93,9 @@ describe('local engine recovery handlers', () => {
 })
 
 describe('truthful local stop', () => {
+    beforeEach(() => {
+        vi.clearAllMocks()
+    })
     it('observes a rejected stop, clears pending state, and reports the error', async () => {
         mocks.state.getSelfId.mockReturnValue('local-node')
         mocks.supervisor.hasProcess.mockReturnValue(true)
@@ -128,5 +133,35 @@ describe('truthful local stop', () => {
         await vi.waitFor(() =>
             expect(mocks.state.applyEngineManagerStatus).toHaveBeenCalledWith(refreshed)
         )
+    })
+
+    it('ignores a late Stop refresh when a newer lifecycle operation starts', async () => {
+        const toggle = () =>
+            handleServiceBridgeInvoke('engine:command', {
+                command: 'toggle',
+                engineType: 'lm-studio',
+                nodeId: 'local-node'
+            })
+        let resolveRefresh: (value: JsonValue) => void = () => {}
+        const refresh = new Promise<JsonValue>(resolve => {
+            resolveRefresh = resolve
+        })
+        mocks.supervisor.callProcess
+            .mockResolvedValueOnce({ running: true })
+            .mockReturnValueOnce(refresh)
+            .mockResolvedValueOnce({ running: false })
+        mocks.state.getLocalEngineRevision.mockReturnValue(1)
+
+        await toggle()
+        await vi.waitFor(() => expect(mocks.supervisor.sendProcess).toHaveBeenCalledOnce())
+        mocks.supervisor.sendProcess.mock.calls[0][3]('intent write failed', true)
+        await toggle()
+        await vi.waitFor(() =>
+            expect(mocks.state.beginLocalEngineOp).toHaveBeenLastCalledWith('lm-studio', 'starting')
+        )
+        mocks.state.getLocalEngineRevision.mockReturnValue(2)
+        resolveRefresh({ engine: 'lmstudio', running: false, blocked: true })
+        await refresh
+        expect(mocks.state.applyEngineManagerStatus).not.toHaveBeenCalled()
     })
 })

@@ -178,9 +178,15 @@ async function toggleLocalEngine(engine: string, engineType: EngineType): Promis
                 if (running) {
                     // Stop can fail after stopping the process (for example if
                     // persisting the off intent failed). Ask for fresh facts.
+                    const state = getModularBridgeState()
+                    const revision = state.getLocalEngineRevision(engineType)
                     void supervisor
                         .callProcess('broker', 'engine:status', { engine })
-                        .then(status => getModularBridgeState().applyEngineManagerStatus(status))
+                        .then(status => {
+                            if (state.getLocalEngineRevision(engineType) === revision) {
+                                state.applyEngineManagerStatus(status)
+                            }
+                        })
                         .catch(() => {})
                 }
             },

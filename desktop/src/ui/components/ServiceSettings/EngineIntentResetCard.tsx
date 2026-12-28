@@ -33,6 +33,10 @@ export default function EngineIntentResetCard() {
     }, [errors, refresh])
 
     const canReset = intentStatus?.state === 'damaged' && intentStatus.canReset
+    useEffect(() => {
+        if (!canReset) setConfirmOpen(false)
+    }, [canReset])
+
     const handleReset = async () => {
         if (!canReset || resetting) return
         setResetting(true)

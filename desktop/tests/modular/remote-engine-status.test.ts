@@ -89,7 +89,10 @@ describe('remote engine status', () => {
                     installed: true,
                     running: false,
                     healthy: false,
-                    port: 1235
+                    port: 1235,
+                    blocked: true,
+                    block_reason: 'Repair on this node.',
+                    recovery_action: 'repair'
                 }
             ]
         })
@@ -104,6 +107,9 @@ describe('remote engine status', () => {
         ).toMatchObject({
             processStatus: 'stopped',
             enginePort: 1235,
+            blocked: true,
+            blockReason: 'Repair on this node.',
+            recoveryAction: 'repair',
             // The proxy remains discoverable even though the engine behind it is stopped.
             proxyPort: 1234
         })

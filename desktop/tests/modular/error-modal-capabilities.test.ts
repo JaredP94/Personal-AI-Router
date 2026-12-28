@@ -9,7 +9,11 @@ import { ErrorModal } from '@/ui/components/ErrorModal'
 import { useErrorsStore } from '@/ui/stores/errors.store'
 import { useEngineStatusStore } from '@/ui/stores/engine-status.store'
 import { noEngineCapabilities } from '@/shared/utils/engines'
-import type { EngineCapabilityFlags, EngineType } from '@/shared/types/engines'
+import type {
+    EngineCapabilityFlags,
+    EngineRecoveryAction,
+    EngineType
+} from '@/shared/types/engines'
 
 let container: HTMLDivElement
 let root: Root
@@ -18,7 +22,12 @@ const install = vi.fn()
 const uninstall = vi.fn()
 const toggle = vi.fn()
 
-function report(nodeId: string, engineType: EngineType, capabilities: EngineCapabilityFlags): void {
+function report(
+    nodeId: string,
+    engineType: EngineType,
+    capabilities: EngineCapabilityFlags,
+    recoveryAction?: EngineRecoveryAction
+): void {
     const statusByNode = new Map(useEngineStatusStore.getState().statusByNode)
     statusByNode.set(
         nodeId,
@@ -31,7 +40,9 @@ function report(nodeId: string, engineType: EngineType, capabilities: EngineCapa
                     processStatus: 'running',
                     enginePort: 1234,
                     proxyPort: 54301,
-                    capabilities
+                    capabilities,
+                    blocked: recoveryAction !== undefined,
+                    recoveryAction
                 }
             ]
         ])
@@ -133,6 +144,15 @@ describe('ErrorModal retry capability gates', () => {
         render('pull')
         expect(retry()).toBeUndefined()
         expect(pullModel).not.toHaveBeenCalled()
+    })
+
+    it('hides install Retry for a blocked engine unless it needs reinstall', () => {
+        const flags = { ...noEngineCapabilities(), install: true }
+        report('peer', 'ollama', flags, 'repair')
+        render('install')
+        expect(retry()).toBeUndefined()
+        report('peer', 'ollama', flags, 'reinstall')
+        expect(retry()).toBeDefined()
     })
 
     for (const operation of ['pull', 'install', 'uninstall']) {

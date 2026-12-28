@@ -33,9 +33,15 @@ function engineStatus(
 describe('first launch', () => {
     it('never treats an unknown or existing engine as an install target', () => {
         expect(isWelcomeEngineInstallable(undefined)).toBe(false)
-        expect(isWelcomeEngineInstallable('running')).toBe(false)
-        expect(isWelcomeEngineInstallable('stopped')).toBe(false)
-        expect(isWelcomeEngineInstallable('not-installed')).toBe(true)
+        expect(isWelcomeEngineInstallable(engineStatus('ollama', 'running'))).toBe(false)
+        expect(isWelcomeEngineInstallable(engineStatus('ollama', 'stopped'))).toBe(false)
+        expect(isWelcomeEngineInstallable(engineStatus('ollama', 'not-installed'))).toBe(true)
+    })
+
+    it('offers Welcome installation on a blocked engine only for reinstall recovery', () => {
+        const status = { ...engineStatus('ollama', 'not-installed'), blocked: true }
+        expect(isWelcomeEngineInstallable({ ...status, recoveryAction: 'repair' })).toBe(false)
+        expect(isWelcomeEngineInstallable({ ...status, recoveryAction: 'reinstall' })).toBe(true)
     })
 
     it('waits for every local welcome-engine status before onboarding', () => {

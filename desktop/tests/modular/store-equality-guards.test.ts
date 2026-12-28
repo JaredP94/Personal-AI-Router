@@ -118,6 +118,23 @@ describe('renderer store equality guards', () => {
         expect(useEngineStatusStore.getState().getStatus('node-1', 'ollama').processStatus).toBe(
             'stopped'
         )
+        const stopped = useEngineStatusStore.getState().statusByNode
+        onStateChanged({
+            nodeId: 'node-1',
+            engineType: 'ollama',
+            status: statusFixture({
+                processStatus: 'stopped',
+                blocked: true,
+                blockReason: 'Use Repair.',
+                recoveryAction: 'repair'
+            })
+        })
+        expect(useEngineStatusStore.getState().statusByNode).not.toBe(stopped)
+        expect(useEngineStatusStore.getState().getStatus('node-1', 'ollama')).toMatchObject({
+            blocked: true,
+            blockReason: 'Use Repair.',
+            recoveryAction: 'repair'
+        })
     })
 
     it('keeps identical engine model patches from creating new store references', async () => {

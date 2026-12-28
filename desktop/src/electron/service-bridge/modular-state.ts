@@ -114,6 +114,8 @@ interface EnginePresence {
     version: string | null
 }
 
+type EngineRecovery = Pick<EngineStatusData, 'blocked' | 'blockReason' | 'recoveryAction'>
+
 /**
  * Authoritative install/run facts for a remote peer's engine, read from that
  * peer's cluster-scoped `ec` control surface via `engine:remote-get-installed`
@@ -123,8 +125,6 @@ interface EnginePresence {
  * and the configured server port (present even while stopped). Only available
  * for clustered, reachable peers; when absent we fall back to presence.
  */
-type EngineRecovery = Pick<EngineStatusData, 'blocked' | 'blockReason' | 'recoveryAction'>
-
 interface RemoteEngineFacts {
     recovery: EngineRecovery
     installed: boolean
@@ -890,10 +890,6 @@ function pendingEngineOpIdleTimeoutMs(status: EngineProcessStatus): number {
     return status === 'installing' ? INSTALL_PENDING_OP_IDLE_TIMEOUT_MS : PENDING_OP_IDLE_TIMEOUT_MS
 }
 
-/**
- * Map a `nvpair-engine-manager` engine identifier onto our closed `EngineType`
- * union. The engine-manager uses `lmstudio`; we use `lm-studio`.
- */
 function isEngineRecoveryAction(value: JsonValue | undefined): value is EngineRecoveryAction {
     return (
         value === 'repair' ||
@@ -914,6 +910,10 @@ function parseEngineRecovery(obj: JsonObject): EngineRecovery {
     }
 }
 
+/**
+ * Map a `nvpair-engine-manager` engine identifier onto our closed `EngineType`
+ * union. The engine-manager uses `lmstudio`; we use `lm-studio`.
+ */
 function engineManagerEngineType(name: string): EngineType | null {
     const normalized = name === 'lmstudio' ? 'lm-studio' : name
     return isEngineType(normalized) ? normalized : null
@@ -1711,6 +1711,7 @@ class ModularBridgeState {
      * change, terminal progress, or matching error), with a safety timer.
      */
     private pendingEngineOps = new Map<EngineType, EngineProcessStatus>()
+    private localEngineRevisions = new Map<EngineType, number>()
     private pendingOpTimers = new Map<EngineType, ReturnType<typeof setTimeout>>()
     /**
      * Optimistic transitional status for a remote peer while a user-initiated
@@ -2231,6 +2232,7 @@ class ModularBridgeState {
         const engineType = engineManagerEngineType(stringValue(obj.engine))
         if (!engineType) return
 
+        this.bumpLocalEngineRevision(engineType)
         this.engineManagerFacts.set(engineType, {
             recovery: parseEngineRecovery(obj),
             installed: booleanValue(obj.installed),
@@ -2255,6 +2257,7 @@ class ModularBridgeState {
      */
     beginLocalEngineOp(engineType: EngineType, status: EngineProcessStatus): void {
         if (!this.selfId) return
+        this.bumpLocalEngineRevision(engineType)
         this.pendingEngineOps.set(engineType, status)
         this.armPendingOpTimer(engineType, status)
         this.emitLocalEngineStatus(engineType)
@@ -2283,6 +2286,15 @@ class ModularBridgeState {
      */
     clearPendingEngineOp(engineType: EngineType): void {
         this.clearLocalEngineOp(engineType)
+    }
+
+    /** Revision used to discard a Stop-error refresh superseded by newer local state. */
+    getLocalEngineRevision(engineType: EngineType): number {
+        return this.localEngineRevisions.get(engineType) ?? 0
+    }
+
+    private bumpLocalEngineRevision(engineType: EngineType): void {
+        this.localEngineRevisions.set(engineType, this.getLocalEngineRevision(engineType) + 1)
     }
 
     private armPendingOpTimer(engineType: EngineType, status: EngineProcessStatus): void {
@@ -2975,6 +2987,7 @@ class ModularBridgeState {
         // started outside our UI (backend auto-resume) — so the progress line
         // renders. The UI only shows progress when processStatus is transitional.
         if (this.pendingEngineOps.get(engineType) !== 'installing') {
+            this.bumpLocalEngineRevision(engineType)
             this.pendingEngineOps.set(engineType, 'installing')
             this.emitLocalEngineStatus(engineType)
         }

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { canInstallEngine } from '@/shared/utils/engines'
 import type { ServiceError } from '@/shared/types/errors'
 import type { EngineProcessStatus, EngineStatusData, EngineType } from '@/shared/types/engines'
 
@@ -11,8 +12,8 @@ export function isWelcomeEngineInstalled(status: EngineProcessStatus | undefined
 }
 
 /** Unknown means the authoritative engine snapshot has not identified this engine yet. */
-export function isWelcomeEngineInstallable(status: EngineProcessStatus | undefined): boolean {
-    return status === 'not-installed'
+export function isWelcomeEngineInstallable(status: EngineStatusData | undefined): boolean {
+    return status?.processStatus === 'not-installed' && canInstallEngine(status)
 }
 
 export function areWelcomeEnginesInstalled(

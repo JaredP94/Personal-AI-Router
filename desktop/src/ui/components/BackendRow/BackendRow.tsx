@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Divider, Stack, Text } from '@nvidia/foundations-react-core'
 import type { BackendInfo } from '@/ui/types/engine-info'
 import type { EngineProcessStatus } from '@/shared/types/engines'
@@ -61,7 +61,17 @@ export function BackendRow({
     const [confirmUninstall, setConfirmUninstall] = useState(false)
     const [confirmRepair, setConfirmRepair] = useState(false)
     const [repairing, setRepairing] = useState(false)
-    const [repairMessage, setRepairMessage] = useState('')
+    const [repairReceipt, setRepairReceipt] = useState<{ message: string }>()
+    const previousReceipt = useRef(repairReceipt)
+    const receiptRevision = useRef(0)
+    useEffect(() => {
+        // Keep a newly settled receipt even if Repair itself changed the status.
+        // A status change with the same receipt means the receipt has gone stale.
+        if (repairReceipt && repairReceipt === previousReceipt.current) {
+            setRepairReceipt(undefined)
+        }
+        previousReceipt.current = repairReceipt
+    }, [backend.processStatus, backend.recoveryAction, repairReceipt])
     const reported =
         useEngineStatusStore(
             state => state.statusByNode.get(nodeId)?.get(backend.type)?.capabilities
@@ -151,32 +161,46 @@ export function BackendRow({
     const nodeOs = useNodesStore(state => state.nodes.get(nodeId)?.os)
     const targetOs = nodeOs ?? window.windowApi.platform
 
+    const clearRepairReceipt = useCallback(() => {
+        receiptRevision.current++
+        setRepairReceipt(undefined)
+    }, [])
+
     const handleToggle = useCallback(() => {
+        clearRepairReceipt()
         window.pairApi.engines.toggle(backend.type, nodeId)
-    }, [backend.type, nodeId])
+    }, [backend.type, nodeId, clearRepairReceipt])
 
     const handleInstall = useCallback(() => {
+        clearRepairReceipt()
         window.pairApi.engines.install(backend.type, nodeId)
-    }, [backend.type, nodeId])
+    }, [backend.type, nodeId, clearRepairReceipt])
 
     const canRepair = isLocalNode && displayBackend.recoveryAction === 'repair'
+    useEffect(() => {
+        if (!canRepair) setConfirmRepair(false)
+    }, [canRepair])
+
     const handleRepair = async () => {
         if (!canRepair || repairing) return
         setRepairing(true)
-        setRepairMessage('')
+        clearRepairReceipt()
+        const revision = receiptRevision.current
         try {
             const reply = await window.pairApi.engines.repair(backend.type)
-            setRepairMessage(reply.message)
+            if (revision === receiptRevision.current) setRepairReceipt({ message: reply.message })
         } catch (err) {
-            setRepairMessage(getErrorString(err))
+            if (revision === receiptRevision.current)
+                setRepairReceipt({ message: getErrorString(err) })
         } finally {
             setRepairing(false)
         }
     }
 
     const handleUninstall = useCallback(() => {
+        clearRepairReceipt()
         window.pairApi.engines.uninstall(backend.type, nodeId)
-    }, [backend.type, nodeId])
+    }, [backend.type, nodeId, clearRepairReceipt])
 
     const requestUninstall = useCallback(() => {
         setConfirmUninstall(true)
@@ -248,9 +272,9 @@ export function BackendRow({
                             Repair
                         </Button>
                     )}
-                    {repairMessage && (
+                    {repairReceipt?.message && (
                         <Text kind="body/regular/sm" role="status" className="mt-2">
-                            {repairMessage}
+                            {repairReceipt.message}
                         </Text>
                     )}
                     {backend.type === 'llamacpp' && (

@@ -9,9 +9,9 @@ import { pullErrorGuidance } from '@/ui/utils/pull-error-guidance'
 import { InlineErrorBanner } from './InlineErrorBanner'
 import { useErrorsStore } from '@/ui/stores/errors.store'
 import { useNodesStore } from '@/ui/stores/nodes.store'
-import { isEngineType, noEngineCapabilities } from '@/shared/utils/engines'
+import { canInstallEngine, isEngineType, noEngineCapabilities } from '@/shared/utils/engines'
 import { useEngineStatusStore } from '@/ui/stores/engine-status.store'
-import type { EngineCapabilityFlags } from '@/shared/types/engines'
+import type { EngineStatusData } from '@/shared/types/engines'
 import type { ServiceError } from '@/shared/types/errors'
 import type { NodeItem } from '@/shared/types/nodes'
 
@@ -102,14 +102,20 @@ function bannerStatus(severity: ServiceError['severity']): 'info' | 'warning' | 
  * `null` (no button) when the action isn't `retry` or the error lacks the
  * engine/node/model context needed to re-dispatch.
  */
-function buildRetry(error: ServiceError, reported: EngineCapabilityFlags): (() => void) | null {
+function buildRetry(
+    error: ServiceError,
+    status: EngineStatusData | undefined
+): (() => void) | null {
     if (error.action !== 'retry') return null
     const { engineType, nodeId, operation, modelName } = error
     if (!engineType || !isEngineType(engineType) || !nodeId) return null
     const engines = window.pairApi.engines
+    const reported = status?.capabilities ?? noEngineCapabilities()
     switch (operation) {
         case 'install':
-            return reported.install ? () => engines.install(engineType, nodeId) : null
+            return status && reported.install && canInstallEngine(status)
+                ? () => engines.install(engineType, nodeId)
+                : null
         case 'uninstall':
             return reported.uninstall ? () => engines.uninstall(engineType, nodeId) : null
         case 'start':
@@ -171,13 +177,12 @@ function ErrorBanner({
     const showNodePrefix = Boolean(error.nodeId) && !hideNodePrefix
     const displayMessage = formatErrorMessage(error, nodeLabel, showNodePrefix)
     const severity = bannerStatus(error.severity)
-    const reported =
-        useEngineStatusStore(state =>
-            error.nodeId && error.engineType && isEngineType(error.engineType)
-                ? state.statusByNode.get(error.nodeId)?.get(error.engineType)?.capabilities
-                : undefined
-        ) ?? noEngineCapabilities()
-    const retry = buildRetry(error, reported)
+    const status = useEngineStatusStore(state =>
+        error.nodeId && error.engineType && isEngineType(error.engineType)
+            ? state.statusByNode.get(error.nodeId)?.get(error.engineType)
+            : undefined
+    )
+    const retry = buildRetry(error, status)
 
     return (
         <InlineErrorBanner severity={severity} message={displayMessage}>
