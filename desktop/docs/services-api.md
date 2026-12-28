@@ -38,7 +38,9 @@
 - ⚠️ nvpair-engine-manager → engine:remote-preview-load-profile
 - ⚠️ nvpair-engine-manager → engine:remote-preview-settings
 - ⚠️ nvpair-engine-manager → engine:restart
+- ⚠️ nvpair-engine-manager → engine:saved-port
 - ⚠️ nvpair-engine-manager → internal:cancel-set-port
+- ⚠️ nvpair-engine-manager → internal:resolve-managed-port
 - ⚠️ nvpair-engine-manager → internal:set-port
 - ⚠️ nvpair-engine-manager → internal:set-reserved-port
 - ⚠️ nvpair-job-scheduler → scheduler:get-interval
@@ -180,6 +182,7 @@
 | `engine:inspect-updates` | request (we call) | ➖ ignored |
 | `engine:install` | request (we call) | ✅ yes |
 | `engine:install-tool` | request (we call) | ✅ yes |
+| `engine:intent-status` | request (we call) | ✅ yes |
 | `engine:logs` | request (we call) | ⚠️ not called |
 | `engine:model-catalog` | request (we call) | ✅ yes |
 | `engine:models` | request (we call) | ✅ yes |
@@ -202,7 +205,10 @@
 | `engine:remote-start` | request (we call) | ✅ yes |
 | `engine:remote-stop` | request (we call) | ✅ yes |
 | `engine:remote-unload-model` | request (we call) | ✅ yes |
+| `engine:repair` | request (we call) | ✅ yes |
+| `engine:reset-intent` | request (we call) | ✅ yes |
 | `engine:restart` | request (we call) | ⚠️ not called |
+| `engine:saved-port` | request (we call) | ⚠️ not called |
 | `engine:set-port` | request (we call) | ✅ yes |
 | `engine:start` | request (we call) | ✅ yes |
 | `engine:status` | request (we call) | ✅ yes |
@@ -210,6 +216,7 @@
 | `engine:uninstall` | request (we call) | ✅ yes |
 | `error` | request (we call) | ✅ yes |
 | `internal:cancel-set-port` | request (we call) | ⚠️ not called |
+| `internal:resolve-managed-port` | request (we call) | ⚠️ not called |
 | `internal:set-port` | request (we call) | ⚠️ not called |
 | `internal:set-reserved-port` | request (we call) | ⚠️ not called |
 
@@ -333,6 +340,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `engine:get-installed` | request (TUI sends) | ✅ yes |
 | `engine:get-settings` | request (TUI sends) | ✅ yes |
 | `engine:install` | request (TUI sends) | ✅ yes |
+| `engine:intent-status` | request (TUI sends) | ✅ yes |
 | `engine:model-catalog` | request (TUI sends) | ✅ yes |
 | `engine:models` | request (TUI sends) | ✅ yes |
 | `engine:preview-settings` | request (TUI sends) | ✅ yes |
@@ -340,9 +348,12 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `engine:remote-delete-model` | request (TUI sends) | ✅ yes |
 | `engine:remote-get-installed` | request (TUI sends) | ✅ yes |
 | `engine:remote-pull-model` | request (TUI sends) | ✅ yes |
+| `engine:repair` | request (TUI sends) | ✅ yes |
+| `engine:reset-intent` | request (TUI sends) | ✅ yes |
 | `engine:restart` | request (TUI sends) | ⚠️ not called |
 | `engine:set-port` | request (TUI sends) | ✅ yes |
 | `engine:start` | request (TUI sends) | ✅ yes |
+| `engine:status` | request (TUI sends) | ✅ yes |
 | `engine:stop` | request (TUI sends) | ✅ yes |
 | `engine:subscribe` | request (TUI sends) | ✅ yes |
 | `engine:uninstall` | request (TUI sends) | ✅ yes |

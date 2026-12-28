@@ -6,7 +6,8 @@ import type {
     EngineSource,
     ModelItemStatus,
     ModelExpiry,
-    EngineProcessStatus
+    EngineProcessStatus,
+    EngineRecoveryAction
 } from '@/shared/types/engines'
 
 export interface ModelItem {
@@ -59,6 +60,9 @@ export interface BackendInfo {
     source: EngineSource
     /** Whether the inference process (e.g. ollama serve) is running */
     processStatus: EngineProcessStatus
+    blocked?: boolean
+    blockReason?: string
+    recoveryAction?: EngineRecoveryAction
     /** Server port the inference process listens on (null if process is stopped) */
     port: number | null
     /** PAIR proxy port -- always running when the backend is installed */

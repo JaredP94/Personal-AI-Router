@@ -39,13 +39,18 @@ export default function NodeEngineSettings({
     const engineFingerprint = useEngineStatusStore(state => {
         const nodeStatuses = state.statusByNode.get(nodeId)
         if (!nodeStatuses) return ''
-        const parts: string[] = []
-        for (const [type, s] of nodeStatuses) {
-            parts.push(
-                `${type}:${s.processStatus}:${s.enginePort ?? ''}:${s.proxyPort ?? ''}:${s.installedVersion ?? ''}`
-            )
-        }
-        return parts.join('|')
+        return JSON.stringify(
+            Array.from(nodeStatuses, ([type, s]) => [
+                type,
+                s.processStatus,
+                s.enginePort,
+                s.proxyPort,
+                s.installedVersion,
+                s.blocked,
+                s.blockReason,
+                s.recoveryAction
+            ])
+        )
     })
     const modelsFingerprint = useEngineModelsStore(state => {
         let fp = ''
@@ -93,7 +98,10 @@ export default function NodeEngineSettings({
                     models: models.models,
                     docsUrl: EngineDefaultLinks[type]?.docsUrl,
                     installUrl: EngineDefaultLinks[type]?.installUrl,
-                    installedVersion: status.installedVersion
+                    installedVersion: status.installedVersion,
+                    blocked: status.blocked,
+                    blockReason: status.blockReason,
+                    recoveryAction: status.recoveryAction
                 },
                 statusKnown
             }

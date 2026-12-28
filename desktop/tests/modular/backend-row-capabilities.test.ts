@@ -54,8 +54,17 @@ const backend: BackendInfo = {
 let container: HTMLDivElement
 let root: Root
 const install = vi.fn()
+const repair = vi.fn()
 
-function render(flags: EngineCapabilityFlags | null, installed = true): void {
+function button(label: string, within: ParentNode = container): HTMLButtonElement | undefined {
+    return Array.from(within.querySelectorAll('button')).find(b => b.textContent === label)
+}
+
+function render(
+    flags: EngineCapabilityFlags | null,
+    installed = true,
+    overrides: Partial<BackendInfo> = {}
+): void {
     act(() => {
         useEngineStatusStore.setState({
             statusByNode: flags
@@ -81,7 +90,11 @@ function render(flags: EngineCapabilityFlags | null, installed = true): void {
         })
         root.render(
             createElement(BackendRow, {
-                backend: { ...backend, processStatus: installed ? 'stopped' : 'not-installed' },
+                backend: {
+                    ...backend,
+                    processStatus: installed ? 'stopped' : 'not-installed',
+                    ...overrides
+                },
                 nodeId: 'local',
                 statusKnown: true
             })
@@ -129,9 +142,16 @@ describe('BackendRow reported capability gates', () => {
 
     beforeEach(() => {
         vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+        HTMLDialogElement.prototype.showModal = function showModal() {
+            this.open = true
+        }
+        HTMLDialogElement.prototype.close = function close() {
+            this.open = false
+        }
         vi.stubGlobal('pairApi', {
             engines: {
                 install,
+                repair,
                 getSettings: () => new Promise<EngineSettingsSnapshot>(() => {}),
                 onSettingsChanged: () => () => {},
                 onSettingsDisconnected: () => () => {}
@@ -152,6 +172,32 @@ describe('BackendRow reported capability gates', () => {
         useConnectionStore.setState({ selfId: null, connected: false })
         useEngineSettingsStore.setState({ entries: {} })
         vi.unstubAllGlobals()
+    })
+
+    it('shows the block, gates Install, and keeps Stop enabled', () => {
+        const block: Partial<BackendInfo> = { blocked: true, blockReason: 'Restart the computer.' }
+        render(supported, false, { ...block, recoveryAction: 'restart_computer' })
+        expect(container.textContent).toContain('Restart the computer.')
+        expect(button('Install')).toBeUndefined()
+        render(supported, false, { ...block, recoveryAction: 'reinstall' })
+        expect(button('Install')?.disabled).toBe(false)
+        render(supported, true, { ...block, processStatus: 'running' })
+        const stop = container.querySelector<HTMLButtonElement>('[aria-label="Stop Ollama"]')
+        expect(stop?.disabled).toBe(false)
+    })
+
+    it('sends Repair only after confirmation and shows the reply', async () => {
+        repair.mockResolvedValueOnce({ message: 'Engine repaired.' })
+        render(supported, false, { blocked: true, recoveryAction: 'repair' })
+        act(() => button('Repair')?.click())
+        expect(repair).not.toHaveBeenCalled()
+        const dialog = document.querySelector('dialog[open]')
+        expect(dialog?.textContent).toContain('will not auto-start')
+        await act(async () => {
+            if (dialog) button('Repair', dialog)?.click()
+        })
+        expect(repair).toHaveBeenCalledWith('ollama')
+        expect(container.textContent).toContain('Engine repaired.')
     })
 
     it('offers install only when the owning node reports install', () => {

@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Divider, Stack, Text } from '@nvidia/foundations-react-core'
+import { Button, Divider, Stack, Text } from '@nvidia/foundations-react-core'
 import type { BackendInfo } from '@/ui/types/engine-info'
 import type { EngineProcessStatus } from '@/shared/types/engines'
+import getErrorString from '@/shared/utils/get-error-string'
 import { noEngineCapabilities } from '@/shared/utils/engines'
 import { engineProgressKey } from '@/shared/utils/engine-progress'
 import { useConnectionStore } from '@/ui/stores/connection.store'
@@ -58,6 +59,9 @@ export function BackendRow({
 }) {
     const [expanded, setExpanded] = useState(false)
     const [confirmUninstall, setConfirmUninstall] = useState(false)
+    const [confirmRepair, setConfirmRepair] = useState(false)
+    const [repairing, setRepairing] = useState(false)
+    const [repairMessage, setRepairMessage] = useState('')
     const reported =
         useEngineStatusStore(
             state => state.statusByNode.get(nodeId)?.get(backend.type)?.capabilities
@@ -155,6 +159,21 @@ export function BackendRow({
         window.pairApi.engines.install(backend.type, nodeId)
     }, [backend.type, nodeId])
 
+    const canRepair = isLocalNode && displayBackend.recoveryAction === 'repair'
+    const handleRepair = async () => {
+        if (!canRepair || repairing) return
+        setRepairing(true)
+        setRepairMessage('')
+        try {
+            const reply = await window.pairApi.engines.repair(backend.type)
+            setRepairMessage(reply.message)
+        } catch (err) {
+            setRepairMessage(getErrorString(err))
+        } finally {
+            setRepairing(false)
+        }
+    }
+
     const handleUninstall = useCallback(() => {
         window.pairApi.engines.uninstall(backend.type, nodeId)
     }, [backend.type, nodeId])
@@ -213,6 +232,27 @@ export function BackendRow({
                         canInstall={reported.install}
                         onInstall={handleInstall}
                     />
+                    {!isUnavailable && displayBackend.blocked && displayBackend.blockReason && (
+                        <Text kind="body/regular/sm" className="mt-2">
+                            {displayBackend.blockReason}
+                        </Text>
+                    )}
+                    {canRepair && (
+                        <Button
+                            className="mt-2 self-start"
+                            kind="secondary"
+                            size="small"
+                            disabled={repairing || isTransitioning}
+                            onClick={() => setConfirmRepair(true)}
+                        >
+                            Repair
+                        </Button>
+                    )}
+                    {repairMessage && (
+                        <Text kind="body/regular/sm" role="status" className="mt-2">
+                            {repairMessage}
+                        </Text>
+                    )}
                     {backend.type === 'llamacpp' && (
                         <Text kind="body/regular/sm">
                             macOS arm64 only. Not notarized, like PAIR itself. Catalog models are
@@ -223,6 +263,15 @@ export function BackendRow({
                     {content}
                 </Stack>
             </div>
+
+            <ConfirmModal
+                open={confirmRepair && canRepair}
+                onOpenChange={setConfirmRepair}
+                title={`Repair ${backend.displayName}?`}
+                message="Repair clears the interrupted-change block and saves this engine as off, so it will not auto-start. It does not start or stop any engine. You may need to restart the computer."
+                confirmLabel="Repair"
+                onConfirm={handleRepair}
+            />
 
             <ConfirmModal
                 open={confirmUninstall}

@@ -11,6 +11,30 @@
  */
 import type { EngineStatusData, EngineType } from '@/shared/types/engines'
 import type { EngineModels, EngineProgress } from '@/shared/types/engines'
+import type { JsonValue } from '@/shared/types/json'
+
+export interface EngineRepairRequest {
+    engineType: EngineType
+}
+
+export interface EngineRepairResult {
+    engine: string
+    outcome: 'not_needed' | 'done' | 'restart_needed' | 'reinstall'
+    restart_first?: boolean
+    message: string
+    status: Record<string, JsonValue>
+}
+
+export interface EngineIntentStatus {
+    state: 'ok' | 'damaged' | 'unsafe' | 'unsupported' | 'unreadable'
+    canReset: boolean
+    message?: string
+}
+
+export interface EngineIntentResetResult {
+    reset: boolean
+    message: string
+}
 
 export interface EngineInspectionEntry {
     engine: 'ollama' | 'llamacpp' | 'lmstudio' | 'omlx'

@@ -8,6 +8,7 @@ import type {
     EngineProcessStatus,
     EngineProgress,
     EngineStatusData,
+    EngineRecoveryAction,
     EngineType,
     EngineCapabilityFlags,
     ModelItem
@@ -122,7 +123,10 @@ interface EnginePresence {
  * and the configured server port (present even while stopped). Only available
  * for clustered, reachable peers; when absent we fall back to presence.
  */
+type EngineRecovery = Pick<EngineStatusData, 'blocked' | 'blockReason' | 'recoveryAction'>
+
 interface RemoteEngineFacts {
+    recovery: EngineRecovery
     installed: boolean
     running: boolean
     healthy: boolean
@@ -890,6 +894,26 @@ function pendingEngineOpIdleTimeoutMs(status: EngineProcessStatus): number {
  * Map a `nvpair-engine-manager` engine identifier onto our closed `EngineType`
  * union. The engine-manager uses `lmstudio`; we use `lm-studio`.
  */
+function isEngineRecoveryAction(value: JsonValue | undefined): value is EngineRecoveryAction {
+    return (
+        value === 'repair' ||
+        value === 'restart_computer' ||
+        value === 'reinstall' ||
+        value === 'fix_folder' ||
+        value === 'unsupported'
+    )
+}
+
+function parseEngineRecovery(obj: JsonObject): EngineRecovery {
+    return {
+        blocked: typeof obj.blocked === 'boolean' ? obj.blocked : undefined,
+        blockReason: typeof obj.block_reason === 'string' ? obj.block_reason : undefined,
+        recoveryAction: isEngineRecoveryAction(obj.recovery_action)
+            ? obj.recovery_action
+            : undefined
+    }
+}
+
 function engineManagerEngineType(name: string): EngineType | null {
     const normalized = name === 'lmstudio' ? 'lm-studio' : name
     return isEngineType(normalized) ? normalized : null
@@ -1659,6 +1683,7 @@ class ModularBridgeState {
             installed: boolean
             running: boolean
             port: number
+            recovery: EngineRecovery
             capabilities: EngineCapabilityFlags
         }
     >()
@@ -2207,6 +2232,7 @@ class ModularBridgeState {
         if (!engineType) return
 
         this.engineManagerFacts.set(engineType, {
+            recovery: parseEngineRecovery(obj),
             installed: booleanValue(obj.installed),
             running: booleanValue(obj.running),
             port: numberValue(obj.port),
@@ -2515,6 +2541,7 @@ class ModularBridgeState {
                 enginePort: facts.installed && facts.port > 0 ? facts.port : null,
                 // The peer's promoted proxy port, when its engine is advertised.
                 proxyPort: presence?.up && presence.port > 0 ? presence.port : null,
+                ...facts.recovery,
                 // The peer's own report of what this engine supports there.
                 capabilities: facts.capabilities
             }
@@ -2573,6 +2600,7 @@ class ModularBridgeState {
                 installed: booleanValue(engineObj.installed),
                 running: booleanValue(engineObj.running),
                 healthy: booleanValue(engineObj.healthy),
+                recovery: parseEngineRecovery(engineObj),
                 port: numberValue(engineObj.port),
                 capabilities: parseEngineCapabilities(engineObj.capabilities)
             })
@@ -2603,6 +2631,7 @@ class ModularBridgeState {
             running: booleanValue(obj.running),
             healthy: booleanValue(obj.healthy),
             port: numberValue(obj.port),
+            recovery: parseEngineRecovery(obj),
             capabilities: parseEngineCapabilities(obj.capabilities)
         })
         this.emitRemoteEngineStatus(nodeId, engineType)
@@ -2866,6 +2895,7 @@ class ModularBridgeState {
                 engineType,
                 nodeId,
                 processStatus: pending,
+                ...facts?.recovery,
                 capabilities: facts?.capabilities ?? noEngineCapabilities(),
                 enginePort: facts && facts.running && facts.port > 0 ? facts.port : null,
                 proxyPort: isProxyEngine(engineType) ? this.getProxyPort(engineType) : null
@@ -2892,6 +2922,7 @@ class ModularBridgeState {
                 // (`ollama-proxy` / `lmstudio-proxy`); report that engine's bound
                 // proxy port. Loopback-only engines get null.
                 proxyPort: isProxyEngine(engineType) ? this.getProxyPort(engineType) : null,
+                ...facts.recovery,
                 // What the local engine manager reports this engine can do here.
                 capabilities: facts.capabilities
             }

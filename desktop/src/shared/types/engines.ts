@@ -50,7 +50,17 @@ export type EngineCapabilityFlags = {
     uninstall: boolean
 }
 
+export type EngineRecoveryAction =
+    | 'repair'
+    | 'restart_computer'
+    | 'reinstall'
+    | 'fix_folder'
+    | 'unsupported'
+
 export interface EngineStatusData {
+    blocked?: boolean
+    blockReason?: string
+    recoveryAction?: EngineRecoveryAction
     engineType: EngineType
     nodeId: string
     processStatus: EngineProcessStatus

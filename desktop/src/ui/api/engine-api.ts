@@ -12,6 +12,9 @@ import type {
     EngineHubLookupResponse,
     EngineHubSearchResponse,
     EngineInitialState,
+    EngineRepairResult,
+    EngineIntentStatus,
+    EngineIntentResetResult,
     EngineInspectionView,
     EngineInspectionViewAction,
     EngineStatePatch,
@@ -46,6 +49,9 @@ export interface IEngineApi {
 
     /** Fetch initial engine status, models and progress. */
     getInitialState(): Promise<EngineInitialState>
+    repair(engineType: EngineType): Promise<EngineRepairResult>
+    getIntentStatus(): Promise<EngineIntentStatus>
+    resetIntent(): Promise<EngineIntentResetResult>
     setInspectionView(action: EngineInspectionViewAction): Promise<null>
     onInspection(callback: (view: EngineInspectionView) => void): () => void
 
@@ -112,6 +118,9 @@ export function createEngineApi(transport: ServiceTransport): IEngineApi {
         onSettingsDisconnected: callback =>
             transport.subscribePush('engines:settings-disconnected', callback),
         getInitialState: () => transport.invoke('engines:get-initial'),
+        repair: engineType => transport.invoke('engines:repair', { engineType }),
+        getIntentStatus: () => transport.invoke('engines:intent-status'),
+        resetIntent: () => transport.invoke('engines:reset-intent'),
         setInspectionView: action => transport.invoke('engines:inspection-view', action),
         onInspection: cb => transport.subscribePush('engines:inspection', cb),
 

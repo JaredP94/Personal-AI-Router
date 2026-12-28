@@ -211,7 +211,8 @@ export function BackendHeader({
                 (() => {
                     const missingPrereqs = (backend.prerequisites ?? []).filter(p => !p.installed)
                     const prereqsMet = missingPrereqs.length === 0
-                    const isStartDisabled = !prereqsMet && backend.processStatus !== 'running'
+                    const isStartDisabled =
+                        (!prereqsMet || backend.blocked) && backend.processStatus !== 'running'
 
                     const toggle = (
                         <Switch
@@ -224,7 +225,7 @@ export function BackendHeader({
                         />
                     )
 
-                    if (isStartDisabled) {
+                    if (isStartDisabled && !prereqsMet) {
                         return (
                             <DismissibleTooltip
                                 slotContent={
@@ -250,6 +251,7 @@ export function BackendHeader({
                 })()}
 
             {canInstall &&
+                (!backend.blocked || backend.recoveryAction === 'reinstall') &&
                 !isUnavailable &&
                 !isTransitioning &&
                 backend.processStatus === 'not-installed' && (
