@@ -1,0 +1,731 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const previousID = "1111111111111111"
+
+var errFakeSystem = errors.New("fake failure")
+
+var _ system = (*fakeUpdateSystem)(nil)
+
+type fakeUpdateSystem struct {
+	t              *testing.T
+	data, dir, app string
+	record         Record
+	time           time.Time
+	pollJump       time.Duration
+	trace          []string
+	point          func(string)
+	processes      func() []int
+	newRunning     bool
+	hung           bool
+	survivesKill   bool
+	swapFails      bool
+	confirmation   string
+	confirmVersion string
+	corruptBackup  bool
+	terminated     time.Time
+	killed         time.Time
+}
+
+func newUpdateFixture(t *testing.T) (*fakeUpdateSystem, *updater) {
+	t.Helper()
+	root := t.TempDir()
+	f := &fakeUpdateSystem{t: t, data: filepath.Join(root, "data"), dir: filepath.Join(root, "apps"), time: time.Unix(0, 0)}
+	f.app = filepath.Join(f.dir, "PAIR.app")
+	f.record = Record{
+		Schema: 1, ID: "0123456789abcdef", Step: "prepared", FromVersion: "1.4.0", ToVersion: "1.4.1",
+		InstalledApp: installedAppPath, StagedApp: "/Applications/.PAIR-update-0123456789abcdef.app",
+		RequiredWorkers: []string{"scanner", "proxy", "node-info", "settings"},
+	}
+	writeFixture(t, f.app, "version", f.record.FromVersion, 0o600)
+	writeFixture(t, f.staged(), "version", f.record.ToVersion, 0o600)
+	writeFixture(t, f.data, "settings.json", "original", 0o640)
+	if err := os.Mkdir(f.stateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRecord(f.stateDir(), f.record); err != nil {
+		t.Fatal(err)
+	}
+	return f, f.updater(nil)
+}
+
+func (f *fakeUpdateSystem) updater(point func(string)) *updater {
+	return &updater{sys: f, dataDir: f.data, applicationsDir: f.dir, checkpoint: point}
+}
+
+func (f *fakeUpdateSystem) stateDir() string { return filepath.Join(f.data, "app-update") }
+func (f *fakeUpdateSystem) backup() string   { return filepath.Join(f.stateDir(), f.record.ID, "backup") }
+func (f *fakeUpdateSystem) staged() string {
+	return filepath.Join(f.dir, filepath.Base(f.record.StagedApp))
+}
+
+func (f *fakeUpdateSystem) mark(point string) {
+	if f.point != nil {
+		f.point(point)
+	}
+}
+
+func (f *fakeUpdateSystem) RunningFrom(app string) ([]int, error) {
+	f.mark("before RunningFrom")
+	defer f.mark("after RunningFrom")
+	if app != f.app {
+		f.t.Fatalf("wrong bundle in process query: %s", app)
+	}
+	f.trace = append(f.trace, "running")
+	if f.processes != nil {
+		if p := f.processes(); len(p) != 0 {
+			return p, nil
+		}
+	}
+	if f.newRunning {
+		return []int{207}, nil
+	}
+	return nil, nil
+}
+
+func (f *fakeUpdateSystem) Swap(a, b string) error {
+	f.mark("before Swap")
+	defer f.mark("after Swap")
+	if a != f.app || b != f.staged() {
+		f.t.Fatal("exchanged unexpected app paths")
+	}
+	if f.newRunning || f.processes != nil && len(f.processes()) != 0 {
+		f.t.Fatal("exchanged a running app")
+	}
+	switch step := f.load().Step; step {
+	case "swapping", "undo-swapping":
+	default:
+		f.t.Fatalf("exchanged without recording the step: %s", step)
+	}
+	f.trace = append(f.trace, "swap")
+	if f.swapFails {
+		return errFakeSystem
+	}
+	if f.load().Step == "swapping" {
+		if _, err := os.Stat(filepath.Join(f.backup(), "complete")); err != nil {
+			f.t.Fatalf("exchanged before completing backup: %v", err)
+		}
+	}
+	// Model one indivisible action; neither hook can see these test-only renames.
+	for _, rename := range [][2]string{{a, a + ".temp"}, {b, a}, {a + ".temp", b}} {
+		if err := os.Rename(rename[0], rename[1]); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return nil
+}
+
+func (f *fakeUpdateSystem) BundleVersion(bundle string) (string, error) {
+	f.mark("before BundleVersion")
+	defer f.mark("after BundleVersion")
+	b, err := os.ReadFile(filepath.Join(bundle, "version"))
+	return string(b), err
+}
+
+func (f *fakeUpdateSystem) installedVersion() string {
+	f.t.Helper()
+	b, err := os.ReadFile(filepath.Join(f.app, "version"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return string(b)
+}
+
+func (f *fakeUpdateSystem) Open(bundle string) error {
+	f.mark("before Open")
+	defer f.mark("after Open")
+	if bundle != f.app || f.newRunning || f.processes != nil && len(f.processes()) != 0 {
+		f.t.Fatal("opened wrong bundle or one still running")
+	}
+	r := f.load()
+	if f.installedVersion() == f.record.FromVersion {
+		if !r.Ended() {
+			f.t.Fatalf("old app opened before recording ending: %s", r.Step)
+		}
+		release, held, err := acquireLock(f.stateDir())
+		if err != nil || held {
+			f.t.Fatalf("final reopen still holds lock: held=%t, %v", held, err)
+		}
+		release()
+		f.trace = append(f.trace, "open-old")
+		return nil
+	}
+	if r.Step != "opening" {
+		f.t.Fatalf("new app opened at step %s", r.Step)
+	}
+	f.trace = append(f.trace, "open-new")
+	f.newRunning = true
+	writeFixture(f.t, f.data, "settings.json", "migrated", 0o600)
+	if f.corruptBackup {
+		if err := os.Remove(filepath.Join(f.backup(), "complete")); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	if f.confirmation != "" {
+		b, err := json.Marshal(map[string]string{"id": f.confirmation, "version": f.confirmVersion})
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		writeFixture(f.t, f.stateDir(), "confirmed.json", string(b), 0o600)
+	}
+	return nil
+}
+
+func (f *fakeUpdateSystem) Terminate(pid int) error {
+	f.mark("before Terminate")
+	defer f.mark("after Terminate")
+	f.checkSignal(pid)
+	f.trace = append(f.trace, "terminate")
+	f.terminated = f.time
+	if !f.hung {
+		f.newRunning = false
+	}
+	return nil
+}
+
+func (f *fakeUpdateSystem) Kill(pid int) error {
+	f.mark("before Kill")
+	defer f.mark("after Kill")
+	f.checkSignal(pid)
+	f.trace = append(f.trace, "kill")
+	f.killed = f.time
+	f.newRunning = f.survivesKill
+	return nil
+}
+
+func (f *fakeUpdateSystem) checkSignal(pid int) {
+	f.t.Helper()
+	if f.load().Step != "undo-stopping" || f.installedVersion() != f.record.ToVersion ||
+		!f.newRunning || pid != 207 || f.trace[len(f.trace)-1] != "running" {
+		f.t.Fatal("signaled without recording undo, rechecking a new app process, or verifying the installed version")
+	}
+}
+
+func (f *fakeUpdateSystem) Now() time.Time {
+	f.mark("before Now")
+	defer f.mark("after Now")
+	return f.time
+}
+
+func (f *fakeUpdateSystem) Sleep(d time.Duration) {
+	f.mark("before Sleep")
+	defer f.mark("after Sleep")
+	if d <= 0 || d > 200*time.Millisecond {
+		f.t.Fatalf("invalid poll interval: %v", d)
+	}
+	f.time = f.time.Add(max(d, f.pollJump))
+}
+
+func (f *fakeUpdateSystem) load() Record {
+	f.t.Helper()
+	r, err := loadRecord(f.stateDir())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return r
+}
+
+func (f *fakeUpdateSystem) expectEnding(step, reason string) {
+	f.t.Helper()
+	if r := f.load(); r.Step != step || r.Reason != reason {
+		f.t.Fatalf("ended %s / %s; want %s / %s", r.Step, r.Reason, step, reason)
+	}
+}
+
+func (f *fakeUpdateSystem) requireOldAppAndOriginalSettings() {
+	f.t.Helper()
+	if f.installedVersion() != f.record.FromVersion {
+		f.t.Fatal("old app is not installed")
+	}
+	assertFile(f.t, f.data, "settings.json", "original", 0o640)
+	assertAbsent(f.t, f.dir, filepath.Base(f.staged()))
+}
+
+func (f *fakeUpdateSystem) run(u *updater) {
+	f.t.Helper()
+	if err := u.run(); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fakeUpdateSystem) actions(want ...string) {
+	f.t.Helper()
+	var got []string
+	for _, event := range f.trace {
+		if event != "running" {
+			got = append(got, event)
+		}
+	}
+	if !slices.Equal(got, want) {
+		f.t.Fatalf("actions %v; want %v", got, want)
+	}
+}
+
+func TestUpdateConfirms(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
+	u.checkpoint = func(point string) {
+		if point == "before backup" && (len(f.trace) == 0 || f.trace[0] != "running") {
+			t.Fatal("backed up before waiting for the old app")
+		}
+	}
+	f.run(u)
+	f.actions("swap", "open-new")
+	f.expectEnding("confirmed", "")
+	assertFile(t, f.staged(), "version", f.record.FromVersion, 0o600)
+	assertFile(t, f.backup(), "settings.json", "original", 0o600)
+}
+
+func TestAppThatWillNotQuitIsNotReplaced(t *testing.T) {
+	for _, scenario := range []string{"leaves", "stays", "next-update"} {
+		t.Run(scenario, func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			start := f.time
+			f.processes = func() []int {
+				elapsed := f.time.Sub(start)
+				if elapsed == 100*time.Second && scenario == "next-update" && f.load().ID == f.record.ID {
+					r := f.record
+					r.ID, r.StagedApp = previousID, "/Applications/.PAIR-update-"+previousID+".app"
+					if err := saveRecord(f.stateDir(), r); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if scenario == "stays" || elapsed < 110*time.Second {
+					return []int{123}
+				}
+				return nil
+			}
+			f.run(u)
+			if scenario == "next-update" {
+				f.actions()
+				if f.load().ID != previousID {
+					t.Fatal("overwrote a later record")
+				}
+			} else {
+				f.expectEnding("aborted", "did-not-quit")
+				if scenario == "leaves" {
+					f.actions("open-old")
+				} else {
+					f.actions()
+					if f.time.Sub(start) != 690*time.Second {
+						t.Fatalf("wrong final wait: %v", f.time.Sub(start))
+					}
+				}
+			}
+			f.requireOldAppAndOriginalSettings()
+		})
+	}
+}
+
+func TestProcessAppearingAfterBackupBlocksSwap(t *testing.T) {
+	for _, leave := range []bool{true, false} {
+		t.Run(fmt.Sprint(leave), func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
+			start := f.time
+			var backedUp bool
+			u.checkpoint = func(point string) { backedUp = backedUp || point == "after backup" }
+			f.processes = func() []int {
+				elapsed := f.time.Sub(start)
+				if elapsed < 80*time.Second || backedUp && !leave || backedUp && elapsed < 85*time.Second {
+					return []int{123}
+				}
+				return nil
+			}
+			f.run(u)
+			if leave {
+				f.actions("swap", "open-new")
+				f.expectEnding("confirmed", "")
+				if f.time.Sub(start) != 85*time.Second {
+					t.Fatal("did not wait for the process that appeared after backup")
+				}
+			} else {
+				f.actions()
+				f.expectEnding("aborted", "did-not-quit")
+				if f.time.Sub(start) != 690*time.Second {
+					t.Fatal("started a new 90-second deadline after backup")
+				}
+			}
+		})
+	}
+}
+
+func TestBackupFailureReopensOldApp(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	writeFixture(t, f.stateDir(), f.record.ID, "obstruct backup directory", 0o600)
+	f.run(u)
+	f.actions("open-old")
+	f.expectEnding("aborted", "backup-failed")
+	f.requireOldAppAndOriginalSettings()
+}
+
+func TestSwapFailureReopensOldApp(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.swapFails = true
+	f.run(u)
+	f.actions("swap", "open-old")
+	f.expectEnding("aborted", "swap-failed")
+	f.requireOldAppAndOriginalSettings()
+}
+
+func TestUnconfirmedAppIsUndone(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	start := f.time
+	u.checkpoint = func(point string) {
+		if point == "before restore" {
+			f.actions("swap", "open-new", "terminate", "swap")
+			if f.load().Step != "undo-restoring" || f.installedVersion() != f.record.FromVersion {
+				t.Fatal("restored settings before recording the step or exchanging apps back")
+			}
+		}
+	}
+	f.run(u)
+	f.actions("swap", "open-new", "terminate", "swap", "open-old")
+	f.expectEnding("undone", "not-confirmed")
+	f.requireOldAppAndOriginalSettings()
+	if f.terminated.Sub(start) != 2*time.Minute {
+		t.Fatalf("wrong confirmation timeout: %v", f.terminated.Sub(start))
+	}
+}
+
+func TestWrongConfirmationIsIgnored(t *testing.T) {
+	for _, wrong := range []string{"id", "version"} {
+		t.Run(wrong, func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
+			if wrong == "id" {
+				f.confirmation = previousID
+			} else {
+				f.confirmVersion = f.record.FromVersion
+			}
+			f.run(u)
+			f.expectEnding("undone", "not-confirmed")
+			f.requireOldAppAndOriginalSettings()
+		})
+	}
+}
+
+func TestHungNewAppIsKilledOnlyDuringUndo(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.hung = true
+	f.run(u)
+	f.actions("swap", "open-new", "terminate", "kill", "swap", "open-old")
+	f.expectEnding("undone", "not-confirmed")
+	if f.killed.Sub(f.terminated) != 60*time.Second {
+		t.Fatalf("wrong delay before killing: %v", f.killed.Sub(f.terminated))
+	}
+}
+
+func TestRestoreFailureIsReported(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.corruptBackup = true
+	f.run(u)
+	f.actions("swap", "open-new", "terminate", "swap", "open-old")
+	f.expectEnding("needs-attention", "restore-failed")
+	assertFile(t, f.backup(), "settings.json", "original", 0o600)
+	assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
+}
+
+func TestCleanupHappensOnlyOnSuccess(t *testing.T) {
+	for _, ending := range []string{"aborted", "confirmed", "undone"} {
+		t.Run(ending, func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			oldApp := ".PAIR-update-" + previousID + ".app"
+			oldBackup := previousID + "/backup/keep"
+			writeFixture(t, f.dir, oldApp+"/version", "older", 0o600)
+			writeFixture(t, f.stateDir(), oldBackup, "keep until success", 0o600)
+			writeFixture(t, f.dir, ".PAIR-update-notes.txt", "keep", 0o600)
+			writeFixture(t, f.dir, ".PAIR-update-111111111111111A.app/version", "lookalike", 0o600)
+			writeFixture(t, f.stateDir(), "111111111111111A/keep", "lookalike", 0o600)
+			outside := t.TempDir()
+			writeFixture(t, outside, "keep", "outside", 0o600)
+			appLink := ".PAIR-update-2222222222222222.app"
+			linkFixture(t, outside, filepath.Join(f.dir, appLink))
+			linkFixture(t, outside, filepath.Join(f.stateDir(), "2222222222222222"))
+			switch ending {
+			case "aborted":
+				f.swapFails = true
+			case "confirmed":
+				f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
+			}
+			f.run(u)
+			if f.load().Step != ending {
+				t.Fatalf("wanted %s", ending)
+			}
+			if ending == "confirmed" {
+				assertAbsent(t, f.dir, oldApp)
+				assertAbsent(t, f.stateDir(), previousID)
+				assertFile(t, f.staged(), "version", f.record.FromVersion, 0o600)
+			} else {
+				assertFile(t, f.dir, oldApp+"/version", "older", 0o600)
+				assertFile(t, f.stateDir(), oldBackup, "keep until success", 0o600)
+			}
+			assertFile(t, f.backup(), "settings.json", "original", 0o600)
+			assertFile(t, f.dir, ".PAIR-update-notes.txt", "keep", 0o600)
+			assertFile(t, f.dir, ".PAIR-update-111111111111111A.app/version", "lookalike", 0o600)
+			assertFile(t, f.stateDir(), "111111111111111A/keep", "lookalike", 0o600)
+			for _, name := range []string{filepath.Join(f.dir, appLink), filepath.Join(f.stateDir(), "2222222222222222")} {
+				if dest, err := os.Readlink(name); err != nil || dest != outside {
+					t.Fatalf("changed a reserved-looking symlink: %s, %v", dest, err)
+				}
+			}
+			assertFile(t, outside, "keep", "outside", 0o600)
+		})
+	}
+}
+
+func TestConfirmedCleanupDoesNotDeleteNextStagedApp(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
+	next := ".PAIR-update-3333333333333333.app"
+	u.checkpoint = func(point string) {
+		if point == "after save confirmed" {
+			// PAIR can start staging its next update as soon as the record ends.
+			writeFixture(t, f.dir, next+"/version", "1.4.2", 0o600)
+		}
+	}
+	f.run(u)
+	f.expectEnding("confirmed", "")
+	assertFile(t, f.dir, next+"/version", "1.4.2", 0o600)
+}
+
+func TestInterruptedAtEveryPoint(t *testing.T) {
+	for _, confirms := range []bool{true, false} {
+		t.Run(fmt.Sprintf("confirms=%t", confirms), func(t *testing.T) {
+			setup := func(t *testing.T) *fakeUpdateSystem {
+				f, _ := newUpdateFixture(t)
+				// Keep the entire matrix fast: each Sleep models a clock jump.
+				// Separate tests check all time limits and the poll interval.
+				f.pollJump = 30 * time.Second
+				writeFixture(t, f.dir, ".PAIR-update-"+previousID+".app/version", "1.3.1", 0o600)
+				writeFixture(t, f.stateDir(), previousID+"/backup/value", "earlier snapshot", 0o600)
+				if confirms {
+					f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
+				} else {
+					f.hung = true // Exercise both signals and both exchanges.
+				}
+				return f
+			}
+			var points []string
+			observe := func(p string) { points = append(points, p) }
+			f := setup(t)
+			f.point = observe
+			f.run(f.updater(observe))
+			for _, required := range []string{"before save swapping", "after save opening", "before Swap", "after Open"} {
+				if !slices.Contains(points, required) {
+					t.Fatalf("missing interruption point %q", required)
+				}
+			}
+			for i, p := range points {
+				t.Run(fmt.Sprintf("%03d_%s", i, strings.ReplaceAll(p, " ", "_")), func(t *testing.T) {
+					f := setup(t)
+					stopped := false
+					var interrupted struct{}
+					n := 0
+					stopAt := func(point string) {
+						if n == i {
+							if point != p {
+								t.Fatalf("unstable trace: got %s; want %s", point, p)
+							}
+							panic(interrupted)
+						}
+						n++
+					}
+					func() {
+						defer func() {
+							if got := recover(); got != nil {
+								if got != interrupted {
+									panic(got)
+								}
+								stopped = true
+							}
+						}()
+						f.point = stopAt
+						f.run(f.updater(stopAt))
+					}()
+					if !stopped {
+						t.Fatal("never stopped at target point")
+					}
+					f.point = nil
+					was := f.load()
+					if err := f.updater(nil).resume(); err != nil {
+						t.Fatal(err)
+					}
+					v, rec := f.installedVersion(), f.load()
+					if v != "1.4.0" && v != "1.4.1" {
+						t.Fatalf("no complete app: %q", v)
+					}
+					if !rec.Ended() || rec.Step == "needs-attention" {
+						t.Fatalf("unexpected ending: %s / %s", rec.Step, rec.Reason)
+					}
+					if rec.Step == "confirmed" && v != "1.4.1" {
+						t.Fatal("confirmed the wrong app")
+					}
+					if rec.Step == "undone" || rec.Step == "aborted" {
+						f.requireOldAppAndOriginalSettings()
+					}
+					if slices.Contains([]string{"prepared", "waiting-for-exit", "backing-up"}, was.Step) {
+						f.expectEnding("aborted", "interrupted")
+					}
+				})
+			}
+			t.Logf("covered %d interruption points (confirms=%t)", len(points), confirms)
+		})
+	}
+}
+
+func TestUpdateDoesNothingWhenEndedOrLocked(t *testing.T) {
+	for _, mode := range []string{"ended", "locked", "missing", "invalid"} {
+		t.Run(mode, func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			locked := mode == "locked"
+			var wantError bool
+			switch mode {
+			case "locked":
+				release, held, err := acquireLock(f.stateDir())
+				if err != nil || held {
+					t.Fatalf("could not lock fixture: %v", err)
+				}
+				defer release()
+			case "ended":
+				r := f.record
+				r.Step, r.Reason = "aborted", "interrupted"
+				if err := saveRecord(f.stateDir(), r); err != nil {
+					t.Fatal(err)
+				}
+			case "missing":
+				wantError = true
+				if err := os.Remove(filepath.Join(f.stateDir(), "record.json")); err != nil {
+					t.Fatal(err)
+				}
+			case "invalid":
+				wantError = true
+				writeFixture(t, f.stateDir(), "record.json", "not json", 0o600)
+			}
+			f.point = func(point string) { t.Fatalf("called system action %s", point) }
+			u.checkpoint = func(point string) { t.Fatalf("called updater action %s", point) }
+			for _, start := range []func() error{u.run, u.resume} {
+				if err := start(); (err != nil) != wantError {
+					t.Fatalf("unexpected error result: %v", err)
+				}
+			}
+			if !locked {
+				assertAbsent(t, f.stateDir(), "lock")
+			}
+			assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
+		})
+	}
+}
+
+func TestRecordWriteFailureStopsBeforeNextAction(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	u.checkpoint = func(point string) {
+		if point == "before save backing-up" {
+			chmodFixture(t, f.stateDir(), 0o500)
+			t.Cleanup(func() { chmodFixture(t, f.stateDir(), 0o700) })
+		}
+	}
+	if err := u.run(); err == nil {
+		t.Fatal("failed to report a record write error")
+	}
+	f.expectEnding("waiting-for-exit", "")
+	f.actions()
+	assertAbsent(t, f.stateDir(), f.record.ID)
+	assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
+}
+
+func TestUndoFailuresPreserveBothAppsAndBackup(t *testing.T) {
+	for _, failure := range []string{"did-not-quit", "swap-failed", "restore-failed"} {
+		t.Run(failure, func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			start := f.time
+			u.checkpoint = func(point string) {
+				if point == "before restore" {
+					t.Fatal("restored settings after undo failed or while the old app still ran")
+				}
+				if failure == "swap-failed" && point == "before save undo-swapping" {
+					f.swapFails = true
+				}
+				if failure == "restore-failed" && point == "after save undo-restoring" {
+					f.processes = func() []int { return []int{123} }
+				}
+			}
+			if failure == "did-not-quit" {
+				f.hung, f.survivesKill = true, true
+			}
+			f.run(u)
+			f.expectEnding("needs-attention", failure)
+			staged := f.record.FromVersion
+			switch failure {
+			case "did-not-quit":
+				f.actions("swap", "open-new", "terminate", "kill")
+				if f.time.Sub(f.killed) != 10*time.Second {
+					t.Fatal("wrong wait after Kill")
+				}
+			case "swap-failed":
+				f.actions("swap", "open-new", "terminate", "swap")
+			case "restore-failed":
+				f.actions("swap", "open-new", "terminate", "swap")
+				staged = f.record.ToVersion
+				if f.time.Sub(start) != 210*time.Second {
+					t.Fatal("wrong wait before giving up on restore")
+				}
+			}
+			assertFile(t, f.staged(), "version", staged, 0o600)
+			assertFile(t, f.backup(), "settings.json", "original", 0o600)
+			assertFile(t, f.data, "settings.json", "migrated", 0o600)
+		})
+	}
+}
+
+func TestRecordLostBeforeAbortDoesNotDeleteStaged(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.swapFails = true
+	u.checkpoint = func(point string) {
+		if point == "before remove staged" {
+			if err := os.Remove(filepath.Join(f.stateDir(), "record.json")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := u.run(); err == nil {
+		t.Fatal("lost record was not reported")
+	}
+	f.actions("swap")
+	assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
+}
+
+func TestResumeWithUnexpectedAppMovesNothing(t *testing.T) {
+	for _, step := range []string{"swapping", "undo-swapping"} {
+		t.Run(step, func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			writeFixture(t, f.app, "version", "9.9.9", 0o600)
+			r := f.record
+			r.Step = step
+			if err := saveRecord(f.stateDir(), r); err != nil {
+				t.Fatal(err)
+			}
+			if err := u.resume(); err != nil {
+				t.Fatal(err)
+			}
+			f.actions()
+			f.expectEnding("needs-attention", "unexpected-app")
+			assertFile(t, f.app, "version", "9.9.9", 0o600)
+			assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
+		})
+	}
+}
