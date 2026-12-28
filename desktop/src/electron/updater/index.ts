@@ -32,10 +32,12 @@ import {
 } from '@/electron/updater/mac-updater'
 import {
     type MacRelease,
+    MacUpdateError,
     downloadMacRelease,
     macReleaseFrom,
     verifiedCachedDmg
 } from '@/electron/updater/mac-download'
+import { checkMacInstall, checkMacLocation, macStageHost } from '@/electron/updater/mac-stage'
 import { DEFAULT_UPDATE_BASE_URL } from '@/shared/utils/update-feed'
 
 const { autoUpdater } = electronUpdater
@@ -129,6 +131,7 @@ async function downloadMac(): Promise<void> {
     macDownloading = true
     macGeneration++
     try {
+        await checkMacLocation(macStageHost())
         // A cache check still running could delete the file we are about to write.
         await macCacheCheck
         await downloadMacRelease(release, getMacUpdatesDir(), percent => {
@@ -158,6 +161,7 @@ async function installMac(): Promise<void> {
     macGeneration++
     activeUpdateOperation = 'install'
     try {
+        await checkMacInstall(macStageHost(), release)
         const dmg = await verifiedCachedDmg(release, getMacUpdatesDir())
         if (!dmg) {
             forgetDownload()
@@ -172,7 +176,8 @@ async function installMac(): Promise<void> {
 }
 
 function failUpdate(err: unknown, operation: UpdateOperation): void {
-    log.error(`[updater] ${userFacingUpdateError(operation)}: ${getErrorString(err)}`)
+    const reason = err instanceof MacUpdateError ? ` (${err.reason})` : ''
+    log.error(`[updater] ${userFacingUpdateError(operation)}${reason}: ${getErrorString(err)}`)
     activeUpdateOperation = null
     setStatus({
         phase: 'error',

@@ -14,6 +14,7 @@ import {
     quitAndInstallUpdate
 } from '@/electron/updater'
 import log from 'electron-log'
+import { MacUpdateError } from '@/electron/updater/mac-download'
 import { notifyUpdateAvailable } from '@/electron/updater/update-notification'
 import { DEFAULT_UPDATE_BASE_URL } from '@/shared/utils/update-feed'
 import pkg from '@/../package.json'
@@ -24,6 +25,9 @@ const mocks = vi.hoisted(() => {
         userData: '',
         handlers,
         setFeedURL: vi.fn(),
+        destroyConnector: vi.fn(),
+        location: vi.fn((): Promise<void> => Promise.resolve()),
+        check: vi.fn((_host: object, _release: object): Promise<void> => Promise.resolve()),
         send: vi.fn((_channel: string, _status: { phase: string }): void => {}),
         install: vi.fn((_dmgPath: string): Promise<void> => Promise.resolve())
     }
@@ -50,7 +54,12 @@ vi.mock('electron-updater', () => ({
         }
     }
 }))
-vi.mock('@/electron/connector', () => ({ destroyConnector: vi.fn() }))
+vi.mock('@/electron/connector', () => ({ destroyConnector: mocks.destroyConnector }))
+vi.mock('@/electron/updater/mac-stage', () => ({
+    macStageHost: () => ({}),
+    checkMacLocation: mocks.location,
+    checkMacInstall: mocks.check
+}))
 vi.mock('@/electron/updater/update-notification', () => ({ notifyUpdateAvailable: vi.fn() }))
 vi.mock('@/electron/updater/mac-updater', () => ({
     getMacUpdatesDir: () => `${mocks.userData}/updates`,
@@ -89,6 +98,8 @@ beforeEach(() => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval'] })
     vi.stubGlobal('__PAIR_UPDATE_BASE_URL__', base)
     mocks.install.mockImplementation(() => Promise.resolve())
+    mocks.location.mockImplementation(() => Promise.resolve())
+    mocks.check.mockImplementation(() => Promise.resolve())
     requests = 0
     vi.clearAllMocks()
 })
@@ -226,6 +237,24 @@ describe('downloading', () => {
     })
 })
 
+describe('a Mac that cannot be updated', () => {
+    it('downloads nothing', async () => {
+        mocks.location.mockRejectedValueOnce(new MacUpdateError('location', 'elsewhere'))
+        start()
+        offer()
+        await downloadUpdate()
+        expect(requests).toBe(0)
+        expect(fs.existsSync(path.dirname(dmg()))).toBe(false)
+        expect(getUpdateStatus()).toMatchObject({
+            phase: 'error',
+            error: 'Error downloading update'
+        })
+        await downloadUpdate()
+        expect(requests).toBe(1)
+        expect(phase()).toBe('downloaded')
+    })
+})
+
 describe('a failed cache check', () => {
     it('is logged and blocks no later check or download', async () => {
         cache(BODY)
@@ -305,6 +334,28 @@ describe('installing', () => {
         offer('999.0.1')
         await quitAndInstallUpdate()
         expect(mocks.install).not.toHaveBeenCalled()
+    })
+
+    it('quits nothing and keeps the download when this Mac cannot be updated', async () => {
+        await downloaded()
+        mocks.check.mockRejectedValueOnce(new MacUpdateError('terminal-open', 'terminal'))
+        await quitAndInstallUpdate()
+        expect(mocks.check).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.objectContaining({ version: NEXT })
+        )
+        expect(mocks.install).not.toHaveBeenCalled()
+        expect(mocks.destroyConnector).not.toHaveBeenCalled()
+        expect(getUpdateStatus()).toMatchObject({
+            phase: 'error',
+            error: 'Error installing update'
+        })
+        expect(log.error).toHaveBeenCalledWith(expect.stringContaining('terminal-open'))
+        expect(fs.existsSync(marker())).toBe(true)
+        expect(fs.existsSync(dmg())).toBe(true)
+        offer()
+        await reaches('downloaded')
+        expect(requests).toBe(1)
     })
 
     // Last in this block: a started install leaves the updater waiting to quit.
