@@ -19,6 +19,10 @@ vi.mock('electron-log', () => ({ default: { info: vi.fn(), warn: vi.fn(), error:
 
 const ID = '0123456789abcdef'
 const UID = process.getuid?.() ?? 0
+const PID = 10
+const SENTINEL = 'private-folder-sentinel'
+const denied = (code = 'EACCES'): Error =>
+    Object.assign(new Error(`Permission denied: /${SENTINEL}/PAIR.app`), { code })
 const GIB = 1024 ** 3
 const RELEASE: MacRelease = { version: '1.4.1', url: '', size: 1, sha512: '' }
 const ARM64 = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1, 0, 0, 0, 0])
@@ -34,9 +38,9 @@ interface AppSpec {
 }
 
 function makeApp(dir: string, spec: AppSpec = {}): void {
-    const write = (name: string, data: string | Buffer): void => {
+    const write = (name: string, data: string | Buffer, mode = 0o644): void => {
         fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true })
-        fs.writeFileSync(path.join(dir, name), data)
+        fs.writeFileSync(path.join(dir, name), data, { mode })
     }
     write(
         'Contents/Info.plist',
@@ -45,9 +49,9 @@ function makeApp(dir: string, spec: AppSpec = {}): void {
             CFBundleShortVersionString: spec.version ?? '1.4.1'
         })
     )
-    write('Contents/MacOS/PAIR', spec.executable ?? ARM64)
-    write(BROKER, 'broker')
-    write(UPDATER, 'updater')
+    write('Contents/MacOS/PAIR', spec.executable ?? ARM64, 0o755)
+    write(BROKER, 'broker', 0o755)
+    write(UPDATER, 'updater', 0o755)
 }
 
 let root: string
@@ -75,6 +79,8 @@ async function run(command: string, args: string[]): Promise<string> {
     const rejected = (): Error => new Error(`${name} failed`)
     if (name === 'ditto') {
         const [from, to] = args
+        expect(fs.lstatSync(to).isDirectory()).toBe(true)
+        expect(fs.readdirSync(to)).toEqual([])
         if (fail(command, args)) {
             fs.writeFileSync(path.join(to, 'partial'), 'x')
             throw rejected()
@@ -82,11 +88,13 @@ async function run(command: string, args: string[]): Promise<string> {
         fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true })
         return ''
     }
+    if (name === 'hdiutil' && args[0] === 'attach') {
+        mountPoint = args[args.indexOf('-mountpoint') + 1]
+    }
     if (fail(command, args)) throw rejected()
     if (name === 'du') return duOutput
     if (name === 'nvpair-app-updater') return processes()
     if (name === 'hdiutil' && args[0] === 'attach') {
-        mountPoint = args[args.indexOf('-mountpoint') + 1]
         image(mountPoint)
         return ''
     }
@@ -113,6 +121,7 @@ function host(patch: Partial<StageHost> = {}): StageHost {
         execPath: path.join(installed, 'Contents/MacOS/PAIR'),
         arch: 'arm64',
         uid: UID,
+        pid: PID,
         applicationsDir: apps,
         dataDir: data,
         run,
@@ -158,7 +167,8 @@ beforeEach(() => {
     calls = []
     mountPoint = ''
     image = mount => makeApp(path.join(mount, 'PAIR.app'))
-    processes = () => `${own(10, 'MacOS/PAIR')}\n${own(11, 'Resources/cli-bin/nvpair-ui-broker')}\n`
+    processes = () =>
+        `${own(PID, 'MacOS/PAIR')}\n${own(11, 'Resources/cli-bin/nvpair-ui-broker')}\n`
     fail = () => false
     free = () => 100 * GIB
     duOutput = `${1024 * 1024}\t${installed}\n`
@@ -166,6 +176,8 @@ beforeEach(() => {
 
 afterEach(() => {
     vi.restoreAllMocks()
+    vi.clearAllMocks()
+    if (mountPoint) fs.rmSync(mountPoint, { recursive: true, force: true })
     fs.chmodSync(apps, 0o755)
     fs.rmSync(root, { recursive: true, force: true })
 })
@@ -224,6 +236,14 @@ describe('accepts only the installed app', () => {
         await expectReason(checkMacLocation(host({ uid: UID + 1 })), 'location')
     })
 
+    it('does not disclose the expected app path on a location refusal', async () => {
+        const error = await expectReason(
+            checkMacLocation(host({ applicationsDir: path.join(root, SENTINEL) })),
+            'location'
+        )
+        expect(error.message).not.toContain(SENTINEL)
+    })
+
     it('refuses an Intel Mac', async () => {
         await expectReason(checkMacLocation(host({ arch: 'x64' })), 'location')
     })
@@ -253,14 +273,14 @@ describe('other processes running from the installed app', () => {
     const tui = 'Resources/cli-bin/nvpair-tui'
 
     it('names an open terminal, copying nothing', async () => {
-        processes = () => `${own(10, 'MacOS/PAIR')}\n${own(12, tui)}\n`
+        processes = () => `${own(PID, 'MacOS/PAIR')}\n${own(12, tui)}\n`
         await expectReason(checkMacInstall(host(), RELEASE), 'terminal-open')
         expect(ran('ditto')).toEqual([])
         expect(attached()).toEqual([])
     })
 
     it.each(['MacOS/PAIR', tui])('refuses when another user runs %s', async name => {
-        processes = () => `${own(10, 'MacOS/PAIR')}\n${own(12, name, UID + 1)}\n`
+        processes = () => `${own(PID, 'MacOS/PAIR')}\n${own(12, name, UID + 1)}\n`
         await expectReason(checkMacInstall(host(), RELEASE), 'other-process')
     })
 
@@ -273,14 +293,36 @@ describe('other processes running from the installed app', () => {
         ['text', 'not-json secret'],
         ['a list', '[1]'],
         ['null', 'null'],
-        ['no uid', '{"pid":1,"path":"/x"}'],
-        ['a text uid', '{"pid":1,"uid":"501","path":"/x"}'],
-        ['no pid', '{"uid":501,"path":"/x"}'],
         ['a path elsewhere', JSON.stringify({ pid: 1, uid: UID, path: '/usr/bin/true' })]
     ])('never treats %s as idle', async (_name, line) => {
-        processes = () => `${own(10, 'MacOS/PAIR')}\n${line}\n`
+        processes = () => `${own(PID, 'MacOS/PAIR')}\n${line}\n`
         const error = await expectReason(checkMacInstall(host(), RELEASE), 'helper-failed')
         expect(error.message).not.toContain('secret')
+    })
+
+    it.each([
+        ['no uid', { uid: undefined }],
+        ['a text uid', { uid: String(UID) }],
+        ['a fractional uid', { uid: UID + 0.5 }],
+        ['no pid', { pid: undefined }],
+        ['a text pid', { pid: '11' }],
+        ['a fractional pid', { pid: 11.5 }],
+        ['a zero pid', { pid: 0 }],
+        ['a negative pid', { pid: -11 }]
+    ])('refuses a process with %s', async (_name, patch) => {
+        const valid = { pid: 11, uid: UID, path: path.join(installed, BROKER) }
+        processes = () => `${own(PID, 'MacOS/PAIR')}\n${JSON.stringify({ ...valid, ...patch })}\n`
+        await expectReason(checkMacInstall(host(), RELEASE), 'helper-failed')
+    })
+
+    it.each([
+        ['empty output', () => ''],
+        ['a different pid', () => own(PID + 1, 'MacOS/PAIR')],
+        ['a different executable', () => own(PID, 'Resources/cli-bin/nvpair-ui-broker')],
+        ['a different uid', () => own(PID, 'MacOS/PAIR', UID + 1)]
+    ])('refuses when the scan only returns %s', async (_name, listing) => {
+        processes = listing
+        await expectReason(checkMacInstall(host(), RELEASE), 'helper-failed')
     })
 })
 
@@ -337,17 +379,49 @@ describe('staging', () => {
         ['a short executable', bad({ executable: Buffer.from('x') })],
         ['no executable', without('Contents/MacOS/PAIR')],
         ['no broker', without(BROKER)],
-        ['no updater', without(UPDATER)],
-        ['no PAIR.app', mount => makeApp(path.join(mount, 'Other.app'))],
-        ['another spelling', mount => makeApp(path.join(mount, 'pair.app'))],
-        ['a link for PAIR.app', mount => fs.symlinkSync(installed, path.join(mount, 'PAIR.app'))]
+        ['no updater', without(UPDATER)]
     ]
     it.each(images)('rejects an image with %s', async (_name, contents) => {
         image = contents
         await expectRejected()
     })
 
-    it.each(['codesign', 'plutil', 'attach'])('rejects when %s fails', async what => {
+    it.each(['Contents/MacOS/PAIR', BROKER, UPDATER])('rejects non-executable %s', async name => {
+        image = mount => {
+            makeApp(path.join(mount, 'PAIR.app'))
+            fs.chmodSync(path.join(mount, 'PAIR.app', name), 0o644)
+        }
+        await expectRejected()
+    })
+
+    const badSources: Array<[string, (mount: string) => void]> = [
+        ['no PAIR.app', mount => makeApp(path.join(mount, 'Other.app'))],
+        ['another spelling', mount => makeApp(path.join(mount, 'pair.app'))],
+        [
+            'a link for PAIR.app',
+            mount => {
+                const good = path.join(root, 'good.app')
+                makeApp(good)
+                fs.symlinkSync(good, path.join(mount, 'PAIR.app'))
+            }
+        ]
+    ]
+    it.each(badSources)('rejects %s before copying', async (_name, contents) => {
+        image = contents
+        try {
+            await expectRejected()
+        } finally {
+            expect(ran('ditto')).toEqual([])
+        }
+    })
+
+    it('reports a missing source as bad-app even with little space left', async () => {
+        image = () => {}
+        free = () => 0
+        await expectRejected()
+    })
+
+    it.each(['codesign', 'plutil'])('rejects when %s fails', async what => {
         fail = (command, args) => path.basename(command) === what || args[0] === what
         await expectRejected()
     })
@@ -360,6 +434,34 @@ describe('staging', () => {
         // Removing the partial copy frees the room again.
         free = () => (fs.existsSync(staged()) ? left : 100 * GIB)
         await expectRejected(reason)
+    })
+
+    it('reports a failed attach as bad-app even with little space left', async () => {
+        fail = (_command, args) => args[0] === 'attach'
+        free = () => 0
+        await expectRejected()
+    })
+
+    it('quietly tries both detaches and removes the empty folder after a failed attach', async () => {
+        fail = (_command, args) => args[0] === 'attach' || args[0] === 'detach'
+        await expectRejected()
+        expect(detached()).toEqual([
+            ['/usr/bin/hdiutil', 'detach', mountPoint],
+            ['/usr/bin/hdiutil', 'detach', '-force', mountPoint]
+        ])
+        expect(log.warn).not.toHaveBeenCalled()
+    })
+
+    it('warns and leaves the folder intact if a failed attach leaves a mount', async () => {
+        fail = (_command, args) => {
+            if (args[0] === 'attach') image(mountPoint)
+            return args[0] === 'attach' || args[0] === 'detach'
+        }
+        await expectReason(stage(), 'bad-app')
+        expect(detached()).toHaveLength(2)
+        expect(fs.existsSync(path.join(mountPoint, 'PAIR.app', BROKER))).toBe(true)
+        expect(log.warn).toHaveBeenCalledTimes(1)
+        expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('mounted'))
     })
 
     it('forces a detach that fails once', async () => {
@@ -380,6 +482,57 @@ describe('staging', () => {
         expect(fs.existsSync(path.join(mountPoint, 'PAIR.app', BROKER))).toBe(true)
         expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('mounted'))
         fs.rmSync(mountPoint, { recursive: true, force: true })
+    })
+
+    it.each(['not-an-id', ID.toUpperCase(), '../other'])(
+        'rejects invalid id %s before checking paths',
+        async id => {
+            const lstat = vi.spyOn(fs.promises, 'lstat')
+            await expectReason(stageMacApp(host(), RELEASE, dmg, id), 'bad-app')
+            expect(lstat).not.toHaveBeenCalled()
+            expect(calls).toEqual([])
+        }
+    )
+
+    it.each(['directory', 'link'])(
+        'does not remove a replacement %s after ditto fails',
+        async kind => {
+            const claimed = path.join(root, 'claimed')
+            fail = command => {
+                if (path.basename(command) !== 'ditto') return false
+                fs.renameSync(staged(), claimed)
+                if (kind === 'directory') makeApp(staged())
+                else fs.symlinkSync(claimed, staged())
+                return true
+            }
+            await expectReason(stage(), 'bad-app')
+            expect(ran('rm')).toEqual([])
+            expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('rejected copy'))
+            expect(fs.lstatSync(staged()).isSymbolicLink()).toBe(kind === 'link')
+        }
+    )
+
+    it('redacts filesystem errors from the first staged path probe', async () => {
+        vi.spyOn(fs.promises, 'lstat').mockRejectedValueOnce(denied())
+        const error = await expectReason(stage(), 'bad-app')
+        expect(error.message).toContain('EACCES')
+        expect(error.message).not.toContain(SENTINEL)
+        expect(calls).toEqual([])
+    })
+
+    it.each([
+        denied(SENTINEL),
+        new MacUpdateError('bad-app', `Verify failed: /${SENTINEL}/PAIR.app`)
+    ])('redacts a command error after copying', async failure => {
+        const runWithFailure: StageHost['run'] = (command, args) => {
+            if (path.basename(command) === 'codesign') return Promise.reject(failure)
+            return run(command, args)
+        }
+        const error = await expectReason(
+            stageMacApp(host({ run: runWithFailure }), RELEASE, dmg, ID),
+            'bad-app'
+        )
+        expect(error.message).not.toContain(SENTINEL)
     })
 
     it('never touches a folder already at the staged path', async () => {
@@ -425,6 +578,47 @@ describe('copies left by earlier updates', () => {
         expect(fs.existsSync(staged(OLD))).toBe(false)
     })
 
+    it('does not remove the requested id when it appears during the scan', async () => {
+        const real = fs.promises.lstat
+        vi.spyOn(fs.promises, 'lstat').mockImplementationOnce(async entry => {
+            expect(entry).toBe(staged())
+            try {
+                return await real(entry)
+            } catch (err) {
+                makeApp(staged())
+                throw err
+            }
+        })
+        await expectReason(stage(), 'bad-app')
+        expect(ran('rm')).toEqual([])
+        expect(fs.existsSync(path.join(staged(), BROKER))).toBe(true)
+        expect(attached()).toEqual([])
+    })
+
+    it.each(['record', 'backup'])(
+        'rechecks the %s after removing an earlier leftover',
+        async protection => {
+            makeApp(staged(OLD))
+            makeApp(staged(OTHER))
+            const runWithWrite: StageHost['run'] = async (command, args) => {
+                const result = await run(command, args)
+                if (path.basename(command) === 'rm' && ran('rm').length === 1) {
+                    for (const id of [OLD, OTHER]) {
+                        if (!fs.existsSync(staged(id))) continue
+                        if (protection === 'record') record(named(id))
+                        else fs.mkdirSync(update(id), { recursive: true })
+                    }
+                }
+                return result
+            }
+            await expect(stageMacApp(host({ run: runWithWrite }), RELEASE, dmg, ID)).resolves.toBe(
+                staged()
+            )
+            expect(ran('rm')).toHaveLength(1)
+            expect([OLD, OTHER].filter(id => fs.existsSync(staged(id)))).toHaveLength(1)
+        }
+    )
+
     it('keeps the old app of an earlier success behind a later aborted record', async () => {
         makeApp(staged(OLD))
         fs.mkdirSync(update(`${OLD}/backup`), { recursive: true })
@@ -446,6 +640,39 @@ describe('copies left by earlier updates', () => {
         expect(fs.existsSync(staged(OLD))).toBe(true)
         expect(ran('rm')).toEqual([])
     })
+
+    it('deletes nothing when the staged path contradicts the record id', async () => {
+        makeApp(staged(OLD))
+        record(JSON.stringify({ schema: 1, id: OTHER, stagedApp: staged(ID) }))
+        await stage()
+        expect(ran('rm')).toEqual([])
+    })
+
+    it('deletes nothing when the record links to a readable file', async () => {
+        makeApp(staged(OLD))
+        const external = path.join(root, 'record.json')
+        fs.writeFileSync(external, named(OTHER))
+        fs.mkdirSync(update())
+        fs.symlinkSync(external, update('record.json'))
+        await stage()
+        expect(ran('rm')).toEqual([])
+    })
+
+    it.each(['dangling link', 'directory link', 'plain file'])(
+        'deletes nothing when app-update is a %s',
+        async kind => {
+            makeApp(staged(OLD))
+            const target = path.join(root, 'external-update')
+            if (kind === 'plain file') fs.writeFileSync(update(), '')
+            else {
+                if (kind === 'directory link') fs.mkdirSync(target)
+                fs.symlinkSync(target, update())
+            }
+            await stage()
+            expect(ran('rm')).toEqual([])
+            expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('update record'))
+        }
+    )
 
     it('deletes nothing when the record cannot be read', async () => {
         makeApp(staged(OLD))
@@ -480,6 +707,20 @@ describe('copies left by earlier updates', () => {
         expect(ran('rm')).toEqual([])
         expect(fs.readdirSync(apps)).toHaveLength(8)
         expect(fs.existsSync(path.join(target, BROKER))).toBe(true)
+    })
+
+    it('redacts an error when probing for a retained backup', async () => {
+        makeApp(staged(OLD))
+        fs.mkdirSync(update())
+        const real = fs.promises.lstat
+        vi.spyOn(fs.promises, 'lstat').mockImplementation(async entry => {
+            if (entry === update(OLD)) throw denied()
+            return real(entry)
+        })
+        await expect(stage()).resolves.toBe(staged())
+        expect(ran('rm')).toEqual([])
+        expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('EACCES'))
+        expect(JSON.stringify(vi.mocked(log.warn).mock.calls)).not.toContain(SENTINEL)
     })
 
     it('logs a failed clean-up and still stages', async () => {

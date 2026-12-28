@@ -10,12 +10,13 @@ import log from 'electron-log'
 import { type MacRelease, MacUpdateError } from '@/electron/updater/mac-download'
 import type { JsonValue } from '@/electron/service-bridge/json-rpc-subprocess'
 import { APP_EXECUTABLE_NAME, APP_ID } from '@/shared/constants/app'
-import getErrorString from '@/shared/utils/get-error-string'
+import { systemErrorCode } from '@/electron/updater/system-error-code'
 
 export interface StageHost {
     execPath: string
     arch: string
     uid: number
+    pid: number
     applicationsDir: string
     dataDir: string
     /** Rejects on a non-zero exit. */
@@ -31,24 +32,28 @@ const GIB = 1024 ** 3
 const COPY_FAILED_FOR_SPACE_BELOW = 100 * 1024 ** 2
 const COMMAND_TIMEOUT_MS = 5 * 60_000
 
+// Only errors constructed here may pass out of the staging checks unchanged.
+class StageError extends MacUpdateError {}
+class DittoError extends StageError {}
+
 const installedApp = (host: StageHost): string => path.join(host.applicationsDir, APP_NAME)
 
-const errorCode = (err: unknown): string =>
-    err instanceof Error && 'code' in err ? String(err.code) : ''
+const stagedApp = (host: StageHost, id: string): string =>
+    path.join(host.applicationsDir, `.PAIR-update-${id}.app`)
 
 /** Null only when nothing is at the path. */
 async function entryAt(target: string): Promise<fs.Stats | null> {
     try {
         return await fs.promises.lstat(target)
     } catch (err) {
-        if (errorCode(err) === 'ENOENT') return null
+        if (systemErrorCode(err) === 'ENOENT') return null
         throw err
     }
 }
 
 /** Refuses anything but the writable app in Applications on Apple Silicon. */
 export async function checkMacLocation(host: StageHost): Promise<void> {
-    const refuse = (why: string): MacUpdateError => new MacUpdateError('location', why)
+    const refuse = (why: string): StageError => new StageError('location', why)
     if (host.arch !== 'arm64') throw refuse('Updates need Apple Silicon')
     const bundle = installedApp(host)
     const executable = path.join(bundle, 'Contents/MacOS', APP_EXECUTABLE_NAME)
@@ -57,7 +62,7 @@ export async function checkMacLocation(host: StageHost): Promise<void> {
             host.execPath !== executable ||
             (await fs.promises.realpath(host.execPath)) !== executable
         ) {
-            throw refuse(`PAIR is not running from ${bundle}`)
+            throw refuse('PAIR is not running from the installed app')
         }
         const stat = await fs.promises.lstat(bundle)
         if (!stat.isDirectory() || stat.uid !== host.uid) {
@@ -65,8 +70,8 @@ export async function checkMacLocation(host: StageHost): Promise<void> {
         }
         await fs.promises.access(host.applicationsDir, fs.constants.W_OK)
     } catch (err) {
-        if (err instanceof MacUpdateError) throw err
-        throw refuse(`The installed app cannot be updated: ${errorCode(err)}`)
+        if (err instanceof StageError) throw err
+        throw refuse(`The installed app cannot be updated: ${systemErrorCode(err)}`)
     }
 }
 
@@ -87,6 +92,7 @@ async function checkRoom(host: StageHost): Promise<void> {
 }
 
 interface AppProcess {
+    pid: number
     uid: number
     path: string
 }
@@ -100,9 +106,10 @@ function appProcess(line: string, bundle: string): AppProcess | null {
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
     const { pid, uid, path: executable } = parsed
-    if (typeof pid !== 'number' || typeof uid !== 'number') return null
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null
+    if (typeof uid !== 'number' || !Number.isInteger(uid)) return null
     if (typeof executable !== 'string' || !executable.startsWith(`${bundle}/`)) return null
-    return { uid, path: executable }
+    return { pid, uid, path: executable }
 }
 
 async function checkProcesses(host: StageHost): Promise<void> {
@@ -123,6 +130,14 @@ async function checkProcesses(host: StageHost): Promise<void> {
             if (!entry) throw failed
             return entry
         })
+    if (
+        !found.some(
+            entry =>
+                entry.pid === host.pid && entry.uid === host.uid && entry.path === host.execPath
+        )
+    ) {
+        throw failed
+    }
     if (found.some(entry => entry.uid !== host.uid)) {
         throw new MacUpdateError('other-process', 'Another user is running PAIR')
     }
@@ -139,17 +154,21 @@ export async function checkMacInstall(host: StageHost, release: MacRelease): Pro
     await checkProcesses(host)
 }
 
-/** What the record names, empty without a record, null if it can't be told. */
-async function recordedStagedApp(dataDir: string): Promise<{ id: string; app: string } | null> {
-    const file = path.join(dataDir, 'app-update', 'record.json')
+/** The recorded id, empty without a record, null if it can't be told. */
+async function recordedStageId(host: StageHost, updateDir: string): Promise<string | null> {
     try {
-        if (!(await entryAt(file))) return { id: '', app: '' }
+        const directory = await entryAt(updateDir)
+        if (!directory) return ''
+        if (!directory.isDirectory()) return null
+        const file = path.join(updateDir, 'record.json')
+        const stat = await entryAt(file)
+        if (!stat) return ''
+        if (!stat.isFile()) return null
         const record: JsonValue = JSON.parse(await fs.promises.readFile(file, 'utf8'))
         if (!record || typeof record !== 'object' || Array.isArray(record)) return null
-        const { schema, id, stagedApp } = record
+        const { schema, id } = record
         if (schema !== 1 || typeof id !== 'string' || !UPDATE_ID.test(id)) return null
-        if (typeof stagedApp !== 'string') return null
-        return { id, app: stagedApp }
+        return record.stagedApp === stagedApp(host, id) ? id : null
     } catch {
         return null
     }
@@ -161,50 +180,79 @@ const remove = async (host: StageHost, target: string): Promise<void> => {
 }
 
 /** Deletes staged copies of ours that no update refers to any more. */
-async function removeLeftovers(host: StageHost): Promise<void> {
+async function removeLeftovers(host: StageHost, requestedId: string): Promise<void> {
+    const updateDir = path.join(host.dataDir, 'app-update')
     try {
-        const record = await recordedStagedApp(host.dataDir)
-        if (!record) {
-            log.warn('[mac-stage] Kept leftover copies: the update record cannot be read')
-            return
-        }
         for (const name of await fs.promises.readdir(host.applicationsDir)) {
             const id = STAGED_NAME.exec(name)?.[1]
-            if (!id) continue
+            if (!id || id === requestedId) continue
             const target = path.join(host.applicationsDir, name)
-            if (id === record.id || target === record.app) continue
-            const stat = await fs.promises.lstat(target)
-            if (!stat.isDirectory() || stat.uid !== host.uid) continue
-            // A successful update keeps its old app as long as this folder exists.
-            if (await entryAt(path.join(host.dataDir, 'app-update', id))) continue
-            await remove(host, target).catch(() =>
-                log.warn(`[mac-stage] Could not delete the leftover copy ${id}`)
+            const stat = await entryAt(target)
+            if (!stat?.isDirectory() || stat.uid !== host.uid) continue
+            // Recheck both protections before each removal; earlier removals can take time.
+            const recordId = await recordedStageId(host, updateDir)
+            if (recordId === null) {
+                log.warn('[mac-stage] Kept leftover copies: the update record cannot be read')
+                return
+            }
+            if (id === recordId || (await entryAt(path.join(updateDir, id)))) continue
+            await remove(host, target).catch(err =>
+                log.warn(`[mac-stage] Could not delete the leftover copy: ${systemErrorCode(err)}`)
             )
         }
     } catch (err) {
-        log.warn(`[mac-stage] Could not clean up a leftover copy: ${getErrorString(err)}`)
+        log.warn(`[mac-stage] Could not clean up a leftover copy: ${systemErrorCode(err)}`)
     }
 }
 
-async function detach(host: StageHost, mount: string): Promise<void> {
+async function removeRejectedCopy(
+    host: StageHost,
+    staged: string,
+    created: fs.Stats
+): Promise<void> {
+    try {
+        const current = await entryAt(staged)
+        if (
+            !current?.isDirectory() ||
+            current.dev !== created.dev ||
+            current.ino !== created.ino ||
+            current.uid !== created.uid
+        ) {
+            log.warn('[mac-stage] Kept the rejected copy: the staging folder changed')
+            return
+        }
+        await remove(host, staged)
+    } catch (err) {
+        log.warn(`[mac-stage] Could not delete the rejected copy: ${systemErrorCode(err)}`)
+    }
+}
+
+async function detach(host: StageHost, mount: string, attached: boolean): Promise<void> {
     const hdiutil = '/usr/bin/hdiutil'
     try {
         await host.run(hdiutil, ['detach', mount])
     } catch {
-        log.warn('[mac-stage] Detach failed, forcing it')
+        if (attached) log.warn('[mac-stage] Detach failed, forcing it')
         try {
             await host.run(hdiutil, ['detach', '-force', mount])
         } catch {
-            log.warn('[mac-stage] The disk image stays mounted')
-            return
+            if (attached) {
+                log.warn('[mac-stage] The disk image stays mounted')
+                return
+            }
         }
     }
     // Never recursive: this folder may still hold the image.
-    await fs.promises.rmdir(mount).catch(() => {})
+    await fs.promises.rmdir(mount).catch(async () => {
+        if (!attached && (await entryAt(mount).catch(() => null))?.isDirectory()) {
+            log.warn('[mac-stage] The disk image may still be mounted')
+        }
+    })
 }
 
 async function copyFromImage(host: StageHost, dmgPath: string, staged: string): Promise<void> {
     const mount = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pair-dmg-'))
+    let attached = false
     try {
         await host.run('/usr/bin/hdiutil', [
             'attach',
@@ -215,20 +263,27 @@ async function copyFromImage(host: StageHost, dmgPath: string, staged: string): 
             mount,
             dmgPath
         ])
+        attached = true
         // readdir, because lstat would also accept another spelling of the name.
         const source = path.join(mount, APP_NAME)
         const names = await fs.promises.readdir(mount)
         if (!names.includes(APP_NAME) || !(await fs.promises.lstat(source)).isDirectory()) {
-            throw new MacUpdateError('bad-app', `The disk image has no ${APP_NAME}`)
+            throw new StageError('bad-app', `The disk image has no ${APP_NAME}`)
         }
-        await host.run('/usr/bin/ditto', [source, staged])
+        try {
+            await host.run('/usr/bin/ditto', [source, staged])
+        } catch (err) {
+            throw new DittoError('bad-app', `Could not copy the new app: ${systemErrorCode(err)}`)
+        }
     } finally {
-        await detach(host, mount)
+        await detach(host, mount, attached)
     }
 }
 
-async function isFile(target: string): Promise<boolean> {
-    return (await entryAt(target))?.isFile() ?? false
+async function isExecutableFile(target: string): Promise<boolean> {
+    if (!(await entryAt(target))?.isFile()) return false
+    await fs.promises.access(target, fs.constants.X_OK)
+    return true
 }
 
 /** A thin 64-bit Mach-O for arm64. */
@@ -244,7 +299,7 @@ async function isArm64(executable: string): Promise<boolean> {
 }
 
 async function checkStagedApp(host: StageHost, release: MacRelease, staged: string): Promise<void> {
-    const bad = (why: string): MacUpdateError => new MacUpdateError('bad-app', why)
+    const bad = (why: string): StageError => new StageError('bad-app', why)
     await host.run('/usr/bin/codesign', ['--verify', '--deep', '--strict', staged])
     const plist = path.join(staged, 'Contents/Info.plist')
     const read = async (key: string): Promise<string> =>
@@ -254,11 +309,12 @@ async function checkStagedApp(host: StageHost, release: MacRelease, staged: stri
         throw bad('Another version')
     }
     const executable = path.join(staged, 'Contents/MacOS', APP_EXECUTABLE_NAME)
-    if (!(await isFile(executable)) || !(await isArm64(executable))) {
+    if (!(await isExecutableFile(executable)) || !(await isArm64(executable))) {
         throw bad('The executable is not for Apple Silicon')
     }
     for (const name of ['nvpair-ui-broker', 'nvpair-app-updater']) {
-        if (!(await isFile(path.join(staged, CLI_BIN, name)))) throw bad(`${name} is missing`)
+        if (!(await isExecutableFile(path.join(staged, CLI_BIN, name))))
+            throw bad(`${name} is missing`)
     }
 }
 
@@ -269,36 +325,46 @@ export async function stageMacApp(
     dmgPath: string,
     id: string
 ): Promise<string> {
-    const staged = path.join(host.applicationsDir, `.PAIR-update-${id}.app`)
+    if (!UPDATE_ID.test(id)) throw new MacUpdateError('bad-app', 'Invalid update id')
+    const staged = stagedApp(host, id)
     const taken = new MacUpdateError('bad-app', 'Something is already at the staging path')
-    if (await entryAt(staged)) throw taken
-    await removeLeftovers(host)
-    // Claiming the folder first means a failure deletes only what this call made.
-    await fs.promises.mkdir(staged, { mode: 0o755 }).catch(err => {
-        throw errorCode(err) === 'EEXIST'
-            ? taken
-            : new MacUpdateError('bad-app', `Could not create the copy: ${errorCode(err)}`)
+    const existing = await entryAt(staged).catch(err => {
+        throw new MacUpdateError(
+            'bad-app',
+            `Could not check the staging path: ${systemErrorCode(err)}`
+        )
     })
-    let copied = false
+    if (existing) throw taken
+    await removeLeftovers(host, id)
+    // Claim the folder exclusively, then retain its identity for rejected-copy cleanup.
+    await fs.promises.mkdir(staged, { mode: 0o755 }).catch(err => {
+        throw systemErrorCode(err) === 'EEXIST'
+            ? taken
+            : new MacUpdateError('bad-app', `Could not create the copy: ${systemErrorCode(err)}`)
+    })
+    const created = await entryAt(staged).catch(err => {
+        log.warn(`[mac-stage] Could not identify the staging folder: ${systemErrorCode(err)}`)
+        return null
+    })
+    if (!created?.isDirectory() || created.uid !== host.uid) {
+        throw new MacUpdateError('bad-app', 'Could not identify the staging folder')
+    }
     try {
         await copyFromImage(host, dmgPath, staged)
-        copied = true
         await checkStagedApp(host, release, staged)
         return staged
     } catch (err) {
         // Asked before the partial copy is deleted, which frees the space again.
         const full =
-            !copied &&
+            err instanceof DittoError &&
             (await host.freeBytes(host.applicationsDir).then(
                 free => free < COPY_FAILED_FOR_SPACE_BELOW,
                 () => false
             ))
-        await remove(host, staged).catch(() =>
-            log.warn('[mac-stage] Could not delete the rejected copy')
-        )
+        await removeRejectedCopy(host, staged, created)
         if (full) throw new MacUpdateError('disk-space', 'The disk filled while copying')
-        if (err instanceof MacUpdateError) throw err
-        throw new MacUpdateError('bad-app', `The new app was rejected: ${getErrorString(err)}`)
+        if (err instanceof StageError) throw err
+        throw new MacUpdateError('bad-app', `The new app was rejected: ${systemErrorCode(err)}`)
     }
 }
 
@@ -307,6 +373,7 @@ export function macStageHost(): StageHost {
         execPath: process.execPath,
         arch: process.arch,
         uid: process.getuid?.() ?? -1,
+        pid: process.pid,
         applicationsDir: '/Applications',
         dataDir: app.getPath('userData'),
         run: (command, args) =>
@@ -317,8 +384,13 @@ export function macStageHost(): StageHost {
                     { timeout: COMMAND_TIMEOUT_MS, killSignal: 'SIGKILL' },
                     (err, stdout) => {
                         // Without the command's output, which must not reach the logs.
-                        if (err) reject(new Error(`${path.basename(command)} failed`))
-                        else resolve(stdout)
+                        if (err) {
+                            reject(
+                                Object.assign(new Error('Update command failed'), {
+                                    code: systemErrorCode(err)
+                                })
+                            )
+                        } else resolve(stdout)
                     }
                 )
             }),
