@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -37,6 +36,7 @@ type fakeUpdateSystem struct {
 	openTimes         []time.Time
 	openHook          func(n int) (launch bool, err error)
 	versionHook       func(bundle string, deadline time.Time) error
+	signalHook        func(kind string, pid int)
 	swapSyncFailureAt string
 	newRunning        bool
 	hung              bool
@@ -170,6 +170,9 @@ func (f *fakeUpdateSystem) BundleVersion(bundle string, deadline time.Time) (str
 		}
 	}
 	b, err := os.ReadFile(filepath.Join(bundle, "version"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
 	return string(b), err
 }
 
@@ -242,6 +245,9 @@ func (f *fakeUpdateSystem) Terminate(pid int) error {
 	f.mark("before Terminate")
 	defer f.mark("after Terminate")
 	f.checkSignal(pid)
+	if f.signalHook != nil {
+		f.signalHook("terminate", pid)
+	}
 	f.trace = append(f.trace, "terminate")
 	f.terminated = f.time
 	if !f.hung {
@@ -254,6 +260,9 @@ func (f *fakeUpdateSystem) Kill(pid int) error {
 	f.mark("before Kill")
 	defer f.mark("after Kill")
 	f.checkSignal(pid)
+	if f.signalHook != nil {
+		f.signalHook("kill", pid)
+	}
 	f.trace = append(f.trace, "kill")
 	f.killed = f.time
 	f.newRunning = f.survivesKill
@@ -263,7 +272,10 @@ func (f *fakeUpdateSystem) Kill(pid int) error {
 func (f *fakeUpdateSystem) checkSignal(pid int) {
 	f.t.Helper()
 	if f.load().Step != "undo-stopping" || f.installedVersion() != f.record.ToVersion ||
-		!f.newRunning || pid != 207 || f.trace[len(f.trace)-1] != "running" {
+		f.trace[len(f.trace)-1] != "running" {
+		f.t.Fatal("signaled without recording undo, rechecking a new app process, or verifying the installed version")
+	}
+	if f.signalHook == nil && (!f.newRunning || pid != 207) {
 		f.t.Fatal("signaled without recording undo, rechecking a new app process, or verifying the installed version")
 	}
 }
@@ -673,13 +685,15 @@ func TestInterruptedAtEveryPoint(t *testing.T) {
 			// Exhaust the second stops on each distinct replay trace and durable
 			// state. Other first cuts still replay and must have exactly that same
 			// second trace; re-running their identical second cuts costs O(polls²).
-			// The full second-stop matrix substitutes fake Swap, process, clock,
-			// ownership and launch calls, so it runs on Linux; macOS keeps every
-			// single stop plus double stops around exchange, restore and deletion
-			// to exercise APFS persistence there.
+			// The full second-stop matrix runs on Linux. On macOS, skip cuts around
+			// fake calls that change no disk or process state so APFS persistence
+			// coverage stays fast; any new changing action is included automatically.
 			seen := make(map[string]bool)
 			pairs, total := 0, 0
 			for i, p := range points {
+				if skipOnDarwin(p) {
+					continue
+				}
 				f := setup()
 				execute(f, false, i, p)
 				first := f.load()
@@ -697,10 +711,10 @@ func TestInterruptedAtEveryPoint(t *testing.T) {
 					continue
 				}
 				seen[key] = true
-				if runtime.GOOS != "linux" && !isDarwinDoubleStop(p) {
-					continue
-				}
 				for j, q := range replay {
+					if skipOnDarwin(q) {
+						continue
+					}
 					f := setup()
 					execute(f, false, i, p)
 					execute(f, true, j, q)

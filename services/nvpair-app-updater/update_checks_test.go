@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -98,7 +100,7 @@ func TestUnreadableVersionBeforeExchange(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		// inPhase reports whether a version check belongs to the phase under test.
-		inPhase func(f *fakeUpdateSystem) bool
+		inPhase func(f *fakeUpdateSystem, bundle string) bool
 		setup   func(f *fakeUpdateSystem)
 		resume  bool
 		once    outcome
@@ -106,13 +108,13 @@ func TestUnreadableVersionBeforeExchange(t *testing.T) {
 	}{
 		{
 			name:    "prepare",
-			inPhase: func(f *fakeUpdateSystem) bool { return f.load().Step == "waiting-for-exit" },
+			inPhase: func(f *fakeUpdateSystem, _ string) bool { return f.load().Step == "waiting-for-exit" },
 			once:    outcome{step: "confirmed", swaps: 1},
 			never:   outcome{step: "waiting-for-exit", fails: true},
 		},
 		{
 			name: "prepare-phase-only",
-			inPhase: func(f *fakeUpdateSystem) bool {
+			inPhase: func(f *fakeUpdateSystem, _ string) bool {
 				return f.load().Step == "waiting-for-exit" && f.time.Before(time.Unix(90, 0))
 			},
 			once:  outcome{step: "confirmed", swaps: 1},
@@ -120,7 +122,7 @@ func TestUnreadableVersionBeforeExchange(t *testing.T) {
 		},
 		{
 			name: "exchange",
-			inPhase: func(f *fakeUpdateSystem) bool {
+			inPhase: func(f *fakeUpdateSystem, _ string) bool {
 				return f.load().Step == "swapping" && f.time.Before(time.Unix(90, 0))
 			},
 			once:  outcome{step: "confirmed", swaps: 1},
@@ -129,7 +131,7 @@ func TestUnreadableVersionBeforeExchange(t *testing.T) {
 		{
 			name:    "abort",
 			setup:   func(f *fakeUpdateSystem) { writeFixture(f.t, f.stateDir(), f.record.ID, "obstruct", 0o600) },
-			inPhase: func(f *fakeUpdateSystem) bool { return f.load().Step == "backing-up" },
+			inPhase: func(f *fakeUpdateSystem, _ string) bool { return f.load().Step == "backing-up" },
 			once:    outcome{step: "aborted", reason: "backup-failed", reopens: true},
 			never:   outcome{step: "backing-up", fails: true},
 		},
@@ -137,14 +139,14 @@ func TestUnreadableVersionBeforeExchange(t *testing.T) {
 			name:    "resume-swapping",
 			resume:  true,
 			setup:   func(f *fakeUpdateSystem) { f.saveStep("swapping"); f.completeBackup() },
-			inPhase: func(f *fakeUpdateSystem) bool { return f.load().Step == "swapping" },
+			inPhase: func(f *fakeUpdateSystem, _ string) bool { return f.load().Step == "swapping" },
 			once:    outcome{step: "confirmed", swaps: 1},
 			never:   outcome{step: "swapping", fails: true},
 		},
 		{
 			name:    "final-reopen",
 			setup:   func(f *fakeUpdateSystem) { writeFixture(f.t, f.stateDir(), f.record.ID, "obstruct", 0o600) },
-			inPhase: func(f *fakeUpdateSystem) bool { return f.load().Ended() },
+			inPhase: func(f *fakeUpdateSystem, bundle string) bool { return f.load().Ended() && bundle == f.app },
 			once:    outcome{step: "aborted", reason: "backup-failed", reopens: true},
 			never:   outcome{step: "aborted", reason: "backup-failed", fails: true},
 		},
@@ -157,8 +159,9 @@ func TestUnreadableVersionBeforeExchange(t *testing.T) {
 					c.setup(f)
 				}
 				failed := false
+				startTime := f.time
 				f.versionHook = func(bundle string, deadline time.Time) error {
-					if !c.inPhase(f) || mode == "once" && failed {
+					if !c.inPhase(f, bundle) || mode == "once" && failed {
 						return nil
 					}
 					failed = true
@@ -178,6 +181,17 @@ func TestUnreadableVersionBeforeExchange(t *testing.T) {
 				}
 				if (err != nil) != want.fails {
 					t.Fatalf("error %v, want failure %t", err, want.fails)
+				}
+				if c.name == "final-reopen" && mode == "never" {
+					if !strings.Contains(err.Error(), "could not verify") {
+						t.Fatalf("error %v, want could not verify error", err)
+					}
+					if f.time.Sub(startTime) < exitTimeout {
+						t.Fatalf("reopen waited %s, want at least %s", f.time.Sub(startTime), exitTimeout)
+					}
+					if f.opened("open-old") || f.opened("open-new") {
+						t.Fatalf("launched app during unreadable reopen: %v", f.trace)
+					}
 				}
 				f.expectEnding(want.step, want.reason)
 				if f.opened("open-old") != want.reopens {
@@ -343,7 +357,11 @@ func TestOwnerChangeDuringExitWaitDeletesNothing(t *testing.T) {
 				return []int{123}
 			}
 			f.run(u)
-			f.expectEnding("needs-attention", "unexpected-app")
+			if which == "staged" {
+				f.expectEnding("aborted", "did-not-quit")
+			} else {
+				f.expectEnding("needs-attention", "unexpected-app")
+			}
 			f.actions()
 			assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
 		})
@@ -401,18 +419,179 @@ func resumeFingerprint(f *fakeUpdateSystem) string {
 	)
 }
 
-func isDarwinDoubleStop(point string) bool {
-	switch point {
-	case "after save swapping", "before Swap", "after Swap",
-		"before sync exchange", "after sync exchange",
-		"before save undo-swapping", "after save undo-swapping",
-		"before save undo-restoring", "after save undo-restoring",
-		"before restore", "after restore",
-		"before remove staged", "after remove staged",
-		"before remove earlier update", "after remove earlier update":
-		return true
-	default:
+// readOnlyStops lists fake calls that change no disk or process state.
+// On macOS we skip cuts around these calls so APFS persistence coverage stays
+// fast; any new changing action is included automatically. Linux keeps all.
+var readOnlyStops = []string{"Now", "Sleep", "RunningFrom", "OwnsDir", "BundleVersion"}
+
+func skipOnDarwin(point string) bool {
+	if runtime.GOOS == "linux" {
 		return false
+	}
+	for _, name := range readOnlyStops {
+		if point == "before "+name || point == "after "+name {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSignalNewChecksVersionOncePerPass(t *testing.T) {
+	f, u := newUpdateFixture(t)
+	f.completeBackup()
+	if err := f.exchangeFixture(); err != nil {
+		t.Fatal(err)
+	}
+	f.saveStep("undo-stopping")
+	pids := make([]int, 20)
+	for i := range pids {
+		pids[i] = 1000 + i
+	}
+	termSignaled := map[int]bool{}
+	killSignaled := map[int]bool{}
+	f.processes = func() []int {
+		if !f.killed.IsZero() && len(killSignaled) == len(pids) {
+			return nil
+		}
+		return pids
+	}
+	f.signalHook = func(kind string, pid int) {
+		if kind == "terminate" {
+			termSignaled[pid] = true
+		} else if kind == "kill" {
+			killSignaled[pid] = true
+		}
+	}
+	versionChecks := 0
+	f.versionHook = func(bundle string, _ time.Time) error {
+		if f.load().Step == "undo-stopping" {
+			versionChecks++
+			f.time = f.time.Add(3 * time.Second)
+		}
+		return nil
+	}
+	if err := u.resume(); err != nil {
+		t.Fatalf("resume failed: %v", err)
+	}
+	f.expectEnding("undone", "not-confirmed")
+	if len(termSignaled) != len(pids) || len(killSignaled) != len(pids) {
+		t.Fatalf("signaled %d terminate and %d kill, want %d each", len(termSignaled), len(killSignaled), len(pids))
+	}
+	if versionChecks != 2 {
+		t.Fatalf("undo-stopping performed %d version checks, want 2 (one per signal pass)", versionChecks)
+	}
+}
+
+func TestStagedAppProblemBeforeExchangeReopensOldApp(t *testing.T) {
+	for _, scenario := range []string{"fresh", "exit-wait", "resume-backing-up", "resume-swapping"} {
+		for _, problem := range []string{"missing", "no-plist", "foreign"} {
+			t.Run(scenario+"/"+problem, func(t *testing.T) {
+				f, u := newUpdateFixture(t)
+				applied := false
+				apply := func() {
+					if applied {
+						return
+					}
+					applied = true
+					switch problem {
+					case "missing":
+						if err := os.RemoveAll(f.staged()); err != nil {
+							t.Fatal(err)
+						}
+					case "no-plist":
+						if err := os.Remove(filepath.Join(f.staged(), "version")); err != nil {
+							t.Fatal(err)
+						}
+					case "foreign":
+						f.foreign = map[string]bool{f.staged(): true}
+					}
+				}
+				start := f.time
+				wantReason := "swap-failed"
+				wantElapsed := time.Duration(0)
+				switch scenario {
+				case "fresh":
+					apply()
+				case "exit-wait":
+					wantElapsed = 50 * time.Second
+					f.processes = func() []int {
+						if f.time.Sub(start) >= 40*time.Second {
+							apply()
+						}
+						if f.time.Sub(start) < 50*time.Second {
+							return []int{123}
+						}
+						return nil
+					}
+				case "resume-backing-up":
+					f.saveStep("backing-up")
+					wantReason = "interrupted"
+					apply()
+				case "resume-swapping":
+					f.saveStep("swapping")
+					f.completeBackup()
+					apply()
+				}
+				var err error
+				if strings.HasPrefix(scenario, "resume-") {
+					err = u.resume()
+				} else {
+					err = u.run()
+				}
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				f.expectEnding("aborted", wantReason)
+				f.actions("open-old")
+				if got := f.time.Sub(start); got != wantElapsed {
+					t.Fatalf("elapsed %s, want %s (should not retry missing/incomplete/foreign staged app)", got, wantElapsed)
+				}
+				if problem == "foreign" {
+					assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
+				}
+				if problem == "no-plist" {
+					if _, err := os.Lstat(f.staged()); err != nil {
+						t.Fatalf("incomplete staged app should not be deleted: %v", err)
+					}
+				}
+			})
+		}
+		t.Run(scenario+"/installed-foreign", func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			start := f.time
+			switch scenario {
+			case "fresh":
+				f.foreign = map[string]bool{f.app: true}
+			case "exit-wait":
+				f.processes = func() []int {
+					if f.time.Sub(start) >= 40*time.Second {
+						f.foreign = map[string]bool{f.app: true}
+					}
+					if f.time.Sub(start) < 50*time.Second {
+						return []int{123}
+					}
+					return nil
+				}
+			case "resume-backing-up":
+				f.saveStep("backing-up")
+				f.foreign = map[string]bool{f.app: true}
+			case "resume-swapping":
+				f.saveStep("swapping")
+				f.completeBackup()
+				f.foreign = map[string]bool{f.app: true}
+			}
+			var err error
+			if strings.HasPrefix(scenario, "resume-") {
+				err = u.resume()
+			} else {
+				err = u.run()
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			f.expectEnding("needs-attention", "unexpected-app")
+			f.actions()
+		})
 	}
 }
 

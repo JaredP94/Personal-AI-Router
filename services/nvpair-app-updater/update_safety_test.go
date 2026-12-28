@@ -177,8 +177,13 @@ func TestOnlyOwnerCanUpdateOrRemoveEarlierFolders(t *testing.T) {
 				f.expectEnding("confirmed", "")
 				return
 			}
-			f.actions()
-			f.expectEnding("needs-attention", "unexpected-app")
+			if mode == "staged" {
+				f.actions("open-old")
+				f.expectEnding("aborted", "swap-failed")
+			} else {
+				f.actions()
+				f.expectEnding("needs-attention", "unexpected-app")
+			}
 			assertFile(t, f.app, "version", f.record.FromVersion, 0600)
 			assertFile(t, f.staged(), "version", f.record.ToVersion, 0600)
 			assertAbsent(t, f.stateDir(), f.record.ID)

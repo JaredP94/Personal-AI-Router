@@ -64,8 +64,12 @@ The helper accepts confirmation only from a `confirmed.json` with both the
 record's `id` and its `toVersion` (stored as `version`). The desktop verifies the
 broker and the required workers before writing it. No IPC server is involved.
 
-Only the user who owns the installed app can update it. The installed and
-staged paths must both be real directories owned by that user; otherwise the
+Only the user who owns the installed app can update it. Before an exchange, a
+missing, incomplete, wrong-version, or foreign staged app aborts the update and
+reopens the verified old app instead of leaving it closed; the staged app is
+deleted only when proven ours and of `toVersion`. After an exchange (including
+a resumed `swapping` where `toVersion` is already installed), both the installed
+and staged paths must be real directories owned by that user; otherwise the
 helper records `needs-attention` / `unexpected-app` without moving either app.
 Cleanup of earlier updates skips directories owned by other users.
 
@@ -102,16 +106,20 @@ manually.
   to be idle. The kernel path of a running process can follow a moved bundle.
   The helper never signals a process from the staging path.
 - Version and ownership checks distinguish three outcomes: matches, proven
-  different (wrong version, non-directory, or different owner), and could not
-  tell (timeout, start error, or I/O error). Only proven differences record
-  `needs-attention` / `unexpected-app`. Transient errors retry within the
-  running phase and never permit an exchange, signal, restore, deletion, or
-  launch. If a phase expires before any exchange, the helper stops forward work,
-  runs a fresh 30-second abort check (at most 10 seconds per try) including
-  ownership of both apps, and records `aborted` only when the old app and both
-  owners are proven. If a resumed `swapping` or post-exchange check cannot be
-  established, the record is left unchanged and an error is returned so the next
-  start can resume.
+  different (wrong version, missing app folder or `Contents/Info.plist`,
+  non-directory, or different owner), and could not tell (timeout, start error,
+  or other I/O/`plutil` error). Only proven differences on the installed app
+  (or on either app after an exchange) record `needs-attention` /
+  `unexpected-app`. Transient errors retry within the running phase and never
+  permit an exchange, signal, restore, deletion, or launch. If a phase expires
+  before any exchange, the helper stops forward work, runs a fresh 30-second
+  abort check (at most 10 seconds per try) on the installed app, and records
+  `aborted` only when the old app's version and owner are proven. A staged app
+  problem before an exchange records `aborted` / `swap-failed` (keeping any
+  abort reason already chosen) and reopens the old app; the staged copy is
+  removed only if proven ours and of `toVersion`. If a resumed `swapping` or
+  post-exchange check cannot be established, the record is left unchanged and an
+  error is returned so the next start can resume.
 - On resume, steps before `swapping` end `aborted` with reason `interrupted`.
   At `swapping` and `undo-swapping`, the installed version determines whether
   the exchange already occurred. An unrecognized version isn't exchanged.
@@ -138,7 +146,7 @@ manually.
 | --- | --- | --- | --- |
 | `confirmed` | *(empty)* | Already launched | New app confirmed before cutoff. |
 | `aborted` | `did-not-quit` | Yes (after up to 10 min idle wait) | Old app stayed installed; reopen once idle and verified. |
-| `aborted` | `backup-failed`, `swap-failed`, `interrupted` | Yes (after up to 90 s idle wait) | Old app stayed installed; reopen once idle and verified. |
+| `aborted` | `backup-failed`, `swap-failed`, `interrupted` | Yes (after up to 90 s idle wait) | Old app stayed installed (including when the staged app was missing, incomplete, wrong version, or foreign); reopen once idle and verified. |
 | `undone` | `not-confirmed` | Yes (after up to 90 s idle wait) | Old app and settings were restored. |
 | `needs-attention` | `restore-failed` (restore call error) | Yes (after up to 90 s idle wait) | Old app is installed; backup copy is kept for recovery. |
 | `needs-attention` | `restore-failed` (idle timeout) | No | Process may still be running at installed or staged path; starting another writer is unsafe. |
@@ -156,7 +164,8 @@ launch can occur after the last scan, including during settings restore. PAIR's
 startup must honor a pending journal; the helper cannot enforce this for other
 executables. Bundle paths can also change outside the lock.
 
-Each signal rechecks the installed version, PID membership and record, but a
+Each signal pass verifies the installed version and ownership once with its
+own 30-second budget; each signal rechecks PID membership and the record, but a
 PID can exit, be reused or change its executable between the scan and the signal.
 The final launch happens outside the lock: a new journal can appear between
 the last read and `open`. These checks narrow the windows but do not eliminate them.

@@ -95,7 +95,15 @@ func (u *updater) start(resume bool) error {
 		installed: filepath.Join(u.applicationsDir, filepath.Base(rec.InstalledApp)),
 		staged:    filepath.Join(u.applicationsDir, filepath.Base(rec.StagedApp)),
 	}
-	switch r.checkOwners(r.sys.Now().Add(verifyTimeout)) {
+	deadline := r.sys.Now().Add(verifyTimeout)
+	var owner checkResult
+	switch rec.Step {
+	case "prepared", "waiting-for-exit", "backing-up", "swapping":
+		owner = r.checkOwner(r.installed, deadline)
+	default:
+		owner = r.checkOwners(deadline)
+	}
+	switch owner {
 	case checkMismatch:
 		return r.unexpectedApp()
 	case checkUnknown:
@@ -205,10 +213,13 @@ func (r *updateRun) prepare() error {
 	if !r.waitForExit(deadline, r.installed) {
 		return r.abort("did-not-quit")
 	}
-	switch r.checkInstalledAndOwners(r.rec.FromVersion, deadline) {
+	switch r.checkInstalledAndOwner(r.rec.FromVersion, deadline) {
 	case checkMismatch:
 		return r.unexpectedApp()
 	case checkUnknown:
+		return r.abort("swap-failed")
+	}
+	if r.checkStaged(deadline) != checkMatch {
 		return r.abort("swap-failed")
 	}
 	if err := r.step("backing-up", ""); err != nil {
@@ -245,17 +256,20 @@ func (r *updateRun) exchange(deadline time.Time) error {
 func (r *updateRun) exchangeWithVersion(version string, deadline time.Time) error {
 	switch version {
 	case r.rec.FromVersion:
-		if r.checkVersion(r.staged, r.rec.ToVersion, deadline) != checkMatch {
+		if r.checkStaged(deadline) != checkMatch {
 			return r.abort("swap-failed")
 		}
 		// The old app may have been launched during backup or recovery.
 		if !r.waitForExit(deadline, r.installed) {
 			return r.abort("did-not-quit")
 		}
-		switch r.checkOwners(deadline) {
+		switch r.checkOwner(r.installed, deadline) {
 		case checkMismatch:
 			return r.unexpectedApp()
 		case checkUnknown:
+			return r.abort("swap-failed")
+		}
+		if r.checkStaged(deadline) != checkMatch {
 			return r.abort("swap-failed")
 		}
 		if !r.sys.Now().Before(deadline) {
@@ -271,6 +285,12 @@ func (r *updateRun) exchangeWithVersion(version string, deadline time.Time) erro
 			return r.abort("swap-failed")
 		}
 	case r.rec.ToVersion:
+		switch r.checkOwners(deadline) {
+		case checkMismatch:
+			return r.unexpectedApp()
+		case checkUnknown:
+			return errCheckFailed
+		}
 		if err := r.flushExchange(); err != nil {
 			return err
 		}
@@ -403,14 +423,12 @@ func (r *updateRun) beginUndo() error {
 }
 
 func (r *updateRun) stopNew() error {
-	deadline := r.sys.Now().Add(terminateGrace)
-	if err := r.signalNew(r.sys.Terminate, deadline); err != nil || r.rec.Ended() {
+	if err := r.signalNew(r.sys.Terminate); err != nil || r.rec.Ended() {
 		return err
 	}
 	// Start the grace period after the signal pass, not before its queries.
 	if !r.waitForExit(r.sys.Now().Add(terminateGrace), r.installed) {
-		deadline = r.sys.Now().Add(killGrace)
-		if err := r.signalNew(r.sys.Kill, deadline); err != nil || r.rec.Ended() {
+		if err := r.signalNew(r.sys.Kill); err != nil || r.rec.Ended() {
 			return err
 		}
 		if !r.waitForExit(r.sys.Now().Add(killGrace), r.installed) {
@@ -423,8 +441,8 @@ func (r *updateRun) stopNew() error {
 	return r.exchangeBack()
 }
 
-func (r *updateRun) signalNew(signal func(int) error, deadline time.Time) error {
-	switch r.checkInstalledAndOwners(r.rec.ToVersion, deadline) {
+func (r *updateRun) signalNew(signal func(int) error) error {
+	switch r.checkInstalledAndOwners(r.rec.ToVersion, r.sys.Now().Add(verifyTimeout)) {
 	case checkMismatch:
 		return r.unexpectedApp()
 	case checkUnknown:
@@ -435,17 +453,8 @@ func (r *updateRun) signalNew(signal func(int) error, deadline time.Time) error 
 		return nil
 	} // Never authorize a signal on a failed scan.
 	for _, pid := range pids {
-		if !r.sys.Now().Before(deadline) {
-			break
-		}
-		switch r.checkInstalledAndOwners(r.rec.ToVersion, deadline) {
-		case checkMismatch:
-			return r.unexpectedApp()
-		case checkUnknown:
-			return errCheckFailed
-		}
 		current, err := r.sys.RunningFrom(r.installed)
-		if err == nil && pid > 0 && slices.Contains(current, pid) && r.sys.Now().Before(deadline) {
+		if err == nil && pid > 0 && slices.Contains(current, pid) {
 			if err := r.requireCurrent(); err != nil {
 				return err
 			}
@@ -548,13 +557,7 @@ func (r *updateRun) restore() error {
 
 func (r *updateRun) abort(reason string) error {
 	deadline := r.sys.Now().Add(verifyTimeout)
-	switch r.checkVersion(r.installed, r.rec.FromVersion, deadline) {
-	case checkMismatch:
-		return r.unexpectedApp()
-	case checkUnknown:
-		return errCheckFailed
-	}
-	switch r.checkOwners(deadline) {
+	switch r.checkInstalledAndOwner(r.rec.FromVersion, deadline) {
 	case checkMismatch:
 		return r.unexpectedApp()
 	case checkUnknown:
@@ -662,6 +665,22 @@ func (r *updateRun) checkOwners(deadline time.Time) checkResult {
 		return res
 	}
 	return r.checkOwner(r.staged, deadline)
+}
+
+func (r *updateRun) checkInstalledAndOwner(want string, deadline time.Time) checkResult {
+	res := r.checkVersion(r.installed, want, deadline)
+	if res != checkMatch {
+		return res
+	}
+	return r.checkOwner(r.installed, deadline)
+}
+
+func (r *updateRun) checkStaged(deadline time.Time) checkResult {
+	res := r.checkOwner(r.staged, deadline)
+	if res != checkMatch {
+		return res
+	}
+	return r.checkVersion(r.staged, r.rec.ToVersion, deadline)
 }
 
 func (r *updateRun) checkInstalledAndOwners(want string, deadline time.Time) checkResult {

@@ -35,10 +35,14 @@ func (darwinSystem) RunningFrom(bundle string) ([]int, error) {
 	return pids, nil
 }
 
+func isMissing(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR)
+}
+
 func (darwinSystem) OwnsDir(dir string) (bool, error) {
 	var st unix.Stat_t
 	if err := unix.Lstat(dir, &st); err != nil {
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+		if isMissing(err) {
 			return false, nil
 		}
 		return false, err
@@ -68,15 +72,24 @@ func (darwinSystem) Swap(a, b string) error {
 
 func (darwinSystem) BundleVersion(bundle string, deadline time.Time) (string, error) {
 	if err := requireRealDir(bundle); err != nil {
+		if isMissing(err) {
+			return "", nil
+		}
 		return "", err
 	}
 	contents := filepath.Join(bundle, "Contents")
 	if err := requireRealDir(contents); err != nil {
+		if isMissing(err) {
+			return "", nil
+		}
 		return "", err
 	}
 	plist := filepath.Join(contents, "Info.plist")
 	f, err := openPlainFile(plist)
 	if err != nil {
+		if isMissing(err) {
+			return "", nil
+		}
 		return "", err
 	}
 	if err := f.Close(); err != nil {
