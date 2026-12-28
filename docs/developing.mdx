@@ -246,12 +246,16 @@ checks relevant pull requests on disposable, GitHub-hosted Windows Server
 checkout SHA (the merge SHA for a PR), the PR head SHA, the runner environment,
 and either raw Go test JSON or installer inventory and checksums. Selected
 broker and engine tests must emit one `run` and one `pass` per expected case;
-skips or missing results fail the job. The engine fixtures cover owned job
-cleanup, stdin EOF, and hidden-console downloader cancellation. Both default
-and customized production command-mode starts use a fixture CLI that queries
-its immediate Windows job: the CLI is the sole member, and its own daemon
-still serves after the job closes. This does not inspect other jobs or prove
-that a real vendor app behaves like the fixture.
+skips or missing results fail the job. The engine tests check that PAIR refuses
+Start, Stop, and Restart on Windows without running the fixture commands,
+changing saved intent, or stopping an already-serving engine. The real manager
+returns the unsupported-platform message for a start request and exits cleanly
+when stdin closes. Other cases cover owned child cleanup and hidden-console
+downloader cancellation. Below the lifecycle lock, both default and customized
+production command launchers put only the fixture CLI in its immediate
+kill-on-close, silent-breakaway job; its daemon still serves after the job
+closes. This does not validate full engine lifecycle on Windows, inspect other
+jobs, or establish how a real vendor app behaves.
 
 A separate job builds the unsigned **standalone services** NSIS reference
 installer and runs silent install and uninstall. It checks installed files,

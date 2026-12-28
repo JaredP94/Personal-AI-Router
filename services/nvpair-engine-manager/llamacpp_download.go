@@ -271,6 +271,9 @@ func (e *Executor) pullLlamaModel(ctx context.Context, id string) (result json.R
 			return nil, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if total != row.Size {
 		return nil, fmt.Errorf("model size mismatch")
 	}

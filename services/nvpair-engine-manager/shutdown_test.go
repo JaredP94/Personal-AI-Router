@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -242,12 +241,8 @@ func TestFailedCommandSpawnDoesNotRunStopCLI(t *testing.T) {
 	}
 }
 
-// TestE2EStdinCloseStopsEngine drives the real engine-manager binary and stops
-// it the way the broker now does on shutdown: by closing stdin (EOF), with no
-// prepare-shutdown or shutdown RPC. The EOF path must run StopAll and take the
-// engine's port down — this is the backstop the broker relies on now that it no
-// longer force-kills engine-manager on a timeout.
-func TestE2EStdinCloseStopsEngine(t *testing.T) {
+func startStdinCloseFixture(t *testing.T) *e2eManager {
+	t.Helper()
 	cfg := privateDir(t)
 	home := privateDir(t)
 	for _, dir := range []string{
@@ -257,19 +252,7 @@ func TestE2EStdinCloseStopsEngine(t *testing.T) {
 		writeFakeManifest(t, dir)
 	}
 
-	m := startE2EManager(t, cfg, home)
-	send(t, m.stdin, 1, "engine:start", map[string]any{"engine": "ollama"})
-	var started EngineStatus
-	if err := json.Unmarshal(waitResult(t, m.frames, "1", 20*time.Second), &started); err != nil || !started.Running {
-		t.Fatalf("start status=%+v err=%v", started, err)
-	}
-
-	// stop() closes stdin and waits for the process to exit on its own.
-	m.stop(t)
-
-	if !waitPortClosed(started.Port, 5*time.Second) {
-		t.Fatalf("engine port %d remained open after stdin close", started.Port)
-	}
+	return startE2EManager(t, cfg, home)
 }
 
 // waitPortClosed polls until nothing is serving on the port or the timeout

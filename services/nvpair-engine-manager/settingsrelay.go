@@ -18,6 +18,9 @@ import (
 // the engine lock is held.
 const settingsCallbackLimit = 15 * time.Second
 
+// launchPresenceBudget gives get-launch time to confirm a refused listener without waiting on a silent one.
+const launchPresenceBudget = 3 * presenceRefusalWindow
+
 // Only this read is relayed upward; the worker cannot mutate node settings.
 const lanBindSettingMethod = "settings/get-engine-allow-lan-bind"
 
@@ -181,6 +184,7 @@ func (m *Manager) handleSettingsMessage(ctx context.Context, msg *Message) bool 
 			}
 			switch msg.Method {
 			case "engine:get-launch":
+				m.refreshAdoptedLaunch(ctx, p.Engine)
 				result, err := m.exec.LaunchSettings(p.Engine)
 				m.respondOrErr(msg, result, err)
 			case "engine:preview-launch":
@@ -206,6 +210,22 @@ func (m *Manager) handleSettingsMessage(ctx context.Context, msg *Message) bool 
 		return true
 	}
 	return false
+}
+
+func (m *Manager) refreshAdoptedLaunch(ctx context.Context, engine string) {
+	st, err := m.exec.state(engine)
+	if err != nil {
+		return
+	}
+	st.mu.Lock()
+	refresh := st.running && st.adopted
+	st.mu.Unlock()
+	if !refresh {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, launchPresenceBudget)
+	defer cancel()
+	_, _ = m.exec.statusWithContext(probeCtx, engine, 0, false)
 }
 
 func (m *Manager) rebindCallback(configure settings.Configure) func(context.Context, bool) error {

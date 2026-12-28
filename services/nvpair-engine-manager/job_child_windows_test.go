@@ -19,9 +19,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Test the production executor's mode selection (not just the job primitive)
-// with both command launch wrappers and without any injected process hooks.
-func TestWindowsCommandStartJobOwnership(t *testing.T) {
+// Exercise the production command launcher below the unsupported lifecycle
+// lock, including its mode selection for both launch wrappers.
+func TestWindowsCommandLauncherJobOwnership(t *testing.T) {
 	for _, name := range []string{"default-launch", "private-launch"} {
 		t.Run(name, func(t *testing.T) {
 			bin := fakeEngineForTest(t)
@@ -49,7 +49,12 @@ func TestWindowsCommandStartJobOwnership(t *testing.T) {
 			ex := newTestExecutor(t, m)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			startErr := ex.Start(ctx, "ollama")
+			st, err := ex.state("ollama")
+			if err != nil {
+				t.Fatal(err)
+			}
+			vars := map[string]string{"host": "127.0.0.1", "port": strconv.Itoa(port), "install_dir": st.installDir}
+			startErr := ex.bringUpCommand(ctx, st, "ollama", st.plat.Runtime, port, vars)
 
 			// The fake CLI recorded its immediate job while still alive, after
 			// spawning the daemon but before returning. The query needs no
@@ -75,7 +80,7 @@ func TestWindowsCommandStartJobOwnership(t *testing.T) {
 			if startErr != nil {
 				t.Fatalf("production command-mode start: %v", startErr)
 			}
-			// Start's readiness probe runs only after the CLI returns and its
+			// The readiness probe runs only after the CLI returns and its
 			// job closes. Match the serving PID/image to the spawned daemon.
 			if pid, image, ok := pidOnPort(port); !ok || pid != witness.Daemon || !isOurEngineImage(image, bin) {
 				t.Fatalf("listener after CLI/job exit is not the fixture daemon: got pid=%d, want %d", pid, witness.Daemon)

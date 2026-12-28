@@ -95,8 +95,45 @@ jobs:
             - name: Linux test tools
               if: runner.os == 'Linux'
               run: sudo apt-get update -qq && sudo apt-get install -y -qq lsof iproute2
-            - name: Check Go modules and race-test downloader lifecycle
-              run: bash scripts/ci/go-checks.sh modules
+            - name: Check Go modules except engine-manager
+              run: bash scripts/ci/go-checks.sh hosted-modules
+
+    engine-manager:
+        name: Engine manager (${{ matrix.os }})
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [macos-15, ubuntu-latest]
+        steps:
+            - uses: actions/checkout@v5.0.0
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-go@v6.0.0
+              id: setup-go
+              with:
+                  go-version: '1.26.7'
+                  cache-dependency-path: services/**/go.sum
+            - name: Linux test tools
+              if: runner.os == 'Linux'
+              run: sudo apt-get update -qq && sudo apt-get install -y -qq lsof iproute2
+            - name: Vet engine manager
+              if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
+              timeout-minutes: 5
+              run: bash scripts/ci/go-checks.sh engine-manager vet
+            - name: Test engine manager
+              if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
+              timeout-minutes: 20
+              run: bash scripts/ci/go-checks.sh engine-manager plain
+            - name: Race-test engine manager
+              if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
+              timeout-minutes: 22
+              run: bash scripts/ci/go-checks.sh engine-manager race
+            - name: Repeat downloader lifecycle tests with race detection
+              if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
+              timeout-minutes: 8
+              run: bash scripts/ci/go-checks.sh engine-manager downloader
 
     release-tests:
         name: Release suite and race checks

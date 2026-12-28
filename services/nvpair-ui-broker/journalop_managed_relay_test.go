@@ -227,7 +227,15 @@ func TestJournalOpPortMigrationIsPerEngine(t *testing.T) {
 	}
 	// Exercise the live refresh path while the shared startup gate remains
 	// closed: only the Ollama gate opens, and no restore is requested.
-	go b.refreshEngineSettings(ctx)
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		b.refreshEngineSettings(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-refreshDone
+	}()
 	b.markOllamaPortReady()
 	select {
 	case <-migrationProjection:

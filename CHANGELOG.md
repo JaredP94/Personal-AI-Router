@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Reading engine settings now rechecks an adopted engine that another PAIR process may have stopped and unlocks the settings once the stop is confirmed.
+- Cancelling a llama.cpp model download as the final bytes arrive now reports cancellation instead of a verification error.
+
 ## [1.3.0] - 2026-12-28
 
 Desktop 1.3.0 for Apple Silicon Macs; service product and installer 4.0.0. Relay protocol remains v2.

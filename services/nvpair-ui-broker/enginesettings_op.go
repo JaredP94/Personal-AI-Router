@@ -29,6 +29,9 @@ const (
 	settingsUnresolvedError = "The result of this settings change is not known. Reload the device before trying again."
 )
 
+// settingsSweepBudget allows up to four serial launch reads at 1.5 seconds each, plus overhead.
+const settingsSweepBudget = 8 * time.Second
+
 var managedSettingsEngines = []string{"ollama", "lmstudio", "omlx", "llamacpp"}
 
 func isManagedSettingsEngine(engine string) bool {
@@ -1588,7 +1591,7 @@ func (b *Broker) refreshEngineSettings(ctx context.Context) {
 		return
 	}
 	b.runEngineRefresh(ctx, "settings", func() {
-		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		readCtx, cancel := context.WithTimeout(ctx, settingsSweepBudget)
 		defer cancel()
 		changed, read := b.refreshSettingsSnapshots(readCtx, managedSettingsEngines)
 		if read {
@@ -1648,7 +1651,7 @@ func (b *Broker) refreshCachedSettings() {
 	if len(engines) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), settingsSweepBudget)
 	defer cancel()
 	b.refreshSettingsSnapshots(ctx, engines)
 }

@@ -197,8 +197,11 @@ Documentation corrections are not runtime fixes or artifact certification.
 
 ## Platform Support
 
-Windows, Linux, and macOS, on x64 and arm64. Engine support is narrower: the
-bundled oMLX engine manifest supports macOS arm64 only.
+PAIR runs on Windows, Linux, and macOS on x64 and arm64. Engine changes require
+Apple Silicon macOS on local APFS with ownership enabled, or Linux on EXT;
+other systems, including Windows and Intel Macs, refuse them. See
+[Engine Change Limits](docs/known-issues.mdx#engine-change-limits). The bundled
+oMLX engine manifest supports macOS arm64 only.
 
 ## Where to Read Next
 

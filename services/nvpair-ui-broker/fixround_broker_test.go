@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	settings "nvpair-shared/enginesettings"
@@ -322,7 +324,7 @@ func TestLeftOnFacadePortStillAcceptsAWayOut(t *testing.T) {
 	}
 }
 
-func runRefresh(t *testing.T, b *Broker) {
+func runRefresh(t *testing.T, b *Broker) (stop func()) {
 	t.Helper()
 	b.ollamaPortReady, b.lmstudioPortReady = make(chan struct{}), make(chan struct{})
 	close(b.ollamaPortReady)
@@ -330,7 +332,51 @@ func runRefresh(t *testing.T, b *Broker) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); b.refreshEngineSettings(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+	stop = func() {
+		cancel()
+		<-done
+		b.managedHandoffWork.Wait()
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+func TestRefreshShutdownJoinsReadBlockedRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &Broker{clusterDir: filepath.Join(privateDir(t), "cluster")}
+		b.blockUnreadableSettingsLocked("llamacpp")
+		// Recovery takes the port operation before trying settingsApplyMu
+		// ahead of its journal read. Keep it there during refresh shutdown.
+		b.settingsApplyMu.Lock()
+		release := sync.OnceFunc(b.settingsApplyMu.Unlock)
+		defer release()
+		stop := runRefresh(t, b)
+		synctest.Wait()
+		op := b.portOperation("llamacpp")
+		if op.mu.TryLock() {
+			op.mu.Unlock()
+			t.Fatal("read-blocked recovery did not take the port operation")
+		}
+
+		joined := make(chan struct{})
+		go func() { stop(); close(joined) }()
+		synctest.Wait()
+		select {
+		case <-joined:
+			t.Error("refresh shutdown returned while journal recovery was still in flight")
+		default:
+		}
+		release()
+		<-joined
+		// Drain the operation even on red; a blocking Mutex.Lock would stall
+		// the virtual clock while recovery waits on its admission ticker.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := lockSettingsWithin(ctx, &op.mu); err != nil {
+			t.Fatal("read-blocked recovery did not release the port operation")
+		}
+		op.mu.Unlock()
+	})
 }
 
 func TestRefreshRecoversReadBlockedEngine(t *testing.T) {

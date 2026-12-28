@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build !windows
+
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +15,23 @@ import (
 	"testing"
 	"time"
 )
+
+// Closing stdin, without a shutdown RPC, must stop the manager and the
+// engine it owns: the broker relies on this EOF path to run StopAll.
+func TestE2EStdinCloseStopsEngine(t *testing.T) {
+	m := startStdinCloseFixture(t)
+	send(t, m.stdin, 1, "engine:start", map[string]any{"engine": "ollama"})
+	var started EngineStatus
+	if err := json.Unmarshal(waitResult(t, m.frames, "1", 20*time.Second), &started); err != nil || !started.Running {
+		t.Fatalf("start status=%+v err=%v", started, err)
+	}
+
+	m.stop(t)
+
+	if !waitPortClosed(started.Port, 5*time.Second) {
+		t.Fatalf("engine port %d remained open after stdin close", started.Port)
+	}
+}
 
 func TestCommandStopAndRestartWithPersistentHost(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "server")
