@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { WorkerStatus } from '@/shared/types/workers'
 
 const mocks = vi.hoisted(() => {
-    type Listener = (...args: unknown[]) => void
+    type EventArg = string | number | boolean | object
+    type Listener = (...args: EventArg[]) => void
 
     class FakeEmitter {
         private listeners = new Map<string, Listener[]>()
@@ -22,7 +23,7 @@ const mocks = vi.hoisted(() => {
             return this.on(event, listener)
         }
 
-        emit(event: string, ...args: unknown[]): void {
+        emit(event: string, ...args: EventArg[]): void {
             for (const listener of [...(this.listeners.get(event) ?? [])]) listener(...args)
         }
     }
