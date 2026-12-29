@@ -154,10 +154,10 @@ function persist(state) {
 function processes(bundle = app) {
     return command(scan, 'processes', '--app', bundle).split('\n').filter(Boolean).map(l => JSON.parse(l))
 }
-function ps() {
+function ps(allUsers = false) {
     return timedCommand(5000, '/bin/ps', '-axww', '-o', 'pid=,uid=,stat=,command=').split('\n').flatMap(line => {
         const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line)
-        return m && Number(m[2]) === uid ? [{ pid: Number(m[1]), status: m[3], cmd: m[4] }] : []
+        return m && (allUsers || Number(m[2]) === uid) ? [{ pid: Number(m[1]), status: m[3], cmd: m[4] }] : []
     })
 }
 const isMain = p => p.cmd === appBin || p.cmd.startsWith(`${appBin} `)
@@ -168,7 +168,11 @@ function send(p, signal) {
     if (!ps().some(x => x.pid === p.pid && x.cmd === p.cmd)) return false
     try { process.kill(p.pid, signal); return true } catch (e) { if (e.code === 'ESRCH') return false; throw e }
 }
-const releaseStop = p => { send(p, 'SIGCONT'); stopped.delete(p.pid) }
+function releaseStop(p) {
+    if (!send(p, 'SIGCONT') && ps(true).some(x => x.pid === p.pid))
+        throw new Error(`stopped PID ${p.pid} still exists but no longer matches; SIGCONT not sent`)
+    stopped.delete(p.pid)
+}
 function stop(p, signal = () => send(p, 'SIGSTOP')) {
     stopped.set(p.pid, p)
     // Keep the registration on exceptions: the signal may already have gone out.
@@ -416,23 +420,30 @@ function retainedAppAndSettings(r, versionWanted, before, sealTimeout) {
 }
 async function successful(url, old, before, want = '1.4.1', prior) {
     step = 'install via preload (Restart & install IPC)'
-    const start = performance.now()
-    await kickInstall(url)
+    let start, gone, opened, markerSeen, confirmed, rec
+    const install = async () => { start = performance.now(); await kickInstall(url) }
+    const priorBackup = prior && path.join(journal, prior.id, 'backup')
     if (prior) {
-        const frozen = await capture('confirming', 80, { version: want }).catch(err => {
-            if (err instanceof NotRun) throw new Error(err.message)
-            throw err
+        // Capture itself and the synchronous seal check can both overlap startup.
+        await watchSamples({ oldPid: old.pid }, async read => {
+            await install()
+            const frozen = await capture('confirming', 80, { version: want }).catch(err => {
+                if (err instanceof NotRun) throw new Error(err.message)
+                throw err
+            })
+            try {
+                step = 'check first retained app and backup with second helper stopped in confirming'
+                equal(frozen.r.fromVersion, '1.4.1', 'second update starting version')
+                rememberStage(frozen.r)
+                retainedAppAndSettings(prior, '1.4.0', before, 15000)
+            } finally {
+                releaseStop(frozen.p)
+            }
+            const sightings = await read()
+            gone = sightings.gone
+            opened = sightings.opened
         })
-        try {
-            step = 'check first retained app and backup with second helper stopped in confirming'
-            equal(frozen.r.fromVersion, '1.4.1', 'second update starting version')
-            rememberStage(frozen.r)
-            retainedAppAndSettings(prior, '1.4.0', before, 15000)
-        } finally {
-            releaseStop(frozen.p)
-        }
-    }
-    let gone, opened, markerSeen, confirmed, rec
+    } else await install()
     const seenWorkers = new Map()
     const elapsed = time => ((time - start) / 1000).toFixed(3)
     await until('confirmed within 120s of reopened main process', () => {
@@ -442,6 +453,13 @@ async function successful(url, old, before, want = '1.4.1', prior) {
         rec = record()
         const recordSeen = performance.now()
         rememberStage(rec)
+        if (prior && rec?.toVersion === want && rec.step !== 'confirmed' &&
+            (!stat(prior.stagedApp) || !stat(priorBackup))) {
+            // Publication and pruning may have occurred between the reads.
+            const current = record()
+            equal(current?.id === rec.id && current.step === 'confirmed', true,
+                'first old app and backup retained until second confirmation')
+        }
         if (gone && rec?.toVersion === want && main.some(p => p.pid !== old.pid)) {
             opened ??= mainSeen
             // Process sightings are not broker status or per-worker health transitions.
@@ -491,19 +509,39 @@ function sudo(...a) { return command('/usr/bin/sudo', '-n', ...a) }
 const diskutil = '/usr/sbin/diskutil'
 const diskID = /^disk\d+(?:s\d+)?$/
 function diskPlist(...args) {
-    const file = path.join(scratch, 'diskutil.plist')
-    fs.writeFileSync(file, command(diskutil, ...args))
-    return JSON.parse(command('/usr/bin/plutil', '-convert', 'json', '-o', '-', file))
+    const input = command(diskutil, ...args)
+    return JSON.parse(execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], {
+        input, encoding: 'utf8', timeout: 300000, killSignal: 'SIGKILL', stdio: ['pipe', 'pipe', 'ignore']
+    }))
 }
 function freeApplicationsBytes() {
     const s = fs.statfsSync('/Applications')
     return s.bavail * s.bsize
 }
-function reserveSpace() {
-    step = 'reserve space in the Applications APFS container without writing filler'
+async function steadyFreeApplicationsBytes() {
+    const deadline = performance.now() + 90000
+    const samples = []
+    do {
+        const free = freeApplicationsBytes()
+        const now = performance.now()
+        samples.push({ now, free })
+        while (samples.length > 1 && now - samples[1].now >= 10000) samples.shift()
+        if (now <= deadline && now - samples[0].now >= 10000) {
+            const values = samples.map(s => s.free)
+            if (Math.max(...values) - Math.min(...values) < 50 * 1024 ** 2) return free
+        }
+        if (now >= deadline) break
+        await sleep(Math.min(1000, deadline - now))
+    } while (performance.now() <= deadline)
+    throw new Error('Applications free space did not stay within 50 MiB for 10 seconds within the 90-second wait')
+}
+async function reserveSpace() {
+    step = 'wait for steady Applications free space before reserving APFS space'
     const container = diskPlist('info', '-plist', '/System/Volumes/Data').APFSContainerReference
     equal(diskID.test(container), true, 'Data APFS container identifier')
-    const bytes = Math.floor(freeApplicationsBytes() - 1.2 * 1024 ** 3)
+    const freeBefore = await steadyFreeApplicationsBytes()
+    step = 'reserve space in the Applications APFS container without writing filler'
+    const bytes = Math.floor(freeBefore - 1.2 * 1024 ** 3)
     equal(bytes > 0, true, 'free space above test target before reserve')
     const name = `PAIR-VM-${require('node:crypto').randomUUID()}`
     // Register cleanup even if diskutil creates a volume but then exits nonzero.
@@ -654,36 +692,59 @@ function markerWitness(id) {
     return `${marker.s.dev}:${marker.s.ino}:${marker.s.mtimeNs}:${id}`
 }
 const resumeCmd = `${helper} resume --data-dir ${data}`
-function witnessRecovery(state, witness, pids) {
-    if (witness) state.handoffs.add(witness)
-    for (const pid of pids) state.resumes.add(pid)
-    return { witness, handoffs: state.handoffs.size, resumes: state.resumes.size }
-}
-function sampleRecovery({ id }) {
-    const state = { handoffs: new Set(), resumes: new Set() }
+function serveSamples(get, interval, watchedFile) {
     let error
     function sample() {
-        try {
-            return witnessRecovery(state, markerWitness(id), ps().filter(p => p.cmd === resumeCmd).map(p => p.pid))
-        } catch (err) { error ??= err.message }
+        try { return get() } catch (err) { error ??= err.message }
     }
     // Keep sampling while the main thread is busy (e.g. verifying a seal).
-    // fs.watch wakes on rename; poll as well since filesystem events can coalesce.
-    const watch = fs.watch(journal, (_, name) => { if (!name || name === 'handoff.json') sample() })
-    watch.on('error', err => { error ??= err.code ?? 'handoff watch failed' })
-    setInterval(sample, 10)
+    if (watchedFile) {
+        // fs.watch wakes on rename; poll as well since events can coalesce.
+        const watch = fs.watch(journal, (_, name) => { if (!name || name === watchedFile) sample() })
+        watch.on('error', err => { error ??= err.code ?? `${watchedFile} watch failed` })
+    }
+    setInterval(sample, interval)
     parentPort.on('message', () => {
         const snapshot = sample()
         parentPort.postMessage(error ? { error } : snapshot)
     })
 }
-async function watchRecovery(id, body) {
-    const worker = new Worker(__filename, { argv: process.argv.slice(2), workerData: { id } })
+function sampleRecovery({ id, excludedPid }) {
+    const handoffs = new Set(), resumes = new Set(), afterFault = new Set()
+    serveSamples(() => {
+        const witness = markerWitness(id)
+        if (witness) handoffs.add(witness)
+        const running = ps()
+        const faultGone = !running.some(p => p.pid === excludedPid && isHelper(p) && !p.status.startsWith('Z'))
+        for (const p of running) {
+            if (p.pid === excludedPid || p.cmd !== resumeCmd) continue
+            resumes.add(p.pid)
+            if (faultGone) afterFault.add(p.pid)
+        }
+        return { witness, handoffs: handoffs.size, resumes: resumes.size, afterFault: afterFault.size }
+    }, 10, 'handoff.json')
+}
+function sampleMain({ oldPid }) {
+    let gone, opened
+    serveSamples(() => {
+        if (opened === undefined) {
+            const main = mains()
+            const now = performance.now()
+            if (!main.some(p => p.pid === oldPid)) {
+                gone ??= now
+                if (main.length) opened = now
+            }
+        }
+        return { gone, opened }
+    }, 25)
+}
+async function watchSamples(workerData, body) {
+    const worker = new Worker(__filename, { argv: process.argv.slice(2), workerData })
     let error, reply, rejectReply
     worker.on('error', err => { error = err; rejectReply?.(err) })
-    worker.on('exit', code => { error ??= new Error(`recovery observer exited ${code}`); rejectReply?.(error) })
+    worker.on('exit', code => { error ??= new Error(`case observer exited ${code}`); rejectReply?.(error) })
     worker.on('message', data => {
-        if (data.error) rejectReply?.(new Error(`recovery observation: ${data.error}`))
+        if (data.error) rejectReply?.(new Error(`case observation: ${data.error}`))
         else reply?.(data)
     })
     const read = () => new Promise((resolve, reject) => {
@@ -693,18 +754,37 @@ async function watchRecovery(id, body) {
         worker.postMessage('sample')
     })
     try {
-        const initial = await read()
-        equal(initial.witness, null, 'no startup marker before recovery launch')
-        equal(initial.resumes, 0, 'no resume helper before recovery launch')
-        return await body(read)
+        const initial = await read() // Do not trigger the fault or install until the sampler is armed.
+        return await body(read, initial)
     } finally { await worker.terminate() }
 }
+// Successful kill sequence (from the stopped run helper through the no-replay open):
+// Target                                          Handoffs   Resume helpers seen
+// prepared; confirmed/undone/aborted/needs-attention   0              0
+// waiting-for-exit/backing-up; all undo steps          1              1
+// swapping                                            1             1–2
+// opening/confirming                                  0             1–2
+// The swap handoff opens New, which can also spawn an inline lock contender.
+// At opening/confirming the run helper may already have opened New. Quitting
+// that main can give one further main an inline attempt if still unfinished.
+// A plain open (including the helper's retry) reuses a running main, and the
+// quit-request instance and the final open on an ended record do not resume.
 function recoveryBudget(target) {
-    if (target === 'swapping') return { handoffs: 1, resumes: 2 } // Handoff, then inline on opening the new app.
+    if (target === 'swapping') return { handoffs: 1, minResumes: 1, maxResumes: 2 }
     if (['waiting-for-exit', 'backing-up', 'undo-stopping', 'undo-swapping', 'undo-restoring'].includes(target))
-        return { handoffs: 1, resumes: 1 }
-    if (['opening', 'confirming'].includes(target)) return { handoffs: 0, resumes: 1 } // Inline only.
-    return { handoffs: 0, resumes: 0 } // Prepared refusal or an ended journal.
+        return { handoffs: 1, minResumes: 1, maxResumes: 1 }
+    if (['opening', 'confirming'].includes(target)) return { handoffs: 0, minResumes: 1, maxResumes: 2 }
+    return { handoffs: 0, minResumes: 0, maxResumes: 0 }
+}
+async function assertNoReplay(read, first) {
+    openApp(false)
+    await until('PAIR starts again without second handoff', mains, a => a.length === 1, 45)
+    await until('PAIR broker starts again', runningBroker, Boolean, 45)
+    const again = await read()
+    equal(again.witness, first.witness, 'handoff marker not written again')
+    equal(again.handoffs, first.handoffs, 'no new handoff observed on second open')
+    equal(again.resumes, first.resumes, 'no new resume helper observed on second open')
+    equal(helpers().length, 0, 'no second helper')
 }
 async function killCase(target, url, old, before) {
     const seen = logCount('helper-failed')
@@ -731,20 +811,21 @@ async function killCase(target, url, old, before) {
         })
     }
     const { p, r } = fault
-    equal(record()?.step, target, 'step immediately before SIGKILL')
-    killStopped(p)
-    await until('SIGKILL reaps target helper', () => helpers().some(x => x.pid === p.pid), x => !x, 10)
-    if (target === 'prepared') {
-        await until('helper-failed refusal', () => logCount('helper-failed'), x => x > seen, 15)
-        equal(mains()[0]?.pid, old.pid, 'original main stays running')
-        equal(version(), '1.4.0', 'original version')
-        equal(record(), null, 'failed handoff removed journal')
-        equal(stages().length, 0, 'failed handoff removed stage')
-        equal(markerWitness(r.id), null, 'no startup handoff')
-        await quitApp()
-        // This is a new test initiation: debug only after proving refusal,
-        // to observe the re-offer via the production preload (not an updater relaunch).
-        await watchRecovery(r.id, async read => {
+    return watchSamples({ id: r.id, excludedPid: p.pid }, async (read, initial) => {
+        equal(initial.witness, null, 'no startup marker before killing run helper')
+        equal(record()?.step, target, 'step immediately before SIGKILL')
+        killStopped(p)
+        await until('SIGKILL reaps target helper', () => helpers().some(x => x.pid === p.pid), x => !x, 10)
+        if (target === 'prepared') {
+            await until('helper-failed refusal', () => logCount('helper-failed'), x => x > seen, 15)
+            equal(mains()[0]?.pid, old.pid, 'original main stays running')
+            equal(version(), '1.4.0', 'original version')
+            equal(record(), null, 'failed handoff removed journal')
+            equal(stages().length, 0, 'failed handoff removed stage')
+            equal(markerWitness(r.id), null, 'no startup handoff')
+            await quitApp()
+            // Debug only after proving refusal, to observe the re-offer via
+            // the production preload (not an updater relaunch).
             openApp(true)
             const again = await renderer()
             await update(again, 'check', 30000)
@@ -755,16 +836,20 @@ async function killCase(target, url, old, before) {
             const observation = await read()
             equal(observation.handoffs, 0, 'no handoff on re-offer')
             equal(observation.resumes, 0, 'no resume helper on re-offer')
-        })
-        return 'refused/helper-failed'
-    }
-    if (target === 'aborted') releaseStop(old)
-    // An already running app cannot perform startup recovery on activation.
-    // Allow the new broker to start before asking that app to quit.
-    if (target !== 'confirmed') await quitApp({ awaitBroker: ['opening', 'confirming'].includes(target) })
-    const [ending, want, reason] = endings[target]
-    const budget = recoveryBudget(target)
-    return watchRecovery(r.id, async read => {
+            await quitApp()
+            await assertNoReplay(read, observation)
+            console.log(`RECOVERY ${target}: refused before startup; handoffs=${observation.handoffs}, resume processes seen=${observation.resumes}`)
+            return 'refused/helper-failed'
+        }
+        if (target === 'aborted') releaseStop(old)
+        // An already running app cannot perform startup recovery on activation.
+        // Allow the new broker to start before asking that app to quit.
+        const inlineTarget = ['opening', 'confirming'].includes(target)
+        if (target !== 'confirmed') await quitApp({ awaitBroker: inlineTarget })
+        const [ending, want, reason] = endings[target]
+        const budget = recoveryBudget(target)
+        const beforeOpen = record()
+        const finishedBeforeOpen = beforeOpen?.id === r.id && beforeOpen.step === ending
         openApp(false)
         const recovered = await collectOutcome(ending, want, reason, before, old)
         equal(recovered.id, r.id, 'recovered same update')
@@ -773,17 +858,16 @@ async function killCase(target, url, old, before) {
         const first = await read()
         equal(Boolean(first.witness), budget.handoffs === 1, 'expected first startup handoff marker')
         equal(first.handoffs, budget.handoffs, 'startup handoff publications observed')
-        equal(first.resumes <= budget.resumes, true, `observed ${first.resumes} resume helpers (allowed ${budget.resumes})`)
-        const route = budget.handoffs ? 'exit-and-handoff' : budget.resumes ? 'inline resume' : 'finished record'
-        console.log(`RECOVERY ${target}: ${route}; handoffs=${first.handoffs}, resume processes seen=${first.resumes} (limit ${budget.resumes})`)
-        openApp(false)
-        await until('PAIR starts again without second handoff', mains, a => a.length === 1, 45)
-        await until('PAIR broker starts again', runningBroker, Boolean, 45)
-        const again = await read()
-        equal(again.witness, first.witness, 'handoff marker not written again')
-        equal(again.handoffs, first.handoffs, 'no new handoff observed on second open')
-        equal(again.resumes, first.resumes, 'no new resume helper observed on second open')
-        equal(helpers().length, 0, 'no second helper')
+        equal(first.resumes >= budget.minResumes && first.resumes <= budget.maxResumes, true,
+            `observed ${first.resumes} resume helpers (allowed ${budget.minResumes}–${budget.maxResumes})`)
+        if (budget.minResumes > 0)
+            equal(first.afterFault > 0, true, 'resume helper seen after killed helper exited')
+        const route = first.handoffs ? 'exit-and-handoff' : first.resumes ? 'inline resume' : 'finished record'
+        const timing = !inlineTarget ? '' : finishedBeforeOpen
+            ? '; already opened app completed recovery before controlled open'
+            : '; recovery still unfinished at controlled open'
+        await assertNoReplay(read, first)
+        console.log(`RECOVERY ${target}: ${route}; handoffs=${first.handoffs}, resume processes seen=${first.resumes}${timing}`)
         return reason ? `${ending}/${reason}` : ending
     })
 }
@@ -902,7 +986,7 @@ async function doCase(name, mode, saved) {
     if (name === 'changed-byte') return refusal(url, old, before, 'checksum', true)
     await download(url)
     if (mode === 'prepare') return prepare(name, url, old, before)
-    if (name === 'disk-space') { reserveSpace(); return refusal(url, old, before, 'disk-space') }
+    if (name === 'disk-space') { await reserveSpace(); return refusal(url, old, before, 'disk-space') }
     if (name === 'location') { changeBundleOwner(); return refusal(url, old, before, 'location') }
     if (name === 'terminal-open') {
         step = 'real bundled nvpair TUI in a pseudo-terminal'
@@ -982,7 +1066,10 @@ function cleanup(preserve) {
     // Synchronous so a signal handler cannot race outstanding case code while
     // releasing resources. Each independent operation gets its own attempt.
     if (owned) run('inventory detached helpers', () => {
-        for (const h of helpers()) run(`stop helper ${h.pid}`, () => send(h, 'SIGTERM'))
+        for (const h of helpers()) {
+            const registered = stopped.get(h.pid)
+            if (!registered || registered.cmd === h.cmd) run(`stop helper ${h.pid}`, () => send(h, 'SIGTERM'))
+        }
     })
     for (const p of stopped.values()) run(`resume stopped process ${p.pid}`, () => releaseStop(p))
     if (reservation) run(`volume ${reservation.name}`, releaseSpace)
@@ -995,7 +1082,7 @@ function cleanup(preserve) {
         // Give PAIR a normal quit before sending TERM to same-user processes
         // from the canonical test app and the stages this case recorded.
         let mainPresent = false
-        run('inventory main processes', () => { mainPresent = mains().length > 0 })
+        run('inventory main processes', () => { mainPresent = mains().some(p => !stopped.has(p.pid)) })
         if (mainPresent) {
             try { requestQuit(); waitIdle('PAIR', () => processes(), 30) }
             catch { /* Explicit process cleanup below gets a separate attempt. */ }
@@ -1003,6 +1090,7 @@ function cleanup(preserve) {
         for (const bundle of [app, ...caseStages]) {
             run(`stop bundle processes ${bundle}`, () => {
                 for (const p of processes(bundle)) run(`stop bundle process ${p.pid} (${bundle})`, () => {
+                    if (stopped.has(p.pid)) return // Still registered: not safely released.
                     equal(p.uid, uid, 'test process owner')
                     if (processes(bundle).some(x => x.pid === p.pid && x.path === p.path && x.uid === uid)) {
                         try { process.kill(p.pid, 'SIGTERM') } catch (err) { if (err.code !== 'ESRCH') throw err }
@@ -1120,4 +1208,5 @@ async function main() {
     if (counts.FAIL || counts['NOT RUN']) process.exitCode = 1
 }
 if (isMainThread) main().catch(e => { console.error(`REFUSED: ${e.message}`); process.exitCode = 2 })
+else if (workerData.oldPid !== undefined) sampleMain(workerData)
 else sampleRecovery(workerData)
