@@ -342,8 +342,11 @@ function installBaseline(quarantine) {
     command('/usr/bin/ditto', path.join(mount, 'PAIR.app'), app)
     detachBaseline()
     if (quarantine) {
-        command('/usr/bin/xattr', '-w', 'com.apple.quarantine', flag, app)
-        equal(command('/usr/bin/xattr', '-p', 'com.apple.quarantine', app), flag, 'installed app quarantine')
+        // Dragging the app in Finder changes 0081 to 0181. With 0081, macOS runs it from a
+        // translocated path, where PAIR refuses updates.
+        const moved = flag.replace(/^0081/, '0181')
+        command('/usr/bin/xattr', '-r', '-s', '-w', 'com.apple.quarantine', moved, app)
+        equal(command('/usr/bin/xattr', '-p', 'com.apple.quarantine', app), moved, 'installed app quarantine')
     }
     equal(fs.statSync(app).uid, uid, 'installed app owner')
     equal(version(), '1.4.0', 'baseline app version')
