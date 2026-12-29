@@ -154,15 +154,23 @@ function persist(state) {
 function processes(bundle = app) {
     return command(scan, 'processes', '--app', bundle).split('\n').filter(Boolean).map(l => JSON.parse(l))
 }
-function ps(allUsers = false) {
-    return timedCommand(5000, '/bin/ps', '-axww', '-o', 'pid=,uid=,stat=,command=').split('\n').flatMap(line => {
+function ps(allUsers = false, withStart = false) {
+    const columns = withStart ? 'pid=,uid=,stat=,lstart=,command=' : 'pid=,uid=,stat=,command='
+    return timedCommand(5000, '/bin/ps', '-axww', '-o', columns).split('\n').flatMap(line => {
         const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line)
-        return m && (allUsers || Number(m[2]) === uid) ? [{ pid: Number(m[1]), status: m[3], cmd: m[4] }] : []
+        if (!m || (!allUsers && Number(m[2]) !== uid)) return []
+        const p = { pid: Number(m[1]), status: m[3], cmd: m[4] }
+        if (!withStart) return [p]
+        // Darwin lstart prints weekday, month, day, time and year.
+        const fields = /^(\S+(?:\s+\S+){4})\s+(.+)$/.exec(p.cmd)
+        if (!fields) throw new Error(`could not read start time for PID ${p.pid}`)
+        return [{ ...p, started: fields[1], cmd: fields[2] }]
     })
 }
 const isMain = p => p.cmd === appBin || p.cmd.startsWith(`${appBin} `)
 const isHelper = p => ['run', 'resume'].some(c => p.cmd === `${helper} ${c} --data-dir ${data}`)
 const mains = () => ps().filter(isMain)
+const mainsWithStart = () => ps(false, true).filter(p => isMain(p) && !p.status.startsWith('Z'))
 const helpers = () => ps().filter(isHelper)
 function send(p, signal) {
     if (!ps().some(x => x.pid === p.pid && x.cmd === p.cmd)) return false
@@ -369,12 +377,33 @@ async function baseline() {
     return { url, old, before: hash(settings) }
 }
 const runningBroker = () => processes().some(p => p.path === `${cli}nvpair-ui-broker`)
-async function quitApp({ awaitBroker = false } = {}) {
-    if (awaitBroker && mains().length) {
-        await until('PAIR ready for a quit request', () => !mains().length || runningBroker(), Boolean, 45)
-    }
+async function quitApp() {
     if (mains().length) requestQuit()
     await until('PAIR processes to exit gracefully', () => processes().map(p => p.pid), p => p.length === 0, 30)
+}
+function sameMain(a, b) {
+    return a.pid === b.pid && a.started === b.started
+}
+async function quitInlineRecovery(id) {
+    if (mains().length) {
+        await until('PAIR ready for a quit request', () => !mains().length || runningBroker(), Boolean, 45)
+    }
+    const rec = record()
+    if (rec?.id !== id || !['opening', 'confirming'].includes(rec.step)) {
+        await quitApp()
+        return null
+    }
+    const original = mainsWithStart()
+    for (const p of original) {
+        if (!mainsWithStart().some(current => sameMain(p, current))) continue
+        // PAIR handles SIGTERM with graceful shutdown. A LaunchServices quit
+        // could arrive instead at the helper's replacement main; never send one here.
+        try { process.kill(p.pid, 'SIGTERM') } catch (err) { if (err.code !== 'ESRCH') throw err }
+    }
+    await until('original PAIR main processes to exit gracefully',
+        () => mainsWithStart().filter(p => original.some(target => sameMain(target, p))).map(p => p.pid),
+        pids => pids.length === 0, 30)
+    return original
 }
 async function collectOutcome(expected, want, reason, before, old, seconds = 225) {
     step = `expect ${expected}/${want}`
@@ -783,10 +812,10 @@ async function watchSamples(workerData, body) {
 // swapping                                            1             1–2
 // opening/confirming                                  0             1–2
 // The swap handoff opens New, which can also spawn an inline lock contender.
-// At opening/confirming the run helper may already have opened New. Quitting
-// that main can give one further main an inline attempt if still unfinished.
-// A plain open (including the helper's retry) reuses a running main, and the
-// quit-request instance and the final open on an ended record do not resume.
+// At opening/confirming the run helper may already have opened New. After
+// its targeted quit, the helper retry or our plain open can start one more
+// main. The plain open activates a replacement already running. A quit-request
+// instance and the final open on an ended record do not resume.
 function recoveryBudget(target) {
     if (target === 'swapping') return { handoffs: 1, minResumes: 1, maxResumes: 2 }
     if (['waiting-for-exit', 'backing-up', 'undo-stopping', 'undo-swapping', 'undo-restoring'].includes(target))
@@ -865,7 +894,9 @@ async function killCase(target, url, old, before) {
         // An already running app cannot perform startup recovery on activation.
         // Allow the new broker to start before asking that app to quit.
         const inlineTarget = ['opening', 'confirming'].includes(target)
-        if (target !== 'confirmed') await quitApp({ awaitBroker: inlineTarget })
+        let quitMains = null
+        if (inlineTarget) quitMains = await quitInlineRecovery(r.id)
+        else if (target !== 'confirmed') await quitApp()
         const [ending, want, reason] = endings[target]
         const budget = recoveryBudget(target)
         const waitForHelper = () => until('resume helper finished', helpers, a => a.length === 0, 20)
@@ -887,6 +918,10 @@ async function killCase(target, url, old, before) {
             await waitForHelper()
             first = await read()
             checkRecovery(first)
+        }
+        if (quitMains !== null) {
+            const reopened = mainsWithStart().some(p => !quitMains.some(original => sameMain(original, p)))
+            console.log(`REOPEN ${target}: ${reopened ? 'helper-opened PAIR observed' : 'no helper-opened PAIR observed'} before controlled open`)
         }
         openApp(false)
         const recovered = await collectOutcome(ending, want, reason, before, old)
