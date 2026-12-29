@@ -586,21 +586,35 @@ describe('copies left by earlier updates', () => {
     const OTHER = 'bbbbbbbbbbbbbbbb'
     const update = (name = ''): string => path.join(data, 'app-update', name)
 
+    // Tests that read a real app-update directory need the Unix owner/mode check.
+    const itWithPrivateUpdateDir = it.skipIf(process.getuid === undefined)
+    function privateDirectory(dir: string): void {
+        fs.mkdirSync(dir, { recursive: true })
+        fs.chmodSync(dir, 0o700)
+    }
     function record(contents: string): void {
-        fs.mkdirSync(update(), { recursive: true })
+        privateDirectory(update())
         fs.writeFileSync(update('record.json'), contents)
     }
-    const named = (id: string): string =>
-        JSON.stringify({ schema: 1, id, step: 'aborted', stagedApp: staged(id) })
+    function backup(id: string): void {
+        privateDirectory(update())
+        privateDirectory(update(id))
+        privateDirectory(update(`${id}/backup`))
+    }
+    const named = (id: string, schema = 1): string =>
+        JSON.stringify({ schema, id, step: 'aborted', stagedApp: staged(id) })
 
-    it('removes copies left by a crash and keeps the one the record names', async () => {
-        makeApp(staged(OLD))
-        makeApp(staged(OTHER))
-        record(named(OTHER))
-        await stage()
-        expect(fs.existsSync(staged(OLD))).toBe(false)
-        expect(fs.existsSync(staged(OTHER))).toBe(true)
-    })
+    itWithPrivateUpdateDir(
+        'removes copies left by a crash and keeps the one the record names',
+        async () => {
+            makeApp(staged(OLD))
+            makeApp(staged(OTHER))
+            record(named(OTHER))
+            await stage()
+            expect(fs.existsSync(staged(OLD))).toBe(false)
+            expect(fs.existsSync(staged(OTHER))).toBe(true)
+        }
+    )
 
     it('removes them when there is no record', async () => {
         makeApp(staged(OLD))
@@ -625,18 +639,19 @@ describe('copies left by earlier updates', () => {
         expect(attached()).toEqual([])
     })
 
-    it.each(['record', 'backup'])(
+    itWithPrivateUpdateDir.each(['record', 'backup'])(
         'rechecks the %s after removing an earlier leftover',
         async protection => {
             makeApp(staged(OLD))
             makeApp(staged(OTHER))
+            privateDirectory(update())
             const runWithWrite: StageHost['run'] = async (command, args) => {
                 const result = await run(command, args)
                 if (path.basename(command) === 'rm' && ran('rm').length === 1) {
                     for (const id of [OLD, OTHER]) {
                         if (!fs.existsSync(staged(id))) continue
                         if (protection === 'record') record(named(id))
-                        else fs.mkdirSync(update(id), { recursive: true })
+                        else backup(id)
                     }
                 }
                 return result
@@ -649,40 +664,49 @@ describe('copies left by earlier updates', () => {
         }
     )
 
-    it('keeps the old app of an earlier success behind a later aborted record', async () => {
-        makeApp(staged(OLD))
-        fs.mkdirSync(update(`${OLD}/backup`), { recursive: true })
-        record(named(OTHER))
-        await stage()
-        expect(fs.existsSync(staged(OLD))).toBe(true)
-    })
+    itWithPrivateUpdateDir(
+        'keeps the old app of an earlier success behind a later aborted record',
+        async () => {
+            const orphan = 'cccccccccccccccc'
+            makeApp(staged(OLD))
+            makeApp(staged(orphan))
+            backup(OLD)
+            record(named(OTHER))
+            await stage()
+            expect(fs.existsSync(staged(OLD))).toBe(true)
+            expect(fs.existsSync(staged(orphan))).toBe(false)
+        }
+    )
 
-    it.each([
-        ['garbled', 'not json'],
-        ['a list', '[]'],
-        ['another schema', JSON.stringify({ schema: 2, id: OTHER, stagedApp: '' })],
-        ['no staged app', JSON.stringify({ schema: 1, id: OTHER })],
-        ['a bad id', JSON.stringify({ schema: 1, id: '../x', stagedApp: '' })]
+    itWithPrivateUpdateDir.each([
+        ['garbled', () => 'not json'],
+        ['a list', () => '[]'],
+        ['another schema', () => named(OTHER, 2)],
+        ['no staged app', () => JSON.stringify({ schema: 1, id: OTHER })],
+        ['a bad id', () => named('AAAAAAAAAAAAAAAA')]
     ])('deletes nothing when the record is %s', async (_name, contents) => {
         makeApp(staged(OLD))
-        record(contents)
+        record(contents())
         await stage()
         expect(fs.existsSync(staged(OLD))).toBe(true)
         expect(ran('rm')).toEqual([])
     })
 
-    it('deletes nothing when the staged path contradicts the record id', async () => {
-        makeApp(staged(OLD))
-        record(JSON.stringify({ schema: 1, id: OTHER, stagedApp: staged(ID) }))
-        await stage()
-        expect(ran('rm')).toEqual([])
-    })
+    itWithPrivateUpdateDir(
+        'deletes nothing when the staged path contradicts the record id',
+        async () => {
+            makeApp(staged(OLD))
+            record(JSON.stringify({ schema: 1, id: OTHER, stagedApp: staged(ID) }))
+            await stage()
+            expect(ran('rm')).toEqual([])
+        }
+    )
 
-    it('deletes nothing when the record links to a readable file', async () => {
+    itWithPrivateUpdateDir('deletes nothing when the record links to a readable file', async () => {
         makeApp(staged(OLD))
         const external = path.join(root, 'record.json')
         fs.writeFileSync(external, named(OTHER))
-        fs.mkdirSync(update())
+        privateDirectory(update())
         fs.symlinkSync(external, update('record.json'))
         await stage()
         expect(ran('rm')).toEqual([])
@@ -695,7 +719,7 @@ describe('copies left by earlier updates', () => {
             const target = path.join(root, 'external-update')
             if (kind === 'plain file') fs.writeFileSync(update(), '')
             else {
-                if (kind === 'directory link') fs.mkdirSync(target)
+                if (kind === 'directory link') privateDirectory(target)
                 fs.symlinkSync(target, update())
             }
             await stage()
@@ -718,18 +742,26 @@ describe('copies left by earlier updates', () => {
         }
     )
 
-    it('deletes nothing when the record cannot be read', async () => {
+    itWithPrivateUpdateDir('deletes nothing when the record cannot be read', async () => {
         makeApp(staged(OLD))
-        fs.mkdirSync(update('record.json'), { recursive: true })
+        record(named(OTHER))
+        const read = fs.promises.readFile
+        vi.spyOn(fs.promises, 'readFile').mockImplementation(async (file, options) => {
+            if (file === update('record.json')) throw denied()
+            return read(file, options)
+        })
         await stage()
         expect(fs.existsSync(staged(OLD))).toBe(true)
+        expect(ran('rm')).toEqual([])
     })
 
-    it('deletes nothing when the record is a dangling link', async () => {
+    itWithPrivateUpdateDir('deletes nothing when the record is a dangling link', async () => {
         makeApp(staged(OLD))
-        fs.mkdirSync(update(), { recursive: true })
+        privateDirectory(update())
         fs.symlinkSync(path.join(root, 'nowhere'), update('record.json'))
+        const readFile = vi.spyOn(fs.promises, 'readFile')
         await stage()
+        expect(readFile.mock.calls.map(([file]) => file)).not.toContain(update('record.json'))
         expect(fs.existsSync(staged(OLD))).toBe(true)
     })
 
@@ -753,9 +785,9 @@ describe('copies left by earlier updates', () => {
         expect(fs.existsSync(path.join(target, BROKER))).toBe(true)
     })
 
-    it('redacts an error when probing for a retained backup', async () => {
+    itWithPrivateUpdateDir('redacts an error when probing for a retained backup', async () => {
         makeApp(staged(OLD))
-        fs.mkdirSync(update())
+        privateDirectory(update())
         const real = fs.promises.lstat
         vi.spyOn(fs.promises, 'lstat').mockImplementation(async entry => {
             if (entry === update(OLD)) throw denied()
