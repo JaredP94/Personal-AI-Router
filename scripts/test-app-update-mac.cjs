@@ -68,9 +68,10 @@ const caseStages = new Set()
 class NotRun extends Error {}
 
 const command = (exe, ...argv) => timedCommand(300000, exe, ...argv)
-function timedCommand(timeout, exe, ...argv) {
+const timedCommand = (timeout, exe, ...argv) => runCommand(timeout, exe, argv)
+function runCommand(timeout, exe, argv, env) {
     try {
-        return execFileSync(exe, argv, { encoding: 'utf8', timeout, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+        return execFileSync(exe, argv, { env, encoding: 'utf8', timeout, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
     } catch (err) {
         const code = err.status ?? err.code ?? err.signal
         // Do not echo arbitrary subprocess output or arguments.
@@ -156,16 +157,22 @@ function processes(bundle = app) {
 }
 function ps(allUsers = false, withStart = false) {
     const columns = withStart ? 'pid=,uid=,stat=,lstart=,command=' : 'pid=,uid=,stat=,command='
-    return timedCommand(5000, '/bin/ps', '-axww', '-o', columns).split('\n').flatMap(line => {
-        const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line)
-        if (!m || (!allUsers && Number(m[2]) !== uid)) return []
+    return runCommand(5000, '/bin/ps', ['-axww', '-o', columns], { ...process.env, LC_ALL: 'C' })
+        .split('\n').flatMap(line => parseProcessLine(line, allUsers, withStart))
+}
+function parseProcessLine(line, allUsers, withStart) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line)
+    if (m && !allUsers && Number(m[2]) !== uid) return []
+    if (m) {
         const p = { pid: Number(m[1]), status: m[3], cmd: m[4] }
         if (!withStart) return [p]
-        // Darwin lstart prints weekday, month, day, time and year.
-        const fields = /^(\S+(?:\s+\S+){4})\s+(.+)$/.exec(p.cmd)
-        if (!fields) throw new Error(`could not read start time for PID ${p.pid}`)
-        return [{ ...p, started: fields[1], cmd: fields[2] }]
-    })
+        // Darwin lstart in the C locale: weekday, month, day, time, year.
+        const fields = /^([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(p.cmd)
+        if (fields) return [{ ...p, started: fields[1], cmd: fields[2] }]
+    }
+    if (line.split(/\s+/).includes(appBin))
+        throw new Error(`could not read PAIR process identity for PID ${m?.[1] ?? /^\s*(\d+)/.exec(line)?.[1] ?? 'unknown'}`)
+    return []
 }
 const isMain = p => p.cmd === appBin || p.cmd.startsWith(`${appBin} `)
 const isHelper = p => ['run', 'resume'].some(c => p.cmd === `${helper} ${c} --data-dir ${data}`)
@@ -385,23 +392,29 @@ function sameMain(a, b) {
     return a.pid === b.pid && a.started === b.started
 }
 async function quitInlineRecovery(id) {
-    if (mains().length) {
-        await until('PAIR ready for a quit request', () => !mains().length || runningBroker(), Boolean, 45)
-    }
-    const rec = record()
-    if (rec?.id !== id || !['opening', 'confirming'].includes(rec.step)) {
-        await quitApp()
-        return null
-    }
     const original = mainsWithStart()
+    // Capture can hit opening before its first launch. Leave any later main alone.
+    if (!original.length) return original
+    const wasPresent = p => original.some(target => sameMain(target, p))
+    await until('PAIR ready for a quit request', () => !mainsWithStart().some(wasPresent) || runningBroker(), Boolean, 45)
+    const rec = record()
+    const current = mainsWithStart()
+    if (!current.some(wasPresent)) return original
+    const strict = (rec?.id !== id || !['opening', 'confirming'].includes(rec.step)) && current.every(wasPresent)
     for (const p of original) {
         if (!mainsWithStart().some(current => sameMain(p, current))) continue
         // PAIR handles SIGTERM with graceful shutdown. A LaunchServices quit
         // could arrive instead at the helper's replacement main; never send one here.
         try { process.kill(p.pid, 'SIGTERM') } catch (err) { if (err.code !== 'ESRCH') throw err }
     }
+    if (strict) {
+        // Recovery ended while we waited. Keep the empty-bundle assertion,
+        // but still do not forward a quit request to a different main.
+        await until('PAIR processes to exit gracefully', () => processes().map(p => p.pid), p => p.length === 0, 30)
+        return null
+    }
     await until('original PAIR main processes to exit gracefully',
-        () => mainsWithStart().filter(p => original.some(target => sameMain(target, p))).map(p => p.pid),
+        () => mainsWithStart().filter(wasPresent).map(p => p.pid),
         pids => pids.length === 0, 30)
     return original
 }
