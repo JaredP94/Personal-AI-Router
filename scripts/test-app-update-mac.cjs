@@ -684,11 +684,26 @@ async function verify(saved) {
     equal(Boolean(saved?.pending), true, 'prepare was completed')
     equal(saved.caseName, caseName, 'prepared case identity')
     equal(boot() !== saved.boot, true, 'new macOS boot session')
-    equal(record()?.id, saved.id, 'durable journal identity')
-    equal(record()?.step, saved.target, 'durable prepared step')
-    equal(mains().length, 0, 'PAIR not prematurely opened')
-    equal(helpers().length, 0, 'no helper survived reboot')
-    openApp(false)
+    const current = record()
+    equal(current?.id, saved.id, 'durable journal identity')
+    const autoRestore = caseName === 'power-confirming'
+    if (autoRestore) {
+        if (!['confirming', 'confirmed'].includes(current?.step)) {
+            throw new Error(`durable prepared step: expected confirming or confirmed; actual ${current?.step ?? 'absent'}`)
+        }
+    } else {
+        equal(current?.step, saved.target, 'durable prepared step')
+        equal(mains().length, 0, 'PAIR not prematurely opened')
+        equal(helpers().length, 0, 'no helper survived reboot')
+    }
+    if (autoRestore && mains().length) {
+        console.log(`OPEN ${caseName}: PAIR already opened by macOS`)
+    } else {
+        // Plain open (without -n) lets LaunchServices reuse an instance if
+        // macOS restores PAIR between the process check and the request.
+        openApp(false)
+        console.log(`OPEN ${caseName}: script requested PAIR open`)
+    }
     const recovered = await collectOutcome('confirmed', '1.4.1', '', saved.before, null)
     equal(recovered.id, saved.id, 'same update recovered after reboot')
     if (caseName === 'reboot') await outcomePrompt()
