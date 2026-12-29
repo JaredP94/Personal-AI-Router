@@ -56,14 +56,18 @@ func newTestExecutor(t *testing.T, m *Manifest) *Executor {
 	t.Helper()
 	reg := NewRegistry()
 	reg.engines[m.Engine] = m
-	return reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, privateDir(t)))
+	return quickReady(reconciledTestExecutor(NewExecutor(reg, NewReporter(nil), func(string, any) {}, privateDir(t))))
 }
 
 func responseHeaderTimeout(t *testing.T, client *http.Client) time.Duration {
 	t.Helper()
-	transport, ok := client.Transport.(*http.Transport)
+	inner := client.Transport
+	if quick, ok := inner.(readyTransport); ok {
+		inner = quick.next
+	}
+	transport, ok := inner.(*http.Transport)
 	if !ok {
-		t.Fatalf("transport type = %T, want *http.Transport", client.Transport)
+		t.Fatalf("transport type = %T, want *http.Transport", inner)
 	}
 	return transport.ResponseHeaderTimeout
 }

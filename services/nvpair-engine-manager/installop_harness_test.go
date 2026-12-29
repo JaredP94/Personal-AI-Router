@@ -237,6 +237,7 @@ func (f *opFix) load() {
 			}
 		}
 	}, f.base)
+	quickReady(f.e)
 	f.e.detectTimeout = 100 * time.Millisecond
 	f.e.settingsParent = f.parent
 	installOpVerify = func(context.Context, string, *ArchiveInstall) error { return nil }
