@@ -23,8 +23,11 @@ usage() {
         'Keep a VM snapshot. Run sudo -v before disk-space, location or' \
         'kill-needs-attention: they temporarily reserve APFS space or change' \
         'ownership of a test bundle. Run them separately if sudo may expire.' \
-        'Reuse only recognizes private state created by this test; it cannot adopt' \
-        'an existing install. Do not rename/remove bundles or test state yourself.' \
+        'Reuse verifies only the app, data and stage named by a saved prepare.' \
+        'A failed case or verify stops the batch, releases its test resources and' \
+        'keeps the app, stages and data at the printed paths for inspection.' \
+        'The next run refuses until you reset the disposable VM (e.g. restore the' \
+        'clean snapshot). Do not rename/remove bundles or test state to bypass it.' \
         '' \
         'For power-swapping and power-confirming: run prepare and wait for READY.' \
         'Use hard power off in the hypervisor (not macOS Shut Down/Restart). Do not' \
@@ -71,25 +74,53 @@ if [[ -e $app || -L $app || -e $data || -L $data ]]; then
     fi
 fi
 [[ ! -L $state ]] || { echo 'REFUSED: test state is a symlink' >&2; exit 2; }
+if [[ -e $state/reset-required || -L $state/reset-required ]]; then
+    echo 'REFUSED: inspect the preserved files and reset the VM' >&2; exit 2
+fi
+for staged in /Applications/.PAIR-update-*; do
+    [[ -e $staged || -L $staged ]] || continue
+    if [[ $reuse != yes || ${1:-} != verify ]]; then
+        echo 'REFUSED: preexisting stage; inspect the preserved files and reset the VM' >&2; exit 2
+    fi
+    # The driver checks the exact stage in the saved prepare state before using it.
+done
 image="$builds/NVPAIR-Setup-1.4.0-arm64.dmg"
 [[ -f $image ]] || { echo 'REFUSED: missing 1.4.0 baseline image' >&2; exit 2; }
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/pair-update-vm.XXXXXXXX")
 mount="$scratch/mount"
 mkdir "$mount"
-attached=no
+driver=
 cleanup() {
-    if [[ $attached == yes ]]; then
-        /usr/bin/hdiutil detach "$mount" || /usr/bin/hdiutil detach -force "$mount" || return
+    if [[ $(/usr/bin/stat -f %d "$mount") != "$(/usr/bin/stat -f %d "$scratch")" ]]; then
+        if ! /usr/bin/hdiutil detach "$mount" && ! /usr/bin/hdiutil detach -force "$mount"; then
+            printf 'CLEANUP FAILED driver mount %s; driver scratch kept at %s\n' "$mount" "$scratch" >&2
+            return 1
+        fi
     fi
-    /bin/rm -rf -- "$scratch"
+    /bin/rm -rf -- "$scratch" || { printf 'CLEANUP FAILED driver scratch %s\n' "$scratch" >&2; return 1; }
 }
-trap cleanup EXIT
+interrupt() {
+    trap '' INT TERM HUP
+    if [[ -n $driver ]]; then
+        kill -s "$1" "$driver" 2>/dev/null || true
+        # Let the driver release its resources while its process scanner still exists.
+        wait "$driver" || true
+    fi
+    exit "$2"
+}
+trap 'cleanup || exit 1' EXIT
+trap 'interrupt INT 130' INT
+trap 'interrupt TERM 143' TERM
+trap 'interrupt HUP 129' HUP
 /usr/bin/hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mount" "$image"
-attached=yes
 /usr/bin/codesign --verify --deep --strict "$mount/PAIR.app"
 /usr/bin/ditto "$mount/PAIR.app" "$scratch/Driver.app"
 /usr/bin/hdiutil detach -quiet "$mount"
-attached=no
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+# Preserve the desktop terminal as the background child's stdin for operator prompts.
+exec 3<&0
 ELECTRON_RUN_AS_NODE=1 "$scratch/Driver.app/Contents/MacOS/PAIR" \
-    "$here/test-app-update-mac.cjs" "$builds" "$scratch" "$state" "$reuse" "$@"
+    "$here/test-app-update-mac.cjs" "$builds" "$scratch" "$state" "$reuse" "$@" <&3 &
+driver=$!
+exec 3<&-
+wait "$driver"

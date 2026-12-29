@@ -2,25 +2,38 @@
 // SPDX-License-Identifier: Apache-2.0
 /* VM-only companion to test-app-update-mac.sh. No npm dependencies. */
 'use strict'
+const { execFileSync, spawn } = require('node:child_process')
+// Keep this gate before arguments, paths and any other setup.
+try {
+    if (execFileSync('/usr/sbin/sysctl', ['-n', 'kern.hv_vmm_present'], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
+    }).trim() !== '1') throw new Error()
+} catch {
+    console.error('REFUSED: expected kern.hv_vmm_present=1 (disposable macOS VM only)')
+    process.exit(2)
+}
 const fs = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
 const http = require('node:http')
 const { createHash } = require('node:crypto')
-const { execFileSync, spawn } = require('node:child_process')
 const { createInterface } = require('node:readline/promises')
 const { setImmediate: yieldLoop, setTimeout: sleep } = require('node:timers/promises')
+const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads')
 process.noAsar = true
 // No child, including LaunchServices, should inherit the driver's Node mode.
 delete process.env.ELECTRON_RUN_AS_NODE
-process.umask(0o077)
+if (isMainThread) process.umask(0o077)
 const [builds, scratch, root, reuse, ...args] = process.argv.slice(2)
 const app = '/Applications/PAIR.app'
-const data = path.join(os.homedir(), 'Library/Application Support/Nvidia Corporation/Personal AI Router')
+const support = path.join(os.homedir(), 'Library/Application Support')
+const legacy = path.join(support, 'NVIDIA Corporation/PAIR')
+const data = path.join(support, 'Nvidia Corporation/Personal AI Router')
 const journal = path.join(data, 'app-update')
 const helper = path.join(journal, 'helper')
 const scan = path.join(scratch, 'Driver.app/Contents/Resources/cli-bin/nvpair-app-updater')
 const active = path.join(root, 'active.json')
+const resetRequired = path.join(root, 'reset-required')
 const settings = path.join(data, 'settings.json')
 const uid = process.getuid()
 const debugPort = 18081
@@ -47,14 +60,17 @@ const appBin = `${app}/Contents/MacOS/PAIR`
 const cli = `${app}/Contents/Resources/cli-bin/`
 const safeStage = /^\.PAIR-update-[a-f0-9]{16}\.app$/
 const boot = () => command('/usr/sbin/sysctl', '-n', 'kern.boottime')
-let caseName, step, stopBatch = false, owned = false, keep = false, originalBundle, reservation
+let caseName, step, stopBatch = false, owned = false, keep = false, reservation, baselineMount, verifyStage
 let feed, tui, quarantineApproved = false
 const stopped = new Map()
+const owners = new Map()
+const caseStages = new Set()
 class NotRun extends Error {}
 
-function command(exe, ...argv) {
+const command = (exe, ...argv) => timedCommand(300000, exe, ...argv)
+function timedCommand(timeout, exe, ...argv) {
     try {
-        return execFileSync(exe, argv, { encoding: 'utf8', timeout: 300000, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+        return execFileSync(exe, argv, { encoding: 'utf8', timeout, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
     } catch (err) {
         const code = err.status ?? err.code ?? err.signal
         // Do not echo arbitrary subprocess output or arguments.
@@ -63,20 +79,56 @@ function command(exe, ...argv) {
 }
 function stat(file) { return fs.lstatSync(file, { throwIfNoEntry: false }) }
 function json(file) { return stat(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null }
-function record() {
-    // The helper replaces this file atomically; avoid a separate stat in capture().
-    try { return JSON.parse(fs.readFileSync(path.join(journal, 'record.json'), 'utf8')) }
-    catch (err) { if (err.code === 'ENOENT') return null; throw err }
+function readJournalFile(name) {
+    let fd
+    try {
+        fd = fs.openSync(path.join(journal, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    } catch (err) { if (err.code === 'ENOENT') return null; throw new Error(`${name} is unreadable`) }
+    try {
+        const s = fs.fstatSync(fd, { bigint: true })
+        equal(s.isFile() && s.size <= 65536n, true, `small regular ${name}`)
+        return { value: JSON.parse(fs.readFileSync(fd, 'utf8')), s }
+    } catch { throw new Error(`${name} is unreadable`) }
+    finally { fs.closeSync(fd) }
+}
+// The helper replaces this file atomically. The state comes from one open.
+const record = () => readJournalFile('record.json')?.value ?? null
+const confirmation = () => readJournalFile('confirmed.json')?.value
+const fixedKeys = ['schema', 'id', 'fromVersion', 'toVersion', 'installedApp', 'stagedApp', 'requiredWorkers']
+const fixedRecord = r => Object.fromEntries(fixedKeys.map(k => [k, r[k]]))
+function assertFixedRecord(r, expected) {
+    equal(Boolean(r && expected), true, 'fixed journal fields available')
+    for (const key of fixedKeys) {
+        equal(JSON.stringify(r[key]) === JSON.stringify(expected[key]), true, `fixed journal field ${key}`)
+    }
+}
+function checkedSplitRecord(r) {
+    equal(r?.schema, 1, 'prepared journal schema')
+    equal(r?.fromVersion, '1.4.0', 'prepared starting version')
+    equal(r?.toVersion, '1.4.1', 'prepared target version')
+    equal(r?.installedApp, app, 'prepared installed path')
+    equal(typeof r?.id === 'string' && /^[a-f0-9]{16}$/.test(r.id), true, 'prepared update ID format')
+    equal(r.stagedApp, `/Applications/.PAIR-update-${r.id}.app`, 'prepared staged path')
+    equal(Array.isArray(r.requiredWorkers) && r.requiredWorkers.length <= 32 &&
+        r.requiredWorkers.every(w => typeof w === 'string' && w.length <= 64 && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(w)) &&
+        ['scanner', 'proxy', 'node-info', 'settings'].every(w => r.requiredWorkers.includes(w)), true, 'prepared required workers')
+    return fixedRecord(r)
+}
+function rememberStage(r) {
+    if (r && (!verifyStage || r.stagedApp === verifyStage) && typeof r.id === 'string' &&
+        /^[a-f0-9]{16}$/.test(r.id) && r.stagedApp === `/Applications/.PAIR-update-${r.id}.app`)
+        caseStages.add(r.stagedApp)
 }
 function checkStage(bundle) {
     equal(path.dirname(bundle) === '/Applications' && safeStage.test(path.basename(bundle)), true, 'canonical staged path')
     equal(stat(bundle)?.isDirectory(), true, 'staged bundle is a real directory')
     return bundle
 }
-const version = (bundle = app) => stat(bundle)
-    ? command('/usr/bin/plutil', '-extract', 'CFBundleShortVersionString', 'raw', `${bundle}/Contents/Info.plist`) : 'absent'
-const stages = () => fs.readdirSync('/Applications').filter(n => safeStage.test(n)).map(n => `/Applications/${n}`)
-const seal = bundle => command('/usr/bin/codesign', '--verify', '--deep', '--strict', bundle)
+const version = (bundle = app, timeout = 10000) => stat(bundle)
+    ? timedCommand(timeout, '/usr/bin/plutil', '-extract', 'CFBundleShortVersionString', 'raw', `${bundle}/Contents/Info.plist`) : 'absent'
+const allStages = () => fs.readdirSync('/Applications').filter(n => n.startsWith('.PAIR-update-')).map(n => `/Applications/${n}`)
+const stages = () => allStages().filter(n => safeStage.test(path.basename(n)))
+const seal = (bundle, timeout = 300000) => timedCommand(timeout, '/usr/bin/codesign', '--verify', '--deep', '--strict', bundle)
 const hash = file => createHash('sha512').update(fs.readFileSync(file)).digest('hex')
 const dmg = v => path.join(builds, `NVPAIR-Setup-${v}-arm64.dmg`)
 const equal = (actual, expected, label) => {
@@ -103,7 +155,7 @@ function processes(bundle = app) {
     return command(scan, 'processes', '--app', bundle).split('\n').filter(Boolean).map(l => JSON.parse(l))
 }
 function ps() {
-    return command('/bin/ps', '-axww', '-o', 'pid=,uid=,stat=,command=').split('\n').flatMap(line => {
+    return timedCommand(5000, '/bin/ps', '-axww', '-o', 'pid=,uid=,stat=,command=').split('\n').flatMap(line => {
         const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line)
         return m && Number(m[2]) === uid ? [{ pid: Number(m[1]), status: m[3], cmd: m[4] }] : []
     })
@@ -117,6 +169,13 @@ function send(p, signal) {
     try { process.kill(p.pid, signal); return true } catch (e) { if (e.code === 'ESRCH') return false; throw e }
 }
 const releaseStop = p => { send(p, 'SIGCONT'); stopped.delete(p.pid) }
+function stop(p, signal = () => send(p, 'SIGSTOP')) {
+    stopped.set(p.pid, p)
+    // Keep the registration on exceptions: the signal may already have gone out.
+    if (signal()) return true
+    stopped.delete(p.pid)
+    return false
+}
 const killStopped = p => { equal(send(p, 'SIGKILL'), true, 'signal to observed process'); stopped.delete(p.pid) }
 const openApp = debug => command('/usr/bin/open', app, ...(debug ? ['--args', `--remote-debugging-port=${debugPort}`, '--remote-debugging-address=127.0.0.1'] : []))
 const requestQuit = () => command('/usr/bin/open', '-n', '-g', app, '--args', '--exit-application')
@@ -139,6 +198,7 @@ function readLog(file, start, tail = false) {
     } finally { fs.closeSync(fd) }
 }
 const updaterEvent = line => line.match(/\[updater\].{0,200}\b(checksum|bad-app|disk-space|location|terminal-open|helper-failed):/)?.[1]
+const badAppCheck = line => line.match(/\[updater\].{0,200}\bbad-app: (Another app ID|Another version)\s*$/)?.[1]
 function lifecycleEvent(line) {
     try {
         const entry = JSON.parse(line)
@@ -258,9 +318,10 @@ function installBaseline(quarantine) {
         command('/usr/bin/xattr', '-w', 'com.apple.quarantine', flag, image)
         equal(command('/usr/bin/xattr', '-p', 'com.apple.quarantine', image), flag, 'DMG quarantine')
     }
+    baselineMount = mount
     command('/usr/bin/hdiutil', 'attach', '-quiet', '-readonly', '-nobrowse', '-noautoopen', '-mountpoint', mount, quarantine ? image : dmg('1.4.0'))
-    try { command('/usr/bin/ditto', path.join(mount, 'PAIR.app'), app) }
-    finally { command('/usr/bin/hdiutil', 'detach', '-quiet', mount) }
+    command('/usr/bin/ditto', path.join(mount, 'PAIR.app'), app)
+    detachBaseline()
     if (quarantine) {
         command('/usr/bin/xattr', '-w', 'com.apple.quarantine', flag, app)
         equal(command('/usr/bin/xattr', '-p', 'com.apple.quarantine', app), flag, 'installed app quarantine')
@@ -280,7 +341,7 @@ async function tty(question) {
     try { return (await rl.question(question)).trim() } finally { rl.close() }
 }
 async function baseline() {
-    equal(stages().length, 0, 'preexisting stages')
+    equal(Boolean(stat(app) || stat(data) || stat(legacy) || allStages().length), false, 'fresh case has no PAIR app/data/stages')
     persist({ caseName, uid, app, data, boot: boot(), pending: false })
     owned = true
     installBaseline(caseName === 'quarantine')
@@ -313,9 +374,14 @@ async function quitApp({ awaitBroker = false } = {}) {
 }
 async function collectOutcome(expected, want, reason, before, old, seconds = 225) {
     step = `expect ${expected}/${want}`
-    const r = await until(`record step ${expected}`, () => record()?.step ?? 'absent', s => Object.values(endings).some(([e]) => e === s), seconds)
-    equal(r, expected, 'record ending')
-    if (reason !== undefined) equal(record().reason, reason, 'record reason')
+    let r
+    await until(`record step ${expected}`, () => {
+        r = record()
+        return r?.step ?? 'absent'
+    }, s => Object.values(endings).some(([e]) => e === s), seconds)
+    if (expected === 'confirmed') equal(r?.toVersion, want, 'confirmed target version')
+    assertEnding(r, expected, reason)
+    rememberStage(r)
     const [live] = await until('running canonical PAIR process', () => mains().filter(p => p.pid !== old?.pid).map(p => ({ pid: p.pid, debug: p.cmd.includes('--remote-debugging-') })), p => p.length === 1, 45)
     equal(live.debug, false, 'helper/startup launch has no debugger arguments')
     equal(version(), want, 'installed version')
@@ -323,45 +389,72 @@ async function collectOutcome(expected, want, reason, before, old, seconds = 225
     await until('reopened PAIR broker is running', runningBroker, Boolean, 30)
     seal(app)
     equal(hash(settings), before, 'settings SHA-512')
-    return record()
+    return r
+}
+function assertEnding(r, expected, reason) {
+    equal(r?.step, expected, 'record ending')
+    if (reason !== undefined) equal(r.reason, reason, 'record reason')
+    if (expected === 'confirmed') {
+        const marker = confirmation()
+        equal(marker?.id === r.id && marker.version === r.toVersion, true, 'confirmation belongs to the same update and version')
+    }
 }
 const workerBins = { scanner: 'nvpair-node-scanner', proxy: 'ollama-proxy', 'node-info': 'nvpair-node-info',
     settings: 'nvpair-node-settings', 'engine-manager': 'nvpair-engine-manager', 'lmstudio-proxy': 'lmstudio-proxy',
     'llamacpp-proxy': 'llamacpp-proxy', 'omlx-proxy': 'omlx-proxy', 'workload-manager': 'nvpair-workload-manager',
     'cluster-manager': 'nvpair-cluster-manager', scheduler: 'nvpair-job-scheduler', errors: 'nvpair-errors', 'manual-nodes': 'nvpair-manual-nodes' }
 
+function retainedAppAndSettings(r, versionWanted, before, sealTimeout) {
+    equal(version(checkStage(r.stagedApp), 5000), versionWanted, 'retained old app')
+    seal(r.stagedApp, sealTimeout)
+    const backup = path.join(journal, r.id, 'backup')
+    equal(fs.statSync(backup).mode & 0o777, 0o700, 'backup directory mode')
+    equal(Boolean(stat(path.join(backup, 'complete'))?.isFile() && stat(path.join(backup, 'manifest.json'))?.isFile()), true, 'backup completion files')
+    const savedSettings = path.join(backup, 'settings.json')
+    equal(fs.statSync(savedSettings).mode & 0o777, 0o600, 'settings snapshot file mode')
+    equal(hash(savedSettings), before, 'retained settings hash')
+}
 async function successful(url, old, before, want = '1.4.1', prior) {
     step = 'install via preload (Restart & install IPC)'
     const start = performance.now()
     await kickInstall(url)
-    let gone, opened, healthyBy, confirmed, rec
-    const running = new Map()
+    if (prior) {
+        const frozen = await capture('confirming', 80, { version: want }).catch(err => {
+            if (err instanceof NotRun) throw new Error(err.message)
+            throw err
+        })
+        try {
+            step = 'check first retained app and backup with second helper stopped in confirming'
+            equal(frozen.r.fromVersion, '1.4.1', 'second update starting version')
+            rememberStage(frozen.r)
+            retainedAppAndSettings(prior, '1.4.0', before, 15000)
+        } finally {
+            releaseStop(frozen.p)
+        }
+    }
+    let gone, opened, markerSeen, confirmed, rec
+    const seenWorkers = new Map()
     const elapsed = time => ((time - start) / 1000).toFixed(3)
     await until('confirmed within 120s of reopened main process', () => {
-        const now = performance.now(), main = mains()
+        const main = mains()
+        const mainSeen = performance.now()
+        if (!gone && !main.some(p => p.pid === old.pid)) gone = mainSeen
         rec = record()
-        if (prior && !(rec?.toVersion === want && rec.step === 'confirmed')) {
-            const oldPresent = Boolean(stat(prior.stagedApp)?.isDirectory())
-            const backupPresent = Boolean(stat(path.join(journal, prior.id, 'backup'))?.isDirectory())
-            if (!oldPresent || !backupPresent) {
-                // Publication and pruning may have happened during this sample.
-                const current = record()
-                equal(current?.toVersion === want && current.step === 'confirmed', true,
-                    `retention until second confirmation (old=${oldPresent}, backup=${backupPresent})`)
-            }
-        }
-        if (!gone && !main.some(p => p.pid === old.pid)) gone = now
+        const recordSeen = performance.now()
+        rememberStage(rec)
         if (gone && rec?.toVersion === want && main.some(p => p.pid !== old.pid)) {
-            opened ??= now
-            // These are observed executable starts, not a fabricated broker RPC snapshot.
+            opened ??= mainSeen
+            // Process sightings are not broker status or per-worker health transitions.
             const names = new Set(processes().map(p => path.basename(p.path)))
-            for (const w of rec.requiredWorkers) if (names.has(workerBins[w]) && !running.has(w)) running.set(w, now)
-            if (!healthyBy) {
-                const marker = json(path.join(journal, 'confirmed.json'))
-                if (marker?.id === rec.id && marker.version === want) healthyBy = now
+            const workersSeenAt = performance.now()
+            for (const w of rec.requiredWorkers) if (names.has(workerBins[w]) && !seenWorkers.has(w)) seenWorkers.set(w, workersSeenAt)
+            if (!markerSeen) {
+                const marker = confirmation()
+                if (marker?.id === rec.id && marker.version === want) markerSeen = performance.now()
             }
-            if (rec.step === 'confirmed') { confirmed = now; return 'confirmed' }
-            if (now - opened > 120000) throw new Error(`opening to confirmation: expected <=120s; actual ${(now - opened) / 1000}s`)
+            if (rec.step === 'confirmed') { confirmed = recordSeen; return 'confirmed' }
+            const elapsedSinceOpen = recordSeen - opened
+            if (elapsedSinceOpen > 120000) throw new Error(`opening to confirmation: expected <=120s; actual ${elapsedSinceOpen / 1000}s`)
         }
         if (rec?.toVersion === want && ['aborted', 'undone', 'needs-attention'].includes(rec.step))
             throw new Error(`journal: expected confirmed; actual ${rec.step}/${rec.reason}`)
@@ -370,20 +463,19 @@ async function successful(url, old, before, want = '1.4.1', prior) {
     equal(confirmed - opened <= 120000, true, '120s from opening')
     console.log(`TIME old-gone=${elapsed(gone)}s new-open=${elapsed(opened)}s confirmed=${elapsed(confirmed)}s (since IPC)`)
     if (caseName === 'normal') {
-        equal(Boolean(healthyBy), true, 'observed current healthy confirmation marker')
+        equal(Boolean(markerSeen), true, 'observed current healthy confirmation marker')
         for (const w of rec.requiredWorkers) {
-            equal(running.has(w), true, `worker ${w} process observed`)
-            console.log(`TIME worker=${w} running-observed=${elapsed(running.get(w))}s healthy-by=${elapsed(healthyBy)}s (confirmation upper bound)`)
+            equal(seenWorkers.has(w), true, `worker ${w} process observed`)
+            console.log(`TIME worker=${w} process seen=${elapsed(seenWorkers.get(w))}s (observation upper bound)`)
         }
+        console.log(`TIME confirmation marker seen=${elapsed(markerSeen)}s (shared observation upper bound)`)
     }
     const result = await collectOutcome('confirmed', want, '', before, old, 5)
-    equal(version(checkStage(result.stagedApp)), result.fromVersion, 'retained old app')
-    seal(result.stagedApp)
-    const backup = path.join(journal, result.id, 'backup')
-    equal(fs.statSync(backup).mode & 0o777, 0o700, 'backup directory mode')
-    equal(fs.statSync(path.join(backup, 'settings.json')).mode & 0o777, 0o600, 'settings snapshot file mode')
-    equal(hash(path.join(backup, 'settings.json')), before, 'retained settings hash')
-    if (prior) await until('prune first old app and settings only after second confirmation',
+    const expectedOld = prior ? '1.4.1' : '1.4.0'
+    equal(result.fromVersion, expectedOld, 'record starting version')
+    retainedAppAndSettings(result, expectedOld, before)
+    // Check the two checkpoints, not the order of publication and pruning.
+    if (prior) await until('first old app and backup absent after second confirmation',
         () => [Boolean(stat(prior.stagedApp)), Boolean(stat(path.join(journal, prior.id)))], a => !a.some(Boolean), 15)
     return result
 }
@@ -442,19 +534,25 @@ function changeBundleOwner() {
     step = 'make the installed bundle readable and change its owner to root'
     const s = fs.lstatSync(app)
     equal(s.isDirectory() && s.uid === uid, true, 'test-owned installed bundle')
-    originalBundle = { dev: s.dev, ino: s.ino, mode: s.mode & 0o7777,
-        contentsMode: fs.statSync(`${app}/Contents`).mode & 0o7777 }
+    owners.set(app, { dev: s.dev, ino: s.ino, mode: s.mode & 0o7777,
+        contentsMode: fs.statSync(`${app}/Contents`).mode & 0o7777 })
     command('/bin/chmod', '755', app, `${app}/Contents`)
     sudo('/usr/sbin/chown', 'root', app)
     equal(fs.lstatSync(app).uid, 0, 'installed bundle now belongs to root')
 }
-function restoreBundleOwner() {
-    const s = fs.lstatSync(app)
-    equal(s.isDirectory() && s.dev === originalBundle.dev && s.ino === originalBundle.ino, true, 'same test bundle before restoring owner')
-    if (s.uid !== uid) sudo('/usr/sbin/chown', String(uid), app)
-    command('/bin/chmod', originalBundle.mode.toString(8), app)
-    command('/bin/chmod', originalBundle.contentsMode.toString(8), `${app}/Contents`)
-    originalBundle = undefined
+function restoreBundleOwner(bundle) {
+    const saved = owners.get(bundle)
+    const s = fs.lstatSync(bundle)
+    equal(s.isDirectory() && s.dev === saved.dev && s.ino === saved.ino, true, 'same test bundle before restoring owner')
+    const failures = []
+    const restore = (name, action) => {
+        try { action() } catch (err) { failures.push(`${name}: ${err.message}`) }
+    }
+    if (s.uid !== uid) restore('owner', () => sudo('/usr/sbin/chown', String(uid), bundle))
+    if (saved.mode !== undefined) restore('bundle mode', () => command('/bin/chmod', saved.mode.toString(8), bundle))
+    if (saved.contentsMode !== undefined) restore('Contents mode', () => command('/bin/chmod', saved.contentsMode.toString(8), `${bundle}/Contents`))
+    if (failures.length) throw new Error(failures.join('; '))
+    owners.delete(bundle)
 }
 async function refusal(url, old, before, reason, isDownload = false) {
     const seen = logCount(reason)
@@ -462,6 +560,8 @@ async function refusal(url, old, before, reason, isDownload = false) {
     else await kickInstall(url)
     step = `refusal: ${reason}`
     await until(`updater logs ${reason}`, () => logCount(reason), x => x > seen, 25)
+    const check = { 'wrong-id': 'Another app ID', 'wrong-version': 'Another version' }[caseName]
+    if (check) equal(readLog(mainLog, mainLogStart).split('\n').some(line => badAppCheck(line) === check), true, `updater logs ${check}`)
     equal(mains()[0]?.pid, old.pid, 'original PAIR PID')
     equal(version(), '1.4.0', 'original version')
     equal(record(), null, 'no journal created')
@@ -471,27 +571,33 @@ async function refusal(url, old, before, reason, isDownload = false) {
     return reason
 }
 
-async function capture(want, seconds, { known, afterFreeze } = {}) {
+async function capture(want, seconds, { known, afterFreeze, version: wantedVersion = '1.4.1' } = {}) {
     step = `capture helper at ${want}`
     const deadline = performance.now() + seconds * 1000
     let p = known?.p, id = known?.r.id, last = 'absent'
     let yieldAt = performance.now() + 5
     while (performance.now() < deadline) {
         let r = record()
-        if (r && !p) {
+        if (r?.toVersion === wantedVersion && !p) {
             // Learn the PID while the helper is on a longer step (or as soon as
             // it spawns for prepared). No process scan before the actual signal.
             p = helpers().find(h => h.cmd === `${helper} run --data-dir ${data}`)
             if (p) { id = r.id; r = record() }
         }
-        last = r?.step ?? last
+        if (r?.toVersion === wantedVersion) {
+            last = r.step
+            rememberStage(r)
+        }
         if (p && r?.id === id && r.step === want) {
-            try { process.kill(p.pid, 'SIGSTOP') }
-            catch (err) { if (err.code === 'ESRCH') break; throw err }
+            // Keep the fast path for short-lived steps; check PID/command and
+            // the actual stopped state immediately after the signal.
+            if (!stop(p, () => {
+                try { process.kill(p.pid, 'SIGSTOP'); return true }
+                catch (err) { if (err.code === 'ESRCH') return false; throw err }
+            })) break
             const state = ps().find(x => x.pid === p.pid && x.cmd === p.cmd)
             const current = record()
             if (state?.status.startsWith('T') && current?.id === id && current.step === want) {
-                stopped.set(p.pid, p)
                 if (afterFreeze) await afterFreeze()
                 const frozen = record()
                 equal(frozen?.id, id, 'captured update ID before fault')
@@ -499,8 +605,8 @@ async function capture(want, seconds, { known, afterFreeze } = {}) {
                 return { p, r: frozen }
             }
             // Resume only the exact helper observed, never an unrelated process.
-            if (state) releaseStop(p)
-            else break
+            releaseStop(p)
+            if (!state) break
         }
         if (['confirmed', 'aborted', 'undone', 'needs-attention'].includes(last) ||
             (want === 'prepared' && last !== 'absent' && last !== 'prepared')) break
@@ -519,8 +625,7 @@ async function pauseOld(url, old) {
     step = 'freeze old PAIR during quit after the handoff'
     const deadline = performance.now() + 15000
     do {
-        if (record()?.step === 'waiting-for-exit' && logCount('App quitting') > seen && send(old, 'SIGSTOP')) {
-            stopped.set(old.pid, old)
+        if (record()?.step === 'waiting-for-exit' && logCount('App quitting') > seen && stop(old)) {
             if (record()?.step === 'waiting-for-exit' && ps().some(p => p.pid === old.pid && p.status.startsWith('T'))) return
             releaseStop(old)
         }
@@ -543,11 +648,63 @@ async function hangCase(url, old, before, force) {
     return 'aborted/did-not-quit'
 }
 function markerWitness(id) {
-    const file = path.join(journal, 'handoff.json')
-    const s = stat(file)
-    if (!s) return null
-    equal(json(file)?.id, id, 'handoff ID')
-    return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}`
+    const marker = readJournalFile('handoff.json')
+    if (!marker) return null
+    equal(marker.value?.id === id, true, 'handoff ID matches')
+    return `${marker.s.dev}:${marker.s.ino}:${marker.s.mtimeNs}:${id}`
+}
+const resumeCmd = `${helper} resume --data-dir ${data}`
+function witnessRecovery(state, witness, pids) {
+    if (witness) state.handoffs.add(witness)
+    for (const pid of pids) state.resumes.add(pid)
+    return { witness, handoffs: state.handoffs.size, resumes: state.resumes.size }
+}
+function sampleRecovery({ id }) {
+    const state = { handoffs: new Set(), resumes: new Set() }
+    let error
+    function sample() {
+        try {
+            return witnessRecovery(state, markerWitness(id), ps().filter(p => p.cmd === resumeCmd).map(p => p.pid))
+        } catch (err) { error ??= err.message }
+    }
+    // Keep sampling while the main thread is busy (e.g. verifying a seal).
+    // fs.watch wakes on rename; poll as well since filesystem events can coalesce.
+    const watch = fs.watch(journal, (_, name) => { if (!name || name === 'handoff.json') sample() })
+    watch.on('error', err => { error ??= err.code ?? 'handoff watch failed' })
+    setInterval(sample, 10)
+    parentPort.on('message', () => {
+        const snapshot = sample()
+        parentPort.postMessage(error ? { error } : snapshot)
+    })
+}
+async function watchRecovery(id, body) {
+    const worker = new Worker(__filename, { argv: process.argv.slice(2), workerData: { id } })
+    let error, reply, rejectReply
+    worker.on('error', err => { error = err; rejectReply?.(err) })
+    worker.on('exit', code => { error ??= new Error(`recovery observer exited ${code}`); rejectReply?.(error) })
+    worker.on('message', data => {
+        if (data.error) rejectReply?.(new Error(`recovery observation: ${data.error}`))
+        else reply?.(data)
+    })
+    const read = () => new Promise((resolve, reject) => {
+        if (error) { reject(error); return }
+        reply = resolve
+        rejectReply = reject
+        worker.postMessage('sample')
+    })
+    try {
+        const initial = await read()
+        equal(initial.witness, null, 'no startup marker before recovery launch')
+        equal(initial.resumes, 0, 'no resume helper before recovery launch')
+        return await body(read)
+    } finally { await worker.terminate() }
+}
+function recoveryBudget(target) {
+    if (target === 'swapping') return { handoffs: 1, resumes: 2 } // Handoff, then inline on opening the new app.
+    if (['waiting-for-exit', 'backing-up', 'undo-stopping', 'undo-swapping', 'undo-restoring'].includes(target))
+        return { handoffs: 1, resumes: 1 }
+    if (['opening', 'confirming'].includes(target)) return { handoffs: 0, resumes: 1 } // Inline only.
+    return { handoffs: 0, resumes: 0 } // Prepared refusal or an ended journal.
 }
 async function killCase(target, url, old, before) {
     const seen = logCount('helper-failed')
@@ -562,9 +719,12 @@ async function killCase(target, url, old, before) {
             // Force a proven ownership mismatch on the retained bundle only;
             // do not modify the installed bundle or its settings.
             const staged = checkStage(first.r.stagedApp)
+            const { dev, ino } = fs.lstatSync(staged)
+            owners.set(staged, { dev, ino })
             sudo('/usr/sbin/chown', 'root', staged)
-            try { releaseStop(first.p); fault = await capture(target, 150, { known: first }) }
-            finally { sudo('/usr/sbin/chown', String(uid), staged) }
+            releaseStop(first.p)
+            fault = await capture(target, 150, { known: first })
+            restoreBundleOwner(staged)
         } else fault = await capture(target, /^undo/.test(target) ? 220 : 80, {
             afterFreeze: target === 'waiting-for-exit' ? () => until('old main acknowledges handoff and quits',
                 () => mains().some(p => p.pid === old.pid), running => !running, 30) : undefined
@@ -584,42 +744,55 @@ async function killCase(target, url, old, before) {
         await quitApp()
         // This is a new test initiation: debug only after proving refusal,
         // to observe the re-offer via the production preload (not an updater relaunch).
-        openApp(true)
-        const again = await renderer()
-        await update(again, 'check', 30000)
-        await until('update is offered again', () => update(again, 'getStatus'),
-            s => s.latestVersion === '1.4.1' && ['available', 'downloaded'].includes(s.phase), 30)
-        equal(version(), '1.4.0', 'reopened baseline version')
-        equal(hash(settings), before, 'settings SHA-512')
+        await watchRecovery(r.id, async read => {
+            openApp(true)
+            const again = await renderer()
+            await update(again, 'check', 30000)
+            await until('update is offered again', () => update(again, 'getStatus'),
+                s => s.latestVersion === '1.4.1' && ['available', 'downloaded'].includes(s.phase), 30)
+            equal(version(), '1.4.0', 'reopened baseline version')
+            equal(hash(settings), before, 'settings SHA-512')
+            const observation = await read()
+            equal(observation.handoffs, 0, 'no handoff on re-offer')
+            equal(observation.resumes, 0, 'no resume helper on re-offer')
+        })
         return 'refused/helper-failed'
     }
     if (target === 'aborted') releaseStop(old)
     // An already running app cannot perform startup recovery on activation.
     // Allow the new broker to start before asking that app to quit.
     if (target !== 'confirmed') await quitApp({ awaitBroker: ['opening', 'confirming'].includes(target) })
-    const prior = markerWitness(r.id)
-    equal(prior, null, 'no startup marker before recovery launch')
     const [ending, want, reason] = endings[target]
-    openApp(false)
-    const recovered = await collectOutcome(ending, want, reason, before, old)
-    equal(recovered.id, r.id, 'recovered same update')
-    const first = markerWitness(r.id)
-    const writes = ['waiting-for-exit', 'backing-up', 'swapping', 'undo-stopping', 'undo-swapping', 'undo-restoring'].includes(target)
-    equal(Boolean(first), writes, 'expected first startup handoff marker')
-    await until('resume helper finished', helpers, a => a.length === 0, 20)
-    await quitApp()
-    openApp(false)
-    await until('PAIR starts again without second handoff', mains, a => a.length === 1, 45)
-    await until('PAIR broker starts again', runningBroker, Boolean, 45)
-    equal(markerWitness(r.id), first, 'handoff marker not written again')
-    equal(helpers().length, 0, 'no second helper')
-    return reason ? `${ending}/${reason}` : ending
+    const budget = recoveryBudget(target)
+    return watchRecovery(r.id, async read => {
+        openApp(false)
+        const recovered = await collectOutcome(ending, want, reason, before, old)
+        equal(recovered.id, r.id, 'recovered same update')
+        await until('resume helper finished', helpers, a => a.length === 0, 20)
+        await quitApp()
+        const first = await read()
+        equal(Boolean(first.witness), budget.handoffs === 1, 'expected first startup handoff marker')
+        equal(first.handoffs, budget.handoffs, 'startup handoff publications observed')
+        equal(first.resumes <= budget.resumes, true, `observed ${first.resumes} resume helpers (allowed ${budget.resumes})`)
+        const route = budget.handoffs ? 'exit-and-handoff' : budget.resumes ? 'inline resume' : 'finished record'
+        console.log(`RECOVERY ${target}: ${route}; handoffs=${first.handoffs}, resume processes seen=${first.resumes} (limit ${budget.resumes})`)
+        openApp(false)
+        await until('PAIR starts again without second handoff', mains, a => a.length === 1, 45)
+        await until('PAIR broker starts again', runningBroker, Boolean, 45)
+        const again = await read()
+        equal(again.witness, first.witness, 'handoff marker not written again')
+        equal(again.handoffs, first.handoffs, 'no new handoff observed on second open')
+        equal(again.resumes, first.resumes, 'no new resume helper observed on second open')
+        equal(helpers().length, 0, 'no second helper')
+        return reason ? `${ending}/${reason}` : ending
+    })
 }
 
 async function failedLaunch(name, url, old, before) {
     step = 'install faulty 1.4.1'
     await kickInstall(url)
     const r = await until('new app reaches confirming', record, x => x?.step === 'confirming', 80)
+    rememberStage(r)
     const hung = name === 'hung-new-app'
     const suspect = await until('new main opens (with broker for hang case)', () => {
         const main = mains().find(p => p.pid !== old.pid)
@@ -627,11 +800,10 @@ async function failedLaunch(name, url, old, before) {
     }, Boolean, 25)
     if (hung) {
         step = 'freeze the 1.4.1 main with broker running before confirmation'
-        equal(send(suspect, 'SIGSTOP'), true, 'freeze new main')
-        stopped.set(suspect.pid, suspect)
+        equal(stop(suspect), true, 'freeze new main')
         equal(ps().some(p => p.pid === suspect.pid && p.cmd === suspect.cmd && p.status.startsWith('T')), true, 'new main stopped')
         equal(record()?.step, 'confirming', 'freeze in confirming before undo')
-        equal(json(path.join(journal, 'confirmed.json'))?.id === r.id, false, 'frozen app has not confirmed')
+        equal(confirmation()?.id === r.id, false, 'frozen app has not confirmed')
     }
     equal(version(), '1.4.1', 'faulty or hung app installed before undo')
     const backup = path.join(journal, r.id, 'backup', 'settings.json')
@@ -656,7 +828,7 @@ async function failedLaunch(name, url, old, before) {
         if (seconds < 58 || seconds > 75) throw new Error(`new main force-stop: expected about 60s; actual ${seconds.toFixed(3)}s`)
     }
     await collectOutcome('undone', '1.4.0', 'not-confirmed', before, suspect)
-    equal(json(path.join(journal, 'confirmed.json'))?.id === r.id, false, 'faulty app never confirmed')
+    equal(confirmation()?.id === r.id, false, 'faulty app never confirmed')
     return 'undone/not-confirmed'
 }
 
@@ -666,14 +838,14 @@ async function prepare(name, url, old, before) {
         await outcomePrompt()
         await until('first helper finished', helpers, a => a.length === 0, 15)
         await quitApp()
-        persist({ caseName: name, uid, app, data, boot: boot(), pending: true, before, id: r.id, target: r.step })
+        persist({ caseName: name, uid, app, data, boot: boot(), pending: true, before, fixed: checkedSplitRecord(r), target: r.step })
         keep = true
         console.log('READY reboot: restart macOS normally, log in as the same user, then run verify reboot; do not open PAIR yourself.')
     } else {
         const target = name.slice('power-'.length)
         await kickInstall(url)
         const { p, r } = await capture(target, 80)
-        persist({ caseName: name, uid, app, data, boot: boot(), pending: true, before, id: r.id, target })
+        persist({ caseName: name, uid, app, data, boot: boot(), pending: true, before, fixed: checkedSplitRecord(r), target })
         command('/bin/sync')
         equal(record()?.step, target, 'durable step before power cut')
         keep = true
@@ -690,7 +862,7 @@ async function verify(saved) {
     // process snapshot more permissive, not pair an advanced step with stale
     // evidence that nothing was running. Count both kinds from the same ps.
     const current = record()
-    equal(current?.id, saved.id, 'durable journal identity')
+    assertFixedRecord(current, saved.fixed)
     const running = ps()
     const mainCount = running.filter(isMain).length
     const helperCount = running.filter(isHelper).length
@@ -715,8 +887,11 @@ async function verify(saved) {
         console.log(`OPEN ${caseName}: script requested PAIR open`)
     }
     const recovered = await collectOutcome('confirmed', '1.4.1', '', saved.before, null)
-    equal(recovered.id, saved.id, 'same update recovered after reboot')
+    assertFixedRecord(recovered, saved.fixed)
     if (caseName === 'reboot') await outcomePrompt()
+    const final = record()
+    assertFixedRecord(final, saved.fixed)
+    assertEnding(final, 'confirmed', '')
     return 'confirmed'
 }
 
@@ -757,35 +932,114 @@ async function doCase(name, mode, saved) {
     return 'confirmed'
 }
 
-async function cleanup() {
-    step = 'case cleanup'
-    if (reservation) releaseSpace()
-    if (originalBundle) restoreBundleOwner()
-    for (const p of stopped.values()) releaseStop(p)
-    if (tui) { tui.kill('SIGTERM'); tui = undefined }
-    if (owned) {
-        // PAIR can still publish a staged copy while shutting down. Use a
-        // fresh inventory for each scan and again before removing bundles.
-        const bundles = () => [app, ...stages()]
-        const list = () => bundles().flatMap(processes)
-        await quitApp().catch(() => {})
-        for (const h of helpers()) send(h, 'SIGTERM')
-        await until('no detached helpers during cleanup', helpers, a => a.length === 0, 15)
-        const left = list()
-        for (const p of left) {
-            equal(p.uid, uid, 'test process owner')
-            if (list().some(x => x.pid === p.pid && x.path === p.path && x.uid === uid)) process.kill(p.pid, 'SIGTERM')
-        }
-        await until('no test bundle processes during cleanup', () => list().map(x => x.pid), a => a.length === 0, 20)
-        for (const b of bundles()) command('/bin/rm', '-rf', '--', b)
-        command('/bin/rm', '-rf', '--', data)
-        fs.unlinkSync(active)
-        owned = false
+function detachBaseline() {
+    const mount = stat(baselineMount)
+    if (mount && mount.dev !== fs.statSync(scratch).dev) {
+        try { command('/usr/bin/hdiutil', 'detach', '-quiet', baselineMount) }
+        catch { command('/usr/bin/hdiutil', 'detach', '-force', '-quiet', baselineMount) }
     }
+    baselineMount = undefined
+}
+const cleanupWait = new Int32Array(new SharedArrayBuffer(4))
+function waitIdle(label, list, seconds) {
+    const deadline = performance.now() + seconds * 1000
+    let remaining
+    do {
+        remaining = list()
+        if (!remaining.length) return
+        Atomics.wait(cleanupWait, 0, 0, 100)
+    } while (performance.now() < deadline)
+    throw new Error(`${label}: remaining PIDs ${remaining.map(p => p.pid).join(', ')}`)
+}
+function requireOwnedDir(dir) {
+    const s = stat(dir)
+    if (s && (!s.isDirectory() || s.uid !== uid)) throw new Error(`not a real user-owned directory: ${dir}`)
+}
+function refuseTestVolumes() {
+    const mounted = fs.readdirSync('/Volumes').filter(n => n.startsWith('PAIR-VM-'))
+    const apfs = diskPlist('apfs', 'list', '-plist')
+    equal(Array.isArray(apfs.Containers), true, 'APFS container inventory')
+    equal(apfs.Containers.every(c => Array.isArray(c.Volumes)), true, 'APFS volume inventory')
+    const names = apfs.Containers.flatMap(c => c.Volumes).map(v => v.Name).filter(n => n?.startsWith('PAIR-VM-'))
+    const leftovers = [...new Set([...mounted, ...names])]
+    if (leftovers.length) throw new Error(`leftover test volumes: ${leftovers.join(', ')}; reset the VM`)
+}
+function preserveCase() {
+    // Keep this separate from active.json so even a malformed record or a
+    // failed verify before it opens PAIR cannot be retried by --reuse-test-vm.
+    const fd = fs.openSync(resetRequired, 'wx', 0o600)
+    try { fs.writeFileSync(fd, `${caseName ?? 'startup'}\n`); fs.fsyncSync(fd) }
+    finally { fs.closeSync(fd) }
+    const dir = fs.openSync(root, 'r')
+    try { fs.fsyncSync(dir) } finally { fs.closeSync(dir) }
+}
+function cleanup(preserve) {
+    step = 'case cleanup'
+    const failures = []
+    const run = (name, action) => {
+        try { action() } catch (err) { failures.push(`${name}: ${err.message}`) }
+    }
+    // Synchronous so a signal handler cannot race outstanding case code while
+    // releasing resources. Each independent operation gets its own attempt.
+    if (owned) run('inventory detached helpers', () => {
+        for (const h of helpers()) run(`stop helper ${h.pid}`, () => send(h, 'SIGTERM'))
+    })
+    for (const p of stopped.values()) run(`resume stopped process ${p.pid}`, () => releaseStop(p))
+    if (reservation) run(`volume ${reservation.name}`, releaseSpace)
+    if (baselineMount) run(`baseline mount ${baselineMount}`, detachBaseline)
+    for (const bundle of owners.keys()) run(`owner/mode ${bundle}`, () => restoreBundleOwner(bundle))
+    if (tui) run(`close TUI launcher ${tui.pid ?? '(no PID)'}`, () => { tui.kill('SIGTERM'); tui = undefined })
+    if (owned) {
+        run('wait for detached helpers', () => waitIdle('detached helpers', helpers, 15))
+        if (!verifyStage) run('identify current test stage', () => rememberStage(record()))
+        // Give PAIR a normal quit before sending TERM to same-user processes
+        // from the canonical test app and the stages this case recorded.
+        let mainPresent = false
+        run('inventory main processes', () => { mainPresent = mains().length > 0 })
+        if (mainPresent) {
+            try { requestQuit(); waitIdle('PAIR', () => processes(), 30) }
+            catch { /* Explicit process cleanup below gets a separate attempt. */ }
+        }
+        for (const bundle of [app, ...caseStages]) {
+            run(`stop bundle processes ${bundle}`, () => {
+                for (const p of processes(bundle)) run(`stop bundle process ${p.pid} (${bundle})`, () => {
+                    equal(p.uid, uid, 'test process owner')
+                    if (processes(bundle).some(x => x.pid === p.pid && x.path === p.path && x.uid === uid)) {
+                        try { process.kill(p.pid, 'SIGTERM') } catch (err) { if (err.code !== 'ESRCH') throw err }
+                    }
+                })
+            })
+        }
+        for (const bundle of [app, ...caseStages]) run(`wait for bundle processes ${bundle}`, () => waitIdle(bundle, () => processes(bundle), 20))
+        run('recheck detached helpers', () => waitIdle('detached helpers', helpers, 15))
+    }
+    if (owned && !preserve && !failures.length) {
+        run('check paths before removing test files', () => {
+            const unknown = allStages().filter(b => !caseStages.has(b))
+            if (unknown.length) throw new Error(`unknown stages: ${unknown.join(', ')}`)
+            for (const dir of [app, ...caseStages, data]) requireOwnedDir(dir)
+        })
+        if (!failures.length) run('remove test files', () => {
+            for (const b of [app, ...caseStages, data]) command('/bin/rm', '-rf', '--', b)
+            fs.unlinkSync(active)
+            owned = false
+            caseStages.clear()
+        })
+    }
+    if (preserve || failures.length) {
+        run('mark VM for reset', preserveCase)
+        run('list preserved stages', () => console.error(`PRESERVED staged paths: ${allStages().join(', ') || '(none)'}`))
+        console.error(`PRESERVED app: ${app}; data: ${data}; test state: ${root}. Inspect the evidence and reset the VM before rerunning.`)
+    }
+    for (const failure of failures) console.error(`CLEANUP FAILED ${failure}`)
+    return failures.length === 0
 }
 
 async function main() {
-    equal(command('/usr/sbin/sysctl', '-n', 'kern.hv_vmm_present'), '1', 'VM-only runner')
+    equal(process.arch === 'arm64' && uid !== 0 && command('/usr/bin/stat', '-f', '%u', '/dev/console') === String(uid),
+        true, 'ordinary arm64 user with active desktop')
+    equal(Boolean(stat(legacy)), false, 'no legacy PAIR data that could be migrated')
+    refuseTestVolumes()
     const mode = ['prepare', 'verify'].includes(args[0]) ? args.shift() : 'run'
     const cases = args.length ? args : ordinary
     for (const target of [app, data, '/Applications', root, scratch]) {
@@ -796,44 +1050,74 @@ async function main() {
     if (!stat(root)) fs.mkdirSync(root, { mode: 0o700 })
     const rs = stat(root)
     equal(rs.isDirectory() && rs.uid === uid && (rs.mode & 0o077) === 0, true, 'private VM state directory')
-    if (stat(active)) equal(stat(active).isFile() && stat(active).uid === uid, true, 'private state file')
+    if (stat(resetRequired)) throw new Error('a case failed or was interrupted; inspect the preserved files and reset the VM')
+    const stateFile = stat(active)
+    if (stateFile) equal(stateFile.isFile() && stateFile.uid === uid && (stateFile.mode & 0o077) === 0, true, 'private state file')
     const saved = json(active)
-    if (saved) equal(saved.uid === uid && saved.app === app && saved.data === data && reuse === 'yes', true, 'reuse only test-owned app/data')
-    if (saved?.pending && mode !== 'verify') throw new Error('a split case awaits verify; app/data preserved')
-    if (mode === 'verify' && (!saved?.pending || saved.caseName !== cases[0] || boot() === saved.boot))
-        throw new Error('verify expects matching prepare state from an earlier boot; app/data preserved')
-    if (!saved) equal(Boolean(stat(app) || stat(data) || stages().length), false, 'initial VM has no PAIR app/data/stages')
-    await new Promise((resolve, reject) => server.once('error', reject).listen(18080, '127.0.0.1', resolve))
+    if (stateFile) {
+        equal(saved?.uid === uid && saved.app === app && saved.data === data && reuse === 'yes', true, 'reuse only test-owned app/data')
+        if (mode !== 'verify') throw new Error(saved.pending ? 'a split case awaits verify; app/data preserved' : 'unfinished test state; reset the VM')
+    }
+    if (mode === 'verify') {
+        if (!saved?.pending || saved.caseName !== cases[0] || boot() === saved.boot)
+            throw new Error('verify expects matching prepare state from an earlier boot; app/data preserved')
+        // Do not use live record.json to claim an extra stage. Check the names
+        // and owner from the saved prepare state before starting recovery.
+        const fixed = checkedSplitRecord(saved.fixed)
+        const unknown = allStages().filter(b => b !== fixed.stagedApp)
+        if (unknown.length) throw new Error(`unexpected stages: ${unknown.join(', ')}; reset the VM`)
+        for (const dir of [app, data, fixed.stagedApp]) requireOwnedDir(dir)
+        verifyStage = fixed.stagedApp
+        rememberStage(fixed)
+        owned = true
+    } else {
+        const existing = allStages()
+        if (stat(app) || stat(data) || existing.length) throw new Error(`preexisting PAIR app/data/stages${existing.length ? `: ${existing.join(', ')}` : ''}; reset the VM`)
+    }
+    for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+        process.on(signal, () => {
+            console.error(`INTERRUPTED ${signal}`)
+            cleanup(true)
+            process.exit(code)
+        })
+    }
     const counts = { PASS: 0, FAIL: 0, 'NOT RUN': 0 }
     try {
-        if (saved && mode !== 'verify') { owned = true; await cleanup() }
+        await new Promise((resolve, reject) => server.once('error', reject).listen(18080, '127.0.0.1', resolve))
         for (const name of cases) {
             caseName = name
             if (stopBatch) { counts['NOT RUN']++; console.log(`NOT RUN ${name} prior-case-stopped absent`); continue }
             let status = 'PASS', ending = 'unknown', installed = 'absent'
-            if (mode === 'verify') owned = true
             const tries = /^(kill-|old-|power-)/.test(name) && mode !== 'verify' ? 3 : 1
             for (let attempt = 1; attempt <= tries; attempt++) {
                 step = 'case setup'
-                mainLogStart = stat(mainLog)
-                try { ending = await doCase(name, mode, saved); installed = version(); status = 'PASS' }
+                try {
+                    mainLogStart = stat(mainLog)
+                    ending = await doCase(name, mode, saved)
+                    installed = version()
+                    status = 'PASS'
+                }
                 catch (err) {
                     diagnostics(err)
                     status = err instanceof NotRun ? 'NOT RUN' : 'FAIL'
                     try { ending = record()?.step ?? 'no-record'; installed = version() } catch { installed = 'unreadable' }
-                    if (status === 'FAIL' && ((['absent', 'unreadable'].includes(installed) && ending !== 'no-record') ||
-                        err.message.startsWith('settings SHA-512:'))) stopBatch = true
                 }
-                if (keep) return // prepare is not a test result; verify reports it.
-                try { await cleanup() } catch (err) { diagnostics(err); status = 'FAIL'; stopBatch = true }
-                if (status !== 'NOT RUN' || attempt === tries || stopBatch) break
+                if (keep && status === 'PASS') return // prepare is not a test result; verify reports it.
+                const preserve = status === 'FAIL' || (status === 'NOT RUN' && attempt === tries)
+                if (!cleanup(preserve)) { status = 'FAIL'; stopBatch = true }
+                if (preserve) stopBatch = true
+                if (status !== 'NOT RUN' || stopBatch) break
                 console.error(`RETRY ${name}: attempt ${attempt + 1}/${tries} from fresh 1.4.0`)
             }
             counts[status]++
             console.log(`${status} ${name} ${ending} ${installed}`)
         }
+    } catch (err) {
+        if (owned) cleanup(true)
+        throw err
     } finally { server.closeAllConnections(); server.close() }
     console.log(`TOTAL PASS=${counts.PASS} FAIL=${counts.FAIL} NOT_RUN=${counts['NOT RUN']}`)
     if (counts.FAIL || counts['NOT RUN']) process.exitCode = 1
 }
-main().catch(e => { console.error(`REFUSED: ${e.message}`); process.exitCode = 2 })
+if (isMainThread) main().catch(e => { console.error(`REFUSED: ${e.message}`); process.exitCode = 2 })
+else sampleRecovery(workerData)
