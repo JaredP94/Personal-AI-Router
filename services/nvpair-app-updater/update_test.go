@@ -556,6 +556,78 @@ func TestCleanupHappensOnlyOnSuccess(t *testing.T) {
 	}
 }
 
+func TestEarlierUpdatePrunedOnlyAfterConfirmedSave(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failSave bool
+	}{
+		{name: "saved"},
+		{name: "save-fails", failSave: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.failSave && os.Geteuid() == 0 {
+				t.Skip("requires a non-root user to make the record directory unwritable")
+			}
+			f, u := newUpdateFixture(t)
+			f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
+			oldApp := ".PAIR-update-" + previousID + ".app"
+			oldSettings := previousID + "/backup/settings.json"
+			writeFixture(t, f.dir, oldApp+"/version", "1.3.1", 0o600)
+			writeFixture(t, f.stateDir(), oldSettings, "earlier settings", 0o600)
+			assertRetained := func() {
+				t.Helper()
+				assertFile(t, f.dir, oldApp+"/version", "1.3.1", 0o600)
+				assertFile(t, f.stateDir(), oldSettings, "earlier settings", 0o600)
+			}
+			sawSave := false
+			u.checkpoint = func(point string) {
+				switch point {
+				case "before save confirmed":
+					if tc.failSave {
+						// Keep record.json readable for requireCurrent, but prevent
+						// the durable write from creating its temporary file.
+						if err := os.Chmod(f.stateDir(), 0o500); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "after save confirmed":
+					sawSave = true
+					if !tc.failSave {
+						f.expectEnding("confirmed", "")
+						assertRetained()
+					}
+				}
+			}
+			if tc.failSave {
+				defer func() {
+					if err := os.Chmod(f.stateDir(), 0o700); err != nil {
+						t.Error(err)
+					}
+				}()
+			}
+			err := u.run()
+			if !sawSave {
+				t.Fatalf("did not reach the confirmation save: %v", err)
+			}
+			if tc.failSave {
+				if err == nil || err.Error() != "could not write app update record" {
+					t.Fatalf("expected confirmation save error, got %v", err)
+				}
+				if got := f.load(); got.Step != "confirming" || got.Reason != "" {
+					t.Fatalf("failed save changed the record to %s/%s", got.Step, got.Reason)
+				}
+				assertRetained()
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertAbsent(t, f.dir, oldApp)
+			assertAbsent(t, f.stateDir(), previousID)
+		})
+	}
+}
+
 func TestConfirmedCleanupDoesNotDeleteNextStagedApp(t *testing.T) {
 	f, u := newUpdateFixture(t)
 	f.confirmation, f.confirmVersion = f.record.ID, f.record.ToVersion
