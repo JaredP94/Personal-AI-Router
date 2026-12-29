@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -106,6 +107,17 @@ func countLogLinesAtLevel(stderr string, tag string) int {
 	return count
 }
 
+// waitForLogLevels returns once b holds a line at every level, or after
+// timeout; the caller asserts on what arrived.
+func waitForLogLevels(b *safeBuffer, timeout time.Duration, levels ...string) {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		out := b.String()
+		if !slices.ContainsFunc(levels, func(l string) bool { return countLogLinesAtLevel(out, l) == 0 }) {
+			return
+		}
+	}
+}
+
 // TestLogSetLevelViaRPC verifies the log/set-level JSON-RPC contract and that
 // lowering the level at runtime silences debug/info output.
 func TestLogSetLevelViaRPC(t *testing.T) {
@@ -116,9 +128,8 @@ func TestLogSetLevelViaRPC(t *testing.T) {
 	// emits debug lines because we booted at debug).
 	waitForMethod(t, msgs, "ready", 5*time.Second)
 
-	// Give the proxy a moment to emit a few debug lines (the first mDNS
-	// scan runs immediately in Discovery.Run).
-	time.Sleep(2 * time.Second)
+	// Wait for the startup lines at both levels to reach the buffer.
+	waitForLogLevels(stderr, 2*time.Second, "INFO", "DEBUG")
 
 	initialOutput := stderr.String()
 	initialDebug := countLogLinesAtLevel(initialOutput, "DEBUG")
@@ -214,10 +225,7 @@ func TestLogLevelEnvFallback(t *testing.T) {
 	})
 
 	waitForMethod(t, msgs, "ready", 5*time.Second)
-	// The first mDNS scan browse runs with a 3s timeout before emitting
-	// its DEBUG summary; wait longer than that to guarantee we see at
-	// least one DEBUG line.
-	time.Sleep(5 * time.Second)
+	waitForLogLevels(stderrBuf, 5*time.Second, "DEBUG")
 
 	out := stderrBuf.String()
 	if countLogLinesAtLevel(out, "DEBUG") == 0 {

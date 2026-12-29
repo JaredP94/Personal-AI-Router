@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -143,6 +144,47 @@ func TestInspectDuringAtomicStoreUpdates(t *testing.T) {
 	for range 800 {
 		must(t, publish(DesiredState, intent))
 		must(t, publish(lmStudioRecord, []byte(record)))
+	}
+}
+
+// Linux can report the replaced file's zero link count until a rename lands.
+func TestInspectPeekWaitsForReplacement(t *testing.T) {
+	root, ok := engineRoot(t)
+	if !ok {
+		return
+	}
+	name, err := DesiredState.storeName()
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(root, name), []byte("valid"), 0o600))
+	stat, pause := storeEntryStat, storePeekPause
+	t.Cleanup(func() { storeEntryStat, storePeekPause = stat, pause })
+	pauses, landsAfter := 0, 0
+	var paused time.Duration
+	storeEntryStat = func(dir int, entry string, st *unix.Stat_t, flags int) error {
+		err := stat(dir, entry, st, flags)
+		if pauses < landsAfter {
+			st.Nlink = 0
+		}
+		return err
+	}
+	storePeekPause = func(d time.Duration) { pauses++; paused += d }
+	inspect := func(lands int) IntentStatus {
+		pauses, landsAfter, paused = 0, lands, 0
+		return InspectDesiredState(root, nil)
+	}
+
+	if got := inspect(5); got != (IntentStatus{State: IntentClear}) {
+		t.Fatalf("a replacement in progress appeared invalid: state %d cause %d", got.State, got.UnsafeCause)
+	}
+	if got := inspect(1000); got != (IntentStatus{State: IntentUnsafe, UnsafeCause: UnsafeOther}) {
+		t.Fatalf("a lasting zero link count was accepted: state %d cause %d", got.State, got.UnsafeCause)
+	}
+	if paused <= 0 || paused > 100*time.Millisecond {
+		t.Fatalf("the peek's total pause is not small: %s", paused)
+	}
+	pauses, landsAfter = 0, 1000
+	if file, err := openStoreEntry(unix.AT_FDCWD, filepath.Join(root, name)); file != nil || !errors.Is(err, ErrUnsafe) || pauses != 0 {
+		t.Fatalf("a name-verifying read retried or succeeded after %d pauses", pauses)
 	}
 }
 

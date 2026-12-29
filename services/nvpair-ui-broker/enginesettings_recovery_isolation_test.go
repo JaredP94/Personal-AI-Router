@@ -13,8 +13,10 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nvpair-shared/clustertrusttest"
@@ -54,6 +56,65 @@ func TestSettingsRecoveryCoordinatedSwap(t *testing.T) {
 			checkSettingsRecoverySwap(t, tc.relayed, tc.refused)
 		})
 	}
+}
+
+// Recovery reconfigures the engine only after it has tried to take the local
+// route away from the proxy, and a push that never finishes cannot stop it.
+func TestSettingsRecoveryWithdrawsRouteBeforeConfigure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stuck bool
+	}{{name: "push_held"}, {name: "push_never_finishes", stuck: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { checkSettingsRecoveryWithdrawal(t, tc.stuck) })
+		})
+	}
+}
+
+func checkSettingsRecoveryWithdrawal(t *testing.T, stuck bool) {
+	f := newRecoveryIsolationFixture(t, false)
+	previous := settings.Config{ServerPort: recoveryConfiguredPort, ProxyPort: recoveryProxyPort}
+	_, err := updateSettingsRecord(f.b.clusterManagerConfigDir(), "ollama", false, func(*engineSettingsRecord) (*engineSettingsRecord, error) {
+		return &engineSettingsRecord{
+			Snapshot: settings.Snapshot{
+				NodeID: f.b.nodeID, Engine: "ollama", Phase: "failed",
+				Settings: previous, Revision: recoveryBaseRevision, AppliedRevision: recoveryBaseRevision,
+			},
+			Previous: previous,
+			Receipts: make(map[string]settingsReceipt),
+		}, nil
+	})
+	if err != nil {
+		t.Fatal("could not initialize the scratch settings journal")
+	}
+	release := make(chan struct{})
+	open := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(open) // before the fixture's cleanup
+	f.b.testBeforeBackendPush = func(bool) { <-release }
+
+	began := time.Now()
+	f.start(func() { f.b.recoverEngineSettingsInOperation("ollama") })
+	if stuck {
+		f.expect(recoveryEngineSide, "engine:configure-launch", true)
+		if waited := time.Since(began); waited != proxyCallTimeout {
+			t.Fatalf("recovery waited %s for a stuck withdrawal", waited)
+		}
+		return
+	}
+	for waiting := true; waiting; {
+		synctest.Wait()
+		select {
+		case frame := <-f.frames:
+			if f.accept(frame) {
+				t.Fatal("recovery sent a request before the local route was withdrawn")
+			}
+		default:
+			waiting = false
+		}
+	}
+	open()
+	f.backendUpdate(f.expect(recoveryProxySide, "node/set-local-backend", true), false, 0)
+	f.expect(recoveryEngineSide, "engine:configure-launch", true)
 }
 
 const (
