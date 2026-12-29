@@ -90,8 +90,10 @@ const healthy = (): WorkerStatus[] =>
     }))
 
 async function load() {
-    const windows = await import('@/electron/window')
-    const { confirmUpdateWhenHealthy } = await import('@/electron/updater/mac-recovery')
+    const windows = await vi.importActual<typeof import('@/electron/window')>('@/electron/window')
+    const { confirmUpdateWhenHealthy } = await vi.importActual<
+        typeof import('@/electron/updater/mac-recovery')
+    >('@/electron/updater/mac-recovery')
     windows.createOverviewWindow()
     const window = mocks.BrowserWindow.instances.at(-1)
     if (!window) throw new Error('createOverviewWindow did not create a window')

@@ -140,7 +140,7 @@ func TestAppGoneBeforeIdentitiesAreRecorded(t *testing.T) {
 				path = f.app
 			}
 			removed := false
-			f.point = func(p string) {
+			u.checkpoint = func(p string) {
 				if p != "after backup" {
 					return
 				}
