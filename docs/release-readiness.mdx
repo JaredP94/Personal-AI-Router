@@ -40,9 +40,19 @@ The old app and its settings came back, PAIR started, and putting everything bac
 also worked. Shell commands stood in for Finder. The other rows of that table were
 not rehearsed, nor was a further update after the repair.
 
-- Not yet tested: a normal update watched for macOS permission prompts.
-- Not yet tested: a first install from a quarantined download.
-- Not yet tested: an ordinary restart after an update.
+Three more cases ran on the same builds, each in a fresh VM with the macOS firewall
+on. The local network and firewall prompts from PAIR's first start were allowed
+before the update. The list of open windows was then checked about twice a second,
+and no macOS prompt appeared. PAIR's ports answered from the host after each update.
+
+- **Normal update:** 1.4.0 updated to 1.4.1.
+- **Quarantined first install:** the script marked the image and the installed app as
+  downloaded, using the flag Finder leaves after a drag to Applications. macOS
+  blocked the first open until it was approved with **Open Anyway** and an
+  administrator password. The update to 1.4.1 then ran without another approval.
+  The script fix for that flag is in `95610c78`.
+- **Restart after an update:** macOS was restarted from the Apple menu with PAIR
+  closed. PAIR 1.4.1 then opened without a prompt, and its ports answered.
 
 These runs did not cover a physical Mac, a real power cut, a GitHub release, or
 Intel Macs, Windows, or Linux. The script called the same install function
