@@ -230,6 +230,8 @@ func TestProtocolV2RejectsInvalidEnvelopes(t *testing.T) {
 }
 
 func TestProtocolV2AcceptsStampedNotificationsAndUnstampedResync(t *testing.T) {
+	// The only parallel test that runs a scanner, so no other one sees its multicast.
+	t.Parallel()
 	p := startProtocolV2Broker(t)
 	// The second notification deliberately skips a seq: envelope presence is
 	// mandatory, but seq-gap recovery is not part of this protocol release.

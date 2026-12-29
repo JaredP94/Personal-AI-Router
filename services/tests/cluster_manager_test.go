@@ -1195,6 +1195,7 @@ func waitUnclusteredWithin(t *testing.T, p *cmProc, timeout time.Duration) {
 // it is clustered while every peer has dropped its pin. The periodic reconcile
 // must detect that unanimous 403 and self-remove.
 func TestClusterSelfRemoveWhenRemovedOffline(t *testing.T) {
+	t.Parallel()
 	baseA, baseB := t.TempDir(), t.TempDir()
 	portA, portB := freePort(t), freePort(t)
 	a := startCM(t, baseA, portA)
@@ -1251,6 +1252,7 @@ func TestClusterSelfRemoveWhenRemovedOffline(t *testing.T) {
 // 403) but leaves no removal tombstone naming the survivor, so that 403 carries
 // no authenticated proof — and a bare 403 must not tear the survivor down.
 func TestClusterNoSelfRemoveWhenPeerLeft(t *testing.T) {
+	t.Parallel()
 	baseA, baseB := t.TempDir(), t.TempDir()
 	portA, portB := freePort(t), freePort(t)
 	a := startCM(t, baseA, portA)
@@ -1320,6 +1322,7 @@ func assertStillClustered(t *testing.T, p *cmProc, wait time.Duration) {
 // (single) peer has to block it — otherwise a healthy or still-converging
 // cluster could self-evict.
 func TestClusterNoSelfRemoveWhenPeerAccepts(t *testing.T) {
+	t.Parallel()
 	baseA, baseB := t.TempDir(), t.TempDir()
 	portA, portB := freePort(t), freePort(t)
 	a := startCM(t, baseA, portA)
@@ -1360,6 +1363,7 @@ func TestClusterNoSelfRemoveWhenPeerAccepts(t *testing.T) {
 // teardown rather than trigger it. A transient outage (peer down but not
 // removed) must never make the surviving node self-evict.
 func TestClusterNoSelfRemoveWhenPeerUnreachable(t *testing.T) {
+	t.Parallel()
 	baseA, baseB := t.TempDir(), t.TempDir()
 	portA, portB := freePort(t), freePort(t)
 	a := startCM(t, baseA, portA)

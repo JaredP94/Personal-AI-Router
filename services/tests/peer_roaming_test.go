@@ -16,6 +16,7 @@ import (
 // roster connection repair it, restart A, then prove A reaches B by delivering
 // authenticated removal. No multicast prerequisite or environment skip.
 func TestPeerRoamingLearnsInboundAndDialsAfterRestart(t *testing.T) {
+	t.Parallel()
 	dirA, dirB := t.TempDir(), t.TempDir()
 	portA, portB := freePort(t), freePort(t)
 	a, b := startCM(t, dirA, portA), startCM(t, dirB, portB)
