@@ -14,6 +14,7 @@ import {
     helperPath,
     macUpdateEnabled,
     markerMatches,
+    matchingMarkerTime,
     readUpdateRecord,
     requireSafeUpdateDir,
     spawnUpdateHelper,
@@ -77,25 +78,14 @@ function isRecent(mtimeMs: number, now: number): boolean {
     return age >= -RECENT_ACTIVITY_MS && age < RECENT_ACTIVITY_MS
 }
 
-function recoveryMayBeActive(dataDir: string, id: string): boolean {
-    const now = Date.now()
-    let directory: string
+function recordMayBeActive(dataDir: string, now: number): boolean {
     try {
-        directory = requireSafeUpdateDir(dataDir)
+        const directory = requireSafeUpdateDir(dataDir)
         const record = fs.lstatSync(path.join(directory, 'record.json'))
-        // We just read a record. If it changed or became unreadable, let the
-        // next launch decide with a fresh read rather than admitting this one.
-        if (!record.isFile() || isRecent(record.mtimeMs, now)) return true
+        return !record.isFile() || isRecent(record.mtimeMs, now)
     } catch {
+        // We just read a record. Let the next launch decide with a fresh read.
         return true
-    }
-    // A resume can start work without touching an old record again.
-    if (!markerMatches(dataDir, 'handoff.json', id)) return false
-    try {
-        const handoff = fs.lstatSync(path.join(directory, 'handoff.json'))
-        return handoff.isFile() && isRecent(handoff.mtimeMs, now)
-    } catch {
-        return false
     }
 }
 
@@ -128,9 +118,19 @@ export function handleUnfinishedUpdate(dataDir: string, _runningVersion: string)
     }
     const firstProbe = liveHelper(dataDir)
     const helper = firstProbe === 'unknown' ? liveHelper(dataDir) : firstProbe
-    if (helper === 'alive' || (helper === 'unknown' && recoveryMayBeActive(dataDir, record.id)))
-        return 'exit'
-    if (!markerMatches(dataDir, 'handoff.json', record.id)) {
+    if (helper === 'alive') return 'exit'
+    const handoff = matchingMarkerTime(dataDir, 'handoff.json', record.id)
+    if (helper === 'unknown') {
+        const now = Date.now()
+        // A resume can start work without touching an old record again.
+        if (
+            handoff === 'unreadable' ||
+            (handoff !== null && isRecent(handoff, now)) ||
+            recordMayBeActive(dataDir, now)
+        )
+            return 'exit'
+    }
+    if (typeof handoff !== 'number') {
         try {
             writeUpdateMarker(dataDir, 'handoff.json', { id: record.id })
             if (resume(dataDir)) return 'exit'

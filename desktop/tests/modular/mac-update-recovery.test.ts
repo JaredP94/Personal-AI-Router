@@ -281,6 +281,88 @@ describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () =>
         expect(fs.statSync(journal('handoff.json')).mtimeMs).toBe(markerTime)
     })
 
+    it.each(['open', 'fstat', 'read'])(
+        'exits without changing files when a fresh handoff fails to %s, then allows expiry',
+        failure => {
+            save('undo-restoring')
+            setRecordAge(601_000)
+            const marker = journal('handoff.json')
+            fs.writeFileSync(marker, JSON.stringify({ id }))
+            setJournalAge('handoff.json', 1_000)
+            const snapshot = () =>
+                fs
+                    .readdirSync(journal())
+                    .sort()
+                    .map(name => {
+                        const file = journal(name)
+                        const { ino, mtimeMs } = fs.statSync(file)
+                        return { name, ino, mtimeMs, bytes: fs.readFileSync(file) }
+                    })
+            const before = snapshot()
+            const deny = () => {
+                throw Object.assign(new Error('cannot read handoff'), { code: 'EACCES' })
+            }
+            const openFile = fs.openSync
+            let injected = false
+            const open = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+                if (file === marker && !injected) {
+                    injected = true
+                    if (failure === 'open') deny()
+                    if (failure === 'fstat') vi.spyOn(fs, 'fstatSync').mockImplementationOnce(deny)
+                    if (failure === 'read') vi.spyOn(fs, 'readSync').mockImplementationOnce(deny)
+                }
+                return openFile(file, flags, mode)
+            })
+            mocks.pgrep.mockImplementation(timedOut)
+            expect(handle()).toBe('exit')
+            expect(injected).toBe(true)
+            expect(mocks.pgrep).toHaveBeenCalledTimes(2)
+            expect(mocks.spawn).not.toHaveBeenCalled()
+            expect(open.mock.calls.filter(([file]) => file === marker)).toHaveLength(1)
+            expect(snapshot()).toEqual(before)
+
+            vi.setSystemTime(Date.now() + 600_000)
+            open.mockClear()
+            const lstat = vi.spyOn(fs, 'lstatSync')
+            expect(handle()).toBe('continue')
+            expect(open.mock.calls.filter(([file]) => file === marker)).toHaveLength(1)
+            expect(lstat.mock.calls.some(([file]) => file === marker)).toBe(false)
+            expect(mocks.spawn).not.toHaveBeenCalled()
+            reportUpdateOutcome()
+            expect(mocks.overview).toHaveBeenCalledExactlyOnceWith(
+                expect.objectContaining({ body: attentionBody }),
+                expect.any(Function)
+            )
+        }
+    )
+
+    it('does not exit over recent invalid handoff JSON when a resume cannot start', () => {
+        save('undo-restoring')
+        setRecordAge(601_000)
+        fs.writeFileSync(journal('handoff.json'), '{')
+        setJournalAge('handoff.json', 1_000)
+        mocks.pgrep.mockImplementation(timedOut)
+        mocks.spawn.mockReturnValueOnce(Object.assign(new EventEmitter(), { unref: vi.fn() }))
+        expect(handle()).toBe('continue')
+        expect(mocks.pgrep).toHaveBeenCalledTimes(2)
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+        expect(read('handoff.json')).toEqual({ id })
+    })
+
+    it('still attempts a handoff after a clear no match even if the old marker cannot be opened', () => {
+        save('undo-restoring')
+        fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id }))
+        const openFile = fs.openSync
+        vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+            if (file === journal('handoff.json') && typeof flags === 'number')
+                throw Object.assign(new Error('cannot open handoff'), { code: 'EACCES' })
+            return openFile(file, flags, mode)
+        })
+        expect(handle()).toBe('exit')
+        expect(mocks.pgrep).toHaveBeenCalledOnce()
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+    })
+
     it.each([
         ['record.json', -600_000, 'exit'],
         ['record.json', -600_001, 'continue'],

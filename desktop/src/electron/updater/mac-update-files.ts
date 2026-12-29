@@ -147,15 +147,22 @@ function updateRecord(value: JsonValue): MacUpdateRecord | null {
     }
 }
 
-function readJson(dataDir: string, name: string): JsonValue {
-    const dir = requireSafeUpdateDir(dataDir)
-    const fd = fs.openSync(
-        path.join(dir, name),
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
-    )
+function readJson(dataDir: string, name: string): { value: JsonValue; mtimeMs: number } | null {
+    let fd: number
+    try {
+        const dir = requireSafeUpdateDir(dataDir)
+        fd = fs.openSync(
+            path.join(dir, name),
+            fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+        )
+    } catch (err) {
+        if (systemErrorCode(err) === 'ENOENT') return null
+        throw err
+    }
     try {
         const stat = fs.fstatSync(fd)
-        if (!stat.isFile() || stat.size > MAX_RECORD_SIZE) throw new Error('Invalid update file')
+        const { mtimeMs } = stat
+        if (!stat.isFile() || stat.size > MAX_RECORD_SIZE) return { value: null, mtimeMs }
         const bytes = Buffer.alloc(MAX_RECORD_SIZE + 1)
         let length = 0
         while (length < bytes.length) {
@@ -163,8 +170,13 @@ function readJson(dataDir: string, name: string): JsonValue {
             if (!count) break
             length += count
         }
-        if (length > MAX_RECORD_SIZE) throw new Error('Update file is too large')
-        return JSON.parse(bytes.toString('utf8', 0, length))
+        if (length > MAX_RECORD_SIZE) return { value: null, mtimeMs }
+        const json = bytes.toString('utf8', 0, length)
+        try {
+            return { value: JSON.parse(json), mtimeMs }
+        } catch {
+            return { value: null, mtimeMs }
+        }
     } finally {
         fs.closeSync(fd)
     }
@@ -173,12 +185,39 @@ function readJson(dataDir: string, name: string): JsonValue {
 /** No record is distinct from a record we cannot interpret; installation fails closed on the latter. */
 export function readUpdateRecord(dataDir: string): MacUpdateRecord | null {
     try {
-        const record = updateRecord(readJson(dataDir, 'record.json'))
+        const entry = readJson(dataDir, 'record.json')
+        if (!entry) return null
+        const record = updateRecord(entry.value)
         if (!record) throw new Error('Invalid update record')
         return record
     } catch (err) {
         if (systemErrorCode(err) === 'ENOENT') return null
         throw err
+    }
+}
+
+/** A matching marker's mtime comes from the same file descriptor as its contents. */
+export function matchingMarkerTime(
+    dataDir: string,
+    name: string,
+    id: string,
+    version?: string,
+    unfinished?: boolean
+): number | null | 'unreadable' {
+    try {
+        const entry = readJson(dataDir, name)
+        if (!entry) return null
+        const { value, mtimeMs } = entry
+        return value &&
+            typeof value === 'object' &&
+            !Array.isArray(value) &&
+            value.id === id &&
+            (version === undefined || value.version === version) &&
+            (unfinished === undefined || (value.unfinished === true) === unfinished)
+            ? mtimeMs
+            : null
+    } catch {
+        return 'unreadable'
     }
 }
 
@@ -189,19 +228,7 @@ export function markerMatches(
     version?: string,
     unfinished?: boolean
 ): boolean {
-    try {
-        const value = readJson(dataDir, name)
-        return (
-            !!value &&
-            typeof value === 'object' &&
-            !Array.isArray(value) &&
-            value.id === id &&
-            (version === undefined || value.version === version) &&
-            (unfinished === undefined || (value.unfinished === true) === unfinished)
-        )
-    } catch {
-        return false
-    }
+    return typeof matchingMarkerTime(dataDir, name, id, version, unfinished) === 'number'
 }
 
 function putFile(dataDir: string, name: string, contents: string | Buffer, mode: number): void {
