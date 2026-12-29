@@ -17,6 +17,14 @@ import (
 	"nvpair-shared/jsonrpc"
 )
 
+// waitListening waits until each cluster-manager's inter-node listener accepts.
+func waitListening(t *testing.T, ports ...int) {
+	t.Helper()
+	for _, port := range ports {
+		waitForPort(t, "127.0.0.1", port, 5*time.Second)
+	}
+}
+
 // cmProc is a running nvpair-cluster-manager subprocess driven over stdio.
 type cmProc struct {
 	t      *testing.T
@@ -172,8 +180,7 @@ func TestClusterManagerPairing(t *testing.T) {
 		t.Fatalf("node B should start unclustered, got %q", bInfo.ClusterID)
 	}
 
-	// Give both inter-node listeners a moment to bind.
-	time.Sleep(time.Second)
+	waitListening(t, 14821, 14822)
 
 	// A founds a cluster, then invites B.
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Test Lab"})
@@ -269,7 +276,7 @@ func TestInviteAutoFoundsClusterWhenUnclustered(t *testing.T) {
 	}
 
 	// Let both inter-node listeners bind.
-	time.Sleep(time.Second)
+	waitListening(t, 14831, 14832)
 
 	type inviteResult struct {
 		InviteID string `json:"inviteId"`
@@ -328,7 +335,7 @@ func TestRepeatedInviteSameSenderSupersedesPrior(t *testing.T) {
 	b := startCM(t, t.TempDir(), 14912)
 	defer b.stop()
 
-	time.Sleep(time.Second)
+	waitListening(t, 14911, 14912)
 
 	type inviteResult struct {
 		InviteID string `json:"inviteId"`
@@ -461,8 +468,7 @@ func TestClusterFanout(t *testing.T) {
 	bInfo := decodeResult[cmNodeID](t, b.call("cluster:get-node-id", nil))
 	cInfo := decodeResult[cmNodeID](t, c.call("cluster:get-node-id", nil))
 
-	// Let the inter-node listeners bind.
-	time.Sleep(time.Second)
+	waitListening(t, 14841, 14842, 14843)
 
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Test Lab"})
 	pairNodes(t, a, b, 14842, "node-b") // A <-> B
@@ -512,7 +518,7 @@ func TestClusterLeave(t *testing.T) {
 
 	cInfo := decodeResult[cmNodeID](t, c.call("cluster:get-node-id", nil))
 
-	time.Sleep(time.Second)
+	waitListening(t, 14851, 14852, 14853)
 
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Test Lab"})
 	pairNodes(t, a, b, 14852, "node-b")
@@ -565,8 +571,7 @@ func TestClusterCancelInvite(t *testing.T) {
 
 	bInfo := decodeResult[cmNodeID](t, b.call("cluster:get-node-id", nil))
 
-	// Let the inter-node listeners bind.
-	time.Sleep(time.Second)
+	waitListening(t, 14861, 14862)
 
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Test Lab"})
 
@@ -649,7 +654,7 @@ func TestClusterCancelInviteRace(t *testing.T) {
 		fmt.Sprintf("NVPAIR_TEST_PAIR_COMMIT_DELAY_MS=%d", commitDelayMS),
 	})
 	defer a.stop()
-	time.Sleep(time.Second)
+	waitListening(t, 14871)
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Race Lab"})
 
 	type inviteResult struct {
@@ -665,7 +670,7 @@ func TestClusterCancelInviteRace(t *testing.T) {
 	for i := 0; i < iterations; i++ {
 		port := 14880 + i
 		b := startCM(t, t.TempDir(), port)
-		time.Sleep(600 * time.Millisecond) // let B's inter-node listener bind
+		waitListening(t, port)
 		bInfo := decodeResult[cmNodeID](t, b.call("cluster:get-node-id", nil))
 
 		inv := decodeResult[inviteResult](t, a.call("cluster:invite-node", map[string]any{
@@ -754,8 +759,7 @@ func TestClusterDeclineInvite(t *testing.T) {
 
 	bInfo := decodeResult[cmNodeID](t, b.call("cluster:get-node-id", nil))
 
-	// Let the inter-node listeners bind.
-	time.Sleep(time.Second)
+	waitListening(t, 14871, 14872)
 
 	type inviteResult struct {
 		InviteID string `json:"inviteId"`
@@ -826,8 +830,7 @@ func TestClusterInviteExpiresBothSides(t *testing.T) {
 	})
 	defer b.stop()
 
-	// Let the inter-node listeners bind.
-	time.Sleep(time.Second)
+	waitListening(t, 14911, 14912)
 
 	type inviteResult struct {
 		InviteID string `json:"inviteId"`
@@ -882,7 +885,7 @@ func TestClusterDeclinePreservesIntentionalSolo(t *testing.T) {
 	b := startCM(t, t.TempDir(), 14882)
 	defer b.stop()
 
-	time.Sleep(time.Second)
+	waitListening(t, 14881, 14882)
 
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Intentional Lab"})
 	before := decodeResult[cmNodeID](t, a.call("cluster:get-node-id", nil))
@@ -934,7 +937,7 @@ func TestClusterDeclineKeepsSiblingPendingInvite(t *testing.T) {
 	c := startCM(t, t.TempDir(), 14893)
 	defer c.stop()
 
-	time.Sleep(time.Second)
+	waitListening(t, 14891, 14892, 14893)
 
 	type inviteResult struct {
 		InviteID string `json:"inviteId"`
@@ -1013,8 +1016,8 @@ func exhaustInvite(t *testing.T, b *cmProc, id, pin string) {
 // TestClusterWrongPinFailsBothSides verifies exhaustion closes both invitations
 // and dissolves only an invite-created solo cluster. Neither side pins the other.
 func TestClusterWrongPinFailsBothSides(t *testing.T) {
-	portB := freePort(t)
-	a := startCM(t, t.TempDir(), freePort(t))
+	portA, portB := freePort(t), freePort(t)
+	a := startCM(t, t.TempDir(), portA)
 	defer a.stop()
 	b := startCM(t, t.TempDir(), portB)
 	defer b.stop()
@@ -1022,8 +1025,7 @@ func TestClusterWrongPinFailsBothSides(t *testing.T) {
 	aInfo := decodeResult[cmNodeID](t, a.call("cluster:get-node-id", nil))
 	bInfo := decodeResult[cmNodeID](t, b.call("cluster:get-node-id", nil))
 
-	// Let the inter-node listeners bind.
-	time.Sleep(time.Second)
+	waitListening(t, portA, portB)
 
 	type inviteResult struct {
 		InviteID string `json:"inviteId"`
@@ -1075,13 +1077,13 @@ func TestClusterWrongPinFailsBothSides(t *testing.T) {
 // cluster of one is not dissolved when a pairing fails on a wrong PIN,
 // mirroring the decline variant.
 func TestClusterWrongPinPreservesIntentionalSolo(t *testing.T) {
-	portB := freePort(t)
-	a := startCM(t, t.TempDir(), freePort(t))
+	portA, portB := freePort(t), freePort(t)
+	a := startCM(t, t.TempDir(), portA)
 	defer a.stop()
 	b := startCM(t, t.TempDir(), portB)
 	defer b.stop()
 
-	time.Sleep(time.Second)
+	waitListening(t, portA, portB)
 
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Intentional Lab"})
 	before := decodeResult[cmNodeID](t, a.call("cluster:get-node-id", nil))
@@ -1194,15 +1196,14 @@ func waitUnclusteredWithin(t *testing.T, p *cmProc, timeout time.Duration) {
 // must detect that unanimous 403 and self-remove.
 func TestClusterSelfRemoveWhenRemovedOffline(t *testing.T) {
 	baseA, baseB := t.TempDir(), t.TempDir()
-	portB := freePort(t)
-	a := startCM(t, baseA, freePort(t))
+	portA, portB := freePort(t), freePort(t)
+	a := startCM(t, baseA, portA)
 	defer a.stop()
 	b := startCM(t, baseB, portB)
 
 	bInfo := decodeResult[cmNodeID](t, b.call("cluster:get-node-id", nil))
 
-	// Let the inter-node listeners bind before pairing.
-	time.Sleep(time.Second)
+	waitListening(t, portA, portB)
 
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Offline Lab"})
 	pairNodes(t, a, b, portB, "node-b")
@@ -1259,8 +1260,7 @@ func TestClusterNoSelfRemoveWhenPeerLeft(t *testing.T) {
 	b := startCM(t, baseB, portB)
 	defer b.stop()
 
-	// Let the inter-node listeners bind before pairing.
-	time.Sleep(time.Second)
+	waitListening(t, portA, portB)
 
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Survivor Lab"})
 	pairNodes(t, a, b, portB, "node-b")
@@ -1321,13 +1321,12 @@ func assertStillClustered(t *testing.T, p *cmProc, wait time.Duration) {
 // cluster could self-evict.
 func TestClusterNoSelfRemoveWhenPeerAccepts(t *testing.T) {
 	baseA, baseB := t.TempDir(), t.TempDir()
-	portB := freePort(t)
-	a := startCM(t, baseA, freePort(t))
+	portA, portB := freePort(t), freePort(t)
+	a := startCM(t, baseA, portA)
 	defer a.stop()
 	b := startCM(t, baseB, portB)
 
-	// Let the inter-node listeners bind before pairing.
-	time.Sleep(time.Second)
+	waitListening(t, portA, portB)
 
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Healthy Lab"})
 	pairNodes(t, a, b, portB, "node-b")
@@ -1362,13 +1361,12 @@ func TestClusterNoSelfRemoveWhenPeerAccepts(t *testing.T) {
 // removed) must never make the surviving node self-evict.
 func TestClusterNoSelfRemoveWhenPeerUnreachable(t *testing.T) {
 	baseA, baseB := t.TempDir(), t.TempDir()
-	portB := freePort(t)
-	a := startCM(t, baseA, freePort(t))
+	portA, portB := freePort(t), freePort(t)
+	a := startCM(t, baseA, portA)
 	defer a.stop()
 	b := startCM(t, baseB, portB)
 
-	// Let the inter-node listeners bind before pairing.
-	time.Sleep(time.Second)
+	waitListening(t, portA, portB)
 
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Outage Lab"})
 	pairNodes(t, a, b, portB, "node-b")
@@ -1408,8 +1406,7 @@ func TestClusterInviteAlreadyClusteredRejected(t *testing.T) {
 	b := startCM(t, t.TempDir(), 14882)
 	defer b.stop()
 
-	// Let the inter-node listeners bind.
-	time.Sleep(time.Second)
+	waitListening(t, 14881, 14882)
 
 	a.call("cluster:create", map[string]any{"clusterFriendlyName": "Test Lab"})
 	pairNodes(t, a, b, 14882, "node-b")
@@ -1469,8 +1466,7 @@ func TestClusterInviteTwoPendingThenClustered(t *testing.T) {
 	bInfo := decodeResult[cmNodeID](t, b.call("cluster:get-node-id", nil))
 	cInfo := decodeResult[cmNodeID](t, c.call("cluster:get-node-id", nil))
 
-	// Let the inter-node listeners bind.
-	time.Sleep(time.Second)
+	waitListening(t, 14891, 14892, 14893)
 
 	// A and C each found their own cluster.
 	type createResult struct {
@@ -1549,8 +1545,7 @@ func TestClusterInviteRejectedDissolvesAutoFoundedSolo(t *testing.T) {
 	b := startCM(t, t.TempDir(), 14902)
 	defer b.stop()
 
-	// Let the inter-node listeners bind.
-	time.Sleep(time.Second)
+	waitListening(t, 14901, 14902)
 
 	// B is already in its own cluster; A stays standalone.
 	b.call("cluster:create", map[string]any{"clusterFriendlyName": "Cluster B"})
