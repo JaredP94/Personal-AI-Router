@@ -165,7 +165,8 @@ Use a folder of disk images containing ad hoc signed arm64 apps built with
 It expects `NVPAIR-Setup-1.4.0-arm64.dmg` for the baseline and the corresponding
 `1.4.1` image for the update. The `second-update` case also needs `1.4.2`.
 Fault cases use separate fixtures with `corrupt`, `other-id`, `wrong-version`,
-or `exit` between `1.4.1-` and `arm64.dmg`.
+`exit`, or `blank` between `1.4.1-` and `arm64.dmg`. The `blank` app's services
+run but its main page never loads; the script refuses to start without it.
 
 ```bash
 bash scripts/test-app-update-mac.sh --list

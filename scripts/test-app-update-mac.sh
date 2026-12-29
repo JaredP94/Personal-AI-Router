@@ -48,7 +48,7 @@ case ${1:-} in
     -h|--help) usage; exit 0 ;;
     --list)
         printf '%s\n' normal changed-byte wrong-id wrong-version disk-space location terminal-open \
-            old-resumed old-force-quit broker-exit hung-new-app second-update quarantine \
+            old-resumed old-force-quit broker-exit blank-new-app hung-new-app second-update quarantine \
             kill-{prepared,waiting-for-exit,backing-up,swapping,opening,confirming,confirmed,undo-stopping,undo-swapping,undo-restoring,undone,aborted,needs-attention} \
             'prepare/verify only: power-swapping power-confirming reboot'
         exit 0 ;;
@@ -86,6 +86,7 @@ for staged in /Applications/.PAIR-update-*; do
 done
 image="$builds/NVPAIR-Setup-1.4.0-arm64.dmg"
 [[ -f $image ]] || { echo 'REFUSED: missing 1.4.0 baseline image' >&2; exit 2; }
+[[ -f $builds/NVPAIR-Setup-1.4.1-blank-arm64.dmg ]] || { echo 'REFUSED: missing 1.4.1-blank image' >&2; exit 2; }
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/pair-update-vm.XXXXXXXX")
 mount="$scratch/mount"
 mkdir "$mount"

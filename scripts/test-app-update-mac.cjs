@@ -53,7 +53,7 @@ const endings = {
     'needs-attention': ['needs-attention', '1.4.1', 'unexpected-app']
 }
 const simple = ['normal', 'changed-byte', 'wrong-id', 'wrong-version', 'disk-space', 'location', 'terminal-open',
-    'old-resumed', 'old-force-quit', 'broker-exit', 'hung-new-app', 'second-update', 'quarantine']
+    'old-resumed', 'old-force-quit', 'broker-exit', 'blank-new-app', 'hung-new-app', 'second-update', 'quarantine']
 const ordinary = [...simple, ...Object.keys(endings).map(s => `kill-${s}`)]
 const split = ['power-swapping', 'power-confirming', 'reboot']
 const appBin = `${app}/Contents/MacOS/PAIR`
@@ -326,7 +326,7 @@ async function download(url, expected = 'downloaded') {
     await until(`updater phase ${expected}`, () => update(url, 'getStatus'), s => s.phase === expected, 10)
 }
 const variantFor = n => ({ 'changed-byte': 'corrupt', 'wrong-id': 'other-id', 'wrong-version': 'wrong-version',
-    'broker-exit': 'exit' }[n] ?? (/^kill-undo/.test(n) ? 'exit' : ''))
+    'broker-exit': 'exit', 'blank-new-app': 'blank' }[n] ?? (/^kill-undo/.test(n) ? 'exit' : ''))
 
 function installBaseline(quarantine) {
     step = 'fresh 1.4.0 and seeded settings'
@@ -963,7 +963,8 @@ async function failedLaunch(name, url, old, before) {
     const hung = name === 'hung-new-app'
     const suspect = await until('new main opens (with broker for hang case)', () => {
         const main = mains().find(p => p.pid !== old.pid)
-        return main && (!hung || runningBroker()) ? main : null
+        // A blank page must be the only fault, so its broker has to be up.
+        return main && (!(hung || name === 'blank-new-app') || runningBroker()) ? main : null
     }, Boolean, 25)
     if (hung) {
         step = 'freeze the 1.4.1 main with broker running before confirmation'
@@ -1080,7 +1081,7 @@ async function doCase(name, mode, saved) {
     }
     if (['wrong-id', 'wrong-version'].includes(name)) return refusal(url, old, before, 'bad-app')
     if (name.startsWith('old-')) return hangCase(url, old, before, name === 'old-force-quit')
-    if (['broker-exit', 'hung-new-app'].includes(name)) return failedLaunch(name, url, old, before)
+    if (['broker-exit', 'blank-new-app', 'hung-new-app'].includes(name)) return failedLaunch(name, url, old, before)
     if (name.startsWith('kill-')) return killCase(name.slice(5), url, old, before)
     const r = await successful(url, old, before)
     if (name === 'normal' || name === 'quarantine') await outcomePrompt()
