@@ -22,8 +22,8 @@ const healthPollInterval = 5 * time.Second
 
 var healthRestartKey = key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "restart worker"))
 
-// workerStatus mirrors the broker's WorkerStatus snapshot: the element of
-// workers:get-status, of workers:restart, and of every workers:update push.
+// workerStatus holds the fields this view shows of the broker's WorkerStatus:
+// the element of workers:get-status, workers:restart and workers:update.
 // The broker owns health, retry and restart policy; this view renders exactly
 // what it reports and computes nothing of its own.
 type workerStatus struct {

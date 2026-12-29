@@ -122,6 +122,7 @@ FunctionEnd
   nsExec::ExecToLog 'taskkill /F /IM "nvpair-job-scheduler.exe"'
   nsExec::ExecToLog 'taskkill /F /IM "nvpair-ui-broker.exe"'
   nsExec::ExecToLog 'taskkill /F /IM "nvpair-tui.exe"'
+  nsExec::ExecToLog 'taskkill /F /IM "nvpair-app-updater.exe"'
   ; Give Windows a moment to release the handles.
   Sleep 500
 !macroend
@@ -198,6 +199,9 @@ Section "Install"
   ; over stdio for headless / SSH operation. It has no listening port, so
   ; it needs no firewall rule.
   File "..\build\bin\nvpair-tui.exe"
+
+  ; Installs app updates for the desktop application; runs only when asked.
+  File "..\build\bin\nvpair-app-updater.exe"
 
   ; Write uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -322,6 +326,7 @@ Section "Uninstall"
   Delete "$INSTDIR\bin\nvpair-job-scheduler.exe"
   Delete "$INSTDIR\bin\nvpair-ui-broker.exe"
   Delete "$INSTDIR\bin\nvpair-tui.exe"
+  Delete "$INSTDIR\bin\nvpair-app-updater.exe"
   RMDir  "$INSTDIR\bin"
   Delete "$INSTDIR\EULA.txt"
   Delete "$INSTDIR\LICENSE"

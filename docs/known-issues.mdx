@@ -34,6 +34,119 @@ entirely (avoiding repeated prompts). In the desktop application, navigate to
 guidance on allowing inbound connections when macOS prompts appear so other nodes
 can reach this machine.
 
+## macOS In-App Update Limits
+
+These limits apply to the new installer in the next release, not to 1.3.1.
+
+- PAIR must be running from exactly `/Applications/PAIR.app` on Apple Silicon.
+  The updating user must own the app and be able to write to `/Applications`.
+  Quit `nvpair` in Terminal before updating. PAIR also refuses the update if a
+  process from that bundle is running as another user, for example an installed
+  privileged firewall helper running as root.
+- PAIR checks free space before it tries to remove leftover staging copies.
+  A copy left by an earlier attempt still takes up space at that check.
+- If PAIR hangs while quitting, the installer stops the update without
+  replacing the app. In the macOS VM test, the old version reopened by itself
+  after Force Quit. The helper can wait up to 10 minutes after it gives up on
+  the update. If that time has passed and PAIR is closed, open it again yourself.
+- An update counts as working only if, within two minutes of opening, the new
+  app's services are healthy and its main page has loaded. Otherwise PAIR
+  restores the previous version.
+- Undo restores settings from before the exchange. It also reverses pairing
+  changes made since then. Check your paired nodes afterward.
+- The disk image and its size and SHA-512 checksum come from the same GitHub
+  release. The check detects a damaged or changed download, not a tampered
+  release that also supplies a matching checksum.
+- The image downloader refuses redirects to unencrypted addresses in release
+  builds. The third-party `electron-updater` library fetches `latest-mac.yml`
+  separately and does not enforce the same redirect rules. It can follow an
+  HTTP redirect, and its own log messages can include the request address,
+  including a query string if present.
+
+### Restoring PAIR by hand
+
+Use this only if PAIR cannot recover from an interrupted update. An unfinished
+update can block **Restart & install** even after you dismiss the notice.
+If you install another version by hand while an update is unfinished, PAIR stops
+the automatic recovery and keeps every app copy and the settings backup.
+
+#### Before moving anything
+
+1. Quit PAIR, `nvpair` in Terminal, and any bundled tools. Use Activity Monitor
+   to check that the update helper (`nvpair-app-updater` or `helper`) is no
+   longer running. If unsure, restart macOS with **Reopen windows when logging back in** unchecked and
+   don't open PAIR. Stop if PAIR or its helper is still running.
+2. In Finder, use **Go → Go to Folder** to open
+   `~/Library/Application Support/Nvidia Corporation/Personal AI Router`.
+   Read `app-update/record.json` in TextEdit without editing it. Note `id`,
+   `step`, `reason`, `fromVersion` (old) and `toVersion` (new). In `/Applications`,
+   press **Command–Shift–Period** to show hidden items. Use **File → Get Info**
+   to check the versions of `PAIR.app` and `.PAIR-update-<id>.app`, if present.
+   Use only the hidden app and backup named by this record's `id`.
+
+| Step or ending | Installed version | What to do | Restore settings? |
+| --- | --- | --- | --- |
+| `confirmed` | New | No repair | No |
+| `undone` | Old | No repair | No |
+| `aborted` | Old | No repair | Never |
+| `prepared`, `waiting-for-exit`, `backing-up`, or `swapping` with old still installed | Old | Keep the old app; clear the unfinished record as below | No |
+| `swapping` with new installed, `opening`, `confirming`, `undo-stopping`, or `needs-attention` with `did-not-quit` or `swap-failed` | New | Put a copy of the hidden old app back | Yes |
+| `undo-swapping` | Old or new | Keep the old app if installed; otherwise put a copy of the hidden old app back | Yes |
+| `undo-restoring` or `needs-attention` with `restore-failed` | Old | Keep the old app | Yes |
+| `needs-attention` with `unexpected-app`, or anything that doesn't match | Any | Stop; change nothing | No changes |
+
+If the reason doesn't belong with the step (for example, `unexpected-app` always means stop), stop and change nothing.
+
+If the old app is already installed, you don't need a complete hidden new app.
+**Stop and keep every copy** if the record is missing or unreadable, the ID or
+versions don't match, or you can't make the checks below. Ask for help on the
+[fork's GitHub issues page](https://github.com/JaredP94/Personal-AI-Router/issues).
+Do not attach the backup or other private files.
+
+- **Check the old app** (installed or hidden) before using it. In **Get Info →
+  Sharing & Permissions**, check that you own it; if you can't tell, stop. In
+  Terminal, run `codesign --verify --deep --strict "<path>"` with the full
+  path to that app in quotes. This is read-only and prints nothing when the
+  seal check passes. Stop on any error.
+- **If settings must be restored**, check `app-update/<id>/backup` for both
+  `complete` and `manifest.json`. Read the manifest and check that each path
+  marked `present` actually exists in the backup, including files listed under
+  `modes` inside a folder. This is not a full check of each file. Stop if the
+  backup is missing or incomplete, or a path you need to copy or move is an
+  alias, symbolic link, or not what you expect.
+
+#### Restore only what the table calls for
+
+1. Create a new **PAIR Recovery** folder in **Applications**, and a new
+   **Settings Before Recovery** folder in `app-update`. Use unique names if
+   either already exists. If you need the old app back, copy the hidden old
+   app into **PAIR Recovery**, name the copy `PAIR.app`, and check its version,
+   owner, and seal again. Rename the installed app to `PAIR Before Recovery.app`
+   before moving it to **PAIR Recovery**. Move the checked old copy to
+   `/Applications/PAIR.app`. Never replace an existing item; choose a unique
+   name before moving anything aside.
+2. If restoring settings, save live items marked `present` or `absent` in
+   **Settings Before Recovery** before changing them. Keep track of their
+   original names and locations. Copy `present` items from the backup to their
+   original locations, leave `absent` locations empty, and leave `skipped`
+   items alone. Copy whole folders, not their contents into an existing folder.
+   For a path inside `engine-bin` or `.pair-control`, such as
+   `engine-bin/lmstudio-load-profiles.json` or
+   `engine-bin/.pair-control/engine-state.json.initialized`, move or copy only
+   that file. `.pair-control` is a hidden folder, which Command-Shift-Period
+   shows in Finder. Create a missing parent folder if needed; create a missing
+   `.pair-control` folder in Terminal with `mkdir -m 700`. Leave the backup
+   where it is.
+3. Move the matching hidden app, if present, into **PAIR Recovery**, and move
+   `record.json` into **Settings Before Recovery**. Then open
+   `/Applications/PAIR.app` and check its version, settings, and paired nodes.
+4. If a copy or first start fails, quit everything again. Move any replacement
+   copies aside under unique names, return the saved app and settings items to
+   their original names and locations, and put back the hidden app and record
+   if you moved them. Don't reopen PAIR until you get help. If anything would
+   need to be overwritten or you are unsure what goes back where, stop and keep
+   every copy.
+
 ## Engine Change Limits
 
 **Available since 1.3.0.** PAIR supports engine changes on Apple Silicon

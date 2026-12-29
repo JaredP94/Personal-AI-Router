@@ -14,6 +14,7 @@ const worker: WorkerStatus = {
     attempts: 0,
     pid: 42,
     restartOnHang: true,
+    healthy: false,
     since: '2026-10-18T12:00:00Z'
 }
 

@@ -180,7 +180,7 @@ It stages the generated binaries in `desktop/cli-bin/`.
 
 ### `services/`
 
-The Go services tree produces 15 executables: broker + 13 workers + TUI:
+The Go services tree produces 16 executables: broker + 13 workers + TUI + app updater:
 
 - `nvpair-ui-broker`: service entry point, worker supervisor, and JSON-RPC API
 - `ollama-proxy`, `lmstudio-proxy`, `omlx-proxy`, and `llamacpp-proxy`: compatible inference proxies
@@ -193,6 +193,7 @@ The Go services tree produces 15 executables: broker + 13 workers + TUI:
 - `nvpair-errors`: service error registry and peer synchronization
 - `nvpair-job-scheduler`: node-wide pending-work and GPU-pressure rankings
 - `nvpair-tui`: standalone terminal interface for headless systems
+- `nvpair-app-updater`: unsupervised macOS app installation and recovery helper
 
 The broker supervises up to 13 worker processes. Standalone, only the scanner
 is required; missing default auxiliary binaries or initial auxiliary spawn

@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nvpair-shared/enginecoord"
@@ -668,33 +669,37 @@ func TestJournalProjectionIsolation(t *testing.T) {
 		}
 	})
 	t.Run("store-errors-pass-through", func(t *testing.T) {
-		for _, want := range []error{enginecoord.ErrBusy, enginecoord.ErrUncertain, enginecoord.ErrUnsafe} {
-			parent, supported := journalFixture(t)
-			if !supported {
-				return
-			}
-			view := seedJournal(t, parent, journalRecord("ollama", 11001, 11002))
-			path := filepath.Join(parent, journalFileName)
-			if want == enginecoord.ErrBusy {
-				lock, err := enginecoord.TryLock(parent, enginecoord.SettingsJournal)
-				if err != nil {
-					t.Fatal("hold journal lock")
+		// The busy case holds the lock locally; only the store's retry clock
+		// needs to run while the read and write each wait out their budget.
+		synctest.Test(t, func(t *testing.T) {
+			for _, want := range []error{enginecoord.ErrBusy, enginecoord.ErrUncertain, enginecoord.ErrUnsafe} {
+				parent, supported := journalFixture(t)
+				if !supported {
+					return
 				}
-				defer lock.Close()
-			} else {
-				if err := os.Remove(path); err != nil {
-					t.Fatal("remove synthetic journal")
+				view := seedJournal(t, parent, journalRecord("ollama", 11001, 11002))
+				path := filepath.Join(parent, journalFileName)
+				if want == enginecoord.ErrBusy {
+					lock, err := enginecoord.TryLock(parent, enginecoord.SettingsJournal)
+					if err != nil {
+						t.Fatal("hold journal lock")
+					}
+					defer lock.Close()
+				} else {
+					if err := os.Remove(path); err != nil {
+						t.Fatal("remove synthetic journal")
+					}
+					if want == enginecoord.ErrUnsafe && os.Mkdir(path, 0o700) != nil {
+						t.Fatal("substitute synthetic directory")
+					}
 				}
-				if want == enginecoord.ErrUnsafe && os.Mkdir(path, 0o700) != nil {
-					t.Fatal("substitute synthetic directory")
+				got, readErr := readSettingsJournal(parent)
+				writeErr := commitSettingsRecord(parent, "ollama", view, view["ollama"])
+				if got != nil || !errors.Is(readErr, want) || !errors.Is(writeErr, want) {
+					t.Fatal("store error did not pass through without a map")
 				}
 			}
-			got, readErr := readSettingsJournal(parent)
-			writeErr := commitSettingsRecord(parent, "ollama", view, view["ollama"])
-			if got != nil || !errors.Is(readErr, want) || !errors.Is(writeErr, want) {
-				t.Fatal("store error did not pass through without a map")
-			}
-		}
+		})
 	})
 }
 

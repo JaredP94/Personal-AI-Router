@@ -27,10 +27,10 @@ docs/             Desktop-specific architecture and contract documentation
 
 The renderer reaches services only through the preload bridge; it never talks to
 a Go worker directly. Electron starts `nvpair-ui-broker` and the broker
-supervises up to 13 workers. The service bundle contains 15 executables, including
-`omlx-proxy` and the separate, unsupervised `nvpair-tui`. Desktop prevalidates
-broker, scanner, Ollama proxy, node-info, and node-settings; standalone broker
-requirements are narrower.
+supervises up to 13 workers. The service bundle contains 16 executables, including
+the unsupervised `nvpair-tui` and [macOS app updater](../services/nvpair-app-updater/README.md).
+Desktop prevalidates broker, scanner, Ollama proxy, node-info, and node-settings;
+standalone broker requirements are narrower.
 
 ## Node identity and verification
 
@@ -188,9 +188,9 @@ npm run build              # renderer, main, preload, and CLI bundles
 This produces the bundles the application runs from, for use on the machine that
 built them; it does not stage the full runtime by itself. Platform `build:*`
 scripts also stage services/tools and produce unsigned packages with
-electron-builder. The current fork release, 0.10.1 for macOS arm64, is
-unsigned and unnotarized, not an NVIDIA-certified release. Inspect actual assets
-and signatures rather than assuming upstream release properties. Mac helper
+electron-builder. Consult the [fork release record](../docs/release-readiness.mdx)
+and inspect actual assets and signatures rather than assuming upstream release
+properties. Mac helper
 packaging additionally needs the macOS SDK and Swift tools; see
 [Building PAIR](../docs/building.mdx#build-the-desktop-application-alone).
 

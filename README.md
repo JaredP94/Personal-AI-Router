@@ -55,9 +55,9 @@ This project exists as a forward-looking extension that introduces practical fea
    - Directly probes `nvpair-engine-manager` over cluster mTLS on remote nodes.
    - Automatically discovers running engines, `modelsByEngine`, and `loadedByEngine` across the cluster, seamlessly bridging remote models into local Ollama, LM Studio, and oMLX proxies.
 
-5. **Terminal-Based macOS Installation & Updates**
+5. **macOS Installation & Updates**
    - Provides an installer/updater script (`scripts/install-mac.sh`) for published macOS disk images. Downloading with `curl` normally avoids browser-added quarantine, but does not provide Developer ID signing, notarization, or privileged-helper approval.
-   - Adapts the desktop in-app updates card on macOS to provide 1-click update command copying and direct GitHub release navigation.
+   - The unreleased Apple Silicon in-app installer adds a checked download, staged install, and recovery of the old app and settings if the new app does not confirm. The updates card still offers **Copy update command** and **View release**. See [Keeping PAIR Up to Date](docs/getting-started.mdx#keeping-pair-up-to-date).
 
 6. **Arize Phoenix & OpenTelemetry Observability**
    - Built-in OpenTelemetry tracing with local Arize Phoenix Docker Compose lifecycle management (`http://127.0.0.1:6006`, OTLP gRPC `127.0.0.1:<collectorPort>`) from **Settings → Service**.
@@ -152,7 +152,8 @@ are unavailable. The [1.3.1 validation record](docs/release-readiness.mdx#pair-1
 covers packaged offline runtime smoke and engine recovery checks in a macOS
 arm64 VM. No new idle profile was run for 1.3.1. It does not qualify two-Mac
 pairing, live inference engines, automatic updates or quarantined Gatekeeper
-first open. See the
+first open. Separate [unreleased updater checks](docs/release-readiness.mdx#unreleased-safe-app-install-on-macos)
+used test builds and a loopback feed, not 1.3.1 or any published release. See the
 [release notes and limitations](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.3.1).
 
 Upstream official releases are separate and available at

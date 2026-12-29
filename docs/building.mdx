@@ -109,8 +109,8 @@ produce packages. These public targets have no publisher signature and are not
 NVIDIA-certified. The public macOS arm64 target seals the app ad hoc, without
 notarization; the seal establishes integrity, not identity or Gatekeeper
 acceptance. This source change does not apply retroactively to any artifact.
-The fork's current **0.10.1** release is **macOS arm64, unsigned and unnotarized**; inspect the
-actual release assets rather than assuming upstream platform or signing status.
+Consult the [fork release record](release-readiness.mdx) and inspect actual
+release assets rather than assuming upstream platform or signing status.
 
 Go cross-compilation does not extend to the macOS privileged helper. Its package
 build requires a macOS SDK and Xcode Command Line Tools (`swiftc`, `xcrun`, and
@@ -146,11 +146,53 @@ Neither fixtures nor this packaging hook replace release checks on the final
 standalone ZIP, independently rebuilt services, notices, provenance, updater
 metadata and blockmaps, or clean-machine launch testing.
 
+### Test the macOS app updater in a VM
+
+`PAIR_UPDATE_BASE_URL` is read at build time and built into the app. Setting it
+when you launch PAIR has no effect. It is for test builds only. The build stops
+if the value is not an HTTP or HTTPS URL on a loopback host, or if it contains
+credentials, a query, or a fragment. **Unset it for release builds** so they use
+the fork's GitHub feed.
+
+Run `scripts/test-app-update-mac.sh` **only in a disposable Apple Silicon macOS
+VM** with no existing PAIR installation or data. The script replaces test apps
+in `/Applications` and changes test data. It refuses to run outside a VM. Use
+Terminal as the logged-in desktop admin, not as root, and take a VM snapshot
+first. Keep `scripts/test-app-update-mac.cjs` beside the shell script.
+
+Use a folder of disk images containing ad hoc signed arm64 apps built with
+`PAIR_UPDATE_BASE_URL=http://127.0.0.1:18080`. The driver serves the feed itself.
+It expects `NVPAIR-Setup-1.4.0-arm64.dmg` for the baseline and the corresponding
+`1.4.1` image for the update. The `second-update` case also needs `1.4.2`.
+Fault cases use separate fixtures with `corrupt`, `other-id`, `wrong-version`,
+`exit`, or `blank` between `1.4.1-` and `arm64.dmg`. The `blank` app's services
+run but its main page never loads; the script refuses to start without it. The
+`blank-new-app` case shows that the same service processes and main process
+still run shortly before the two-minute limit and that the update is then
+undone. The unit test
+`desktop/tests/modular/mac-update-overview-ready.test.ts` shows that the missing
+page is what stops confirmation.
+
+```bash
+bash scripts/test-app-update-mac.sh --list
+bash scripts/test-app-update-mac.sh "$BUILDS" changed-byte second-update
+```
+
+`BUILDS` is the path to the test image folder. With no case names the script runs
+all cases that do not require a reboot, including the watched cases. Run
+`sudo -v` inside the VM before `disk-space`, `location`, or `kill-needs-attention`.
+For `normal`, `quarantine`, and `reboot`, watch the VM desktop and check the guest
+ports from the host when prompted. Stop and report an unexpected update prompt;
+do not approve it to make the test pass. For `reboot`, `power-swapping`, and
+`power-confirming`, see the script's `--help` for its `prepare` and `verify`
+steps. These cases need the VM disk to survive a restart.
+
 ## Build the Services Alone
 
-The service scripts read `services/versions.json`, stamp each version, build 14
-service executables (broker + 13 workers, including `omlx-proxy` and `llamacpp-proxy`, + TUI), and
-stage them together in `services/build/bin/`.
+The service scripts read `services/versions.json`, stamp each version, and build
+16 executables: the broker, 13 workers (including `omlx-proxy` and
+`llamacpp-proxy`), the TUI, and the app updater. They stage them together in
+`services/build/bin/`.
 
 Linux and macOS:
 

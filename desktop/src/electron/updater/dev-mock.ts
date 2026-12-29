@@ -120,7 +120,7 @@ export async function devMockDownloadUpdate(setStatus: StatusSetter): Promise<vo
         })
         await delay(180)
     }
-    writePendingUpdateVersion(latest)
+    if (process.platform !== 'darwin') writePendingUpdateVersion(latest)
     setStatus({
         phase: 'downloaded',
         latestVersion: latest,
@@ -132,7 +132,7 @@ export async function devMockDownloadUpdate(setStatus: StatusSetter): Promise<vo
 export function devMockQuitAndInstall(): void {
     // The running version never changes in dev, so consume the marker here to
     // simulate the install instead of relying on the next-start version check.
-    clearPendingUpdate()
+    if (process.platform !== 'darwin') clearPendingUpdate()
     log.info('[dev-mock-updater] Restart & install skipped in dev (not packaged)')
 }
 

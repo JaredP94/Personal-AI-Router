@@ -45,7 +45,7 @@ The canonical runtime inventory is
 | `ollama-proxy`            | Broker           | Ollama-compatible proxy and cluster routing |
 | `lmstudio-proxy`          | Broker, optional | LM Studio OpenAI-compatible proxy           |
 | `omlx-proxy`              | Broker, optional | oMLX OpenAI-compatible proxy                |
-| `llamacpp-proxy`              | Broker, optional | llama.cpp OpenAI-compatible proxy                |
+| `llamacpp-proxy`          | Broker, optional | llama.cpp OpenAI-compatible proxy           |
 | `nvpair-node-scanner`     | Broker           | LAN discovery and announcement              |
 | `nvpair-node-info`        | Broker           | Node metadata and telemetry endpoint        |
 | `nvpair-workload-manager` | Broker, optional | Workload replication                        |
@@ -125,7 +125,9 @@ The Go broker separately probes `worker/health` every 30 s (5 s deadline),
 reports `degraded` after two failures, and restarts the eight eligible workers
 after three. Engine-manager and the four proxies never auto-restart on a hang.
 The bridge recovers `workers:get-status` on each epoch and replaces its cache on
-full `workers:update` snapshots. Settings → Service → Workers renders all thirteen
+full `workers:update` snapshots, including the broker's `healthy` boolean: a
+running worker is not healthy until its current process answers a probe.
+Settings → Service → Workers renders all thirteen
 rows and relays `workers:restart`; ineligible degraded rows say "Not responding —
 restart manually". Engine-manager and proxy restarts require confirmation because
 they may interrupt engines or inference. Health, initial-spawn retry, missing
@@ -274,8 +276,9 @@ The model hub is Electron-main functionality in `src/electron/model-hub/`:
 ## Inference Demo
 
 The Inference Demo sends a fixed sixty-second burst of synthetic inference
-traffic through the local proxies so job activity is visible on Overview. It is
-the one place Electron launches a non-broker executable.
+traffic through the local proxies so job activity is visible on Overview.
+Besides the [macOS app updater](../../services/nvpair-app-updater/README.md), it
+is where Electron launches a non-broker executable.
 
 - The schedule is built and owned by Electron main
   (`src/electron/inference-demo.ts` and
@@ -342,7 +345,27 @@ On first launch after the rename, Electron data under
 overwriting backend files already present there.
 
 Uninstalling keeps user data by default or requires an explicit removal action.
-The Electron updater cache is separate from the shared root.
+On macOS, the application update download and recovery files are in `updates/`
+and `app-update/` under the shared root. The Electron updater cache used on other
+platforms is separate from the shared root.
+
+### macOS application updates
+
+`electron-updater` only reads `latest-mac.yml`. PAIR downloads the arm64 disk
+image itself (`src/electron/updater/mac-download.ts`) into `updates/` under
+Electron's user-data folder. The image gets its final name only after its size
+and SHA-512 match the feed, and a cached image is checked again before it is
+offered and before it is installed. PAIR stages the app beside the installed
+bundle, starts the bundled `nvpair-app-updater` from a separate copy, and quits
+only after the helper acknowledges the handoff. The helper waits for PAIR to
+stop before exchanging the bundles. The new app confirms only after the broker
+and required workers are ready and its Overview page has loaded once; otherwise the helper can restore the old app
+and settings.
+
+To point a test build at a local feed, set `PAIR_UPDATE_BASE_URL` to a loopback
+address when building. The build then reads `<base>/latest-mac.yml` and
+`<base>/v<version>/<file name>`. Any other address stops the build, and the
+packaged app reads no environment variable.
 
 ### Resetting app data without uninstalling
 

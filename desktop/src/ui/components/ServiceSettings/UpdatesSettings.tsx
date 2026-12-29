@@ -26,6 +26,8 @@ function phaseLabel(status: UpdateStatus): string {
             return `Downloading… ${status.downloadPercent !== null ? `${Math.round(status.downloadPercent)}%` : ''}`
         case 'downloaded':
             return `Ready to install ${status.latestVersion ?? ''}`
+        case 'installing':
+            return `Preparing ${status.latestVersion ?? ''}…`
         case 'error':
             return status.error ?? 'Update failed'
     }
@@ -42,12 +44,12 @@ export default function ApplicationUpdatesCard() {
             .getStatus()
             .then(s => {
                 setStatus(s)
-                if (s.phase !== 'downloaded') setInstalling(false)
+                if (s.phase !== 'downloaded' || s.error) setInstalling(false)
             })
             .catch(() => {})
         return window.windowApi.update.onStatusChanged(s => {
             setStatus(s)
-            if (s.phase !== 'downloaded') setInstalling(false)
+            if (s.phase !== 'downloaded' || s.error) setInstalling(false)
         })
     }, [])
 
@@ -98,21 +100,23 @@ export default function ApplicationUpdatesCard() {
 
     return (
         <div className="settings-card settings-card-compact pair-paper p-4">
-            {status?.error && phase === 'error' && (
-                <Stack gap="3" className="mb-4">
-                    <InlineErrorBanner severity="error" message={status.error} />
-                    {isMac && (
-                        <Flex gap="2" align="center" wrap="wrap">
-                            <Button kind="secondary" size="small" onClick={handleCopyCommand}>
-                                {copied ? 'Command copied!' : 'Copy update command'}
-                            </Button>
-                            <Button kind="secondary" size="small" onClick={handleOpenRelease}>
-                                View release
-                            </Button>
-                        </Flex>
-                    )}
-                </Stack>
-            )}
+            {status?.error &&
+                (phase === 'error' ||
+                    (isMac && (phase === 'available' || phase === 'downloaded'))) && (
+                    <Stack gap="3" className="mb-4">
+                        <InlineErrorBanner severity="error" message={status.error} />
+                        {isMac && phase === 'error' && (
+                            <Flex gap="2" align="center" wrap="wrap">
+                                <Button kind="secondary" size="small" onClick={handleCopyCommand}>
+                                    {copied ? 'Command copied!' : 'Copy update command'}
+                                </Button>
+                                <Button kind="secondary" size="small" onClick={handleOpenRelease}>
+                                    View release
+                                </Button>
+                            </Flex>
+                        )}
+                    </Stack>
+                )}
 
             <Stack gap="4">
                 <Stack gap="1">

@@ -788,6 +788,7 @@ type workerHealthStatus struct {
 	State     string `json:"state"`
 	PID       int    `json:"pid"`
 	LastError string `json:"lastError"`
+	Healthy   *bool  `json:"healthy"`
 }
 
 func waitWorkerState(t *testing.T, msgs <-chan jsonrpc.Message, name, state string, timeout time.Duration) workerHealthStatus {
@@ -811,6 +812,9 @@ func waitWorkerState(t *testing.T, msgs <-chan jsonrpc.Message, name, state stri
 			}
 			for _, status := range snapshot.Workers {
 				if status.Name == name && status.State == state {
+					if status.Healthy == nil || (state != "running" && *status.Healthy) {
+						t.Fatalf("invalid health proof for %s in workers:update: %+v", name, status)
+					}
 					return status
 				}
 			}
@@ -852,6 +856,50 @@ func signalWorker(t *testing.T, pid int, signal string) {
 	t.Helper()
 	if output, err := testCommand(t, "kill", "-"+signal, strconv.Itoa(pid)).CombinedOutput(); err != nil {
 		t.Fatalf("kill -%s %d: %v %s", signal, pid, err, output)
+	}
+}
+
+func TestEveryWorkerPublishesHealthProof(t *testing.T) {
+	stdin, msgs, _, cleanup := startBrokerWith(t, "--worker-health-interval", "1s",
+		"--errors-path", errorsBin, "--settings-path", nodeSettingsBin,
+		"--engine-manager-path", engineMgrBin, "--node-info-path", nodeInfoBin,
+		"--proxy-path", proxyBin, "--lmstudio-proxy-path", lmstudioProxyBin,
+		"--omlx-proxy-path", omlxProxyBin, "--llamacpp-proxy-path", llamacppProxyBin,
+		"--workload-manager-path", workloadMgrBin, "--manual-nodes-path", manualNodesBin,
+		"--cluster-manager-path", clusterMgrBin, "--scheduler-path", schedulerBin)
+	t.Cleanup(cleanup)
+	waitForMethod(t, msgs, "app:ready", 10*time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	want := []string{"scanner", "errors", "settings", "engine-manager", "node-info", "proxy",
+		"lmstudio-proxy", "omlx-proxy", "llamacpp-proxy", "workload-manager", "manual-nodes", "cluster-manager", "scheduler"}
+	for id := 10000; ; id++ {
+		sendReq(t, stdin, id, "workers:get-status")
+		response := waitForResponseID(t, msgs, id, time.Second)
+		var snapshot struct {
+			Workers []workerHealthStatus `json:"workers"`
+		}
+		if err := json.Unmarshal(response.Result, &snapshot); err != nil {
+			t.Fatal(err)
+		}
+		if len(snapshot.Workers) != len(want) {
+			t.Fatalf("got %d workers, want %d", len(snapshot.Workers), len(want))
+		}
+		var unproven []string
+		for i, worker := range snapshot.Workers {
+			if worker.Name != want[i] || worker.Healthy == nil {
+				t.Fatalf("invalid snapshot row for %s: %+v", want[i], worker)
+			}
+			if worker.State != "running" || !*worker.Healthy {
+				unproven = append(unproven, worker.Name)
+			}
+		}
+		if len(unproven) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("workers without a successful probe: %v", unproven)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -925,7 +973,9 @@ func TestHungEngineManagerOnlyDegrades(t *testing.T) {
 		}
 	}
 	signalWorker(t, pid, "CONT")
-	waitWorkerState(t, msgs, "engine-manager", "running", 5*time.Second)
+	if status := waitWorkerState(t, msgs, "engine-manager", "running", 5*time.Second); !*status.Healthy {
+		t.Fatal("recovered engine-manager did not publish health proof")
+	}
 }
 
 func TestMissingWorkerThenRestart(t *testing.T) {
@@ -948,7 +998,7 @@ func TestMissingWorkerThenRestart(t *testing.T) {
 	for _, s := range snapshot.Workers {
 		if s.Name == "manual-nodes" {
 			found = true
-			if s.State != "missing" || s.PID != 0 || s.LastError == "" {
+			if s.State != "missing" || s.PID != 0 || s.LastError == "" || s.Healthy == nil || *s.Healthy {
 				t.Fatalf("missing status = %+v", s)
 			}
 		}

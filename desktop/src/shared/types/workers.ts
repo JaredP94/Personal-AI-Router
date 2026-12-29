@@ -10,5 +10,6 @@ export type WorkerStatus = {
     pid?: number
     lastError?: string
     restartOnHang: boolean
+    healthy: boolean
     since: string
 }

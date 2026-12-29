@@ -146,7 +146,8 @@ $PairProcs = @(
     'nvpair-cluster-manager',
     'nvpair-job-scheduler',
     'nvpair-errors',
-    'nvpair-tui'
+    'nvpair-tui',
+    'nvpair-app-updater'
 )
 
 function Test-PairProcessRunning([string]$Name) {

@@ -802,16 +802,6 @@ func (h *cutoverHome) agree(engine string, want settings.Config, brokers ...*cut
 	}
 }
 
-func cutoverFreePort(t *testing.T) int {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("reserve a port")
-	}
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
-}
-
 // serves reports whether a fake engine answers on port.
 func cutoverServes(port int) bool {
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)

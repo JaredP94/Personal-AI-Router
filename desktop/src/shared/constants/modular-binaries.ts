@@ -190,11 +190,13 @@ export const MODULAR_RUNTIME_BINARIES: ModularRuntimeBinary[] = [
 ]
 
 /**
- * Binaries bundled in the installer but not spawned by Electron or the broker.
- * `nvpair-tui` is a headless terminal client that spawns its own `nvpair-ui-broker` —
- * see `services/nvpair-tui/README.md`.
+ * Bundled tools outside the supervised runtime. `nvpair-tui` starts its own
+ * broker; `nvpair-app-updater` is a short-lived macOS installation helper.
  */
-export const MODULAR_BUNDLED_BINARIES: { baseName: string }[] = [{ baseName: 'nvpair-tui' }]
+export const MODULAR_BUNDLED_BINARIES: { baseName: string }[] = [
+    { baseName: 'nvpair-tui' },
+    { baseName: 'nvpair-app-updater' }
+]
 
 /** Every backend binary shipped in the installer (runtime workers + bundled tools). */
 export function modularShippedBinaryBaseNames(): string[] {

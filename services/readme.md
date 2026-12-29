@@ -65,9 +65,9 @@ change's runtime validation covers Darwin and Linux only.
 
 ## Architecture
 
-This tree builds 15 service executables: `nvpair-ui-broker`, 13 supervised
-workers, and `nvpair-tui`. The broker attempts to start available workers at
-startup. Standalone, only the scanner is required; missing default auxiliary
+This tree builds 16 service executables: `nvpair-ui-broker`, 13 supervised
+workers, `nvpair-tui`, and `nvpair-app-updater`. The broker attempts to start
+available workers at startup. Standalone, only the scanner is required; missing default auxiliary
 binaries and initial auxiliary spawn failures are non-fatal. Invalid explicit
 worker paths and scanner initial spawn failures are fatal. Optional initial
 spawn failures retry under the same budget as crashes and eligible hang restarts:
@@ -93,7 +93,9 @@ from the broker's 15 s heartbeat and clients' 45 s inbound-silence handling.
 Cross-process hang tests are Unix-only; Windows hang behavior remains unproven.
 
 `nvpair-tui` launches and supervises its own broker instead of being supervised.
-Processes use newline-delimited JSON-RPC 2.0 over stdio or optional Unix socket /
+`nvpair-app-updater` is outside the broker inventory: it runs from a copy outside
+PAIR.app during installation or recovery on Apple Silicon macOS. Service
+processes use newline-delimited JSON-RPC 2.0 over stdio or optional Unix socket /
 Windows named pipe, with relay protocol v2 notification envelopes. See
 [Control Flow](../docs/architecture.mdx#control-flow).
 
@@ -114,6 +116,7 @@ Windows named pipe, with relay protocol v2 notification envelopes. See
 | `nvpair-cluster-manager` | Node identity, PIN pairing, and the trusted-node store. |
 | `nvpair-job-scheduler` | Responsive scheduler combining total node queue depth across engines with smoothed GPU pressure. |
 | `nvpair-tui` | Terminal interface for headless and SSH operation; launches and supervises its own broker. |
+| [`nvpair-app-updater`](nvpair-app-updater/README.md) | Exchanges the old and staged macOS apps atomically, opens the new app, and restores the old app and settings if confirmation fails. |
 
 Shared code lives in the local `shared/` Go module (imported as `nvpair-shared/…`, replaced via `replace nvpair-shared => ../shared`). It provides logging, wire types, JSON-RPC and IPC, discovery records, mDNS, network monitoring, stable node identity, application data paths, and cluster trust helpers.
 
@@ -148,12 +151,13 @@ nvpair-node-settings/    Per-node preferences store
 nvpair-cluster-manager/  Node pairing / trust service
 nvpair-job-scheduler/    Cluster job scheduler
 nvpair-tui/              Terminal interface for headless / SSH operation
+nvpair-app-updater/      App installation and recovery helper
 shared/                   Shared Go module (nvpair-shared/…)
 eap-noob/                 EAP-NOOB implementation used by cluster pairing
 tests/                    Cross-process integration tests (separate go.mod)
 versions.json             Single source of truth for every component version
-build.bat                 Builds all fifteen service executables (Windows)
-build.sh                  Builds all fifteen service executables (Linux/macOS)
+build.bat                 Builds all sixteen service executables (Windows)
+build.sh                  Builds all sixteen service executables (Linux/macOS)
 VERSIONING.md             SemVer rules and version-bump workflow
 ```
 
@@ -183,7 +187,7 @@ On Linux and macOS:
 ./build.sh
 ```
 
-Both scripts read `versions.json`, build all fifteen service executables with
+Both scripts read `versions.json`, build all sixteen service executables with
 `-X main.Version=…` ldflags, and stage them together in `services/build/bin/`.
 
 Do **not** build individual components by hand without also copying their binaries into `build/bin/`: the broker will silently keep using the older binary there.
@@ -287,7 +291,7 @@ cd shared
 go test ./...
 ```
 
-**Every one of the fifteen service executables has tests**, as do `shared/` and
+**Every one of the sixteen service executables has tests**, as do `shared/` and
 `eap-noob/`. Depth varies with how much behaviour a component carries:
 `nvpair-engine-manager` and `nvpair-cluster-manager` have the largest suites,
 while a component with one test file may still hold twenty test functions in it.

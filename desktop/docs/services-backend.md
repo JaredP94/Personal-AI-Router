@@ -31,7 +31,7 @@ broker supervises every worker and relays its control plane.
 | `ollama-proxy`            | Ollama-compatible routing proxy with cluster-mTLS ingress |
 | `lmstudio-proxy`          | LM Studio routing proxy with cluster-mTLS ingress         |
 | `omlx-proxy`              | oMLX routing proxy with cluster-mTLS ingress              |
-| `llamacpp-proxy`              | llama.cpp routing proxy with cluster-mTLS ingress              |
+| `llamacpp-proxy`          | llama.cpp routing proxy with cluster-mTLS ingress         |
 | `nvpair-node-scanner`     | Discovery and node announcement                           |
 | `nvpair-node-info`        | Node metadata and telemetry                               |
 | `nvpair-manual-nodes`     | User-managed node entries                                 |
@@ -42,6 +42,7 @@ broker supervises every worker and relays its control plane.
 | `nvpair-cluster-manager`  | Pairing, trust, and membership                            |
 | `nvpair-job-scheduler`    | Node-wide routing priority                                |
 | `nvpair-tui`              | Bundled standalone terminal client                        |
+| `nvpair-app-updater`      | Unsupervised macOS app installation and recovery helper   |
 
 The runtime inventory and ownership flags live in
 `src/shared/constants/modular-binaries.ts`. Product and component versions live
@@ -165,21 +166,21 @@ consent policies, loopback-only Arize Phoenix deployment, and trace storage purg
 
 ## Current domain routing
 
-| Backend notification                                 | Personal AI Router handling                                                                                                     | Renderer push                                             |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `app:ready`                                          | Complete broker startup and refresh snapshots                                                                                   | `state:request-refresh`                                   |
-| `discovery:nodes-changed`                            | Replace discovery snapshot and diff nodes                                                                                       | `discovery:nodes-changed`, `nodes:upsert`, `nodes:remove` |
-| `proxy:ready` / `lmstudio-proxy:ready` / `omlx-proxy:ready` / `llamacpp-proxy:ready`               | Record engine proxy port                                                                                                        | `engines:state-changed`                                   |
-| proxy `node/*`                                       | Update per-engine node presence; the advertised port is the peer's promoted proxy port (not the engine's private loopback port) | node and engine pushes                                    |
-| `engine:ready` / `engine:state-changed`              | Update engine facts and models                                                                                                  | `engines:state-changed`                                   |
-| `engine:install-progress` / `engine:remote-progress` | Update operation progress                                                                                                       | engine progress pushes                                    |
-| `errors:update`                                      | Replace the error snapshot                                                                                                      | `errors:update`                                           |
-| `cluster:invite-received`                            | Parse inbound invite                                                                                                            | `cluster:invite-received`                                 |
-| `cluster:invite-failed`                              | For a cached inbound invite only, forward the terminal reason before pruning the pending set                                     | `cluster:invite-failed`, `cluster:pending-invites-changed` |
-| `cluster:invite-canceled` / `cluster:invite-expired` | Prune the canceled or timed-out inbound invite from the authoritative set                                                       | `cluster:pending-invites-changed`                         |
-| `cluster:identity-changed`                           | Persist local identity                                                                                                          | `connection:cluster-identity`                             |
-| `nodes:changed`                                      | Replace membership snapshot                                                                                                     | `nodes:changed`                                           |
-| `workloads:upsert` / `workloads:remove`              | Update workload catalog                                                                                                         | workload pushes                                           |
+| Backend notification                                                                 | Personal AI Router handling                                                                                                     | Renderer push                                              |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `app:ready`                                                                          | Complete broker startup and refresh snapshots                                                                                   | `state:request-refresh`                                    |
+| `discovery:nodes-changed`                                                            | Replace discovery snapshot and diff nodes                                                                                       | `discovery:nodes-changed`, `nodes:upsert`, `nodes:remove`  |
+| `proxy:ready` / `lmstudio-proxy:ready` / `omlx-proxy:ready` / `llamacpp-proxy:ready` | Record engine proxy port                                                                                                        | `engines:state-changed`                                    |
+| proxy `node/*`                                                                       | Update per-engine node presence; the advertised port is the peer's promoted proxy port (not the engine's private loopback port) | node and engine pushes                                     |
+| `engine:ready` / `engine:state-changed`                                              | Update engine facts and models                                                                                                  | `engines:state-changed`                                    |
+| `engine:install-progress` / `engine:remote-progress`                                 | Update operation progress                                                                                                       | engine progress pushes                                     |
+| `errors:update`                                                                      | Replace the error snapshot                                                                                                      | `errors:update`                                            |
+| `cluster:invite-received`                                                            | Parse inbound invite                                                                                                            | `cluster:invite-received`                                  |
+| `cluster:invite-failed`                                                              | For a cached inbound invite only, forward the terminal reason before pruning the pending set                                    | `cluster:invite-failed`, `cluster:pending-invites-changed` |
+| `cluster:invite-canceled` / `cluster:invite-expired`                                 | Prune the canceled or timed-out inbound invite from the authoritative set                                                       | `cluster:pending-invites-changed`                          |
+| `cluster:identity-changed`                                                           | Persist local identity                                                                                                          | `connection:cluster-identity`                              |
+| `nodes:changed`                                                                      | Replace membership snapshot                                                                                                     | `nodes:changed`                                            |
+| `workloads:upsert` / `workloads:remove`                                              | Update workload catalog                                                                                                         | workload pushes                                            |
 
 `nvpair-job-scheduler` combines queued and running work across all three engines with
 a smoothed 0–3 pressure from the busiest GPU. Invalid, missing, or
@@ -268,7 +269,7 @@ keep running, and any single success resets the counter and recovers the node
 outright — so eviction rests on a run of about ten consecutive failures rather
 than on whichever dial happens to land on the deadline.
 
-A scan that returns *none* of several known nodes is treated as a local receive
+A scan that returns _none_ of several known nodes is treated as a local receive
 failure rather than a mass departure, and penalizes nobody, for up to six
 consecutive scans. Independent machines do not leave in the same five-second
 window; a starved process hears silence from all of them at once. This needs two

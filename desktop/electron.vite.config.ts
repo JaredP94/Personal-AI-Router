@@ -4,6 +4,7 @@
 import { resolve } from 'path'
 import { defineConfig } from 'electron-vite'
 import { srcAlias } from './scripts/vite-alias'
+import { updateBaseUrl } from './src/shared/utils/update-feed'
 import react from '@vitejs/plugin-react'
 // @ts-ignore - Tailwind CSS plugin
 import tailwindcss from '@tailwindcss/vite'
@@ -49,6 +50,11 @@ function copyIconsPlugin() {
 export default defineConfig({
     main: {
         plugins: [copyIconsPlugin()],
+        define: {
+            __PAIR_UPDATE_BASE_URL__: JSON.stringify(
+                updateBaseUrl(process.env.PAIR_UPDATE_BASE_URL)
+            )
+        },
         build: {
             externalizeDeps: false,
             rollupOptions: {

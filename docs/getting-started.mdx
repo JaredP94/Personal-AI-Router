@@ -673,12 +673,12 @@ To manage the container and tracing:
 
 ## Keeping PAIR Up to Date
 
-**Fork release caveat:** `0.10.1` is an unsigned, unnotarized macOS arm64
-release. Update discovery metadata is published, but automatic installation
-through macOS trust/signature checks is not certified. Use the
-[macOS installation instructions](../README.md#download-a-release) and release
-limitations rather than assuming the signed upstream update flow below applies.
-Always upgrade the desktop/TUI and service bundle together for relay protocol v2.
+**Fork release caveat:** The Apple Silicon installer described here is
+unreleased. PAIR 1.3.1 and older still use their old method to install the next
+release. Updates started from the next release use the new installer. See the
+[macOS installation instructions](../README.md#download-a-release) for the
+published build and its signing limitations. Always upgrade the desktop/TUI
+and service bundle together for relay protocol v2.
 
 An installed PAIR looks for a newer release shortly after it starts, and every
 six hours while it keeps running. Checking is all it does on its own: PAIR never
@@ -688,13 +688,26 @@ shorter path than fetching an installer yourself, not an automatic upgrade.
 When a release is available, **Overview** shows an **Update available** message,
 and **Settings → Service → Application updates** offers **Download update**
 beside the version you are running. Once the download finishes, that card offers
-**Restart & install**, which stops PAIR's background services before handing
-over to the installer. **Check for updates** on the same card checks whenever
-you want, rather than waiting for the next scheduled check.
+**Restart & install**. On Apple Silicon Macs, PAIR prepares the new app and
+hands off to an installer that waits for PAIR to quit normally before exchanging
+the apps. The installer can restore the previous app and settings if the new app
+doesn't confirm that its broker and required workers are ready. The macOS card
+also offers **Copy update command** and **View release** when an update is
+available. If the update gets stuck, see
+[macOS in-app update limits](known-issues.mdx#macos-in-app-update-limits).
+**Check for updates** lets you check without waiting for the next scheduled check.
 
-A finished download you have not installed yet is remembered, so
-**Restart & install** is waiting for you the next time you start PAIR instead of
-downloading again.
+PAIR remembers a finished download. After the next update check, it offers
+**Restart & install** again if the saved image still matches the available
+release.
+
+On macOS, PAIR keeps a download only if its size and SHA-512 checksum match the
+ones the release publishes. In a release build the image downloader refuses
+redirects to unencrypted addresses. It checks a remembered download again before
+offering **Restart & install**, and once more when you click it. If the file no longer matches, PAIR
+deletes it and you can download it again. The checksum comes from the same
+GitHub release as the download, so it detects damage and changes on your Mac,
+not a release that was itself tampered with.
 
 Updating keeps your settings, logs, cluster identity, and cluster membership, so
 a node stays paired across an update. Model weights are untouched as well,
@@ -715,9 +728,9 @@ run the Windows installer, run `sudo apt install ./NVPAIR-Setup-*.deb` from the
 directory you downloaded it into, or drag the application from the macOS disk
 image into **Applications** again. Your data is kept in each case.
 
-A PAIR you run from a source build does not check for updates, and neither does
-a package you built and installed yourself. Update a source checkout with
-`git pull` and rebuild.
+PAIR does not check for published updates when run unpackaged from source.
+Packaged builds use the feed they were built with. Update a source checkout
+with `git pull` and rebuild.
 
 ## If Setup Does Not Work
 
