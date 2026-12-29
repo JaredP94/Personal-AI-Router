@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+import { execFileSync } from 'child_process'
+import fs from 'fs'
+import path from 'path'
+import { app } from 'electron'
+import log from 'electron-log'
+import { showOverviewMessage } from '@/electron/window'
+import { workersReady } from '@/electron/updater/mac-install'
+import {
+    type MacUpdateRecord,
+    INSTALLED_APP,
+    copyUpdateHelper,
+    helperPath,
+    macUpdateEnabled,
+    markerMatches,
+    readUpdateRecord,
+    spawnUpdateHelper,
+    updateConfirmable,
+    updateEnded,
+    writeUpdateMarker
+} from '@/electron/updater/mac-update-files'
+import { systemErrorCode } from '@/electron/updater/system-error-code'
+import type { WorkerStatus } from '@/shared/types/workers'
+import { APP_EXECUTABLE_NAME } from '@/shared/constants/app'
+
+export type StartupAction = 'continue' | 'exit'
+const CONFIRM_WAIT_MS = 120_000
+const OUTCOME_WAIT_MS = 300_000
+const NEEDS_ATTENTION =
+    "An update didn't finish. The previous app and settings are still on this Mac. See Known issues."
+const resumed = new Set<string>()
+const attention = new Set<string>()
+const shown = new Set<string>()
+const keyFor = (dir: string, id: string): string => path.join(dir, id)
+const recoveryEnabled = (): boolean => macUpdateEnabled() && process.arch === 'arm64'
+
+function readRecord(dataDir: string): MacUpdateRecord | null {
+    try {
+        return readUpdateRecord(dataDir)
+    } catch {
+        return null
+    }
+}
+
+const escapeERE = (value: string): string => value.replace(/[\\.^$*+?()[\]{}|]/g, '\\$&')
+
+function liveHelper(dataDir: string): boolean {
+    const uid = process.getuid?.()
+    if (uid === undefined) return false
+    // Same exact argv and real/effective user check as the uninstaller.
+    const pattern = `^${escapeERE(helperPath(dataDir))} (run|resume) --data-dir ${escapeERE(dataDir)}$`
+    try {
+        return (
+            execFileSync('/usr/bin/pgrep', ['-U', String(uid), '-u', String(uid), '-f', pattern], {
+                encoding: 'utf8',
+                timeout: 1_000,
+                stdio: ['ignore', 'pipe', 'ignore']
+            }).trim() !== ''
+        )
+    } catch {
+        return false
+    }
+}
+
+function resume(dataDir: string): boolean {
+    try {
+        try {
+            if (!fs.lstatSync(helperPath(dataDir)).isFile())
+                throw new Error('Not a plain helper file')
+        } catch (err) {
+            if (systemErrorCode(err) !== 'ENOENT') throw err
+            copyUpdateHelper(dataDir, path.resolve(process.resourcesPath, '../..'))
+        }
+        const child = spawnUpdateHelper(dataDir, 'resume')
+        child.on('error', () => log.warn('[updater] Could not start update recovery'))
+        // Node supplies pid only when the underlying spawn succeeded. Startup
+        // must make this decision synchronously, before touching PAIR settings.
+        if (child.pid === undefined) return false
+        child.unref()
+        return true
+    } catch {
+        return false
+    }
+}
+
+/** Called by the single-instance lock owner before initializing or migrating settings. */
+export function handleUnfinishedUpdate(dataDir: string, _runningVersion: string): StartupAction {
+    if (!recoveryEnabled()) return 'continue'
+    const record = readRecord(dataDir)
+    if (!record || updateEnded(record)) return 'continue'
+    const key = keyFor(dataDir, record.id)
+    if (updateConfirmable(record)) {
+        if (!resumed.has(key)) {
+            resumed.add(key)
+            if (!resume(dataDir)) attention.add(key)
+        }
+        return 'continue'
+    }
+    if (liveHelper(dataDir)) return 'exit'
+    if (!markerMatches(dataDir, 'handoff.json', record.id)) {
+        try {
+            writeUpdateMarker(dataDir, 'handoff.json', { id: record.id })
+            if (resume(dataDir)) return 'exit'
+        } catch {
+            // Don't exit if we couldn't durably record the one handoff attempt.
+        }
+    }
+    attention.add(key)
+    return 'continue'
+}
+
+const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+
+/** Start only once the connector has initialized successfully. */
+export async function confirmUpdateWhenHealthy(
+    readWorkers: () => Promise<WorkerStatus[]>
+): Promise<void> {
+    if (
+        !recoveryEnabled() ||
+        process.execPath !== `${INSTALLED_APP}/Contents/MacOS/${APP_EXECUTABLE_NAME}`
+    )
+        return
+    const dataDir = app.getPath('userData')
+    const version = app.getVersion()
+    const initial = readRecord(dataDir)
+    if (!initial || !updateConfirmable(initial) || initial.toVersion !== version) return
+    const { id } = initial
+    if (markerMatches(dataDir, 'confirmed.json', id, version)) return
+    const stillConfirmable = (record: MacUpdateRecord | null): record is MacUpdateRecord =>
+        record?.id === id && updateConfirmable(record) && record.toVersion === version
+    const deadline = performance.now() + CONFIRM_WAIT_MS
+    let record = initial
+    while (performance.now() < deadline) {
+        try {
+            if (workersReady(record.requiredWorkers, await readWorkers())) {
+                const current = readRecord(dataDir)
+                if (
+                    performance.now() < deadline &&
+                    stillConfirmable(current) &&
+                    current.requiredWorkers.every(
+                        (name, index) => name === record.requiredWorkers[index]
+                    ) &&
+                    current.requiredWorkers.length === record.requiredWorkers.length
+                ) {
+                    writeUpdateMarker(dataDir, 'confirmed.json', { id, version })
+                    return
+                }
+            }
+        } catch {
+            // A failing worker read or marker write never counts as confirmation.
+        }
+        const current = readRecord(dataDir)
+        if (!stillConfirmable(current)) return
+        record = current
+        const remaining = deadline - performance.now()
+        if (remaining <= 0) return
+        await pause(Math.min(2_000, remaining))
+        const next = readRecord(dataDir)
+        if (!stillConfirmable(next)) return
+        record = next
+    }
+}
+
+function outcome(record: MacUpdateRecord): string {
+    switch (record.step) {
+        case 'confirmed':
+            return `PAIR was updated to ${record.toVersion}.`
+        case 'undone':
+            return `PAIR ${record.toVersion} didn't start correctly, so the previous version and its settings were restored. If you just changed paired nodes, check them.`
+        case 'aborted':
+            return record.reason === 'did-not-quit'
+                ? "PAIR didn't quit in time, so it wasn't updated."
+                : "The update was interrupted. PAIR wasn't changed."
+        default:
+            return NEEDS_ATTENTION
+    }
+}
+
+export function reportUpdateOutcome(): void {
+    if (!recoveryEnabled()) return
+    const dir = app.getPath('userData')
+    const initial = readRecord(dir)
+    if (!initial) return
+    const { id } = initial
+    const key = keyFor(dir, id)
+    const deadline = performance.now() + OUTCOME_WAIT_MS
+    const follow = (record: MacUpdateRecord | null): void => {
+        if (shown.has(key) || markerMatches(dir, 'acknowledged.json', id)) return
+        if (record?.id === id && (updateEnded(record) || attention.has(key))) {
+            showOverviewMessage({
+                id: `app-update:${id}`,
+                kind: 'update',
+                title: 'Application update',
+                body: outcome(record)
+            })
+            shown.add(key)
+            try {
+                writeUpdateMarker(dir, 'acknowledged.json', { id })
+            } catch {
+                log.warn('[updater] Could not save the update outcome acknowledgment')
+            }
+        } else if ((!record || record.id === id) && performance.now() + 1_000 <= deadline) {
+            setTimeout(() => {
+                if (performance.now() <= deadline) follow(readRecord(dir))
+            }, 1_000).unref()
+        }
+    }
+    follow(initial)
+}

@@ -342,15 +342,22 @@ On first launch after the rename, Electron data under
 overwriting backend files already present there.
 
 Uninstalling keeps user data by default or requires an explicit removal action.
-The Electron updater cache is separate from the shared root.
+On macOS, the application update download and recovery files are in `updates/`
+and `app-update/` under the shared root. The Electron updater cache used on other
+platforms is separate from the shared root.
 
-### macOS update download
+### macOS application updates
 
 `electron-updater` only reads `latest-mac.yml`. PAIR downloads the arm64 disk
 image itself (`src/electron/updater/mac-download.ts`) into `updates/` under
 Electron's user-data folder. The image gets its final name only after its size
 and SHA-512 match the feed, and a cached image is checked again before it is
-offered and before it is installed.
+offered and before it is installed. PAIR stages the app beside the installed
+bundle, starts the bundled `nvpair-app-updater` from a separate copy, and quits
+only after the helper acknowledges the handoff. The helper waits for PAIR to
+stop before exchanging the bundles. The new app confirms only after the broker
+and required workers are ready; otherwise the helper can restore the old app
+and settings.
 
 To point a test build at a local feed, set `PAIR_UPDATE_BASE_URL` to a loopback
 address when building. The build then reads `<base>/latest-mac.yml` and

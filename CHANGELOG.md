@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - On macOS, an in-app update download is kept only if its size and SHA-512 match the release, redirects to unencrypted addresses are refused, and a cached download is checked again before it is offered or installed.
 
+- On Apple Silicon Macs, **Restart & install** stages the new app before quitting and can restore the previous app and settings if the new version doesn't start successfully.
+
 ## [1.3.1] - 2026-12-28
 
 Desktop 1.3.1 for Apple Silicon Macs; service product and installer 4.0.1. Relay protocol remains v2.

@@ -1,0 +1,408 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+import { EventEmitter } from 'events'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+    handleUnfinishedUpdate,
+    confirmUpdateWhenHealthy,
+    reportUpdateOutcome
+} from '@/electron/updater/mac-recovery'
+import { requiredWorkers, workersReady } from '@/electron/updater/mac-install'
+import type { WorkerStatus } from '@/shared/types/workers'
+
+const mocks = vi.hoisted(() => ({
+    data: '',
+    version: '1.4.1',
+    packaged: true,
+    pgrep: vi.fn(),
+    spawn: vi.fn(),
+    overview: vi.fn()
+}))
+vi.mock('electron', () => ({
+    app: {
+        get isPackaged() {
+            return mocks.packaged
+        },
+        getPath: () => mocks.data,
+        getVersion: () => mocks.version
+    }
+}))
+vi.mock('electron-log', () => ({ default: { warn: vi.fn() } }))
+vi.mock('child_process', () => ({ spawn: mocks.spawn, execFileSync: mocks.pgrep }))
+vi.mock('@/electron/window', () => ({ showOverviewMessage: mocks.overview }))
+
+const id = '0123456789abcdef'
+const other = '1123456789abcdef'
+const fixed = ['scanner', 'proxy', 'node-info', 'settings']
+const journal = (name = '') => path.join(mocks.data, 'app-update', name)
+const helper = () => journal('helper')
+const record = (step: string, reason = '', updateId = id) => ({
+    schema: 1,
+    id: updateId,
+    step,
+    reason,
+    fromVersion: '1.4.0',
+    toVersion: '1.4.1',
+    installedApp: '/Applications/PAIR.app',
+    stagedApp: `/Applications/.PAIR-update-${updateId}.app`,
+    requiredWorkers: [...fixed, 'scheduler']
+})
+const save = (step: string, reason = '', updateId = id) =>
+    fs.writeFileSync(journal('record.json'), JSON.stringify(record(step, reason, updateId)))
+const handle = () => handleUnfinishedUpdate(mocks.data, mocks.version)
+const read = (name: string) => JSON.parse(fs.readFileSync(journal(name), 'utf8'))
+const running = (name: string, state: WorkerStatus['state'] = 'running'): WorkerStatus => ({
+    name,
+    state,
+    attempts: 0,
+    restartOnHang: false,
+    since: ''
+})
+const healthy = () => fixed.map(name => running(name))
+const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')
+const archDescriptor = Object.getOwnPropertyDescriptor(process, 'arch')
+const execPathDescriptor = Object.getOwnPropertyDescriptor(process, 'execPath')
+const resourcesPathDescriptor = Object.getOwnPropertyDescriptor(process, 'resourcesPath')
+
+beforeEach(() => {
+    vi.resetAllMocks()
+    vi.useFakeTimers()
+    Object.defineProperty(process, 'platform', { value: 'darwin' })
+    Object.defineProperty(process, 'arch', { value: 'arm64' })
+    Object.defineProperty(process, 'execPath', {
+        value: '/Applications/PAIR.app/Contents/MacOS/PAIR'
+    })
+    mocks.data = fs.mkdtempSync(path.join(os.tmpdir(), 'pair-recovery-['))
+    mocks.packaged = true
+    mocks.version = '1.4.1'
+    mocks.pgrep.mockImplementation(() => {
+        throw new Error('no matches')
+    })
+    mocks.spawn.mockImplementation(() =>
+        Object.assign(new EventEmitter(), { pid: 42, unref: vi.fn() })
+    )
+    fs.mkdirSync(journal(), { mode: 0o700 })
+    fs.writeFileSync(helper(), 'helper bytes', { mode: 0o700 })
+})
+
+afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    if (platformDescriptor) Object.defineProperty(process, 'platform', platformDescriptor)
+    if (archDescriptor) Object.defineProperty(process, 'arch', archDescriptor)
+    if (execPathDescriptor) Object.defineProperty(process, 'execPath', execPathDescriptor)
+    if (resourcesPathDescriptor)
+        Object.defineProperty(process, 'resourcesPath', resourcesPathDescriptor)
+    else Reflect.deleteProperty(process, 'resourcesPath')
+    fs.rmSync(mocks.data, { recursive: true, force: true })
+})
+
+describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () => {
+    it('continues without a record, with unreadable JSON, and with an ending', () => {
+        expect(handle()).toBe('continue')
+        fs.writeFileSync(journal('record.json'), '{')
+        expect(handle()).toBe('continue')
+        save('confirmed')
+        expect(handle()).toBe('continue')
+        expect(mocks.spawn).not.toHaveBeenCalled()
+    })
+
+    it.each([
+        { schema: 2 },
+        { step: 'invalid' },
+        { reason: 'invalid' },
+        { fromVersion: '01.4.0' },
+        { toVersion: '1.4.1\n' },
+        { installedApp: '/tmp/PAIR.app' },
+        { stagedApp: '/tmp/new.app' },
+        { requiredWorkers: ['scheduler/extra'] }
+    ])('does not act on a record with an invalid field: %j', patch => {
+        fs.writeFileSync(
+            journal('record.json'),
+            JSON.stringify({ ...record('swapping'), ...patch })
+        )
+        expect(handle()).toBe('continue')
+        expect(mocks.spawn).not.toHaveBeenCalled()
+        expect(fs.existsSync(journal('handoff.json'))).toBe(false)
+    })
+
+    it('does not read a record through a symlink', () => {
+        const outside = path.join(mocks.data, 'elsewhere.json')
+        fs.writeFileSync(outside, JSON.stringify(record('swapping')))
+        fs.symlinkSync(outside, journal('record.json'))
+        expect(handle()).toBe('continue')
+        expect(mocks.spawn).not.toHaveBeenCalled()
+    })
+
+    it('does not act on a valid-looking record beyond the size limit', () => {
+        fs.writeFileSync(
+            journal('record.json'),
+            JSON.stringify({ ...record('swapping'), padding: 'x'.repeat(64 * 1024) })
+        )
+        expect(handle()).toBe('continue')
+        expect(mocks.spawn).not.toHaveBeenCalled()
+    })
+
+    it.each(['opening', 'confirming'])('continues at %s and only starts one resume', step => {
+        save(step)
+        expect(handle()).toBe('continue')
+        expect(handle()).toBe('continue')
+        expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith(
+            helper(),
+            ['resume', '--data-dir', mocks.data],
+            { detached: true, stdio: 'ignore', cwd: '/' }
+        )
+        expect(fs.existsSync(journal('handoff.json'))).toBe(false)
+    })
+
+    it.each([
+        'prepared',
+        'waiting-for-exit',
+        'backing-up',
+        'swapping',
+        'undo-stopping',
+        'undo-swapping',
+        'undo-restoring'
+    ])('hands over %s once when no helper is running', step => {
+        save(step)
+        expect(handle()).toBe('exit')
+        expect(read('handoff.json')).toEqual({ id })
+        expect(fs.statSync(journal('handoff.json')).mode & 0o777).toBe(0o600)
+        expect(mocks.spawn).toHaveBeenCalledTimes(1)
+        expect(handle()).toBe('continue')
+        expect(mocks.spawn).toHaveBeenCalledTimes(1)
+    })
+
+    it('exits on repeated Dock launches without starting another helper or marking the handoff', () => {
+        save('swapping')
+        mocks.pgrep.mockReturnValue('142\n')
+        expect(handle()).toBe('exit')
+        expect(handle()).toBe('exit')
+        expect(mocks.pgrep).toHaveBeenCalledTimes(2)
+        expect(mocks.pgrep).toHaveBeenCalledWith(
+            '/usr/bin/pgrep',
+            [
+                '-U',
+                String(process.getuid?.() ?? -1),
+                '-u',
+                String(process.getuid?.() ?? -1),
+                '-f',
+                `^${helper().replace('[', '\\[')} (run|resume) --data-dir ${mocks.data.replace('[', '\\[')}$`
+            ],
+            expect.objectContaining({ timeout: 1_000 })
+        )
+        expect(mocks.spawn).not.toHaveBeenCalled()
+        expect(fs.existsSync(journal('handoff.json'))).toBe(false)
+    })
+
+    it('looks for a live helper even after an earlier handoff', () => {
+        save('swapping')
+        fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id }))
+        mocks.pgrep.mockReturnValue('142\n')
+        expect(handle()).toBe('exit')
+        expect(mocks.spawn).not.toHaveBeenCalled()
+    })
+
+    it('uses a new handoff for a different ID', () => {
+        save('swapping')
+        fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id: other }))
+        expect(handle()).toBe('exit')
+        expect(read('handoff.json')).toEqual({ id })
+    })
+
+    it('recreates a missing helper from the running app before resuming', () => {
+        save('confirming')
+        fs.rmSync(helper())
+        const resources = path.join(mocks.data, 'PAIR.app', 'Contents', 'Resources')
+        const cliBin = path.join(resources, 'cli-bin')
+        fs.mkdirSync(cliBin, { recursive: true })
+        fs.writeFileSync(path.join(cliBin, 'nvpair-app-updater'), 'running helper bytes')
+        Object.defineProperty(process, 'resourcesPath', { value: resources, configurable: true })
+        expect(handle()).toBe('continue')
+        expect(fs.readFileSync(helper(), 'utf8')).toBe('running helper bytes')
+        expect(fs.statSync(helper()).mode & 0o777).toBe(0o700)
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+    })
+
+    it('reports needs-attention once if the resume cannot be started', () => {
+        save('swapping')
+        mocks.spawn.mockReturnValue(Object.assign(new EventEmitter(), { unref: vi.fn() }))
+        expect(handle()).toBe('continue')
+        reportUpdateOutcome()
+        reportUpdateOutcome()
+        expect(mocks.overview).toHaveBeenCalledOnce()
+        expect(mocks.overview).toHaveBeenCalledWith(
+            expect.objectContaining({
+                body: "An update didn't finish. The previous app and settings are still on this Mac. See Known issues."
+            })
+        )
+        expect(read('acknowledged.json')).toEqual({ id })
+        expect(read('record.json').step).toBe('swapping')
+    })
+})
+
+describe('unsupported recovery paths', () => {
+    it.each([
+        ['linux', true, 'arm64'],
+        ['win32', true, 'arm64'],
+        ['darwin', false, 'arm64'],
+        ['darwin', true, 'x64']
+    ])('never probes app-update on %s packaged=%s arch=%s', async (platform, packaged, arch) => {
+        Object.defineProperty(process, 'platform', { value: platform })
+        Object.defineProperty(process, 'arch', { value: arch })
+        mocks.packaged = packaged
+        save('opening')
+        const lstat = vi.spyOn(fs, 'lstatSync')
+        const open = vi.spyOn(fs, 'openSync')
+        const workers = vi.fn(async () => healthy())
+        expect(handle()).toBe('continue')
+        expect(lstat).not.toHaveBeenCalled()
+        expect(open).not.toHaveBeenCalled()
+        await confirmUpdateWhenHealthy(workers)
+        reportUpdateOutcome()
+        expect(lstat).not.toHaveBeenCalled()
+        expect(open).not.toHaveBeenCalled()
+        expect(workers).not.toHaveBeenCalled()
+        expect(mocks.spawn).not.toHaveBeenCalled()
+    })
+})
+
+describe.skipIf(platformDescriptor?.value === 'win32')('workers and confirmation', () => {
+    it('requires the fixed four and only valid names of workers that were running', () => {
+        const many = Array.from({ length: 40 }, (_, index) => running(`engine-${index}`))
+        expect(
+            requiredWorkers([
+                running('scheduler'),
+                running('engine-manager', 'degraded'),
+                running('bad/path'),
+                running('a'.repeat(65)),
+                running('scanner'),
+                ...many
+            ])
+        ).toEqual([...fixed, 'scheduler', ...many.slice(0, 27).map(worker => worker.name)])
+    })
+
+    it('accepts a missing optional worker, but not a missing fixed worker or a degraded or restarting worker', () => {
+        const required = [...fixed, 'scheduler']
+        expect(workersReady(required, healthy())).toBe(true)
+        expect(workersReady(required, healthy().slice(1))).toBe(false)
+        expect(workersReady(required, [...healthy(), running('scheduler', 'degraded')])).toBe(false)
+        expect(workersReady(required, [...healthy(), running('scheduler', 'restarting')])).toBe(
+            false
+        )
+    })
+
+    it.each(['opening', 'confirming'])(
+        'retries a broker error and confirms only when healthy at %s',
+        async step => {
+            save(step)
+            const check = vi
+                .fn()
+                .mockRejectedValueOnce(new Error('RPC failed'))
+                .mockResolvedValueOnce(healthy().slice(1))
+                .mockResolvedValue(healthy())
+            const confirming = confirmUpdateWhenHealthy(check)
+            await vi.advanceTimersByTimeAsync(2_000)
+            expect(fs.existsSync(journal('confirmed.json'))).toBe(false)
+            await vi.advanceTimersByTimeAsync(2_000)
+            await confirming
+            expect(check).toHaveBeenCalledTimes(3)
+            expect(read('confirmed.json')).toEqual({ id, version: '1.4.1' })
+            expect(fs.statSync(journal('confirmed.json')).mode & 0o777).toBe(0o600)
+        }
+    )
+
+    it.each([
+        ['confirming', '1.4.0'],
+        ['undo-stopping', '1.4.1']
+    ])('does not confirm %s from version %s', async (step, version) => {
+        save(step)
+        mocks.version = version
+        const check = vi.fn()
+        await confirmUpdateWhenHealthy(check)
+        expect(check).not.toHaveBeenCalled()
+        expect(fs.existsSync(journal('confirmed.json'))).toBe(false)
+    })
+
+    it('does not confirm from another copy of the correct version', async () => {
+        save('confirming')
+        Object.defineProperty(process, 'execPath', { value: '/tmp/PAIR.app/Contents/MacOS/PAIR' })
+        const check = vi.fn(async () => healthy())
+        await confirmUpdateWhenHealthy(check)
+        expect(check).not.toHaveBeenCalled()
+        expect(fs.existsSync(journal('confirmed.json'))).toBe(false)
+    })
+
+    it('does not wait beyond the confirmation window for workers to become healthy', async () => {
+        save('confirming')
+        const check = vi.fn(async () => (performance.now() >= 120_000 ? healthy() : []))
+        const confirming = confirmUpdateWhenHealthy(check)
+        await vi.advanceTimersByTimeAsync(122_000)
+        expect(fs.existsSync(journal('confirmed.json'))).toBe(false)
+        await confirming
+    })
+
+    it('checks the record again after reading healthy workers', async () => {
+        save('confirming')
+        const check = vi.fn(async () => {
+            save('undo-stopping')
+            return healthy()
+        })
+        await confirmUpdateWhenHealthy(check)
+        expect(fs.existsSync(journal('confirmed.json'))).toBe(false)
+    })
+})
+
+describe.skipIf(platformDescriptor?.value === 'win32')('update outcome', () => {
+    it.each([
+        ['confirmed', '', 'PAIR was updated to 1.4.1.'],
+        [
+            'undone',
+            'not-confirmed',
+            "PAIR 1.4.1 didn't start correctly, so the previous version and its settings were restored. If you just changed paired nodes, check them."
+        ],
+        ['aborted', 'did-not-quit', "PAIR didn't quit in time, so it wasn't updated."],
+        ['aborted', 'swap-failed', "The update was interrupted. PAIR wasn't changed."],
+        [
+            'needs-attention',
+            'restore-failed',
+            "An update didn't finish. The previous app and settings are still on this Mac. See Known issues."
+        ]
+    ])('shows an existing %s/%s ending once', (step, reason, body) => {
+        save(step, reason)
+        reportUpdateOutcome()
+        reportUpdateOutcome()
+        expect(mocks.overview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ body }))
+        expect(read('acknowledged.json')).toEqual({ id })
+    })
+
+    it('honors an acknowledgment left by an earlier app process', () => {
+        save('confirmed')
+        fs.writeFileSync(journal('acknowledged.json'), JSON.stringify({ id }))
+        reportUpdateOutcome()
+        expect(mocks.overview).not.toHaveBeenCalled()
+    })
+
+    it('follows the unfinished record once a second', async () => {
+        save('confirming')
+        reportUpdateOutcome()
+        save('confirmed')
+        await vi.advanceTimersByTimeAsync(999)
+        expect(mocks.overview).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(1)
+        expect(mocks.overview).toHaveBeenCalledOnce()
+    })
+
+    it('stops looking after five minutes', async () => {
+        save('confirming')
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(300_000)
+        save('confirmed')
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(mocks.overview).not.toHaveBeenCalled()
+    })
+})

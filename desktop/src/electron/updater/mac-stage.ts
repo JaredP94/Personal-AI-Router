@@ -265,7 +265,10 @@ async function copyFromImage(host: StageHost, dmgPath: string, staged: string): 
                 dmgPath
             ])
         } catch (err) {
-            throw new StageError('bad-app', `Failed while opening the image: ${systemErrorCode(err)}`)
+            throw new StageError(
+                'bad-app',
+                `Failed while opening the image: ${systemErrorCode(err)}`
+            )
         }
         attached = true
         // readdir, because lstat would also accept another spelling of the name.
@@ -277,7 +280,10 @@ async function copyFromImage(host: StageHost, dmgPath: string, staged: string): 
         try {
             await host.run('/usr/bin/ditto', [source, staged])
         } catch (err) {
-            throw new DittoError('bad-app', `Failed while copying the new app: ${systemErrorCode(err)}`)
+            throw new DittoError(
+                'bad-app',
+                `Failed while copying the new app: ${systemErrorCode(err)}`
+            )
         }
     } finally {
         await detach(host, mount, attached)
@@ -336,7 +342,8 @@ export async function stageMacApp(
     host: StageHost,
     release: MacRelease,
     dmgPath: string,
-    id: string
+    id: string,
+    onStaged?: (discard: () => Promise<void>) => void
 ): Promise<string> {
     if (!UPDATE_ID.test(id)) throw new MacUpdateError('bad-app', 'Invalid update id')
     const staged = stagedApp(host, id)
@@ -365,6 +372,7 @@ export async function stageMacApp(
     try {
         await copyFromImage(host, dmgPath, staged)
         await checkStagedApp(host, release, staged)
+        onStaged?.(() => removeRejectedCopy(host, staged, created))
         return staged
     } catch (err) {
         // Asked before the partial copy is deleted, which frees the space again.

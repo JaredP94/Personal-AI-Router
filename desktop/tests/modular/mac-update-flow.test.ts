@@ -8,6 +8,7 @@ import os from 'os'
 import path from 'path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+    checkForUpdates,
     downloadUpdate,
     getUpdateStatus,
     initializeUpdater,
@@ -27,9 +28,9 @@ const mocks = vi.hoisted(() => {
         setFeedURL: vi.fn(),
         destroyConnector: vi.fn(),
         location: vi.fn((): Promise<void> => Promise.resolve()),
-        check: vi.fn((_host: object, _release: object): Promise<void> => Promise.resolve()),
+        check: vi.fn(),
         send: vi.fn((_channel: string, _status: { phase: string }): void => {}),
-        install: vi.fn((_dmgPath: string): Promise<void> => Promise.resolve())
+        install: vi.fn((_release: { version: string }): Promise<void> => Promise.resolve())
     }
 })
 
@@ -48,7 +49,7 @@ vi.mock('electron-updater', () => ({
             on: (event: string, handler: (info: object) => void) =>
                 mocks.handlers.set(event, handler),
             setFeedURL: mocks.setFeedURL,
-            checkForUpdates: vi.fn(),
+            checkForUpdates: mocks.check,
             downloadUpdate: vi.fn(),
             quitAndInstall: vi.fn()
         }
@@ -57,15 +58,10 @@ vi.mock('electron-updater', () => ({
 vi.mock('@/electron/connector', () => ({ destroyConnector: mocks.destroyConnector }))
 vi.mock('@/electron/updater/mac-stage', () => ({
     macStageHost: () => ({}),
-    checkMacLocation: mocks.location,
-    checkMacInstall: mocks.check
+    checkMacLocation: mocks.location
 }))
 vi.mock('@/electron/updater/update-notification', () => ({ notifyUpdateAvailable: vi.fn() }))
-vi.mock('@/electron/updater/mac-updater', () => ({
-    getMacUpdatesDir: () => `${mocks.userData}/updates`,
-    cleanOldMacDmgs: vi.fn(),
-    quitAndInstallMacUpdate: mocks.install
-}))
+vi.mock('@/electron/updater/mac-install', () => ({ installMacUpdate: mocks.install }))
 
 const BODY = Buffer.from('a disk image '.repeat(1000))
 const NEXT = '999.0.0'
@@ -101,6 +97,8 @@ beforeEach(() => {
     mocks.location.mockImplementation(() => Promise.resolve())
     mocks.check.mockImplementation(() => Promise.resolve())
     requests = 0
+    // The updater's state is module scoped, but each scenario has a new data directory.
+    emit('update-not-available', { version: pkg.version })
     vi.clearAllMocks()
 })
 
@@ -152,6 +150,37 @@ const sentDownloaded = (): number =>
     mocks.send.mock.calls.filter(([, status]) => status.phase === 'downloaded').length
 const reaches = (want: string) => vi.waitFor(() => expect(phase()).toBe(want))
 
+// Run with a fresh periodic timer, before the other fake-clock scenarios.
+it('prevents other activity during install and allows retry without another check', async () => {
+    start()
+    offer()
+    await downloadUpdate()
+    let refuse = (): void => {}
+    mocks.install.mockImplementationOnce(
+        () =>
+            new Promise((_resolve, reject) => {
+                refuse = () => reject(new MacUpdateError('terminal-open', 'terminal'))
+            })
+    )
+    const installing = quitAndInstallUpdate()
+    expect(getUpdateStatus()).toMatchObject({ phase: 'installing', error: null })
+    offer('999.0.1') // A check's delayed event cannot clobber an installation either.
+    expect(getUpdateStatus()).toMatchObject({ phase: 'installing', latestVersion: NEXT })
+    await Promise.all([quitAndInstallUpdate(), checkForUpdates(), downloadUpdate()])
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1_000)
+    expect(mocks.check).not.toHaveBeenCalled()
+    expect(mocks.install).toHaveBeenCalledTimes(1)
+    expect(requests).toBe(1)
+    refuse()
+    await installing
+    expect(phase()).toBe('downloaded')
+    mocks.install.mockRejectedValueOnce(new MacUpdateError('terminal-open', 'terminal'))
+    const retry = quitAndInstallUpdate()
+    expect(getUpdateStatus()).toMatchObject({ phase: 'installing', error: null })
+    await retry
+    expect(mocks.install).toHaveBeenCalledTimes(2)
+})
+
 describe('the cached download at startup', () => {
     it('is not offered on the marker alone, then is offered once verified', async () => {
         cache(BODY)
@@ -164,6 +193,37 @@ describe('the cached download at startup', () => {
         offer()
         await reaches('downloaded')
         expect(requests).toBe(0)
+    })
+
+    it('cleans only the updates folder and keeps only the exact pending image', () => {
+        cache(BODY)
+        cache(BODY, '999.0.1')
+        mark()
+        const outside = path.join(mocks.userData, 'outside')
+        fs.mkdirSync(outside)
+        fs.writeFileSync(path.join(outside, 'keep'), 'data')
+        fs.symlinkSync(outside, path.join(path.dirname(dmg()), 'leftover-link'), 'junction')
+        fs.mkdirSync(path.join(path.dirname(dmg()), 'leftover-folder'))
+        initializeUpdater()
+        expect(fs.readdirSync(path.dirname(dmg()))).toEqual([nameOf(NEXT)])
+        expect(fs.readFileSync(path.join(outside, 'keep'), 'utf8')).toBe('data')
+    })
+
+    it('does not follow a link in place of the updates folder', () => {
+        const outside = path.join(mocks.userData, 'outside')
+        fs.mkdirSync(outside)
+        fs.writeFileSync(path.join(outside, 'keep'), 'data')
+        fs.symlinkSync(outside, path.dirname(dmg()), 'junction')
+        initializeUpdater()
+        expect(fs.readFileSync(path.join(outside, 'keep'), 'utf8')).toBe('data')
+    })
+
+    it('clears the marker when the installed version is already running', () => {
+        cache(BODY, pkg.version)
+        mark(pkg.version)
+        initializeUpdater()
+        expect(fs.existsSync(marker())).toBe(false)
+        expect(fs.existsSync(dmg(pkg.version))).toBe(false)
     })
 
     it('is dropped with its marker when the check fails', async () => {
@@ -206,7 +266,7 @@ describe('a bad release', () => {
         offer(NEXT, 0)
         expect(getUpdateStatus()).toMatchObject({
             phase: 'error',
-            error: 'Error checking for updates'
+            error: "The update's release information is incomplete. Try again later."
         })
         await downloadUpdate()
         expect(requests).toBe(0)
@@ -246,8 +306,8 @@ describe('a Mac that cannot be updated', () => {
         expect(requests).toBe(0)
         expect(fs.existsSync(path.dirname(dmg()))).toBe(false)
         expect(getUpdateStatus()).toMatchObject({
-            phase: 'error',
-            error: 'Error downloading update'
+            phase: 'available',
+            error: 'PAIR can only update itself on Apple Silicon Macs, from the Applications folder, for the user who installed it.'
         })
         await downloadUpdate()
         expect(requests).toBe(1)
@@ -320,18 +380,16 @@ describe('installing', () => {
 
     it('checks the file again at the click and lets the user download again', async () => {
         await downloaded()
-        fs.appendFileSync(dmg(), 'x')
+        fs.rmSync(dmg())
+        mocks.install.mockRejectedValueOnce(new MacUpdateError('checksum', 'mismatch'))
+        vi.mocked(notifyUpdateAvailable).mockClear()
         await quitAndInstallUpdate()
-        expect(mocks.install).not.toHaveBeenCalled()
         expect(getUpdateStatus()).toMatchObject({
-            phase: 'error',
-            error: 'Error installing update'
+            phase: 'available',
+            error: "The download didn't match the published checksum and was deleted. Try again."
         })
         expect(fs.existsSync(marker())).toBe(false)
-        expect(fs.existsSync(dmg())).toBe(false)
-        offer()
-        await settle()
-        expect(phase()).toBe('available')
+        expect(notifyUpdateAvailable).not.toHaveBeenCalled()
         await downloadUpdate()
         expect(phase()).toBe('downloaded')
     })
@@ -345,35 +403,17 @@ describe('installing', () => {
 
     it('quits nothing and keeps the download when this Mac cannot be updated', async () => {
         await downloaded()
-        mocks.check.mockRejectedValueOnce(new MacUpdateError('terminal-open', 'terminal'))
+        mocks.install.mockRejectedValueOnce(new MacUpdateError('terminal-open', 'terminal'))
         await quitAndInstallUpdate()
-        expect(mocks.check).toHaveBeenCalledWith(
-            expect.anything(),
-            expect.objectContaining({ version: NEXT })
-        )
-        expect(mocks.install).not.toHaveBeenCalled()
         expect(mocks.destroyConnector).not.toHaveBeenCalled()
         expect(getUpdateStatus()).toMatchObject({
-            phase: 'error',
-            error: 'Error installing update'
+            phase: 'downloaded',
+            error: 'Quit `nvpair` in Terminal, then try again.'
         })
         expect(log.error).toHaveBeenCalledWith(expect.stringContaining('terminal-open'))
         expect(fs.existsSync(marker())).toBe(true)
         expect(fs.existsSync(dmg())).toBe(true)
-        offer()
-        await reaches('downloaded')
         expect(requests).toBe(1)
-    })
-
-    // Last in this block: a started install leaves the updater waiting to quit.
-    it('hands the verified image to one installer at a time, again after a failure', async () => {
-        await downloaded()
-        mocks.install.mockRejectedValueOnce(new Error('no'))
-        await quitAndInstallUpdate()
-        expect(phase()).toBe('error')
-        await Promise.all([quitAndInstallUpdate(), quitAndInstallUpdate()])
-        await quitAndInstallUpdate()
-        expect(mocks.install.mock.calls).toEqual([[dmg()], [dmg()]])
     })
 })
 

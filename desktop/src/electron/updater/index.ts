@@ -25,19 +25,17 @@ import {
     readPendingUpdateVersion,
     writePendingUpdateVersion
 } from '@/electron/updater/pending-update-store'
-import {
-    cleanOldMacDmgs,
-    getMacUpdatesDir,
-    quitAndInstallMacUpdate
-} from '@/electron/updater/mac-updater'
+import { installMacUpdate } from '@/electron/updater/mac-install'
 import {
     type MacRelease,
     MacUpdateError,
+    cleanOldMacDmgs,
     downloadMacRelease,
+    getMacUpdatesDir,
     macReleaseFrom,
     verifiedCachedDmg
 } from '@/electron/updater/mac-download'
-import { checkMacInstall, checkMacLocation, macStageHost } from '@/electron/updater/mac-stage'
+import { checkMacLocation, macStageHost } from '@/electron/updater/mac-stage'
 import { systemErrorCode } from '@/electron/updater/system-error-code'
 import { DEFAULT_UPDATE_BASE_URL } from '@/shared/utils/update-feed'
 
@@ -75,7 +73,7 @@ let macGeneration = 0
 let macCacheCheck: Promise<void> = Promise.resolve()
 
 async function offerCachedMacDownload(release: MacRelease, generation: number): Promise<void> {
-    const cached = await verifiedCachedDmg(release, getMacUpdatesDir())
+    const cached = await verifiedCachedDmg(release, getMacUpdatesDir(app.getPath('userData')))
     if (generation !== macGeneration) return
     if (!cached) {
         forgetDownload()
@@ -125,17 +123,14 @@ function onMacUpdateAvailable(info: UpdateInfo): void {
 
 async function downloadMac(): Promise<void> {
     const release = macRelease
-    if (!release) {
-        failUpdate(new Error('No update release available to download'), 'download')
-        return
-    }
+    if (!release) return
     macDownloading = true
     macGeneration++
     try {
         await checkMacLocation(macStageHost())
         // A cache check still running could delete the file we are about to write.
         await macCacheCheck
-        await downloadMacRelease(release, getMacUpdatesDir(), percent => {
+        await downloadMacRelease(release, getMacUpdatesDir(app.getPath('userData')), percent => {
             setStatus({ phase: 'downloading', downloadPercent: percent })
         })
         activeUpdateOperation = null
@@ -149,7 +144,7 @@ async function downloadMac(): Promise<void> {
             error: null
         })
     } catch (err) {
-        failUpdate(err, 'download')
+        failUpdate(err, 'download', 'available')
     } finally {
         macDownloading = false
     }
@@ -157,39 +152,47 @@ async function downloadMac(): Promise<void> {
 
 async function installMac(): Promise<void> {
     const release = readyRelease
-    if (!release || macInstalling) return
+    if (!release || macInstalling || status.phase !== 'downloaded') return
     macInstalling = true
     macGeneration++
     activeUpdateOperation = 'install'
     try {
-        await checkMacInstall(macStageHost(), release)
-        const dmg = await verifiedCachedDmg(release, getMacUpdatesDir())
-        if (!dmg) {
-            forgetDownload()
-            throw new Error('The downloaded disk image no longer matches the release')
-        }
-        await quitAndInstallMacUpdate(dmg)
+        setStatus({ phase: 'installing', error: null })
+        await installMacUpdate(release)
         activeUpdateOperation = null
     } catch (err) {
         macInstalling = false
-        failUpdate(err, 'install')
+        const lostDownload = err instanceof MacUpdateError && err.reason === 'checksum'
+        if (lostDownload) forgetDownload()
+        failUpdate(err, 'install', lostDownload ? 'available' : 'downloaded')
     }
 }
 
-function failUpdate(err: unknown, operation: UpdateOperation): void {
-    const reason = err instanceof MacUpdateError ? ` (${err.reason})` : ''
-    log.error(`[updater] ${userFacingUpdateError(operation)}${reason}: ${getErrorString(err)}`)
+function failUpdate<T>(
+    err: T,
+    operation: UpdateOperation,
+    phase: UpdateStatus['phase'] = 'error'
+): void {
+    const reason = err instanceof MacUpdateError ? err.reason : undefined
+    const message = userFacingUpdateError(operation, reason)
+    const detail = reason
+        ? `${reason}: ${getErrorString(err)}`
+        : process.platform === 'darwin'
+          ? systemErrorCode(err)
+          : getErrorString(err)
+    log.error(`[updater] ${message}: ${detail}`)
     activeUpdateOperation = null
-    setStatus({
-        phase: 'error',
-        error: userFacingUpdateError(operation)
-    })
+    setStatus(
+        { phase, error: message, ...(phase === 'available' ? { downloadPercent: null } : {}) },
+        false
+    )
 }
 
-function setStatus(patch: Partial<UpdateStatus>): void {
+function setStatus(patch: Partial<UpdateStatus>, notify = true): void {
     const prev = status
     status = { ...status, ...patch }
     if (
+        notify &&
         status.phase === 'available' &&
         status.latestVersion &&
         status.latestVersion !== pendingDownloadedVersion &&
@@ -234,6 +237,7 @@ function startPeriodicUpdateCheck(): void {
         if (
             status.phase === 'checking' ||
             status.phase === 'downloading' ||
+            status.phase === 'installing' ||
             status.phase === 'downloaded'
         ) {
             return
@@ -257,8 +261,7 @@ function loadPendingDownloadedVersion(): void {
 export function initializeUpdater(): void {
     if (devMockUpdaterEnabled()) {
         // The mock writes no disk image, so on macOS there is nothing to resume.
-        if (process.platform === 'darwin') clearPendingUpdate()
-        else loadPendingDownloadedVersion()
+        if (process.platform !== 'darwin') loadPendingDownloadedVersion()
         initializeDevMockUpdater(setStatus, pendingDownloadedVersion)
         scheduleStartupUpdateCheck()
         startPeriodicUpdateCheck()
@@ -268,7 +271,11 @@ export function initializeUpdater(): void {
 
     loadPendingDownloadedVersion()
     if (process.platform === 'darwin') {
-        cleanOldMacDmgs(pkg.version)
+        try {
+            cleanOldMacDmgs(getMacUpdatesDir(app.getPath('userData')), pendingDownloadedVersion)
+        } catch (err) {
+            log.warn(`[updater] Could not clean old downloads: ${systemErrorCode(err)}`)
+        }
     }
 
     autoUpdater.logger = log
@@ -286,10 +293,12 @@ export function initializeUpdater(): void {
     }
 
     autoUpdater.on('checking-for-update', () => {
+        if (macInstalling) return
         macGeneration++
         setStatus({ phase: 'checking', error: null })
     })
     autoUpdater.on('update-available', info => {
+        if (macInstalling) return
         macGeneration++
         activeUpdateOperation = null
         if (process.platform === 'darwin') {
@@ -307,6 +316,7 @@ export function initializeUpdater(): void {
         }
     })
     autoUpdater.on('update-not-available', info => {
+        if (macInstalling) return
         macGeneration++
         macRelease = null
         readyRelease = null
@@ -319,12 +329,14 @@ export function initializeUpdater(): void {
         })
     })
     autoUpdater.on('download-progress', progress => {
+        if (macInstalling) return
         setStatus({
             phase: 'downloading',
             downloadPercent: progress.percent
         })
     })
     autoUpdater.on('update-downloaded', info => {
+        if (macInstalling) return
         activeUpdateOperation = null
         pendingDownloadedVersion = info.version
         writePendingUpdateVersion(info.version)
@@ -336,6 +348,7 @@ export function initializeUpdater(): void {
         })
     })
     autoUpdater.on('error', err => {
+        if (macInstalling) return
         macGeneration++
         const operation = activeUpdateOperation ?? 'check'
         failUpdate(err, operation)
@@ -350,13 +363,13 @@ export async function checkForUpdates(): Promise<void> {
         await devMockCheckForUpdates(setStatus, pendingDownloadedVersion)
         return
     }
-    if (!app.isPackaged) return
+    if (!app.isPackaged || macInstalling) return
     activeUpdateOperation = 'check'
     try {
         await autoUpdater.checkForUpdates()
         activeUpdateOperation = null
     } catch (err) {
-        failUpdate(err, 'check')
+        if (!macInstalling) failUpdate(err, 'check')
     }
 }
 
@@ -368,6 +381,7 @@ export async function downloadUpdate(): Promise<void> {
     if (!app.isPackaged) return
     // Re-entrancy guard: a second click while a download is in flight is a no-op.
     if (status.phase === 'downloading' || macDownloading || macInstalling) return
+    if (process.platform === 'darwin' && !macRelease) return
     activeUpdateOperation = 'download'
     // Emit the downloading state immediately so the UI gives deterministic
     // feedback before electron-updater's first download-progress event.

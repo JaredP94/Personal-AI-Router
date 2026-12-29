@@ -28,27 +28,43 @@ import { ensureNvpairOnPath } from '@/electron/nvpair-command'
 import { isAppDataWipeScheduled } from '@/electron/app-data-wipe-orchestrator'
 import { destroyInferenceDemoSync, stopInferenceDemo } from '@/electron/inference-demo'
 import { startEventLoopMonitor } from '@/electron/event-loop-monitor'
+import { getModularSupervisor } from '@/electron/service-bridge/modular-supervisor'
+import {
+    type StartupAction,
+    confirmUpdateWhenHealthy,
+    handleUnfinishedUpdate,
+    reportUpdateOutcome
+} from '@/electron/updater/mac-recovery'
 
 const gotTheLock = app.requestSingleInstanceLock()
 const exitRequested = process.argv.includes(APP_EXIT_ARGUMENT)
+const startupAction: StartupAction =
+    gotTheLock && !exitRequested && app.isPackaged && currentPlatform() === 'darwin'
+        ? handleUnfinishedUpdate(app.getPath('userData'), app.getVersion())
+        : 'continue'
 
-if (is.dev || process.env.NVPAIR_DEBUG_ELECTRON === '1') {
-    app.commandLine.appendSwitch('enable-logging')
-    app.commandLine.appendSwitch('disable-http-cache')
-}
+if (startupAction !== 'exit') {
+    if (is.dev || process.env.NVPAIR_DEBUG_ELECTRON === '1') {
+        app.commandLine.appendSwitch('enable-logging')
+        app.commandLine.appendSwitch('disable-http-cache')
+    }
 
-if (currentPlatform() === 'win32') {
-    // This prevents the GPU process crash on Windows
-    // app.commandLine.appendSwitch('disable-gpu-sandbox')
-    // But we still want hardware acceleration, so we add:
-    // app.commandLine.appendSwitch('enable-unsafe-webgpu')
-    // And this fixes the DirectX initialization race condition
-    // app.commandLine.appendSwitch('use-angle', 'gl')
+    if (currentPlatform() === 'win32') {
+        // This prevents the GPU process crash on Windows
+        // app.commandLine.appendSwitch('disable-gpu-sandbox')
+        // But we still want hardware acceleration, so we add:
+        // app.commandLine.appendSwitch('enable-unsafe-webgpu')
+        // And this fixes the DirectX initialization race condition
+        // app.commandLine.appendSwitch('use-angle', 'gl')
+    }
 }
 
 if (!gotTheLock || exitRequested) {
     // A launched Exit action should stop here instead of initializing a new app.
     app.quit()
+} else if (startupAction === 'exit') {
+    // Do not register listeners or touch settings while the helper is working.
+    app.exit(0)
 } else {
     // Handle the event when a second instance is launched
     app.on('second-instance', (_event, commandLine, _workingDirectory, _additionalData) => {
@@ -121,6 +137,7 @@ if (!gotTheLock || exitRequested) {
 
         registerAllIpc()
         initializeUpdater()
+        reportUpdateOutcome()
 
         // Bound startup on authoritative broker + proxy readiness before opening
         // the normal Overview. A failure queues Overview navigation to
@@ -128,6 +145,7 @@ if (!gotTheLock || exitRequested) {
         // and log controls available instead of an indefinite loading screen.
         try {
             await initializeConnector()
+            void confirmUpdateWhenHealthy(() => getModularSupervisor().readWorkersSnapshot())
         } catch (err) {
             log.error({ sublevel: 'lifecycle', message: `Connector failed: ${err}` })
         }

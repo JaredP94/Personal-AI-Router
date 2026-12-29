@@ -1,0 +1,232 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+import { spawn, type ChildProcess } from 'child_process'
+import { randomBytes } from 'crypto'
+import fs from 'fs'
+import path from 'path'
+import { app } from 'electron'
+import type { JsonValue } from '@/electron/service-bridge/json-rpc-subprocess'
+import { systemErrorCode } from '@/electron/updater/system-error-code'
+
+export const INSTALLED_APP = '/Applications/PAIR.app'
+const STEPS = [
+    'prepared',
+    'waiting-for-exit',
+    'backing-up',
+    'swapping',
+    'opening',
+    'confirming',
+    'undo-stopping',
+    'undo-swapping',
+    'undo-restoring',
+    'confirmed',
+    'undone',
+    'aborted',
+    'needs-attention'
+]
+const ENDINGS = ['confirmed', 'undone', 'aborted', 'needs-attention']
+const REASONS = [
+    '',
+    'did-not-quit',
+    'backup-failed',
+    'swap-failed',
+    'interrupted',
+    'not-confirmed',
+    'restore-failed',
+    'unexpected-app'
+]
+const MAX_RECORD_SIZE = 1 << 16
+const VERSION =
+    /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?(\+([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?$(?!\s)/
+const WORKER = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$(?!\s)/
+
+export interface MacUpdateRecord {
+    schema: 1
+    id: string
+    step: string
+    reason: string
+    fromVersion: string
+    toVersion: string
+    installedApp: string
+    stagedApp: string
+    requiredWorkers: string[]
+}
+
+export const maxWorkers = 32
+export const validWorkerName = (name: JsonValue): name is string =>
+    typeof name === 'string' && name.length <= 64 && WORKER.test(name)
+export const updateDir = (dataDir: string): string => path.join(dataDir, 'app-update')
+export const helperPath = (dataDir: string): string => path.join(updateDir(dataDir), 'helper')
+
+export function spawnUpdateHelper(dataDir: string, command: 'run' | 'resume'): ChildProcess {
+    if (!path.isAbsolute(dataDir)) throw new Error('Update data path is not absolute')
+    return spawn(helperPath(dataDir), [command, '--data-dir', dataDir], {
+        detached: true,
+        stdio: 'ignore',
+        cwd: '/'
+    })
+}
+export const macUpdateEnabled = (): boolean => process.platform === 'darwin' && app.isPackaged
+export const updateEnded = (record: MacUpdateRecord): boolean => ENDINGS.includes(record.step)
+export const updateConfirmable = (record: MacUpdateRecord): boolean =>
+    record.step === 'opening' || record.step === 'confirming'
+
+function updateRecord(value: JsonValue): MacUpdateRecord | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+    const {
+        schema,
+        id,
+        step,
+        reason,
+        fromVersion,
+        toVersion,
+        installedApp,
+        stagedApp,
+        requiredWorkers
+    } = value
+    if (
+        schema !== 1 ||
+        typeof id !== 'string' ||
+        id.length !== 16 ||
+        !/^[0-9a-f]{16}$/.test(id) ||
+        typeof step !== 'string' ||
+        !STEPS.includes(step) ||
+        typeof reason !== 'string' ||
+        !REASONS.includes(reason) ||
+        typeof fromVersion !== 'string' ||
+        typeof toVersion !== 'string' ||
+        fromVersion.length + toVersion.length > MAX_RECORD_SIZE - 4096 ||
+        !VERSION.test(fromVersion) ||
+        !VERSION.test(toVersion) ||
+        installedApp !== INSTALLED_APP ||
+        stagedApp !== `/Applications/.PAIR-update-${id}.app` ||
+        !Array.isArray(requiredWorkers) ||
+        requiredWorkers.length > maxWorkers ||
+        !requiredWorkers.every(validWorkerName)
+    )
+        return null
+    return {
+        schema,
+        id,
+        step,
+        reason,
+        fromVersion,
+        toVersion,
+        installedApp,
+        stagedApp,
+        requiredWorkers
+    }
+}
+
+function readJson(dataDir: string, name: string): JsonValue {
+    const dir = updateDir(dataDir)
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error('Not an update directory')
+    const fd = fs.openSync(
+        path.join(dir, name),
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+    )
+    try {
+        const stat = fs.fstatSync(fd)
+        if (!stat.isFile() || stat.size > MAX_RECORD_SIZE) throw new Error('Invalid update file')
+        const bytes = Buffer.alloc(MAX_RECORD_SIZE + 1)
+        let length = 0
+        while (length < bytes.length) {
+            const count = fs.readSync(fd, bytes, length, bytes.length - length, null)
+            if (!count) break
+            length += count
+        }
+        if (length > MAX_RECORD_SIZE) throw new Error('Update file is too large')
+        return JSON.parse(bytes.toString('utf8', 0, length))
+    } finally {
+        fs.closeSync(fd)
+    }
+}
+
+/** No record is distinct from a record we cannot interpret; installation fails closed on the latter. */
+export function readUpdateRecord(dataDir: string): MacUpdateRecord | null {
+    try {
+        const record = updateRecord(readJson(dataDir, 'record.json'))
+        if (!record) throw new Error('Invalid update record')
+        return record
+    } catch (err) {
+        if (systemErrorCode(err) === 'ENOENT') return null
+        throw err
+    }
+}
+
+export function markerMatches(
+    dataDir: string,
+    name: string,
+    id: string,
+    version?: string
+): boolean {
+    try {
+        const value = readJson(dataDir, name)
+        return (
+            !!value &&
+            typeof value === 'object' &&
+            !Array.isArray(value) &&
+            value.id === id &&
+            (version === undefined || value.version === version)
+        )
+    } catch {
+        return false
+    }
+}
+
+function putFile(dataDir: string, name: string, contents: string | Buffer, mode: number): void {
+    if (!path.isAbsolute(dataDir)) throw new Error('Update data path is not absolute')
+    const dir = updateDir(dataDir)
+    try {
+        fs.mkdirSync(dir, { mode: 0o700 })
+    } catch (err) {
+        if (systemErrorCode(err) !== 'EEXIST') throw err
+    }
+    const stat = fs.lstatSync(dir)
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.())
+        throw new Error('Unsafe update directory')
+    if ((stat.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700)
+    const temp = path.join(dir, `.${name}-${randomBytes(8).toString('hex')}`)
+    const fd = fs.openSync(temp, 'wx', mode)
+    try {
+        try {
+            fs.fchmodSync(fd, mode)
+            fs.writeFileSync(fd, contents)
+            fs.fsyncSync(fd)
+        } finally {
+            fs.closeSync(fd)
+        }
+        fs.renameSync(temp, path.join(dir, name))
+        const directory = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+        try {
+            fs.fsyncSync(directory)
+        } finally {
+            fs.closeSync(directory)
+        }
+    } finally {
+        fs.rmSync(temp, { force: true })
+    }
+}
+
+export function writeUpdateMarker(
+    dataDir: string,
+    name: string,
+    contents: { id: string; version?: string }
+): void {
+    putFile(dataDir, name, JSON.stringify(contents), 0o600)
+}
+
+export function writeUpdateRecord(dataDir: string, record: MacUpdateRecord): void {
+    const contents = JSON.stringify(record)
+    if (!updateRecord(JSON.parse(contents)) || Buffer.byteLength(contents) > MAX_RECORD_SIZE) {
+        throw new Error('Invalid prepared update record')
+    }
+    putFile(dataDir, 'record.json', contents, 0o600)
+}
+
+export function copyUpdateHelper(dataDir: string, installedApp: string): void {
+    const source = path.join(installedApp, 'Contents/Resources/cli-bin/nvpair-app-updater')
+    // Write new bytes: don't inherit quarantine attributes or truncate an executing inode.
+    putFile(dataDir, 'helper', fs.readFileSync(source), 0o700)
+}

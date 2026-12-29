@@ -688,9 +688,11 @@ shorter path than fetching an installer yourself, not an automatic upgrade.
 When a release is available, **Overview** shows an **Update available** message,
 and **Settings → Service → Application updates** offers **Download update**
 beside the version you are running. Once the download finishes, that card offers
-**Restart & install**, which stops PAIR's background services before handing
-over to the installer. **Check for updates** on the same card checks whenever
-you want, rather than waiting for the next scheduled check.
+**Restart & install**. On Apple Silicon Macs, PAIR prepares the new app and
+hands off to an installer that waits for PAIR to quit normally before exchanging
+the apps. The installer can restore the previous app and settings if the new app
+doesn't confirm that it started successfully. **Check for updates** on the same
+card checks whenever you want, rather than waiting for the next scheduled check.
 
 A finished download you have not installed yet is remembered, so
 **Restart & install** is waiting for you the next time you start PAIR instead of

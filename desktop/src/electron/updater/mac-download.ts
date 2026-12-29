@@ -37,12 +37,32 @@ export class MacUpdateError extends Error {
     }
 }
 
-const VERSION = /^\d+\.\d+\.\d+$/
+const VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$(?!\s)/
 const MAX_REDIRECTS = 5
 const REDIRECT_STATUSES = [301, 302, 303, 307, 308]
 const STALL_TIMEOUT_MS = 60_000
 
 const dmgName = (version: string): string => `NVPAIR-Setup-${version}-arm64.dmg`
+
+export const getMacUpdatesDir = (dataDir: string): string => path.join(dataDir, 'updates')
+
+export function cleanOldMacDmgs(dir: string, pendingVersion: string | null): void {
+    // In particular, never follow a link in place of the updates directory.
+    if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return
+    const pending = pendingVersion && VERSION.test(pendingVersion) ? dmgName(pendingVersion) : null
+    let failed = false
+    for (const name of fs.readdirSync(dir)) {
+        const entry = path.join(dir, name)
+        try {
+            if (name === pending && fs.lstatSync(entry, { throwIfNoEntry: false })?.isFile())
+                continue
+            fs.rmSync(entry, { recursive: true, force: true })
+        } catch {
+            failed = true
+        }
+    }
+    if (failed) throw new Error('Could not remove every old download')
+}
 
 function isNewer(version: string, current: string): boolean {
     const [a, b] = [version, current].map(v => v.split('.').map(Number))

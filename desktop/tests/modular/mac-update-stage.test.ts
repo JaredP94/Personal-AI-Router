@@ -386,13 +386,16 @@ describe('staging', () => {
         await expectRejected()
     })
 
-    it.skipIf(process.platform === 'win32').each(['Contents/MacOS/PAIR', BROKER, UPDATER])('rejects non-executable %s', async name => {
-        image = mount => {
-            makeApp(path.join(mount, 'PAIR.app'))
-            fs.chmodSync(path.join(mount, 'PAIR.app', name), 0o644)
+    it.skipIf(process.platform === 'win32').each(['Contents/MacOS/PAIR', BROKER, UPDATER])(
+        'rejects non-executable %s',
+        async name => {
+            image = mount => {
+                makeApp(path.join(mount, 'PAIR.app'))
+                fs.chmodSync(path.join(mount, 'PAIR.app', name), 0o644)
+            }
+            await expectRejected()
         }
-        await expectRejected()
-    })
+    )
 
     const badSources: Array<[string, (mount: string) => void]> = [
         ['no PAIR.app', mount => makeApp(path.join(mount, 'Other.app'))],
@@ -432,7 +435,8 @@ describe('staging', () => {
                 ? Promise.reject(new Error(SENTINEL))
                 : run(command, args)
         const error = await expectReason(
-            stageMacApp(host({ run: runWithFailure }), RELEASE, dmg, ID), 'bad-app'
+            stageMacApp(host({ run: runWithFailure }), RELEASE, dmg, ID),
+            'bad-app'
         )
         expect(error.message).toContain(step)
         expect(error.message).not.toContain(SENTINEL)
@@ -546,6 +550,19 @@ describe('staging', () => {
             'bad-app'
         )
         expect(error.message).not.toContain(SENTINEL)
+    })
+
+    it('does not discard a replacement folder when the handoff fails after staging', async () => {
+        let discard = async () => {}
+        await stageMacApp(host(), RELEASE, dmg, ID, releaseCopy => {
+            discard = releaseCopy
+        })
+        fs.renameSync(staged(), path.join(root, 'original-stage'))
+        makeApp(staged())
+        const before = snapshot(staged())
+        await discard()
+        expect(ran('rm')).toEqual([])
+        expect(snapshot(staged())).toEqual(before)
     })
 
     it('never touches a folder already at the staged path', async () => {
