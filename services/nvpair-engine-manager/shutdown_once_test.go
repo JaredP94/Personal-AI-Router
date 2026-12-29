@@ -176,7 +176,8 @@ func TestStopAll_RetriesAFailedStopCommand(t *testing.T) {
 					Mode:  "command",
 					Port:  port,
 					Start: [][]string{{fakeEngineForTest(t), "touch", startMarker}},
-					Stop:  &StopSpec{Cmd: []string{fakeEngineForTest(t), "failoncethentouch", stopAttempt, stopMarker}},
+					// The failing stop waits out the grace with the engine still serving.
+					Stop:  &StopSpec{Cmd: []string{fakeEngineForTest(t), "failoncethentouch", stopAttempt, stopMarker}, GraceS: 1},
 					Ready: &Probe{HTTP: "http://127.0.0.1:{port}/", Status: http.StatusOK, TimeoutS: 10},
 				},
 			},
