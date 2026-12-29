@@ -68,7 +68,7 @@ const timedOut = () => {
     throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })
 }
 const attentionBody =
-    "An update didn't finish. The previous app and settings are still on this Mac. See Known issues."
+    "An update didn't finish. The previous app and settings backup may still be available. See “Restoring PAIR by hand” in Known issues before moving any files."
 const handle = () => handleUnfinishedUpdate(mocks.data, mocks.version)
 const read = (name: string) => JSON.parse(fs.readFileSync(journal(name), 'utf8'))
 const running = (name: string, state: WorkerStatus['state'] = 'running'): WorkerStatus => ({
@@ -685,11 +685,8 @@ describe.skipIf(platformDescriptor?.value === 'win32')('update outcome', () => {
         ],
         ['aborted', 'did-not-quit', "PAIR didn't quit in time, so it wasn't updated."],
         ['aborted', 'swap-failed', "The update was interrupted. PAIR wasn't changed."],
-        [
-            'needs-attention',
-            'restore-failed',
-            "An update didn't finish. The previous app and settings are still on this Mac. See Known issues."
-        ]
+        ['needs-attention', 'restore-failed', attentionBody],
+        ['needs-attention', 'unexpected-app', attentionBody]
     ])('shows an existing %s/%s ending once', (step, reason, body) => {
         save(step, reason)
         reportUpdateOutcome()

@@ -31,7 +31,7 @@ const OUTCOME_WAIT_MS = 300_000
 const HELPER_PROBE_TIMEOUT_MS = 2_000
 const RECENT_ACTIVITY_MS = 600_000
 const NEEDS_ATTENTION =
-    "An update didn't finish. The previous app and settings are still on this Mac. See Known issues."
+    "An update didn't finish. The previous app and settings backup may still be available. See “Restoring PAIR by hand” in Known issues before moving any files."
 const resumed = new Set<string>()
 const attention = new Set<string>()
 const queued = new Set<string>()
