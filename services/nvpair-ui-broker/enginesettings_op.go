@@ -1240,8 +1240,16 @@ func (b *Broker) recoverEngineSettingsInOperationContext(ctx context.Context, en
 	}
 	delete(b.settingsReadBlocked, engine)
 	b.settingsRecoveryBlocked[engine] = true
-	b.withdrawAvailabilityLocked(engine)
+	withdrawn := b.withdrawAvailabilityLocked(engine)
 	b.engineConfigMu.Unlock()
+	// Stop local routing before the engine is reconfigured. Queued pushes to a
+	// hung proxy can take longer than one call, so the wait has its own limit.
+	if withdrawn != nil {
+		select {
+		case <-withdrawn:
+		case <-time.After(proxyCallTimeout):
+		}
+	}
 
 	attempt := settingsID()
 	baseline := cloneSettingsRecord(record)

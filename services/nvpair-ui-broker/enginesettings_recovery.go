@@ -95,19 +95,23 @@ func (b *Broker) settingsAvailabilityBlockedLocked(engine string) (proxyEngineUp
 }
 
 // withdrawAvailabilityLocked blocks like settingsAvailabilityBlockedLocked, but
-// does not wait for the proxy while engineConfigMu is held.
-func (b *Broker) withdrawAvailabilityLocked(engine string) {
+// does not wait for the proxy while engineConfigMu is held. A caller that needs
+// the order waits, unlocked, for the returned channel: it closes once the push
+// has been tried. It is nil when there is nothing to push.
+func (b *Broker) withdrawAvailabilityLocked(engine string) <-chan struct{} {
 	if !b.engineSettingsBlockedLocked(engine) {
-		return
+		return nil
 	}
 	if service := engineSettingsService(engine); service != "" {
 		b.unregisterService(service)
 	}
 	proxy := b.settingsProxy(engine)
 	if proxy == nil {
-		return
+		return nil
 	}
+	tried := make(chan struct{})
 	go func() {
+		defer close(tried)
 		b.engineConfigMu.Lock()
 		blocked := b.engineSettingsBlockedLocked(engine)
 		seq := proxy.backendSeq.Add(1)
@@ -117,6 +121,7 @@ func (b *Broker) withdrawAvailabilityLocked(engine string) {
 			b.pushProxyLocalBackend(proxy, engine, 0, false, seq)
 		}
 	}()
+	return tried
 }
 
 func (b *Broker) beforeBackendPush(healthy bool) {
