@@ -38,13 +38,12 @@ func TestWorkerHealthSnapshotLifecycle(t *testing.T) {
 		h := newFakeHandle()
 		s := newSupervisor("proxy", fastPolicy(0, 0), func() (supervisedHandle, error) { return h, nil })
 		probes := []error{nil, fail, fail, nil}
+		var calls atomic.Int32
 		s.hang = hangPolicy{sweep: &healthSweep{interval: interval}, probe: func(context.Context) error {
-			err := probes[0]
-			probes = probes[1:]
-			return err
+			return probes[calls.Add(1)-1]
 		}}
+		states := captureStates(s)
 		var updates []WorkerStatus
-		s.onState = func(status WorkerStatus) { updates = append(updates, status) }
 		if err := s.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -52,6 +51,9 @@ func TestWorkerHealthSnapshotLifecycle(t *testing.T) {
 		assertUpdate := func(count int, state WorkerState, healthy bool) {
 			t.Helper()
 			synctest.Wait()
+			for len(states) > 0 {
+				updates = append(updates, <-states)
+			}
 			if len(updates) != count || updates[len(updates)-1].State != state {
 				t.Fatalf("want %d updates, latest %s: %+v", count, state, updates)
 			}
@@ -94,8 +96,7 @@ func TestWorkerHealthSnapshotFencesLateProbe(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}}
-		var updates []WorkerStatus
-		s.onState = func(status WorkerStatus) { updates = append(updates, status) }
+		states := captureStates(s)
 		if err := s.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -109,6 +110,10 @@ func TestWorkerHealthSnapshotFencesLateProbe(t *testing.T) {
 		close(late)
 		time.Sleep(3 * interval)
 		synctest.Wait()
+		var updates []WorkerStatus
+		for len(states) > 0 {
+			updates = append(updates, <-states)
+		}
 		if calls.Load() < 3 || len(updates) != 4 || updates[2].State != WorkerRunning || updates[3].State != WorkerDegraded {
 			t.Fatalf("want unresponsive replacement to degrade, got %d calls and statuses %+v", calls.Load(), updates)
 		}
