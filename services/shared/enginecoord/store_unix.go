@@ -21,6 +21,19 @@ var storeLockWait = 2 * time.Second
 
 const storeLockPause = 20 * time.Millisecond
 
+// A peek that finds a link count of zero retries with doubling pauses, about
+// 51ms in all, then reports the entry unsafe.
+const (
+	storePeekRetries   = 10
+	storePeekFirstWait = 50 * time.Microsecond
+)
+
+// Tests replace these to hold a replaced file's link count at zero.
+var (
+	storeEntryStat = unix.Fstatat
+	storePeekPause = time.Sleep
+)
+
 // lockStore retries TryLock while the store is busy, up to storeLockWait.
 func lockStore(parent string, resource Resource) (*Lock, error) {
 	deadline := time.Now().Add(storeLockWait)
@@ -185,22 +198,23 @@ func openStoreEntry(dir int, name string) (*os.File, error) {
 func openReadStoreEntry(dir int, name string, verifyName bool) (*os.File, error) {
 	retries := 0
 	if !verifyName {
-		retries = 16
+		retries = storePeekRetries
 	}
 	return openReadStoreEntryOnce(dir, name, verifyName, retries)
 }
 
 func openReadStoreEntryOnce(dir int, name string, verifyName bool, retries int) (*os.File, error) {
 	var named, opened unix.Stat_t
-	if err := unix.Fstatat(dir, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := storeEntryStat(dir, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, nil
 		}
 		return nil, namespaceError("stat store entry", err)
 	}
-	// Fstatat can also pin the old inode just before an atomic replacement.
+	// Linux drops the replaced inode's link count before the rename makes the
+	// new one visible, so give the rename time to finish.
 	if retries > 0 && named.Nlink == 0 {
-		return openReadStoreEntryOnce(dir, name, false, retries-1)
+		return retryStorePeek(dir, name, retries)
 	}
 	if err := lockFile.validate(&named); err != nil {
 		return nil, err
@@ -213,7 +227,7 @@ func openReadStoreEntryOnce(dir int, name string, verifyName bool, retries int) 
 		if retries > 0 && opened.Nlink == 0 {
 			// An atomic replacement can unlink the opened inode before Fstat.
 			_ = unix.Close(fd)
-			return openReadStoreEntryOnce(dir, name, false, retries-1)
+			return retryStorePeek(dir, name, retries)
 		}
 		err = lockFile.validate(&opened)
 	}
@@ -231,6 +245,11 @@ func openReadStoreEntryOnce(dir int, name string, verifyName bool, retries int) 
 		return nil, err
 	}
 	return os.NewFile(uintptr(fd), name), nil
+}
+
+func retryStorePeek(dir int, name string, retries int) (*os.File, error) {
+	storePeekPause(storePeekFirstWait << (storePeekRetries - retries))
+	return openReadStoreEntryOnce(dir, name, false, retries-1)
 }
 
 func (tx *storeTxn) verifyData(file *os.File) error {
