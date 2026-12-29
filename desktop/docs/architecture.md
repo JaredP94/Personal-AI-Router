@@ -358,7 +358,7 @@ offered and before it is installed. PAIR stages the app beside the installed
 bundle, starts the bundled `nvpair-app-updater` from a separate copy, and quits
 only after the helper acknowledges the handoff. The helper waits for PAIR to
 stop before exchanging the bundles. The new app confirms only after the broker
-and required workers are ready; otherwise the helper can restore the old app
+and required workers are ready and its Overview page has loaded once; otherwise the helper can restore the old app
 and settings.
 
 To point a test build at a local feed, set `PAIR_UPDATE_BASE_URL` to a loopback

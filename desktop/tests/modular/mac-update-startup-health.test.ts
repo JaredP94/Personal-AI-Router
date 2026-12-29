@@ -58,7 +58,10 @@ vi.mock('@electron-toolkit/utils', () => ({
 }))
 vi.mock('@/electron/csp', () => ({}))
 vi.mock('@/electron/application-icon-menu', () => ({ registerApplicationIconMenu: vi.fn() }))
-vi.mock('@/electron/window', () => ({ createOverviewWindow: vi.fn() }))
+vi.mock('@/electron/window', () => ({
+    createOverviewWindow: vi.fn(),
+    overviewHasMounted: () => true
+}))
 vi.mock('electron-log', () => ({ default: { warn: vi.fn() } }))
 vi.mock('@/electron/window-shortcuts', () => ({}))
 vi.mock('@/electron/tray', () => ({ initTray: vi.fn() }))

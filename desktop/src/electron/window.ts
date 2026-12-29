@@ -192,6 +192,8 @@ const devTools = is.dev || process.env.NVPAIR_DEBUG_ELECTRON === '1'
 
 let overviewWindow: BrowserWindow | null = null
 let overviewReady = false
+// Never reset: proof that this app's page has rendered once since the process started.
+let overviewMounted = false
 const pendingOverviewCommands: Array<{ command: OverviewCommand; delivered?: () => void }> = []
 
 function getOverviewWindow(): BrowserWindow | null {
@@ -223,8 +225,13 @@ function deliverOverviewCommands(): void {
 export function markOverviewReady(senderId: number): boolean {
     if (getOverviewWindow()?.webContents.id !== senderId) return false
     overviewReady = true
+    overviewMounted = true
     deliverOverviewCommands()
     return true
+}
+
+export function overviewHasMounted(): boolean {
+    return overviewMounted
 }
 
 function isMessageQueued(id: string): boolean {

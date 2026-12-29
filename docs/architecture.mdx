@@ -177,7 +177,9 @@ include staging, shutdown, the settings backup, or undo. The new app must
 report the expected version, a working broker, and healthy required workers:
 scanner, Ollama proxy, node-info, settings, and any previously running workers
 that are still listed in the new version. If PAIR cannot read the old worker
-snapshot, it requires only the four named workers.
+snapshot, it requires only the four named workers. The new app's Overview page
+must also have loaded at least once in that process; closing the window
+afterwards does not matter. Both are needed inside the same two minutes.
 
 Without confirmation, the helper asks the new app to quit and can force-stop
 it after 60 seconds. It exchanges the bundles back and restores the settings
@@ -193,7 +195,7 @@ Under the PAIR data folder, `app-update/` contains:
 | `lock` | The helper takes this lock while working on the record. |
 | `helper` | PAIR copies the bundled executable here so it can run outside the app being exchanged. |
 | `<id>/backup/` | The helper writes the settings snapshot, `manifest.json`, and the `complete` marker. It does not copy model weights, engine binaries, logs, or telemetry. |
-| `confirmed.json` | The new PAIR writes the update ID and version when the broker and required workers are ready. |
+| `confirmed.json` | The new PAIR writes the update ID and version when the broker and required workers are ready and Overview has loaded. |
 | `handoff.json` | PAIR records the one startup handoff that asks recovery to take over before PAIR exits. |
 | `acknowledged.json` | PAIR records that the corresponding update notice was shown. |
 

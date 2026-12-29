@@ -62,7 +62,7 @@ also holds `lock`, the detached `helper` copy, the `<id>/backup/` settings snaps
 desktop-owned `confirmed.json`, `handoff.json` and `acknowledged.json` files.
 The helper accepts confirmation only from a `confirmed.json` with both the
 record's `id` and its `toVersion` (stored as `version`). The desktop verifies the
-broker and the required workers before writing it. No IPC server is involved.
+broker and the required workers, and that its Overview page has loaded once, before writing it. No IPC server is involved.
 
 Only the user who owns the installed app can update it. Before an exchange, a
 missing, incomplete, wrong-version, or foreign staged app aborts the update and

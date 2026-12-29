@@ -35,7 +35,10 @@ vi.mock('electron', () => ({
 }))
 vi.mock('electron-log', () => ({ default: { warn: vi.fn() } }))
 vi.mock('child_process', () => ({ spawn: mocks.spawn, execFileSync: mocks.pgrep }))
-vi.mock('@/electron/window', () => ({ showOverviewMessage: mocks.overview }))
+vi.mock('@/electron/window', () => ({
+    showOverviewMessage: mocks.overview,
+    overviewHasMounted: () => true
+}))
 
 const id = '0123456789abcdef'
 const other = '1123456789abcdef'

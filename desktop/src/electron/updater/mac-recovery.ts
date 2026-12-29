@@ -6,7 +6,7 @@ import fs from 'fs'
 import path from 'path'
 import { app } from 'electron'
 import log from 'electron-log'
-import { showOverviewMessage } from '@/electron/window'
+import { overviewHasMounted, showOverviewMessage } from '@/electron/window'
 import { workersReady } from '@/electron/updater/mac-install'
 import {
     type MacUpdateRecord,
@@ -165,7 +165,7 @@ export async function confirmUpdateWhenHealthy(
     let record = initial
     while (performance.now() < deadline) {
         try {
-            if (workersReady(record.requiredWorkers, await readWorkers())) {
+            if (workersReady(record.requiredWorkers, await readWorkers()) && overviewHasMounted()) {
                 const current = readRecord(dataDir)
                 if (
                     performance.now() < deadline &&
