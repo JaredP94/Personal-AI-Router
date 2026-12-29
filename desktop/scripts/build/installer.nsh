@@ -17,9 +17,11 @@
   ; src/shared/constants/modular-binaries.ts.
   nsExec::ExecToLog 'taskkill /F /T /IM "${APP_EXECUTABLE_FILENAME}"'
   nsExec::ExecToLog 'taskkill /F /T /IM "nvpair-tui.exe"'
+  nsExec::ExecToLog 'taskkill /F /T /IM "nvpair-app-updater.exe"'
   nsExec::ExecToLog 'taskkill /F /T /IM "ollama-proxy.exe"'
   nsExec::ExecToLog 'taskkill /F /T /IM "lmstudio-proxy.exe"'
   nsExec::ExecToLog 'taskkill /F /T /IM "llamacpp-proxy.exe"'
+  nsExec::ExecToLog 'taskkill /F /T /IM "omlx-proxy.exe"'
   nsExec::ExecToLog 'taskkill /F /T /IM "nvpair-node-info.exe"'
   nsExec::ExecToLog 'taskkill /F /T /IM "nvpair-node-scanner.exe"'
   nsExec::ExecToLog 'taskkill /F /T /IM "nvpair-manual-nodes.exe"'
