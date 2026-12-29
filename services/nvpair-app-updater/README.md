@@ -74,7 +74,8 @@ helper records `needs-attention` / `unexpected-app` without moving either app.
 Cleanup of earlier updates skips directories owned by other users.
 
 The owner-only snapshot is taken after the old app stops. It covers only PAIR
-settings, identity, pairing data and saved engine choices, not model weights,
+settings, identity, pairing data, saved engine choices, LM Studio load profiles
+and the two markers that say an engine store was once written, not model weights,
 engine files, logs or telemetry. A confirmed update keeps its snapshot and the
 old app at the staging path until the next successful update. Failed attempts
 never prune those earlier copies. If the new app cannot start after an abrupt

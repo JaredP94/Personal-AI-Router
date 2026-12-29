@@ -16,7 +16,9 @@ import (
 var sampleSettings = []string{
 	"settings.json", "node-id.json", "engine-settings-operations.json",
 	"proxy-port.json", "lmstudio-proxy-port.json", "omlx-proxy-port.json", "llamacpp-proxy-port.json",
-	"cluster/nodes.json", "configs/config.json", "engines/config.json", "engine-bin/engine-state.json",
+	"cluster/nodes.json", "configs/config.json", "engines/config.json", "engine-bin/engine-state.json", "engine-bin/lmstudio-load-profiles.json",
+	".pair-control/engine-settings-operations.json.initialized",
+	"engine-bin/.pair-control/engine-state.json.initialized",
 }
 
 var notSettings = []string{"engine-bin/ollama/bin", "logs/a.log", "session/x", "updates/x.dmg", "workloads-history.json"}
@@ -32,7 +34,7 @@ func TestBackupCopiesOnlySettings(t *testing.T) {
 	if err := backupSettings(dataDir, backupDir); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{".": true, "cluster": true, "configs": true, "engines": true, "engine-bin": true, "manifest.json": false, "complete": false}
+	want := map[string]bool{".": true, "cluster": true, "configs": true, "engines": true, "engine-bin": true, ".pair-control": true, "engine-bin/.pair-control": true, "manifest.json": false, "complete": false}
 	for _, path := range sampleSettings {
 		want[path] = false
 	}
@@ -159,6 +161,44 @@ func TestSymlinksAreLeftAlone(t *testing.T) {
 	}
 	assertFile(t, outside, "settings.json", "outside", 0o644)
 	assertFile(t, outside, "engine-state.json", "outside engine", 0o644)
+}
+
+func TestRestoreUndoesLoadProfileChanges(t *testing.T) {
+	const name = "engine-bin/lmstudio-load-profiles.json"
+	cases := []struct {
+		label         string
+		before, after string // "" means no file
+	}{
+		{"changed", "old", "new"},
+		{"deleted", "old", ""},
+		{"first created", "", "new"},
+	}
+	for _, c := range cases {
+		t.Run(c.label, func(t *testing.T) {
+			dataDir := t.TempDir()
+			backupDir := filepath.Join(dataDir, "app-update", "0123456789abcdef", "backup")
+			writeFixture(t, dataDir, "engine-bin/ollama/bin", "bin", 0o644)
+			if c.before != "" {
+				writeFixture(t, dataDir, name, c.before, 0o600)
+			}
+			if err := backupSettings(dataDir, backupDir); err != nil {
+				t.Fatal(err)
+			}
+			if c.after != "" {
+				writeFixture(t, dataDir, name, c.after, 0o600)
+			} else if err := os.Remove(filepath.Join(dataDir, name)); err != nil {
+				t.Fatal(err)
+			}
+			if err := restoreSettings(dataDir, backupDir); err != nil {
+				t.Fatal(err)
+			}
+			if c.before == "" {
+				assertAbsent(t, dataDir, name)
+			} else {
+				assertFile(t, dataDir, name, c.before, 0o600)
+			}
+		})
+	}
 }
 
 func restoreFixture(t *testing.T) (dataDir, backupDir string) {

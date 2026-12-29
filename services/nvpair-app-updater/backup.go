@@ -19,8 +19,14 @@ import (
 var settingsPaths = []string{
 	"settings.json", "node-id.json", "engine-settings-operations.json",
 	"proxy-port.json", "lmstudio-proxy-port.json", "omlx-proxy-port.json", "llamacpp-proxy-port.json",
-	"cluster", "configs", "engines", "engine-bin/engine-state.json",
+	"cluster", "configs", "engines", "engine-bin/engine-state.json", "engine-bin/lmstudio-load-profiles.json",
+	// A store marker without its data reads as lost data, so both travel together.
+	".pair-control/engine-settings-operations.json.initialized",
+	"engine-bin/.pair-control/engine-state.json.initialized",
 }
+
+// Directories other than the data folder that can hold restore scratch.
+var nestedSettingParents = []string{"engine-bin", ".pair-control", "engine-bin/.pair-control"}
 
 const (
 	manifestName   = "manifest.json"
@@ -66,7 +72,7 @@ func backupSettings(dataDir, backupDir string) error {
 		// A previous attempt can leave unpublished files. Never let
 		// cleanup cross a symlink in a parent component of the backup.
 		dst := filepath.Join(backupDir, name)
-		if parent := filepath.Dir(dst); parent != filepath.Clean(backupDir) {
+		for parent := filepath.Dir(dst); parent != backupDir; parent = filepath.Dir(parent) {
 			if err := requirePrivateDir(parent); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
@@ -87,8 +93,10 @@ func backupSettings(dataDir, backupDir string) error {
 			if err := copyTree(src, dst, snap.Modes, false); err != nil {
 				return err
 			}
-			if err := syncDirectory(filepath.Dir(dst)); err != nil {
-				return err
+			for parent := filepath.Dir(dst); parent != backupDir; parent = filepath.Dir(parent) {
+				if err := syncDirectory(parent); err != nil {
+					return err
+				}
 			}
 		}
 		manifest[name] = snap
@@ -394,13 +402,24 @@ func restoreSettingsWithHook(dataDir, backupDir string, afterPath func(string) e
 	if err := clearRestoreScratch(dataDir, true); err != nil {
 		return err
 	}
-	engineBin := filepath.Join(dataDir, "engine-bin")
-	if info, err := os.Lstat(engineBin); err == nil && info.IsDir() {
-		if err := clearRestoreScratch(engineBin, false); err != nil {
+	for _, name := range nestedSettingParents {
+		state, err := settingState(dataDir, name)
+		if err != nil {
 			return err
 		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		if state != present {
+			continue
+		}
+		dir := filepath.Join(dataDir, name)
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if err := clearRestoreScratch(dir, false); err != nil {
+				return err
+			}
+		}
 	}
 	for _, name := range settingsPaths {
 		if err := restorePath(dataDir, backupDir, name, manifest[name]); err != nil {
@@ -438,8 +457,9 @@ func restorePath(dataDir, backupDir, name string, snap settingSnapshot) (err err
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return err
 	}
-	if parent != dataDir {
-		if err := syncDirectory(dataDir); err != nil {
+	for dir := parent; dir != dataDir; {
+		dir = filepath.Dir(dir)
+		if err := syncDirectory(dir); err != nil {
 			return err
 		}
 	}

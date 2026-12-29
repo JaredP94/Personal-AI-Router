@@ -127,8 +127,13 @@ Do not attach the backup or other private files.
    original names and locations. Copy `present` items from the backup to their
    original locations, leave `absent` locations empty, and leave `skipped`
    items alone. Copy whole folders, not their contents into an existing folder.
-   For `engine-bin/engine-state.json`, move or copy only that file (create its
-   parent folder if needed). Leave the backup where it is.
+   For a path inside `engine-bin` or `.pair-control`, such as
+   `engine-bin/lmstudio-load-profiles.json` or
+   `engine-bin/.pair-control/engine-state.json.initialized`, move or copy only
+   that file. `.pair-control` is a hidden folder, which Command-Shift-Period
+   shows in Finder. Create a missing parent folder if needed; create a missing
+   `.pair-control` folder in Terminal with `mkdir -m 700`. Leave the backup
+   where it is.
 3. Move the matching hidden app, if present, into **PAIR Recovery**, and move
    `record.json` into **Settings Before Recovery**. Then open
    `/Applications/PAIR.app` and check its version, settings, and paired nodes.
