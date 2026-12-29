@@ -35,9 +35,10 @@ errors fail the scan instead of claiming the bundle is idle.
 ## Handoff and retained files
 
 `<data-dir>/app-update/record.json` is written once by PAIR, then only by the
-helper. Before quitting, PAIR must wait until `record.json` shows a step past
-`prepared` for its update ID. Another helper can still hold the lock even after
-writing an ending; an exit code of 0 alone is not a handoff acknowledgement.
+helper. Before quitting, PAIR waits up to 10 seconds for `record.json` to show
+`waiting-for-exit` for its update ID; no other step counts. Another helper can
+still hold the lock even after writing an ending; an exit code of 0 alone is not
+a handoff acknowledgement.
 For example:
 
 ```json

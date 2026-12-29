@@ -1021,11 +1021,11 @@ func TestUnknownLMStudioBackendMovesProxyBeforeStatusProbe(t *testing.T) {
 }
 
 func TestUnknownCustomBackendStatusFailuresKeepRestoreGated(t *testing.T) {
+	parent, supported := journalFixture(t)
+	if !supported {
+		t.Skip("settings journal unsupported here; the fixture checked the refusal")
+	}
 	synctest.Test(t, func(t *testing.T) {
-		parent, supported := journalFixture(t)
-		if !supported {
-			return // journalFixture verified refusal without mutation.
-		}
 		var logs lockedBuffer
 		previous := slog.Default()
 		writer, flags := log.Writer(), log.Flags()

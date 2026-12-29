@@ -45,7 +45,7 @@ The canonical runtime inventory is
 | `ollama-proxy`            | Broker           | Ollama-compatible proxy and cluster routing |
 | `lmstudio-proxy`          | Broker, optional | LM Studio OpenAI-compatible proxy           |
 | `omlx-proxy`              | Broker, optional | oMLX OpenAI-compatible proxy                |
-| `llamacpp-proxy`              | Broker, optional | llama.cpp OpenAI-compatible proxy                |
+| `llamacpp-proxy`          | Broker, optional | llama.cpp OpenAI-compatible proxy           |
 | `nvpair-node-scanner`     | Broker           | LAN discovery and announcement              |
 | `nvpair-node-info`        | Broker           | Node metadata and telemetry endpoint        |
 | `nvpair-workload-manager` | Broker, optional | Workload replication                        |
@@ -276,8 +276,9 @@ The model hub is Electron-main functionality in `src/electron/model-hub/`:
 ## Inference Demo
 
 The Inference Demo sends a fixed sixty-second burst of synthetic inference
-traffic through the local proxies so job activity is visible on Overview. It is
-the one place Electron launches a non-broker executable.
+traffic through the local proxies so job activity is visible on Overview.
+Besides the [macOS app updater](../../services/nvpair-app-updater/README.md), it
+is where Electron launches a non-broker executable.
 
 - The schedule is built and owned by Electron main
   (`src/electron/inference-demo.ts` and
