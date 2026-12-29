@@ -244,6 +244,13 @@ func (r *updateRun) prepare() error {
 	if !oldRead || !newRead {
 		return r.abort("swap-failed")
 	}
+	// A folder that vanished since the checks reads as empty, which no record may hold.
+	if oldApp == (AppIdentity{}) {
+		return r.unexpectedApp()
+	}
+	if newApp == (AppIdentity{}) {
+		return r.abort("swap-failed")
+	}
 	next.OldApp, next.NewApp = oldApp, newApp
 	if err := r.save(next); err != nil {
 		return err

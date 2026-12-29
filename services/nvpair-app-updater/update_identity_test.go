@@ -130,3 +130,38 @@ func TestUpdateAndUndoRecordBothFolders(t *testing.T) {
 		})
 	}
 }
+
+func TestAppGoneBeforeIdentitiesAreRecorded(t *testing.T) {
+	for _, gone := range []string{"staged", "installed"} {
+		t.Run(gone, func(t *testing.T) {
+			f, u := newUpdateFixture(t)
+			path := f.staged()
+			if gone == "installed" {
+				path = f.app
+			}
+			removed := false
+			f.point = func(p string) {
+				if p != "after backup" {
+					return
+				}
+				removed = true
+				if err := os.RemoveAll(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.run(u)
+			if !removed {
+				t.Fatal("the backup checkpoint was never reached")
+			}
+			if gone == "staged" {
+				f.expectEnding("aborted", "swap-failed")
+				f.actions("open-old")
+				assertFile(t, f.app, "version", f.record.FromVersion, 0o600)
+				return
+			}
+			f.expectEnding("needs-attention", "unexpected-app")
+			f.actions()
+			assertFile(t, f.staged(), "version", f.record.ToVersion, 0o600)
+		})
+	}
+}
