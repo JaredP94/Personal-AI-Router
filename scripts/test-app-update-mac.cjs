@@ -108,8 +108,10 @@ function ps() {
         return m && Number(m[2]) === uid ? [{ pid: Number(m[1]), status: m[3], cmd: m[4] }] : []
     })
 }
-const mains = () => ps().filter(p => p.cmd === appBin || p.cmd.startsWith(`${appBin} `))
-const helpers = () => ps().filter(p => ['run', 'resume'].some(c => p.cmd === `${helper} ${c} --data-dir ${data}`))
+const isMain = p => p.cmd === appBin || p.cmd.startsWith(`${appBin} `)
+const isHelper = p => ['run', 'resume'].some(c => p.cmd === `${helper} ${c} --data-dir ${data}`)
+const mains = () => ps().filter(isMain)
+const helpers = () => ps().filter(isHelper)
 function send(p, signal) {
     if (!ps().some(x => x.pid === p.pid && x.cmd === p.cmd)) return false
     try { process.kill(p.pid, signal); return true } catch (e) { if (e.code === 'ESRCH') return false; throw e }
@@ -684,19 +686,27 @@ async function verify(saved) {
     equal(Boolean(saved?.pending), true, 'prepare was completed')
     equal(saved.caseName, caseName, 'prepared case identity')
     equal(boot() !== saved.boot, true, 'new macOS boot session')
+    // Read the journal first: a login launch between reads can only make the
+    // process snapshot more permissive, not pair an advanced step with stale
+    // evidence that nothing was running. Count both kinds from the same ps.
     const current = record()
     equal(current?.id, saved.id, 'durable journal identity')
-    const autoRestore = caseName === 'power-confirming'
-    if (autoRestore) {
-        if (!['confirming', 'confirmed'].includes(current?.step)) {
-            throw new Error(`durable prepared step: expected confirming or confirmed; actual ${current?.step ?? 'absent'}`)
-        }
-    } else {
+    const running = ps()
+    const mainCount = running.filter(isMain).length
+    const helperCount = running.filter(isHelper).length
+    if (caseName === 'reboot') {
         equal(current?.step, saved.target, 'durable prepared step')
-        equal(mains().length, 0, 'PAIR not prematurely opened')
-        equal(helpers().length, 0, 'no helper survived reboot')
+        equal(mainCount, 0, 'PAIR not prematurely opened')
+        equal(helperCount, 0, 'no helper survived reboot')
+    } else if (mainCount === 0 && helperCount === 0) {
+        equal(current?.step, saved.target, 'durable prepared step without a running PAIR or helper')
+    } else {
+        const allowed = caseName === 'power-swapping' ? ['swapping', 'opening', 'confirming', 'confirmed'] : ['confirming', 'confirmed']
+        if (!allowed.includes(current?.step)) {
+            throw new Error(`durable prepared step: expected ${allowed.join(' or ')}; actual ${current?.step ?? 'absent'}`)
+        }
     }
-    if (autoRestore && mains().length) {
+    if (mainCount > 0) {
         console.log(`OPEN ${caseName}: PAIR already opened by macOS`)
     } else {
         // Plain open (without -n) lets LaunchServices reuse an instance if
