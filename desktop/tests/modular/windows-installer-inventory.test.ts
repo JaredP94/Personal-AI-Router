@@ -10,7 +10,7 @@ const services = path.join(process.cwd(), '..', 'services')
 function active(file: string): string {
     return readFileSync(file, 'utf8')
         .split('\n')
-        .filter((line) => !/^\s*[;#]/.test(line))
+        .filter(line => !/^\s*[;#]/.test(line))
         .join('\n')
 }
 
@@ -18,7 +18,7 @@ const script = active(path.join(services, 'installer/nvpair-setup.nsi'))
 const desktopScript = active(path.join(process.cwd(), 'scripts/build/installer.nsh'))
 
 function listed(source: string, pattern: RegExp): string[] {
-    return Array.from(source.matchAll(pattern), (match) => match[1]).sort()
+    return Array.from(source.matchAll(pattern), match => match[1]).sort()
 }
 
 const manifest: { components: Record<string, string> } = JSON.parse(
@@ -39,6 +39,8 @@ describe('the Windows service installer', () => {
 describe('the Windows desktop installer', () => {
     it('stops every executable in versions.json', () => {
         const macro = /!macro pairCloseRunningProcesses\b([\s\S]*?)!macroend/.exec(desktopScript)
-        expect(listed(macro?.[1] ?? '', /taskkill \/F \/T \/IM "([a-z-]+)\.exe"/g)).toEqual(executables)
+        expect(listed(macro?.[1] ?? '', /taskkill \/F \/T \/IM "([a-z-]+)\.exe"/g)).toEqual(
+            executables
+        )
     })
 })
