@@ -160,8 +160,8 @@ describe('overview window reveal', () => {
         expect(next.focus).not.toHaveBeenCalled()
     })
 
-    it.each(['cancelled', 'failed'])(
-        'delivers commands after a %s main-frame navigation',
+    it.each(['cancelled', 'aborted', 'failed subframe'])(
+        'delivers commands after a %s navigation',
         outcome => {
             const { webContents } = openOverview()
             markOverviewReady(webContents.id)
@@ -176,7 +176,15 @@ describe('overview window reveal', () => {
                 webContents.emit('will-navigate', { preventDefault }, url)
                 expect(preventDefault).toHaveBeenCalledOnce()
             } else {
-                webContents.emit('did-fail-load', {}, -2, 'ERR_FAILED', url, true)
+                const aborted = outcome === 'aborted'
+                webContents.emit(
+                    'did-fail-load',
+                    {},
+                    aborted ? -3 : -2,
+                    aborted ? 'ERR_ABORTED' : 'ERR_FAILED',
+                    url,
+                    aborted
+                )
             }
             const message: OverviewMessage = {
                 id: 'failed-navigation',
@@ -198,6 +206,36 @@ describe('overview window reveal', () => {
             }
         }
     )
+
+    it('queues a notice after a main-frame error until the next page reports ready', () => {
+        const { webContents } = openOverview()
+        markOverviewReady(webContents.id)
+        const url = 'file:///index.html'
+        // The error page replaces Overview without a did-navigate event.
+        webContents.emit('did-fail-load', {}, -2, 'ERR_FAILED', url, true)
+        const message: OverviewMessage = {
+            id: 'after-main-frame-error',
+            kind: 'update',
+            title: 'Update',
+            body: 'Done.'
+        }
+        const delivered = vi.fn()
+        try {
+            showOverviewMessage(message, delivered)
+            expect(webContents.send).not.toHaveBeenCalled()
+            expect(delivered).not.toHaveBeenCalled()
+            webContents.emit('did-navigate', {}, url, 200, 'OK')
+            markOverviewReady(webContents.id)
+            markOverviewReady(webContents.id)
+            expect(webContents.send).toHaveBeenCalledExactlyOnceWith('overview:command', {
+                type: 'message',
+                message
+            })
+            expect(delivered).toHaveBeenCalledOnce()
+        } finally {
+            markOverviewReady(webContents.id)
+        }
+    })
 
     it('queues commands after reload commits and stays ready after load completion', () => {
         const { webContents } = openOverview()

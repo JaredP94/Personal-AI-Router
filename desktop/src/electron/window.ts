@@ -161,13 +161,14 @@ function guardExternalNavigation(window: BrowserWindow): void {
  * benign navigation cancel, and subframe failures are not the gray-window cause,
  * so both are filtered out.
  */
-function attachWebContentsDiagnostics(window: BrowserWindow): void {
+function attachWebContentsDiagnostics(window: BrowserWindow, onMainFrameError?: () => void): void {
     const { webContents } = window
 
     webContents.on(
         'did-fail-load',
         (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
             if (!isMainFrame || errorCode === -3) return
+            onMainFrameError?.()
             log.error({
                 sublevel: 'renderer-load',
                 message: `Renderer failed to load: ${errorDescription || 'unknown'} (${errorCode})`,
@@ -367,7 +368,8 @@ export function createOverviewWindow(): void {
 
     revealWhenReady(window, 'overview', load)
     guardExternalNavigation(window)
-    attachWebContentsDiagnostics(window)
+    // Chromium can replace Overview with an error page without did-navigate.
+    attachWebContentsDiagnostics(window, resetReady)
     attachMaximizedStateForwarding(window)
 
     load()
