@@ -8,6 +8,7 @@ import path from 'path'
 import { app } from 'electron'
 import log from 'electron-log'
 import { type MacRelease, MacUpdateError } from '@/electron/updater/mac-download'
+import { requireSafeUpdateDir, updateDir } from '@/electron/updater/mac-update-files'
 import type { JsonValue } from '@/electron/service-bridge/json-rpc-subprocess'
 import { APP_EXECUTABLE_NAME, APP_ID } from '@/shared/constants/app'
 import { systemErrorCode } from '@/electron/updater/system-error-code'
@@ -155,12 +156,15 @@ export async function checkMacInstall(host: StageHost, release: MacRelease): Pro
 }
 
 /** The recorded id, empty without a record, null if it can't be told. */
-async function recordedStageId(host: StageHost, updateDir: string): Promise<string | null> {
+async function recordedStageId(host: StageHost): Promise<string | null> {
+    let directory: string
     try {
-        const directory = await entryAt(updateDir)
-        if (!directory) return ''
-        if (!directory.isDirectory()) return null
-        const file = path.join(updateDir, 'record.json')
+        directory = requireSafeUpdateDir(host.dataDir)
+    } catch (err) {
+        return systemErrorCode(err) === 'ENOENT' ? '' : null
+    }
+    try {
+        const file = path.join(directory, 'record.json')
         const stat = await entryAt(file)
         if (!stat) return ''
         if (!stat.isFile()) return null
@@ -181,7 +185,7 @@ const remove = async (host: StageHost, target: string): Promise<void> => {
 
 /** Deletes staged copies of ours that no update refers to any more. */
 async function removeLeftovers(host: StageHost, requestedId: string): Promise<void> {
-    const updateDir = path.join(host.dataDir, 'app-update')
+    const directory = updateDir(host.dataDir)
     try {
         for (const name of await fs.promises.readdir(host.applicationsDir)) {
             const id = STAGED_NAME.exec(name)?.[1]
@@ -190,12 +194,12 @@ async function removeLeftovers(host: StageHost, requestedId: string): Promise<vo
             const stat = await entryAt(target)
             if (!stat?.isDirectory() || stat.uid !== host.uid) continue
             // Recheck both protections before each removal; earlier removals can take time.
-            const recordId = await recordedStageId(host, updateDir)
+            const recordId = await recordedStageId(host)
             if (recordId === null) {
                 log.warn('[mac-stage] Kept leftover copies: the update record cannot be read')
                 return
             }
-            if (id === recordId || (await entryAt(path.join(updateDir, id)))) continue
+            if (id === recordId || (await entryAt(path.join(directory, id)))) continue
             await remove(host, target).catch(err =>
                 log.warn(`[mac-stage] Could not delete the leftover copy: ${systemErrorCode(err)}`)
             )

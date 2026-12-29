@@ -704,6 +704,20 @@ describe('copies left by earlier updates', () => {
         }
     )
 
+    it.skipIf(process.getuid === undefined)(
+        'keeps leftovers without reading a group-writable app-update',
+        async () => {
+            makeApp(staged(OLD))
+            record(named(OTHER))
+            fs.chmodSync(update(), 0o720)
+            const readFile = vi.spyOn(fs.promises, 'readFile')
+            await stage()
+            expect(readFile.mock.calls.map(([file]) => file)).not.toContain(update('record.json'))
+            expect(fs.existsSync(staged(OLD))).toBe(true)
+            expect(ran('rm')).toEqual([])
+        }
+    )
+
     it('deletes nothing when the record cannot be read', async () => {
         makeApp(staged(OLD))
         fs.mkdirSync(update('record.json'), { recursive: true })

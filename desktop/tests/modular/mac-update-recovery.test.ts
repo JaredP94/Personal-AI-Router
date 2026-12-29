@@ -13,6 +13,7 @@ import {
 } from '@/electron/updater/mac-recovery'
 import { requiredWorkers, workersReady } from '@/electron/updater/mac-install'
 import type { WorkerStatus } from '@/shared/types/workers'
+import type { OverviewMessage } from '@/shared/types/overview'
 
 const mocks = vi.hoisted(() => ({
     data: '',
@@ -20,7 +21,7 @@ const mocks = vi.hoisted(() => ({
     packaged: true,
     pgrep: vi.fn(),
     spawn: vi.fn(),
-    overview: vi.fn()
+    overview: vi.fn((_message: OverviewMessage, delivered?: () => void) => delivered?.())
 }))
 vi.mock('electron', () => ({
     app: {
@@ -51,8 +52,22 @@ const record = (step: string, reason = '', updateId = id) => ({
     stagedApp: `/Applications/.PAIR-update-${updateId}.app`,
     requiredWorkers: [...fixed, 'scheduler']
 })
-const save = (step: string, reason = '', updateId = id) =>
+function setRecordAge(ms: number): void {
+    const time = new Date(Date.now() - ms)
+    fs.utimesSync(journal('record.json'), time, time)
+}
+const save = (step: string, reason = '', updateId = id): void => {
     fs.writeFileSync(journal('record.json'), JSON.stringify(record(step, reason, updateId)))
+    setRecordAge(1_000)
+}
+const noMatch = () => {
+    throw Object.assign(new Error('no matches'), { status: 1 })
+}
+const timedOut = () => {
+    throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })
+}
+const attentionBody =
+    "An update didn't finish. The previous app and settings are still on this Mac. See Known issues."
 const handle = () => handleUnfinishedUpdate(mocks.data, mocks.version)
 const read = (name: string) => JSON.parse(fs.readFileSync(journal(name), 'utf8'))
 const running = (name: string, state: WorkerStatus['state'] = 'running'): WorkerStatus => ({
@@ -80,9 +95,8 @@ beforeEach(() => {
     mocks.data = fs.mkdtempSync(path.join(os.tmpdir(), 'pair-recovery-['))
     mocks.packaged = true
     mocks.version = '1.4.1'
-    mocks.pgrep.mockImplementation(() => {
-        throw new Error('no matches')
-    })
+    mocks.pgrep.mockImplementation(noMatch)
+    mocks.overview.mockImplementation((_message, delivered) => delivered?.())
     mocks.spawn.mockImplementation(() =>
         Object.assign(new EventEmitter(), { pid: 42, unref: vi.fn() })
     )
@@ -117,6 +131,7 @@ describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () =>
         { step: 'invalid' },
         { reason: 'invalid' },
         { fromVersion: '01.4.0' },
+        { fromVersion: '1.4.1' },
         { toVersion: '1.4.1\n' },
         { installedApp: '/tmp/PAIR.app' },
         { stagedApp: '/tmp/new.app' },
@@ -194,7 +209,7 @@ describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () =>
                 '-f',
                 `^${helper().replace('[', '\\[')} (run|resume) --data-dir ${mocks.data.replace('[', '\\[')}$`
             ],
-            expect.objectContaining({ timeout: 1_000 })
+            expect.objectContaining({ timeout: 2_000 })
         )
         expect(mocks.spawn).not.toHaveBeenCalled()
         expect(fs.existsSync(journal('handoff.json'))).toBe(false)
@@ -208,6 +223,82 @@ describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () =>
         expect(mocks.spawn).not.toHaveBeenCalled()
     })
 
+    it.each([
+        ['timeout', timedOut],
+        [
+            'other exit code',
+            () => {
+                throw Object.assign(new Error('could not check'), { status: 2 })
+            }
+        ],
+        [
+            'could not start',
+            () => {
+                throw Object.assign(new Error('could not start'), { code: 'ENOENT' })
+            }
+        ],
+        ['successful command without a match', () => '']
+    ])(
+        'tries twice and exits without marking or resuming a recent restore on %s',
+        (_name, probe) => {
+            save('undo-restoring')
+            fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id: other }))
+            mocks.pgrep.mockImplementation(probe)
+            expect(handle()).toBe('exit')
+            expect(mocks.pgrep).toHaveBeenCalledTimes(2)
+            expect(read('handoff.json')).toEqual({ id: other })
+            expect(mocks.spawn).not.toHaveBeenCalled()
+        }
+    )
+
+    it('does not admit startup during an inconclusive recent restore with a spent handoff', () => {
+        save('undo-restoring')
+        setRecordAge(599_000)
+        fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id }))
+        mocks.pgrep.mockImplementation(timedOut)
+        expect(handle()).toBe('exit')
+        expect(mocks.spawn).not.toHaveBeenCalled()
+    })
+
+    it.each([600_000, -60_000])(
+        'escapes an inconclusive probe when the record age is %dms',
+        age => {
+            save('undo-restoring')
+            setRecordAge(age)
+            fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id }))
+            mocks.pgrep.mockImplementation(timedOut)
+            expect(handle()).toBe('continue')
+            expect(mocks.pgrep).toHaveBeenCalledTimes(2)
+            expect(mocks.spawn).not.toHaveBeenCalled()
+        }
+    )
+
+    it('honors a definitive no match on the retry and hands off', () => {
+        save('undo-restoring')
+        mocks.pgrep.mockImplementationOnce(timedOut)
+        expect(handle()).toBe('exit')
+        expect(mocks.pgrep).toHaveBeenCalledTimes(2)
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+        expect(read('handoff.json')).toEqual({ id })
+    })
+
+    it('does not write a handoff if the retry finds the helper', () => {
+        save('undo-restoring')
+        mocks.pgrep.mockImplementationOnce(timedOut).mockReturnValueOnce('142\n')
+        expect(handle()).toBe('exit')
+        expect(mocks.pgrep).toHaveBeenCalledTimes(2)
+        expect(mocks.spawn).not.toHaveBeenCalled()
+        expect(fs.existsSync(journal('handoff.json'))).toBe(false)
+    })
+
+    it('accepts an owned non-writable directory and restores mode 0700 when writing', () => {
+        save('swapping')
+        fs.chmodSync(journal(), 0o755)
+        expect(handle()).toBe('exit')
+        expect(fs.statSync(journal()).mode & 0o777).toBe(0o700)
+        expect(read('handoff.json')).toEqual({ id })
+    })
+
     it('uses a new handoff for a different ID', () => {
         save('swapping')
         fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id: other }))
@@ -215,18 +306,82 @@ describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () =>
         expect(read('handoff.json')).toEqual({ id })
     })
 
-    it('recreates a missing helper from the running app before resuming', () => {
+    it.each(['link', 'foreign', 'group-writable', 'other-writable'])(
+        'ignores an unsafe %s app-update directory',
+        kind => {
+            save('confirming')
+            const getuid = process.getuid
+            if (kind === 'link') {
+                const elsewhere = path.join(mocks.data, 'elsewhere')
+                fs.renameSync(journal(), elsewhere)
+                fs.symlinkSync(elsewhere, journal(), 'junction')
+            } else if (kind === 'foreign') {
+                const foreign = fs.statSync(journal()).uid + 1
+                process.getuid = () => foreign
+            } else {
+                fs.chmodSync(journal(), kind === 'group-writable' ? 0o720 : 0o702)
+            }
+            const open = vi.spyOn(fs, 'openSync')
+            try {
+                expect(handle()).toBe('continue')
+            } finally {
+                process.getuid = getuid
+            }
+            expect(open).not.toHaveBeenCalled()
+            expect(mocks.spawn).not.toHaveBeenCalled()
+        }
+    )
+
+    it.each([
+        'missing',
+        'non-executable',
+        'group-writable',
+        'other-writable',
+        'hard link',
+        'symbolic link',
+        'foreign',
+        'directory'
+    ])('recreates a %s helper from the running app before resuming', kind => {
         save('confirming')
-        fs.rmSync(helper())
+        if (kind === 'missing') fs.rmSync(helper())
+        if (kind === 'non-executable') fs.chmodSync(helper(), 0o600)
+        if (kind === 'group-writable') fs.chmodSync(helper(), 0o720)
+        if (kind === 'other-writable') fs.chmodSync(helper(), 0o702)
+        if (kind === 'hard link') fs.linkSync(helper(), path.join(mocks.data, 'original'))
+        if (kind === 'symbolic link') {
+            const original = path.join(mocks.data, 'original')
+            fs.renameSync(helper(), original)
+            fs.symlinkSync(original, helper())
+        }
+        if (kind === 'foreign') {
+            const dir = fs.lstatSync(journal())
+            const entry = fs.lstatSync(helper())
+            vi.spyOn(fs, 'lstatSync')
+                .mockReturnValueOnce(dir)
+                .mockReturnValueOnce(dir)
+                .mockReturnValueOnce(Object.assign(entry, { uid: entry.uid + 1 }))
+        }
+        if (kind === 'directory') {
+            fs.rmSync(helper())
+            fs.mkdirSync(helper())
+        }
         const resources = path.join(mocks.data, 'PAIR.app', 'Contents', 'Resources')
         const cliBin = path.join(resources, 'cli-bin')
         fs.mkdirSync(cliBin, { recursive: true })
         fs.writeFileSync(path.join(cliBin, 'nvpair-app-updater'), 'running helper bytes')
         Object.defineProperty(process, 'resourcesPath', { value: resources, configurable: true })
+        let executed = ''
+        mocks.spawn.mockImplementationOnce(() => {
+            executed = fs.readFileSync(helper(), 'utf8')
+            return Object.assign(new EventEmitter(), { pid: 42, unref: vi.fn() })
+        })
         expect(handle()).toBe('continue')
-        expect(fs.readFileSync(helper(), 'utf8')).toBe('running helper bytes')
-        expect(fs.statSync(helper()).mode & 0o777).toBe(0o700)
         expect(mocks.spawn).toHaveBeenCalledOnce()
+        expect(executed).toBe('running helper bytes')
+        expect(fs.lstatSync(helper()).mode & 0o777).toBe(0o700)
+        expect(fs.lstatSync(helper()).nlink).toBe(1)
+        if (kind.endsWith(' link'))
+            expect(fs.readFileSync(path.join(mocks.data, 'original'), 'utf8')).toBe('helper bytes')
     })
 
     it('reports needs-attention once if the resume cannot be started', () => {
@@ -238,10 +393,11 @@ describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () =>
         expect(mocks.overview).toHaveBeenCalledOnce()
         expect(mocks.overview).toHaveBeenCalledWith(
             expect.objectContaining({
-                body: "An update didn't finish. The previous app and settings are still on this Mac. See Known issues."
-            })
+                body: attentionBody
+            }),
+            expect.any(Function)
         )
-        expect(read('acknowledged.json')).toEqual({ id })
+        expect(read('acknowledged.json')).toEqual({ id, unfinished: true })
         expect(read('record.json').step).toBe('swapping')
     })
 })
@@ -354,6 +510,19 @@ describe.skipIf(platformDescriptor?.value === 'win32')('workers and confirmation
         await confirming
     })
 
+    it.each([119_999, 120_000])(
+        'checks the deadline after a healthy read completing at %dms',
+        async duration => {
+            save('confirming')
+            const response = Promise.withResolvers<WorkerStatus[]>()
+            const confirming = confirmUpdateWhenHealthy(() => response.promise)
+            await vi.advanceTimersByTimeAsync(duration)
+            response.resolve(healthy())
+            await confirming
+            expect(fs.existsSync(journal('confirmed.json'))).toBe(duration < 120_000)
+        }
+    )
+
     it('checks the record again after reading healthy workers', async () => {
         save('confirming')
         const check = vi.fn(async () => {
@@ -384,7 +553,10 @@ describe.skipIf(platformDescriptor?.value === 'win32')('update outcome', () => {
         save(step, reason)
         reportUpdateOutcome()
         reportUpdateOutcome()
-        expect(mocks.overview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ body }))
+        expect(mocks.overview).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ body }),
+            expect.any(Function)
+        )
         expect(read('acknowledged.json')).toEqual({ id })
     })
 
@@ -405,12 +577,77 @@ describe.skipIf(platformDescriptor?.value === 'win32')('update outcome', () => {
         expect(mocks.overview).toHaveBeenCalledOnce()
     })
 
-    it('stops looking after five minutes', async () => {
-        save('confirming')
-        reportUpdateOutcome()
-        await vi.advanceTimersByTimeAsync(300_000)
+    it('does not acknowledge a queued notice before delivery, including across a restart', async () => {
+        mocks.overview.mockImplementation(() => {})
         save('confirmed')
+        reportUpdateOutcome()
+        expect(mocks.overview).toHaveBeenCalledOnce()
+        expect(fs.existsSync(journal('acknowledged.json'))).toBe(false)
+        vi.resetModules()
+        const restarted = await vi.importActual<typeof import('@/electron/updater/mac-recovery')>(
+            '@/electron/updater/mac-recovery'
+        )
+        restarted.reportUpdateOutcome()
+        expect(mocks.overview).toHaveBeenCalledTimes(2)
+        expect(fs.existsSync(journal('acknowledged.json'))).toBe(false)
+        mocks.overview.mock.calls[1]?.[1]?.()
+        expect(read('acknowledged.json')).toEqual({ id })
+    })
+
+    it('shows an unfinished notice immediately after a spent handoff and still shows its ending', async () => {
+        save('undo-restoring')
+        fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id }))
+        expect(handle()).toBe('continue')
+        expect(mocks.spawn).not.toHaveBeenCalled()
+        reportUpdateOutcome()
+        expect(mocks.overview).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ body: attentionBody }),
+            expect.any(Function)
+        )
+        expect(read('acknowledged.json')).toEqual({ id, unfinished: true })
+        save('undone', 'not-confirmed')
         await vi.advanceTimersByTimeAsync(1_000)
+        expect(mocks.overview).toHaveBeenCalledTimes(2)
+        expect(mocks.overview).toHaveBeenLastCalledWith(
+            expect.objectContaining({ body: expect.stringContaining('were restored') }),
+            expect.any(Function)
+        )
+        expect(read('acknowledged.json')).toEqual({ id })
+    })
+
+    it.each(['opening', 'confirming'])(
+        'failed resume at %s is quiet until the five-minute limit',
+        async step => {
+            save(step)
+            mocks.spawn.mockReturnValueOnce(Object.assign(new EventEmitter(), { unref: vi.fn() }))
+            expect(handle()).toBe('continue')
+            reportUpdateOutcome()
+            await vi.advanceTimersByTimeAsync(299_999)
+            expect(mocks.overview).not.toHaveBeenCalled()
+            await vi.advanceTimersByTimeAsync(1)
+            expect(mocks.overview).toHaveBeenCalledExactlyOnceWith(
+                expect.objectContaining({ body: attentionBody }),
+                expect.any(Function)
+            )
+            expect(read('acknowledged.json')).toEqual({ id, unfinished: true })
+            save('confirmed')
+            await vi.advanceTimersByTimeAsync(1_000)
+            expect(mocks.overview).toHaveBeenCalledOnce()
+        }
+    )
+
+    it('reports a terminal change even just before the five-minute limit instead of attention', async () => {
+        save('confirming')
+        fs.writeFileSync(journal('acknowledged.json'), JSON.stringify({ id, unfinished: true }))
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(299_999)
         expect(mocks.overview).not.toHaveBeenCalled()
+        save('confirmed')
+        await vi.advanceTimersByTimeAsync(1)
+        expect(mocks.overview).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ body: 'PAIR was updated to 1.4.1.' }),
+            expect.any(Function)
+        )
+        expect(read('acknowledged.json')).toEqual({ id })
     })
 })

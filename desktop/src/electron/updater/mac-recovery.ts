@@ -11,28 +11,30 @@ import { workersReady } from '@/electron/updater/mac-install'
 import {
     type MacUpdateRecord,
     INSTALLED_APP,
-    copyUpdateHelper,
     helperPath,
     macUpdateEnabled,
     markerMatches,
     readUpdateRecord,
+    requireSafeUpdateDir,
     spawnUpdateHelper,
     updateConfirmable,
     updateEnded,
     writeUpdateMarker
 } from '@/electron/updater/mac-update-files'
-import { systemErrorCode } from '@/electron/updater/system-error-code'
 import type { WorkerStatus } from '@/shared/types/workers'
 import { APP_EXECUTABLE_NAME } from '@/shared/constants/app'
 
 export type StartupAction = 'continue' | 'exit'
 const CONFIRM_WAIT_MS = 120_000
 const OUTCOME_WAIT_MS = 300_000
+const HELPER_PROBE_TIMEOUT_MS = 2_000
+const RECENT_RECORD_MS = 600_000
 const NEEDS_ATTENTION =
     "An update didn't finish. The previous app and settings are still on this Mac. See Known issues."
 const resumed = new Set<string>()
 const attention = new Set<string>()
-const shown = new Set<string>()
+const queued = new Set<string>()
+const following = new Set<string>()
 const keyFor = (dir: string, id: string): string => path.join(dir, id)
 const recoveryEnabled = (): boolean => macUpdateEnabled() && process.arch === 'arm64'
 
@@ -46,19 +48,35 @@ function readRecord(dataDir: string): MacUpdateRecord | null {
 
 const escapeERE = (value: string): string => value.replace(/[\\.^$*+?()[\]{}|]/g, '\\$&')
 
-function liveHelper(dataDir: string): boolean {
+type HelperStatus = 'alive' | 'none' | 'unknown'
+
+function liveHelper(dataDir: string): HelperStatus {
     const uid = process.getuid?.()
-    if (uid === undefined) return false
+    if (uid === undefined) return 'unknown'
     // Same exact argv and real/effective user check as the uninstaller.
     const pattern = `^${escapeERE(helperPath(dataDir))} (run|resume) --data-dir ${escapeERE(dataDir)}$`
     try {
-        return (
-            execFileSync('/usr/bin/pgrep', ['-U', String(uid), '-u', String(uid), '-f', pattern], {
+        const output = execFileSync(
+            '/usr/bin/pgrep',
+            ['-U', String(uid), '-u', String(uid), '-f', pattern],
+            {
                 encoding: 'utf8',
-                timeout: 1_000,
+                timeout: HELPER_PROBE_TIMEOUT_MS,
+                killSignal: 'SIGKILL',
                 stdio: ['ignore', 'pipe', 'ignore']
-            }).trim() !== ''
+            }
         )
+        return output.trim() === '' ? 'unknown' : 'alive'
+    } catch (err) {
+        return err instanceof Error && 'status' in err && err.status === 1 ? 'none' : 'unknown'
+    }
+}
+
+function recordIsRecent(dataDir: string): boolean {
+    try {
+        const record = fs.lstatSync(path.join(requireSafeUpdateDir(dataDir), 'record.json'))
+        const age = Date.now() - record.mtimeMs
+        return record.isFile() && age >= 0 && age < RECENT_RECORD_MS
     } catch {
         return false
     }
@@ -66,13 +84,6 @@ function liveHelper(dataDir: string): boolean {
 
 function resume(dataDir: string): boolean {
     try {
-        try {
-            if (!fs.lstatSync(helperPath(dataDir)).isFile())
-                throw new Error('Not a plain helper file')
-        } catch (err) {
-            if (systemErrorCode(err) !== 'ENOENT') throw err
-            copyUpdateHelper(dataDir, path.resolve(process.resourcesPath, '../..'))
-        }
         const child = spawnUpdateHelper(dataDir, 'resume')
         child.on('error', () => log.warn('[updater] Could not start update recovery'))
         // Node supplies pid only when the underlying spawn succeeded. Startup
@@ -94,11 +105,13 @@ export function handleUnfinishedUpdate(dataDir: string, _runningVersion: string)
     if (updateConfirmable(record)) {
         if (!resumed.has(key)) {
             resumed.add(key)
-            if (!resume(dataDir)) attention.add(key)
+            resume(dataDir)
         }
         return 'continue'
     }
-    if (liveHelper(dataDir)) return 'exit'
+    const firstProbe = liveHelper(dataDir)
+    const helper = firstProbe === 'unknown' ? liveHelper(dataDir) : firstProbe
+    if (helper === 'alive' || (helper === 'unknown' && recordIsRecent(dataDir))) return 'exit'
     if (!markerMatches(dataDir, 'handoff.json', record.id)) {
         try {
             writeUpdateMarker(dataDir, 'handoff.json', { id: record.id })
@@ -113,7 +126,7 @@ export function handleUnfinishedUpdate(dataDir: string, _runningVersion: string)
 
 const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
-/** Start only once the connector has initialized successfully. */
+/** Start once initial connector startup settles. The reader supplies only connected snapshots. */
 export async function confirmUpdateWhenHealthy(
     readWorkers: () => Promise<WorkerStatus[]>
 ): Promise<void> {
@@ -185,26 +198,46 @@ export function reportUpdateOutcome(): void {
     if (!initial) return
     const { id } = initial
     const key = keyFor(dir, id)
+    if (following.has(key)) return
+    following.add(key)
     const deadline = performance.now() + OUTCOME_WAIT_MS
-    const follow = (record: MacUpdateRecord | null): void => {
-        if (shown.has(key) || markerMatches(dir, 'acknowledged.json', id)) return
-        if (record?.id === id && (updateEnded(record) || attention.has(key))) {
-            showOverviewMessage({
-                id: `app-update:${id}`,
-                kind: 'update',
-                title: 'Application update',
-                body: outcome(record)
-            })
-            shown.add(key)
-            try {
-                writeUpdateMarker(dir, 'acknowledged.json', { id })
-            } catch {
-                log.warn('[updater] Could not save the update outcome acknowledgment')
+    const acknowledged = (unfinished: boolean): boolean =>
+        markerMatches(dir, 'acknowledged.json', id, undefined, unfinished)
+    const notify = (body: string, unfinished: boolean): void => {
+        const messageId = `app-update:${id}${unfinished ? ':unfinished' : ''}`
+        const notice = path.join(dir, messageId)
+        if (queued.has(notice) || acknowledged(false) || (unfinished && acknowledged(true))) return
+        queued.add(notice)
+        showOverviewMessage(
+            { id: messageId, kind: 'update', title: 'Application update', body },
+            () => {
+                if (unfinished && acknowledged(false)) return
+                try {
+                    writeUpdateMarker(
+                        dir,
+                        'acknowledged.json',
+                        unfinished ? { id, unfinished: true } : { id }
+                    )
+                } catch {
+                    log.warn('[updater] Could not save the update outcome acknowledgment')
+                }
             }
-        } else if ((!record || record.id === id) && performance.now() + 1_000 <= deadline) {
-            setTimeout(() => {
-                if (performance.now() <= deadline) follow(readRecord(dir))
-            }, 1_000).unref()
+        )
+    }
+    const follow = (record: MacUpdateRecord | null): void => {
+        const remaining = deadline - performance.now()
+        if (acknowledged(false) || (record && record.id !== id)) {
+            following.delete(key)
+        } else if (record && updateEnded(record)) {
+            following.delete(key)
+            notify(outcome(record), false)
+        } else {
+            if (record && (attention.has(key) || remaining <= 0)) notify(NEEDS_ATTENTION, true)
+            if (remaining > 0) {
+                setTimeout(() => follow(readRecord(dir)), Math.min(1_000, remaining)).unref()
+            } else {
+                following.delete(key)
+            }
         }
     }
     follow(initial)

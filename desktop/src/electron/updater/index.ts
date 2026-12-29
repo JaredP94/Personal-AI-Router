@@ -68,6 +68,9 @@ let macRelease: MacRelease | null = null
 let readyRelease: MacRelease | null = null
 let macDownloading = false
 let macInstalling = false
+let macCheck: { overtaken: boolean } | null = null
+const ignoreCheckEvent = (): boolean =>
+    macInstalling || macDownloading || macCheck?.overtaken === true
 /** A cache check's result counts only if no event, download or install followed. */
 let macGeneration = 0
 let macCacheCheck: Promise<void> = Promise.resolve()
@@ -125,6 +128,7 @@ async function downloadMac(): Promise<void> {
     const release = macRelease
     if (!release) return
     macDownloading = true
+    if (macCheck) macCheck.overtaken = true
     macGeneration++
     try {
         await checkMacLocation(macStageHost())
@@ -233,13 +237,9 @@ function startPeriodicUpdateCheck(): void {
     if (periodicCheckTimer) return
 
     periodicCheckTimer = setInterval(() => {
-        // Never clobber an in-progress or ready-to-install state.
-        if (
-            status.phase === 'checking' ||
-            status.phase === 'downloading' ||
-            status.phase === 'installing' ||
-            status.phase === 'downloaded'
-        ) {
+        // checkForUpdates owns the Mac install/download guards. Additionally,
+        // background checks skip ready downloads and checks already in progress.
+        if (['checking', 'downloading', 'downloaded'].includes(status.phase)) {
             return
         }
         void checkForUpdates()
@@ -293,12 +293,12 @@ export function initializeUpdater(): void {
     }
 
     autoUpdater.on('checking-for-update', () => {
-        if (macInstalling) return
+        if (ignoreCheckEvent()) return
         macGeneration++
         setStatus({ phase: 'checking', error: null })
     })
     autoUpdater.on('update-available', info => {
-        if (macInstalling) return
+        if (ignoreCheckEvent()) return
         macGeneration++
         activeUpdateOperation = null
         if (process.platform === 'darwin') {
@@ -316,7 +316,7 @@ export function initializeUpdater(): void {
         }
     })
     autoUpdater.on('update-not-available', info => {
-        if (macInstalling) return
+        if (ignoreCheckEvent()) return
         macGeneration++
         macRelease = null
         readyRelease = null
@@ -348,7 +348,7 @@ export function initializeUpdater(): void {
         })
     })
     autoUpdater.on('error', err => {
-        if (macInstalling) return
+        if (ignoreCheckEvent()) return
         macGeneration++
         const operation = activeUpdateOperation ?? 'check'
         failUpdate(err, operation)
@@ -363,13 +363,16 @@ export async function checkForUpdates(): Promise<void> {
         await devMockCheckForUpdates(setStatus, pendingDownloadedVersion)
         return
     }
-    if (!app.isPackaged || macInstalling) return
+    if (!app.isPackaged || macInstalling || macDownloading || macCheck) return
+    if (process.platform === 'darwin') macCheck = { overtaken: false }
     activeUpdateOperation = 'check'
     try {
         await autoUpdater.checkForUpdates()
-        activeUpdateOperation = null
+        if (!ignoreCheckEvent()) activeUpdateOperation = null
     } catch (err) {
-        if (!macInstalling) failUpdate(err, 'check')
+        if (!ignoreCheckEvent()) failUpdate(err, 'check')
+    } finally {
+        macCheck = null
     }
 }
 

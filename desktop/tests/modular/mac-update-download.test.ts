@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
     type MacRelease,
     MacUpdateError,
+    cleanOldMacDmgs,
     downloadMacRelease,
     macReleaseFrom,
     verifiedCachedDmg
@@ -48,6 +49,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
     vi.useRealTimers()
+    vi.restoreAllMocks()
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
     fs.rmSync(path.dirname(dir), { recursive: true, force: true })
@@ -137,7 +139,7 @@ describe('accepts only the expected disk image', () => {
     })
 })
 
-describe('downloads', () => {
+describe.skipIf(process.getuid === undefined)('downloads', () => {
     it('keeps a download that matches', async () => {
         await expect(download()).resolves.toBe(finalPath())
         expect(fs.readFileSync(finalPath()).equals(BODY)).toBe(true)
@@ -338,7 +340,52 @@ describe('downloads', () => {
     })
 })
 
-describe('rechecks a cached file', () => {
+describe.skipIf(process.getuid === undefined)('updates directory containment', () => {
+    it('refuses a linked directory without deleting its partial or starting the request', async () => {
+        fs.renameSync(dir, outside)
+        const partial = path.join(outside, `${NAME}.downloading`)
+        fs.writeFileSync(partial, 'keep')
+        fs.symlinkSync(outside, dir, 'junction')
+        await expectReason(download(), 'download-failed')
+        expect(requests).toEqual([])
+        expect(fs.readFileSync(partial, 'utf8')).toBe('keep')
+        expect(fs.readdirSync(outside)).toEqual([`${NAME}.downloading`])
+    })
+
+    it('neither cleans, verifies nor downloads into a foreign directory', async () => {
+        fs.writeFileSync(finalPath(), BODY)
+        const partial = `${finalPath()}.downloading`
+        fs.writeFileSync(partial, 'keep')
+        const getuid = process.getuid
+        const foreign = fs.statSync(dir).uid + 1
+        process.getuid = () => foreign
+        const { cache, error } = await (async () => {
+            try {
+                cleanOldMacDmgs(dir, '1.4.1')
+                return {
+                    cache: await verifiedCachedDmg(release(), dir),
+                    error: await download().catch(err => err)
+                }
+            } finally {
+                process.getuid = getuid
+            }
+        })()
+        expect(cache).toBeNull()
+        expect(error).toMatchObject({ reason: 'download-failed' })
+        expect(requests).toEqual([])
+        expect(fs.readFileSync(partial, 'utf8')).toBe('keep')
+        expect(fs.readFileSync(finalPath())).toEqual(BODY)
+    })
+
+    it('does not expose a raw system error code in the download error', async () => {
+        vi.spyOn(fs.promises, 'open').mockRejectedValueOnce(
+            Object.assign(new Error('private path'), { code: '/private/path/in-code' })
+        )
+        await expectReason(download(), 'download-failed', 'Download failed: unknown')
+    })
+})
+
+describe.skipIf(process.getuid === undefined)('rechecks a cached file', () => {
     it('accepts a file that still matches', async () => {
         fs.writeFileSync(finalPath(), BODY)
         await expect(verifiedCachedDmg(release(), dir)).resolves.toBe(finalPath())

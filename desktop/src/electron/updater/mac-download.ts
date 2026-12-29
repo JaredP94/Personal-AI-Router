@@ -7,6 +7,7 @@ import http from 'http'
 import https from 'https'
 import path from 'path'
 import type { UpdateInfo } from 'electron-updater'
+import { systemErrorCode } from '@/electron/updater/system-error-code'
 import { isLoopbackHost } from '@/shared/utils/update-feed'
 
 export interface MacRelease {
@@ -46,9 +47,14 @@ const dmgName = (version: string): string => `NVPAIR-Setup-${version}-arm64.dmg`
 
 export const getMacUpdatesDir = (dataDir: string): string => path.join(dataDir, 'updates')
 
+function updatesDirectory(dir: string): 'owned' | 'missing' | 'unsafe' {
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false })
+    if (!stat) return 'missing'
+    return stat.isDirectory() && stat.uid === process.getuid?.() ? 'owned' : 'unsafe'
+}
+
 export function cleanOldMacDmgs(dir: string, pendingVersion: string | null): void {
-    // In particular, never follow a link in place of the updates directory.
-    if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return
+    if (updatesDirectory(dir) !== 'owned') return
     const pending = pendingVersion && VERSION.test(pendingVersion) ? dmgName(pendingVersion) : null
     let failed = false
     for (const name of fs.readdirSync(dir)) {
@@ -185,22 +191,37 @@ export async function downloadMacRelease(
 ): Promise<string> {
     const finalPath = path.join(dir, dmgName(release.version))
     const partPath = `${finalPath}.downloading`
+    const requireDirectory = (): void => {
+        if (updatesDirectory(dir) !== 'owned')
+            throw new MacUpdateError('download-failed', 'Unsafe updates directory')
+    }
+    let beganDownload = false
     try {
-        await fs.promises.mkdir(dir, { recursive: true })
+        if (updatesDirectory(dir) === 'missing') await fs.promises.mkdir(dir, { recursive: true })
+        requireDirectory()
+        beganDownload = true
         await remove(partPath)
+        requireDirectory()
         const file = await fs.promises.open(partPath, 'wx', 0o600)
         try {
             await receive(release, file, onProgress)
         } finally {
             await file.close()
         }
+        requireDirectory()
         await fs.promises.rename(partPath, finalPath)
         return finalPath
     } catch (err) {
-        await remove(partPath).catch(() => {})
+        if (beganDownload) {
+            try {
+                requireDirectory()
+                await remove(partPath)
+            } catch {
+                // The original failure is authoritative; never clean an unsafe directory.
+            }
+        }
         if (err instanceof MacUpdateError) throw err
-        const code = err instanceof Error && 'code' in err ? String(err.code) : 'unknown'
-        throw new MacUpdateError('download-failed', `Download failed: ${code}`)
+        throw new MacUpdateError('download-failed', `Download failed: ${systemErrorCode(err)}`)
     }
 }
 
@@ -208,13 +229,15 @@ export async function downloadMacRelease(
 export async function verifiedCachedDmg(release: MacRelease, dir: string): Promise<string | null> {
     const cached = path.join(dir, dmgName(release.version))
     try {
+        if (updatesDirectory(dir) !== 'owned') return null
         const stat = await fs.promises.lstat(cached)
+        if (updatesDirectory(dir) !== 'owned') return null
         if (stat.isFile() && stat.size === release.size) {
             const hash = createHash('sha512')
             for await (const chunk of fs.createReadStream(cached)) hash.update(chunk)
             if (hash.digest('base64') === release.sha512) return cached
         }
-        await remove(cached)
+        if (updatesDirectory(dir) === 'owned') await remove(cached)
         return null
     } catch {
         return null

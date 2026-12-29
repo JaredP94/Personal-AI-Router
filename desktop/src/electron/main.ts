@@ -22,7 +22,12 @@ import { macPrivilege } from '@/electron/services/mac-privilege-service'
 import { runMacHelperSetup } from '@/electron/services/mac-helper-setup'
 
 import { registerAllIpc } from '@/electron/ipc'
-import { destroyConnector, destroyConnectorSync, initializeConnector } from '@/electron/connector'
+import {
+    destroyConnector,
+    destroyConnectorSync,
+    getConnectorStatus,
+    initializeConnector
+} from '@/electron/connector'
 import { initializeUpdater } from '@/electron/updater'
 import { ensureNvpairOnPath } from '@/electron/nvpair-command'
 import { isAppDataWipeScheduled } from '@/electron/app-data-wipe-orchestrator'
@@ -145,10 +150,16 @@ if (!gotTheLock || exitRequested) {
         // and log controls available instead of an indefinite loading screen.
         try {
             await initializeConnector()
-            void confirmUpdateWhenHealthy(() => getModularSupervisor().readWorkersSnapshot())
         } catch (err) {
             log.error({ sublevel: 'lifecycle', message: `Connector failed: ${err}` })
         }
+        // Initial readiness can time out without releasing the broker. Keep
+        // trying confirmation while it can still become connected.
+        void confirmUpdateWhenHealthy(async () => {
+            if (getConnectorStatus() !== 'connected') return []
+            const workers = await getModularSupervisor().readWorkersSnapshot()
+            return getConnectorStatus() === 'connected' ? workers : []
+        })
 
         // Make `nvpair` reachable from any terminal by generating a launcher for
         // the bundled terminal UI.

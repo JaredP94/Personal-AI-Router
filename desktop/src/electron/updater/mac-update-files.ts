@@ -59,9 +59,36 @@ export const validWorkerName = (name: JsonValue): name is string =>
 export const updateDir = (dataDir: string): string => path.join(dataDir, 'app-update')
 export const helperPath = (dataDir: string): string => path.join(updateDir(dataDir), 'helper')
 
+function safeDirectoryMode(dir: string): number {
+    const stat = fs.lstatSync(dir)
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0)
+        throw new Error('Unsafe update directory')
+    return stat.mode & 0o777
+}
+
+export function requireSafeUpdateDir(dataDir: string): string {
+    const dir = updateDir(dataDir)
+    safeDirectoryMode(dir)
+    return dir
+}
+
 export function spawnUpdateHelper(dataDir: string, command: 'run' | 'resume'): ChildProcess {
     if (!path.isAbsolute(dataDir)) throw new Error('Update data path is not absolute')
-    return spawn(helperPath(dataDir), [command, '--data-dir', dataDir], {
+    requireSafeUpdateDir(dataDir)
+    const helper = helperPath(dataDir)
+    const stat = fs.lstatSync(helper, { throwIfNoEntry: false })
+    if (
+        !stat?.isFile() ||
+        stat.uid !== process.getuid?.() ||
+        stat.nlink !== 1 ||
+        (stat.mode & 0o022) !== 0 ||
+        (stat.mode & 0o100) === 0
+    ) {
+        const bundle =
+            command === 'run' ? INSTALLED_APP : path.resolve(process.resourcesPath, '../..')
+        copyUpdateHelper(dataDir, bundle)
+    }
+    return spawn(helper, [command, '--data-dir', dataDir], {
         detached: true,
         stdio: 'ignore',
         cwd: '/'
@@ -96,6 +123,7 @@ function updateRecord(value: JsonValue): MacUpdateRecord | null {
         !REASONS.includes(reason) ||
         typeof fromVersion !== 'string' ||
         typeof toVersion !== 'string' ||
+        fromVersion === toVersion ||
         fromVersion.length + toVersion.length > MAX_RECORD_SIZE - 4096 ||
         !VERSION.test(fromVersion) ||
         !VERSION.test(toVersion) ||
@@ -120,8 +148,7 @@ function updateRecord(value: JsonValue): MacUpdateRecord | null {
 }
 
 function readJson(dataDir: string, name: string): JsonValue {
-    const dir = updateDir(dataDir)
-    if (!fs.lstatSync(dir).isDirectory()) throw new Error('Not an update directory')
+    const dir = requireSafeUpdateDir(dataDir)
     const fd = fs.openSync(
         path.join(dir, name),
         fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
@@ -159,7 +186,8 @@ export function markerMatches(
     dataDir: string,
     name: string,
     id: string,
-    version?: string
+    version?: string,
+    unfinished?: boolean
 ): boolean {
     try {
         const value = readJson(dataDir, name)
@@ -168,7 +196,8 @@ export function markerMatches(
             typeof value === 'object' &&
             !Array.isArray(value) &&
             value.id === id &&
-            (version === undefined || value.version === version)
+            (version === undefined || value.version === version) &&
+            (unfinished === undefined || (value.unfinished === true) === unfinished)
         )
     } catch {
         return false
@@ -183,10 +212,7 @@ function putFile(dataDir: string, name: string, contents: string | Buffer, mode:
     } catch (err) {
         if (systemErrorCode(err) !== 'EEXIST') throw err
     }
-    const stat = fs.lstatSync(dir)
-    if (!stat.isDirectory() || stat.uid !== process.getuid?.())
-        throw new Error('Unsafe update directory')
-    if ((stat.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700)
+    if (safeDirectoryMode(dir) !== 0o700) fs.chmodSync(dir, 0o700)
     const temp = path.join(dir, `.${name}-${randomBytes(8).toString('hex')}`)
     const fd = fs.openSync(temp, 'wx', mode)
     try {
@@ -197,7 +223,16 @@ function putFile(dataDir: string, name: string, contents: string | Buffer, mode:
         } finally {
             fs.closeSync(fd)
         }
-        fs.renameSync(temp, path.join(dir, name))
+        const destination = path.join(dir, name)
+        if (
+            name === 'helper' &&
+            fs.lstatSync(destination, { throwIfNoEntry: false })?.isDirectory()
+        ) {
+            // A rename cannot overwrite a directory. Move it out of the way
+            // without recursing into or deleting anything it may contain.
+            fs.renameSync(destination, `${temp}.previous`)
+        }
+        fs.renameSync(temp, destination)
         const directory = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
         try {
             fs.fsyncSync(directory)
@@ -212,7 +247,7 @@ function putFile(dataDir: string, name: string, contents: string | Buffer, mode:
 export function writeUpdateMarker(
     dataDir: string,
     name: string,
-    contents: { id: string; version?: string }
+    contents: { id: string; version?: string; unfinished?: true }
 ): void {
     putFile(dataDir, name, JSON.stringify(contents), 0o600)
 }

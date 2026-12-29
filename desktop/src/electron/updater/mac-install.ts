@@ -30,6 +30,7 @@ import type { WorkerStatus } from '@/shared/types/workers'
 
 const FIXED_WORKERS = ['scanner', 'proxy', 'node-info', 'settings']
 const HANDOFF_TIMEOUT_MS = 10_000
+const HELPER_STOP_TIMEOUT_MS = 10_000
 const HANDOFF_POLL_MS = 100
 let installing = false
 
@@ -52,7 +53,14 @@ export function workersReady(required: string[], current: WorkerStatus[]): boole
 const helperFailed = (): MacUpdateError =>
     new MacUpdateError('helper-failed', 'Update handoff failed')
 
+class HelperStillRunning extends MacUpdateError {
+    constructor() {
+        super('helper-failed', 'The installer did not stop after a failed handoff')
+    }
+}
+
 async function awaitHandoff(dataDir: string, id: string): Promise<void> {
+    const deadline = performance.now() + HANDOFF_TIMEOUT_MS
     const child = spawnUpdateHelper(dataDir, 'run')
     let stopped = false
     let spawned = false
@@ -73,32 +81,60 @@ async function awaitHandoff(dataDir: string, id: string): Promise<void> {
         spawned = true
     })
 
+    const hasStopped = (): boolean => stopped || child.exitCode != null || child.signalCode != null
     let poll: ReturnType<typeof setInterval> | undefined
     let timeout: ReturnType<typeof setTimeout> | undefined
     try {
         const ready = await Promise.race([
             new Promise<boolean>(resolve => {
                 poll = setInterval(() => {
-                    if (!spawned || stopped) return
+                    if (!spawned || hasStopped() || performance.now() >= deadline) return
                     try {
                         const record = readUpdateRecord(dataDir)
-                        if (record?.id === id && record.step !== 'prepared') resolve(true)
+                        if (
+                            record?.id === id &&
+                            record.step === 'waiting-for-exit' &&
+                            performance.now() < deadline
+                        )
+                            resolve(true)
                     } catch {
                         // A transient read failure is not a handoff acknowledgment.
                     }
                 }, HANDOFF_POLL_MS)
-                timeout = setTimeout(() => resolve(false), HANDOFF_TIMEOUT_MS)
+                timeout = setTimeout(
+                    () => resolve(false),
+                    Math.max(0, deadline - performance.now())
+                )
             }),
             exited.then(() => false)
         ])
-        if (!ready || stopped) throw helperFailed()
+        if (!ready || hasStopped() || child.pid === undefined) throw helperFailed()
+        // The OS can already know the child is gone before Node delivers 'exit'.
+        if (!process.kill(child.pid, 0)) throw helperFailed()
         child.unref()
     } catch {
-        if (!stopped) {
+        if (!hasStopped()) {
             // Only this detached child, never PAIR or another helper. Do not clean
             // up underneath it: it may still be writing the record.
-            child.kill('SIGKILL')
-            await exited
+            let stopTimer: ReturnType<typeof setTimeout> | undefined
+            try {
+                const stopDeadline = performance.now() + HELPER_STOP_TIMEOUT_MS
+                const timedOut = new Promise<boolean>(resolve => {
+                    stopTimer = setTimeout(() => resolve(false), HELPER_STOP_TIMEOUT_MS)
+                })
+                try {
+                    child.kill('SIGKILL')
+                } catch {
+                    // A failed signal is not proof that the process has stopped.
+                }
+                const reaped = await Promise.race([exited.then(() => true), timedOut])
+                if (!reaped || performance.now() > stopDeadline) {
+                    child.unref()
+                    throw new HelperStillRunning()
+                }
+            } finally {
+                clearTimeout(stopTimer)
+            }
         }
         throw helperFailed()
     } finally {
@@ -114,6 +150,8 @@ export async function installMacUpdate(release: MacRelease): Promise<void> {
     let discardStage: (() => Promise<void>) | undefined
     let writtenAttempt: { dataDir: string; id: string } | undefined
     try {
+        if (process.arch !== 'arm64')
+            throw new MacUpdateError('location', 'Updates need Apple Silicon')
         const host = macStageHost()
         const { dataDir } = host
         const previous = readUpdateRecord(dataDir)
@@ -151,6 +189,7 @@ export async function installMacUpdate(release: MacRelease): Promise<void> {
         })
         await awaitHandoff(dataDir, id)
     } catch (err) {
+        if (err instanceof HelperStillRunning) throw err
         if (writtenAttempt) {
             const { dataDir, id } = writtenAttempt
             try {

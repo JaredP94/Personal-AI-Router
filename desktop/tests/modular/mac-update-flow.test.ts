@@ -151,37 +151,47 @@ const sentDownloaded = (): number =>
 const reaches = (want: string) => vi.waitFor(() => expect(phase()).toBe(want))
 
 // Run with a fresh periodic timer, before the other fake-clock scenarios.
-it('prevents other activity during install and allows retry without another check', async () => {
-    start()
-    offer()
-    await downloadUpdate()
-    let refuse = (): void => {}
-    mocks.install.mockImplementationOnce(
-        () =>
-            new Promise((_resolve, reject) => {
-                refuse = () => reject(new MacUpdateError('terminal-open', 'terminal'))
-            })
-    )
-    const installing = quitAndInstallUpdate()
-    expect(getUpdateStatus()).toMatchObject({ phase: 'installing', error: null })
-    offer('999.0.1') // A check's delayed event cannot clobber an installation either.
-    expect(getUpdateStatus()).toMatchObject({ phase: 'installing', latestVersion: NEXT })
-    await Promise.all([quitAndInstallUpdate(), checkForUpdates(), downloadUpdate()])
-    await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1_000)
-    expect(mocks.check).not.toHaveBeenCalled()
-    expect(mocks.install).toHaveBeenCalledTimes(1)
-    expect(requests).toBe(1)
-    refuse()
-    await installing
-    expect(phase()).toBe('downloaded')
-    mocks.install.mockRejectedValueOnce(new MacUpdateError('terminal-open', 'terminal'))
-    const retry = quitAndInstallUpdate()
-    expect(getUpdateStatus()).toMatchObject({ phase: 'installing', error: null })
-    await retry
-    expect(mocks.install).toHaveBeenCalledTimes(2)
-})
+it.skipIf(process.getuid === undefined)(
+    'suppresses the periodic check during install and permits retry without another check',
+    async () => {
+        start()
+        await vi.advanceTimersByTimeAsync(5_000)
+        expect(mocks.check).toHaveBeenCalledOnce()
+        mocks.check.mockClear()
+        offer()
+        await downloadUpdate()
+        let refuse = (): void => {}
+        mocks.install.mockImplementationOnce(
+            () =>
+                new Promise((_resolve, reject) => {
+                    refuse = () => reject(new MacUpdateError('terminal-open', 'terminal'))
+                })
+        )
+        const installing = quitAndInstallUpdate()
+        expect(getUpdateStatus()).toMatchObject({ phase: 'installing', error: null })
+        offer('999.0.1') // A check's delayed event cannot clobber an installation either.
+        expect(getUpdateStatus()).toMatchObject({ phase: 'installing', latestVersion: NEXT })
+        await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1_000 - 5_000)
+        expect(mocks.check).not.toHaveBeenCalled() // The only attempted check came from the timer.
+        await Promise.all([quitAndInstallUpdate(), checkForUpdates(), downloadUpdate()])
+        expect(mocks.check).not.toHaveBeenCalled()
+        expect(mocks.install).toHaveBeenCalledTimes(1)
+        expect(requests).toBe(1)
+        refuse()
+        await installing
+        expect(phase()).toBe('downloaded')
+        mocks.install.mockRejectedValueOnce(new MacUpdateError('terminal-open', 'terminal'))
+        const retry = quitAndInstallUpdate()
+        expect(getUpdateStatus()).toMatchObject({ phase: 'installing', error: null })
+        await retry
+        expect(mocks.install).toHaveBeenCalledTimes(2)
+        emit('update-not-available', { version: pkg.version })
+        await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1_000)
+        expect(mocks.check).toHaveBeenCalledOnce()
+    }
+)
 
-describe('the cached download at startup', () => {
+describe.skipIf(process.getuid === undefined)('the cached download at startup', () => {
     it('is not offered on the marker alone, then is offered once verified', async () => {
         cache(BODY)
         mark()
@@ -209,14 +219,26 @@ describe('the cached download at startup', () => {
         expect(fs.readFileSync(path.join(outside, 'keep'), 'utf8')).toBe('data')
     })
 
-    it('does not follow a link in place of the updates folder', () => {
-        const outside = path.join(mocks.userData, 'outside')
-        fs.mkdirSync(outside)
-        fs.writeFileSync(path.join(outside, 'keep'), 'data')
-        fs.symlinkSync(outside, path.dirname(dmg()), 'junction')
-        initializeUpdater()
-        expect(fs.readFileSync(path.join(outside, 'keep'), 'utf8')).toBe('data')
-    })
+    it.each([true, false])(
+        'does not touch a linked updates folder during cleanup or a pending offer (matches: %s)',
+        async matches => {
+            const contents = matches ? BODY : BODY.subarray(1)
+            const outside = path.join(mocks.userData, 'outside')
+            const image = path.join(outside, nameOf(NEXT))
+            fs.mkdirSync(outside)
+            fs.writeFileSync(path.join(outside, 'keep'), 'data')
+            fs.writeFileSync(image, contents)
+            fs.symlinkSync(outside, path.dirname(dmg()), 'junction')
+            mark()
+            initializeUpdater()
+            offer()
+            await vi.waitFor(() => expect(fs.existsSync(marker())).toBe(false))
+            expect(phase()).toBe('available')
+            expect(fs.readdirSync(outside).sort()).toEqual([nameOf(NEXT), 'keep'].sort())
+            expect(fs.readFileSync(path.join(outside, 'keep'), 'utf8')).toBe('data')
+            expect(fs.readFileSync(image)).toEqual(contents)
+        }
+    )
 
     it('clears the marker when the installed version is already running', () => {
         cache(BODY, pkg.version)
@@ -274,7 +296,7 @@ describe('a bad release', () => {
     })
 })
 
-describe('downloading', () => {
+describe.skipIf(process.getuid === undefined)('downloading', () => {
     it('saves a verified file and the marker', async () => {
         start()
         offer()
@@ -282,6 +304,81 @@ describe('downloading', () => {
         expect(phase()).toBe('downloaded')
         expect(fs.readFileSync(dmg()).equals(BODY)).toBe(true)
         expect(JSON.parse(fs.readFileSync(marker(), 'utf8'))).toEqual({ version: NEXT })
+    })
+
+    it('starts neither the five-second startup check nor a manual check during a download', async () => {
+        const location = Promise.withResolvers<void>()
+        mocks.location.mockReturnValueOnce(location.promise)
+        start()
+        offer()
+        const download = downloadUpdate()
+        await vi.advanceTimersByTimeAsync(5_000)
+        await checkForUpdates()
+        const duringDownload = mocks.check.mock.calls.length
+        location.resolve()
+        await download
+        expect(duringDownload).toBe(0)
+        expect(phase()).toBe('downloaded')
+    })
+
+    it.each(['checking-for-update', 'update-available', 'update-not-available', 'error'])(
+        'ignores a pending check’s %s and retries a failed download of the same release',
+        async event => {
+            const location = Promise.withResolvers<void>()
+            const metadata = Promise.withResolvers<void>()
+            mocks.check.mockReturnValueOnce(metadata.promise)
+            mocks.location.mockReturnValueOnce(location.promise)
+            start()
+            offer()
+            const check = checkForUpdates()
+            const download = downloadUpdate()
+            if (event === 'update-available') offer('999.0.1')
+            else
+                emit(
+                    event,
+                    event === 'error'
+                        ? new Error('check network request failed')
+                        : { version: pkg.version }
+                )
+            const during = getUpdateStatus()
+            location.reject(new MacUpdateError('download-failed', 'transient failure'))
+            await download
+            metadata.resolve()
+            await check
+            const failed = getUpdateStatus()
+            await downloadUpdate()
+            expect(during).toMatchObject({ phase: 'downloading', latestVersion: NEXT, error: null })
+            expect(failed).toMatchObject({ phase: 'available', latestVersion: NEXT })
+            expect(requests).toBe(1)
+            expect(fs.readFileSync(dmg())).toEqual(BODY)
+            expect(getUpdateStatus()).toMatchObject({
+                phase: 'downloaded',
+                latestVersion: NEXT,
+                error: null
+            })
+        }
+    )
+
+    it('a rejected check overtaken by a failed download cannot poison its retry', async () => {
+        const location = Promise.withResolvers<void>()
+        const metadata = Promise.withResolvers<void>()
+        mocks.check.mockReturnValueOnce(metadata.promise)
+        mocks.location.mockReturnValueOnce(location.promise)
+        start()
+        offer()
+        const check = checkForUpdates()
+        const download = downloadUpdate()
+        location.reject(new MacUpdateError('download-failed', 'transient failure'))
+        await download
+        metadata.reject(new Error('late metadata failure'))
+        await check
+        expect(getUpdateStatus()).toMatchObject({
+            phase: 'available',
+            latestVersion: NEXT,
+            error: "The update couldn't be downloaded. Check your connection and try again."
+        })
+        await downloadUpdate()
+        expect(phase()).toBe('downloaded')
     })
 
     it('never runs twice at once, even after a newer check', async () => {
@@ -297,7 +394,7 @@ describe('downloading', () => {
     })
 })
 
-describe('a Mac that cannot be updated', () => {
+describe.skipIf(process.getuid === undefined)('a Mac that cannot be updated', () => {
     it('downloads nothing', async () => {
         mocks.location.mockRejectedValueOnce(new MacUpdateError('location', 'elsewhere'))
         start()
@@ -315,7 +412,7 @@ describe('a Mac that cannot be updated', () => {
     })
 })
 
-describe('a failed cache check', () => {
+describe.skipIf(process.getuid === undefined)('a failed cache check', () => {
     it('is logged and blocks no later check or download', async () => {
         cache(BODY)
         mark()
@@ -343,7 +440,7 @@ describe('a failed cache check', () => {
     })
 })
 
-describe('overlapping cache checks', () => {
+describe.skipIf(process.getuid === undefined)('overlapping cache checks', () => {
     it('never delete the file a later download wrote', async () => {
         cache(BODY.subarray(1))
         mark()
@@ -371,16 +468,15 @@ describe('overlapping cache checks', () => {
     })
 })
 
-describe('installing', () => {
+describe.skipIf(process.getuid === undefined)('installing', () => {
     async function downloaded(): Promise<void> {
         start()
         offer()
         await downloadUpdate()
     }
 
-    it('checks the file again at the click and lets the user download again', async () => {
+    it('returns to Download update on an install checksum refusal and lets the user retry', async () => {
         await downloaded()
-        fs.rmSync(dmg())
         mocks.install.mockRejectedValueOnce(new MacUpdateError('checksum', 'mismatch'))
         vi.mocked(notifyUpdateAvailable).mockClear()
         await quitAndInstallUpdate()
