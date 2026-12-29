@@ -90,6 +90,8 @@ update can block **Restart & install** even after you dismiss the notice.
 | `undo-restoring` or `needs-attention` with `restore-failed` | Old | Keep the old app | Yes |
 | `needs-attention` with `unexpected-app`, or anything that doesn't match | Any | Stop; change nothing | No changes |
 
+If the reason doesn't belong with the step (for example, `unexpected-app` always means stop), stop and change nothing.
+
 If the old app is already installed, you don't need a complete hidden new app.
 **Stop and keep every copy** if the record is missing or unreadable, the ID or
 versions don't match, or you can't make the checks below. Ask for help on the
