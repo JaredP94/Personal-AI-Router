@@ -45,7 +45,12 @@ describe('workers parser', () => {
     it.each(['running', 'degraded', 'restarting', 'exhausted', 'missing'])(
         'accepts %s without changing broker fields',
         state => {
-            const row = { ...worker, state, healthy: state === 'running', lastError: 'probe failed' }
+            const row = {
+                ...worker,
+                state,
+                healthy: state === 'running',
+                lastError: 'probe failed'
+            }
             expect(parseWorkerStatus(row)).toEqual(row)
         }
     )

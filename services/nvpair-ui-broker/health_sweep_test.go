@@ -76,6 +76,28 @@ func TestWorkerHealthSnapshotLifecycle(t *testing.T) {
 	})
 }
 
+func TestWorkerHealthSnapshotClearsOnRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 30 * time.Second
+		s := newSupervisor("test", fastPolicy(0, 0), func() (supervisedHandle, error) {
+			return newFakeHandle(), nil
+		})
+		s.hang = hangPolicy{sweep: &healthSweep{interval: interval}, probe: func(context.Context) error { return nil }}
+		states := captureStates(s)
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer s.Stop()
+		expectWorkerHealth(t, receiveStatus(t, states, "running", 0), false)
+		synctest.Wait()
+		time.Sleep(interval)
+		expectWorkerHealth(t, receiveStatus(t, states, "running", 0), true)
+		s.Retry()
+		expectWorkerHealth(t, receiveStatus(t, states, "restarting", 0), false)
+		expectWorkerHealth(t, receiveStatus(t, states, "running", 0), false)
+	})
+}
+
 func TestWorkerHealthSnapshotFencesLateProbe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const interval = 30 * time.Second

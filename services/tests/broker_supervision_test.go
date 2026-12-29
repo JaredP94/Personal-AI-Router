@@ -859,6 +859,50 @@ func signalWorker(t *testing.T, pid int, signal string) {
 	}
 }
 
+func TestEveryWorkerPublishesHealthProof(t *testing.T) {
+	stdin, msgs, _, cleanup := startBrokerWith(t, "--worker-health-interval", "1s",
+		"--errors-path", errorsBin, "--settings-path", nodeSettingsBin,
+		"--engine-manager-path", engineMgrBin, "--node-info-path", nodeInfoBin,
+		"--proxy-path", proxyBin, "--lmstudio-proxy-path", lmstudioProxyBin,
+		"--omlx-proxy-path", omlxProxyBin, "--llamacpp-proxy-path", llamacppProxyBin,
+		"--workload-manager-path", workloadMgrBin, "--manual-nodes-path", manualNodesBin,
+		"--cluster-manager-path", clusterMgrBin, "--scheduler-path", schedulerBin)
+	t.Cleanup(cleanup)
+	waitForMethod(t, msgs, "app:ready", 10*time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	want := []string{"scanner", "errors", "settings", "engine-manager", "node-info", "proxy",
+		"lmstudio-proxy", "omlx-proxy", "llamacpp-proxy", "workload-manager", "manual-nodes", "cluster-manager", "scheduler"}
+	for id := 10000; ; id++ {
+		sendReq(t, stdin, id, "workers:get-status")
+		response := waitForResponseID(t, msgs, id, time.Second)
+		var snapshot struct {
+			Workers []workerHealthStatus `json:"workers"`
+		}
+		if err := json.Unmarshal(response.Result, &snapshot); err != nil {
+			t.Fatal(err)
+		}
+		if len(snapshot.Workers) != len(want) {
+			t.Fatalf("got %d workers, want %d", len(snapshot.Workers), len(want))
+		}
+		var unproven []string
+		for i, worker := range snapshot.Workers {
+			if worker.Name != want[i] || worker.Healthy == nil {
+				t.Fatalf("invalid snapshot row for %s: %+v", want[i], worker)
+			}
+			if worker.State != "running" || !*worker.Healthy {
+				unproven = append(unproven, worker.Name)
+			}
+		}
+		if len(unproven) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("workers without a successful probe: %v", unproven)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestHungSchedulerRestarts(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix-only SIGSTOP/SIGCONT worker supervision proof")
