@@ -64,7 +64,7 @@ func TestAppInstalledByHandStopsRecovery(t *testing.T) {
 			assertFile(t, f.app, "version", installed, 0o600)
 			assertFile(t, f.staged(), "version", staged, 0o600)
 			assertFile(t, f.data, "settings.json", "changed by hand", 0o600)
-			assertFile(t, f.backup(), "settings.json", "original", 0o640)
+			assertFile(t, f.backup(), "settings.json", "original", 0o600) // backups are private
 		})
 	}
 }
