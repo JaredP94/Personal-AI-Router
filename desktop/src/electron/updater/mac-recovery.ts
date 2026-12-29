@@ -28,7 +28,7 @@ export type StartupAction = 'continue' | 'exit'
 const CONFIRM_WAIT_MS = 120_000
 const OUTCOME_WAIT_MS = 300_000
 const HELPER_PROBE_TIMEOUT_MS = 2_000
-const RECENT_RECORD_MS = 600_000
+const RECENT_ACTIVITY_MS = 600_000
 const NEEDS_ATTENTION =
     "An update didn't finish. The previous app and settings are still on this Mac. See Known issues."
 const resumed = new Set<string>()
@@ -72,11 +72,28 @@ function liveHelper(dataDir: string): HelperStatus {
     }
 }
 
-function recordIsRecent(dataDir: string): boolean {
+function isRecent(mtimeMs: number, now: number): boolean {
+    const age = now - mtimeMs
+    return age >= -RECENT_ACTIVITY_MS && age < RECENT_ACTIVITY_MS
+}
+
+function recoveryMayBeActive(dataDir: string, id: string): boolean {
+    const now = Date.now()
+    let directory: string
     try {
-        const record = fs.lstatSync(path.join(requireSafeUpdateDir(dataDir), 'record.json'))
-        const age = Date.now() - record.mtimeMs
-        return record.isFile() && age >= 0 && age < RECENT_RECORD_MS
+        directory = requireSafeUpdateDir(dataDir)
+        const record = fs.lstatSync(path.join(directory, 'record.json'))
+        // We just read a record. If it changed or became unreadable, let the
+        // next launch decide with a fresh read rather than admitting this one.
+        if (!record.isFile() || isRecent(record.mtimeMs, now)) return true
+    } catch {
+        return true
+    }
+    // A resume can start work without touching an old record again.
+    if (!markerMatches(dataDir, 'handoff.json', id)) return false
+    try {
+        const handoff = fs.lstatSync(path.join(directory, 'handoff.json'))
+        return handoff.isFile() && isRecent(handoff.mtimeMs, now)
     } catch {
         return false
     }
@@ -111,7 +128,8 @@ export function handleUnfinishedUpdate(dataDir: string, _runningVersion: string)
     }
     const firstProbe = liveHelper(dataDir)
     const helper = firstProbe === 'unknown' ? liveHelper(dataDir) : firstProbe
-    if (helper === 'alive' || (helper === 'unknown' && recordIsRecent(dataDir))) return 'exit'
+    if (helper === 'alive' || (helper === 'unknown' && recoveryMayBeActive(dataDir, record.id)))
+        return 'exit'
     if (!markerMatches(dataDir, 'handoff.json', record.id)) {
         try {
             writeUpdateMarker(dataDir, 'handoff.json', { id: record.id })

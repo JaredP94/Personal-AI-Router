@@ -52,10 +52,11 @@ const record = (step: string, reason = '', updateId = id) => ({
     stagedApp: `/Applications/.PAIR-update-${updateId}.app`,
     requiredWorkers: [...fixed, 'scheduler']
 })
-function setRecordAge(ms: number): void {
+function setJournalAge(name: string, ms: number): void {
     const time = new Date(Date.now() - ms)
-    fs.utimesSync(journal('record.json'), time, time)
+    fs.utimesSync(journal(name), time, time)
 }
+const setRecordAge = (ms: number): void => setJournalAge('record.json', ms)
 const save = (step: string, reason = '', updateId = id): void => {
     fs.writeFileSync(journal('record.json'), JSON.stringify(record(step, reason, updateId)))
     setRecordAge(1_000)
@@ -255,23 +256,81 @@ describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () =>
         save('undo-restoring')
         setRecordAge(599_000)
         fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id }))
+        setJournalAge('handoff.json', 601_000)
         mocks.pgrep.mockImplementation(timedOut)
         expect(handle()).toBe('exit')
         expect(mocks.spawn).not.toHaveBeenCalled()
     })
 
-    it.each([600_000, -60_000])(
-        'escapes an inconclusive probe when the record age is %dms',
-        age => {
-            save('undo-restoring')
-            setRecordAge(age)
-            fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id }))
-            mocks.pgrep.mockImplementation(timedOut)
-            expect(handle()).toBe('continue')
-            expect(mocks.pgrep).toHaveBeenCalledTimes(2)
-            expect(mocks.spawn).not.toHaveBeenCalled()
-        }
-    )
+    it('does not admit another startup seconds after handing off an old restore', () => {
+        save('undo-restoring')
+        setRecordAge(601_000)
+        expect(handle()).toBe('exit')
+        expect(read('handoff.json')).toEqual({ id })
+        // Use the actual marker written by the first launch as the clock anchor.
+        const markerTime = fs.statSync(journal('handoff.json')).mtimeMs
+        vi.setSystemTime(Math.ceil(markerTime) + 3_000)
+        const recordTime = fs.statSync(journal('record.json')).mtimeMs
+        const rename = vi.spyOn(fs, 'renameSync')
+        mocks.pgrep.mockClear().mockImplementation(timedOut)
+        expect(handle()).toBe('exit')
+        expect(mocks.pgrep).toHaveBeenCalledTimes(2)
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+        expect(rename).not.toHaveBeenCalled()
+        expect(fs.statSync(journal('record.json')).mtimeMs).toBe(recordTime)
+        expect(fs.statSync(journal('handoff.json')).mtimeMs).toBe(markerTime)
+    })
+
+    it.each([
+        ['record.json', -600_000, 'exit'],
+        ['record.json', -600_001, 'continue'],
+        ['record.json', 600_000, 'continue'],
+        ['handoff.json', -600_000, 'exit'],
+        ['handoff.json', -600_001, 'continue'],
+        ['handoff.json', 599_999, 'exit'],
+        ['handoff.json', 600_000, 'continue']
+    ])('with two unknown probes and %s age %dms decides %s', (name, age, action) => {
+        save('undo-restoring')
+        setRecordAge(601_000)
+        fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id }))
+        setJournalAge('handoff.json', 601_000)
+        setJournalAge(name, age)
+        mocks.pgrep.mockImplementation(timedOut)
+        expect(handle()).toBe(action)
+        expect(mocks.pgrep).toHaveBeenCalledTimes(2)
+        expect(mocks.spawn).not.toHaveBeenCalled()
+    })
+
+    it('does not count recent handoff time for the wrong id', () => {
+        save('undo-restoring')
+        setRecordAge(601_000)
+        fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id: other }))
+        setJournalAge('handoff.json', 1_000)
+        mocks.pgrep.mockImplementation(timedOut)
+        expect(handle()).toBe('exit')
+        expect(read('handoff.json')).toEqual({ id })
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+    })
+
+    it('exits if the record time cannot be read after a successful record read', () => {
+        save('undo-restoring')
+        setRecordAge(601_000)
+        mocks.pgrep.mockImplementation(timedOut)
+        const realLstat = fs.lstatSync
+        const stat = vi.spyOn(fs, 'lstatSync').mockImplementation(entry => {
+            if (entry === journal('record.json'))
+                throw Object.assign(new Error(), { code: 'EACCES' })
+            return realLstat(entry)
+        })
+        expect(handle()).toBe('exit')
+        expect(mocks.pgrep).toHaveBeenCalledTimes(2)
+        expect(mocks.spawn).not.toHaveBeenCalled()
+        expect(fs.existsSync(journal('handoff.json'))).toBe(false)
+        stat.mockRestore()
+        expect(handle()).toBe('exit') // A later launch can hand off once the time is readable.
+        expect(read('handoff.json')).toEqual({ id })
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+    })
 
     it('honors a definitive no match on the retry and hands off', () => {
         save('undo-restoring')
