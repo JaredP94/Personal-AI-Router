@@ -336,9 +336,8 @@ export function createOverviewWindow(): void {
     const retireInspection = (): void => {
         if (overviewWindow === window) closeOverviewInspectionView()
     }
-    window.webContents.on('did-start-navigation', details => {
-        if (details.isMainFrame && !details.isSameDocument) resetReady()
-    })
+    // A navigation that never commits leaves the subscribed renderer in place.
+    window.webContents.on('did-navigate', resetReady)
     window.webContents.on('render-process-gone', () => {
         resetReady()
         retireInspection()

@@ -96,6 +96,7 @@ vi.mock('@/shared/utils/log', () => {
 
 import { createOverviewWindow, markOverviewReady, showOverviewMessage } from '@/electron/window'
 import { getModularSupervisor } from '@/electron/service-bridge/modular-supervisor'
+import type { OverviewMessage } from '@/shared/types/overview'
 
 /** The reveal reasons recorded so far, in order. */
 function shownReasons(): string[] {
@@ -157,6 +158,97 @@ describe('overview window reveal', () => {
             next.webContents.send.mock.invocationCallOrder[0]
         )
         expect(next.focus).not.toHaveBeenCalled()
+    })
+
+    it.each(['cancelled', 'failed'])(
+        'delivers commands after a %s main-frame navigation',
+        outcome => {
+            const { webContents } = openOverview()
+            markOverviewReady(webContents.id)
+            const url = 'https://example.test/'
+            webContents.emit('did-start-navigation', {
+                url,
+                isMainFrame: true,
+                isSameDocument: false
+            })
+            if (outcome === 'cancelled') {
+                const preventDefault = vi.fn()
+                webContents.emit('will-navigate', { preventDefault }, url)
+                expect(preventDefault).toHaveBeenCalledOnce()
+            } else {
+                webContents.emit('did-fail-load', {}, -2, 'ERR_FAILED', url, true)
+            }
+            const message: OverviewMessage = {
+                id: 'failed-navigation',
+                kind: 'update',
+                title: 'Update',
+                body: 'Done.'
+            }
+            const delivered = vi.fn()
+            try {
+                showOverviewMessage(message, delivered)
+                expect(webContents.send).toHaveBeenCalledExactlyOnceWith('overview:command', {
+                    type: 'message',
+                    message
+                })
+                expect(delivered).toHaveBeenCalledOnce()
+            } finally {
+                // Do not leave this command in the shared queue if the assertion fails.
+                markOverviewReady(webContents.id)
+            }
+        }
+    )
+
+    it('queues commands after reload commits and stays ready after load completion', () => {
+        const { webContents } = openOverview()
+        markOverviewReady(webContents.id)
+        const url = 'file:///index.html'
+        // A main-frame commit replaces the ready document even when its URL is unchanged.
+        webContents.emit('did-navigate', {}, url, 200, 'OK')
+        const message: OverviewMessage = {
+            id: 'reloaded',
+            kind: 'update',
+            title: 'Update',
+            body: 'Done.'
+        }
+        const delivered = vi.fn()
+        showOverviewMessage(message, delivered)
+        expect(webContents.send).not.toHaveBeenCalled()
+        expect(delivered).not.toHaveBeenCalled()
+        markOverviewReady(webContents.id)
+        expect(webContents.send).toHaveBeenCalledExactlyOnceWith('overview:command', {
+            type: 'message',
+            message
+        })
+        expect(delivered).toHaveBeenCalledOnce()
+        webContents.emit('dom-ready')
+        webContents.emit('did-finish-load')
+        webContents.emit('did-stop-loading')
+        webContents.emit('did-navigate-in-page', {}, `${url}#overview`, true)
+        showOverviewMessage({ ...message, id: 'after-load' })
+        expect(webContents.send).toHaveBeenNthCalledWith(2, 'overview:command', {
+            type: 'message',
+            message: { ...message, id: 'after-load' }
+        })
+    })
+
+    it('queues commands after the renderer process goes away', () => {
+        const { webContents } = openOverview()
+        markOverviewReady(webContents.id)
+        webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 1 })
+        const message: OverviewMessage = {
+            id: 'after-crash',
+            kind: 'update',
+            title: 'Update',
+            body: 'Done.'
+        }
+        showOverviewMessage(message)
+        expect(webContents.send).not.toHaveBeenCalled()
+        markOverviewReady(webContents.id)
+        expect(webContents.send).toHaveBeenCalledExactlyOnceWith('overview:command', {
+            type: 'message',
+            message
+        })
     })
 
     it('keeps an unpainted window hidden when the fallback timer elapses', () => {
