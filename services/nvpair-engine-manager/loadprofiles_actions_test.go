@@ -15,19 +15,35 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	settings "nvpair-shared/enginesettings"
 )
 
+// buildProfileCLI links the fixture once per run, where TestMain cleans up.
+var buildProfileCLI = sync.OnceValues(func() (string, error) {
+	bin := filepath.Join(testProcessRoot, "profile-cli"+filepath.Ext(fakeEngineBin))
+	if output, err := exec.Command("go", "build", "-o", bin, "./testdata/fakeprofilecli").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build profile CLI fixture: %v %s", err, output)
+	}
+	return bin, nil
+})
+
 func profileActionExecutor(t *testing.T) (*Executor, string, string) {
 	t.Helper()
 	capture := filepath.Join(t.TempDir(), "argv.jsonl")
 	t.Setenv("PAIR_TEST_PROFILE_CAPTURE", capture)
 	bin := filepath.Join(t.TempDir(), "profile-cli"+filepath.Ext(fakeEngineForTest(t)))
-	if output, err := exec.Command("go", "build", "-o", bin, "./testdata/fakeprofilecli").CombinedOutput(); err != nil {
-		t.Fatalf("build profile CLI fixture: %v %s", err, output)
+	built, err := buildProfileCLI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A link, not a copy: each test keeps its own image path, and no write
+	// descriptor can leave the binary busy.
+	if err := os.Link(built, bin); err != nil {
+		t.Fatalf("link profile CLI fixture: %v", err)
 	}
 	root := t.TempDir()
 	m := deleteModelRestartManifest(t, root, fakeEngineForTest(t))
