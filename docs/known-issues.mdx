@@ -62,70 +62,78 @@ These limits apply to the new installer in the next release, not to 1.3.1.
 
 ### Restoring PAIR by hand
 
-Use these steps if PAIR cannot reopen after an interrupted update, or if
-**Overview** says “An update didn't finish” and the update cannot recover. An
-unfinished `record.json` blocks **Restart & install** even after PAIR has used
-its one startup handoff. A `handoff.json` with the same `id` marks that handoff
-as used. `confirmed`, `undone`, `aborted`, and `needs-attention` are finished
-steps; `needs-attention` can still require manual repair. Dismissing the notice
-does not clear an unfinished update.
+Use this only if PAIR cannot recover from an interrupted update. An unfinished
+update can block **Restart & install** even after you dismiss the notice.
 
-1. **Quit PAIR first.** Close `nvpair` in Terminal and make sure no PAIR app,
-   bundled tool, or update helper is still running. If unsure, restart macOS
-   with **Reopen windows when logging back in** unchecked, and do not open PAIR.
-   If PAIR or its helper still starts on its own, or another user's process is
-   still using the bundle, stop and ask for help before moving files.
-2. In Finder choose **Go → Go to Folder** and enter
+#### Before moving anything
+
+1. Quit PAIR, `nvpair` in Terminal, and any bundled tools. Use Activity Monitor
+   to check that the update helper (`nvpair-app-updater` or `helper`) is no
+   longer running. If unsure, restart macOS with **Reopen windows when logging back in** unchecked and
+   don't open PAIR. Stop if PAIR or its helper is still running.
+2. In Finder, use **Go → Go to Folder** to open
    `~/Library/Application Support/Nvidia Corporation/Personal AI Router`.
-   This is the default PAIR data folder. Open `app-update/record.json` in
-   TextEdit without editing it. Note `id`, `step`, `fromVersion` (old) and
-   `toVersion` (new). In `/Applications`, press **Command–Shift–Period** to
-   show hidden items. Use **File → Get Info** on `PAIR.app` and on
-   `.PAIR-update-<id>.app` to check their versions without opening either app.
-   Before the exchange, `PAIR.app` is old and the hidden app is new. After the
-   exchange, `PAIR.app` is new and the hidden app is old. After an undo
-   exchanges them back, `PAIR.app` is old again and the hidden app, if still
-   present, is new. Do not guess from the step name alone. If you cannot
-   identify a complete copy of the old app, stop and keep every copy.
-3. If `PAIR.app` is already the old version, leave it in place. Otherwise,
-   create a new folder inside **Applications** named **PAIR Recovery** (use a
-   different name if it already exists). Copy the verified old hidden app into
-   that folder using **Command–C** and **Command–V**, and rename the copy to
-   `PAIR.app`. Check its version again. Move the currently installed app into
-   **PAIR Recovery** under a different name, then move the prepared `PAIR.app`
-   copy up into **Applications**. The restored app must be exactly
-   `/Applications/PAIR.app`. Do not overwrite or trash either original app.
-4. If the exchange happened and PAIR has not already finished undoing it, use
-   `app-update/<id>/backup` from that same attempt. This also applies if undo
-   put the old app back but did not finish restoring settings. A complete
-   snapshot contains `complete` and `manifest.json`. It holds the **old**
-   settings taken after the old app quit,
-   not those from the new app. If the attempt stopped before the first
-   exchange, leave the live settings alone. If an exchange may have happened
-   and the snapshot is missing, incomplete, or unclear, stop and ask for help.
-5. To restore settings, create a new folder called **Settings Before Recovery**
-   inside `app-update` (or use a unique name). Open the backup's `manifest.json`
-   in TextEdit without changing it. For each listed path with `state` set to
-   `present`, move the current file or folder at that path out of the live data
-   folder into **Settings Before Recovery** if it exists. Then copy the same
-   path from `backup` to its original location in the data folder. For `absent`,
-   move the current item aside if it exists and leave its original location
-   empty. For `skipped`, leave the live item alone. Replace whole listed folders
-   rather than merging them. For `engine-bin/engine-state.json`, move and copy
-   only that file, not the `engine-bin` folder. Create the `engine-bin` folder
-   in the data folder if you need to restore the file and the folder is missing.
-   Do not follow or replace Finder aliases or symbolic links. Ask for help if a
-   path is not what you expect.
-   Do not move anything out of `backup` itself or share it; it contains private
-   identity and pairing data.
-6. After the old app and settings are in place, move any matching hidden app
-   from **Applications** into the **PAIR Recovery** folder you used above,
-   without replacing any copy. Move `record.json` into the **Settings Before
-   Recovery** folder. Create these folders now if you did not need them earlier.
-   Moving the record clears the active update so PAIR can update again; it does
-   not delete the snapshot. Open `/Applications/PAIR.app` and check the version,
-   settings, and paired nodes. Keep the saved copies
-   until you know the restored app works.
+   Read `app-update/record.json` in TextEdit without editing it. Note `id`,
+   `step`, `reason`, `fromVersion` (old) and `toVersion` (new). In `/Applications`,
+   press **Command–Shift–Period** to show hidden items. Use **File → Get Info**
+   to check the versions of `PAIR.app` and `.PAIR-update-<id>.app`, if present.
+   Use only the hidden app and backup named by this record's `id`.
+
+| Step or ending | Installed version | What to do | Restore settings? |
+| --- | --- | --- | --- |
+| `confirmed` | New | No repair | No |
+| `undone` | Old | No repair | No |
+| `aborted` | Old | No repair | Never |
+| `prepared`, `waiting-for-exit`, `backing-up`, or `swapping` with old still installed | Old | Keep the old app; clear the unfinished record as below | No |
+| `swapping` with new installed, `opening`, `confirming`, `undo-stopping`, or `needs-attention` with `did-not-quit` or `swap-failed` | New | Put a copy of the hidden old app back | Yes |
+| `undo-swapping` | Old or new | Keep the old app if installed; otherwise put a copy of the hidden old app back | Yes |
+| `undo-restoring` or `needs-attention` with `restore-failed` | Old | Keep the old app | Yes |
+| `needs-attention` with `unexpected-app`, or anything that doesn't match | Any | Stop; change nothing | No changes |
+
+If the old app is already installed, you don't need a complete hidden new app.
+**Stop and keep every copy** if the record is missing or unreadable, the ID or
+versions don't match, or you can't make the checks below. Ask for help on the
+[fork's GitHub issues page](https://github.com/JaredP94/Personal-AI-Router/issues).
+Do not attach the backup or other private files.
+
+- **Check the old app** (installed or hidden) before using it. In **Get Info →
+  Sharing & Permissions**, check that you own it; if you can't tell, stop. In
+  Terminal, run `codesign --verify --deep --strict "<path>"` with the full
+  path to that app in quotes. This is read-only and prints nothing when the
+  seal check passes. Stop on any error.
+- **If settings must be restored**, check `app-update/<id>/backup` for both
+  `complete` and `manifest.json`. Read the manifest and check that each path
+  marked `present` actually exists in the backup, including files listed under
+  `modes` inside a folder. This is not a full check of each file. Stop if the
+  backup is missing or incomplete, or a path you need to copy or move is an
+  alias, symbolic link, or not what you expect.
+
+#### Restore only what the table calls for
+
+1. Create a new **PAIR Recovery** folder in **Applications**, and a new
+   **Settings Before Recovery** folder in `app-update`. Use unique names if
+   either already exists. If you need the old app back, copy the hidden old
+   app into **PAIR Recovery**, name the copy `PAIR.app`, and check its version,
+   owner, and seal again. Rename the installed app to `PAIR Before Recovery.app`
+   before moving it to **PAIR Recovery**. Move the checked old copy to
+   `/Applications/PAIR.app`. Never replace an existing item; choose a unique
+   name before moving anything aside.
+2. If restoring settings, save live items marked `present` or `absent` in
+   **Settings Before Recovery** before changing them. Keep track of their
+   original names and locations. Copy `present` items from the backup to their
+   original locations, leave `absent` locations empty, and leave `skipped`
+   items alone. Copy whole folders, not their contents into an existing folder.
+   For `engine-bin/engine-state.json`, move or copy only that file (create its
+   parent folder if needed). Leave the backup where it is.
+3. Move the matching hidden app, if present, into **PAIR Recovery**, and move
+   `record.json` into **Settings Before Recovery**. Then open
+   `/Applications/PAIR.app` and check its version, settings, and paired nodes.
+4. If a copy or first start fails, quit everything again. Move any replacement
+   copies aside under unique names, return the saved app and settings items to
+   their original names and locations, and put back the hidden app and record
+   if you moved them. Don't reopen PAIR until you get help. If anything would
+   need to be overwritten or you are unsure what goes back where, stop and keep
+   every copy.
 
 ## Engine Change Limits
 

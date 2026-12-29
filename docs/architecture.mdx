@@ -176,7 +176,8 @@ confirmation window starts after that first launch request returns. It does not
 include staging, shutdown, the settings backup, or undo. The new app must
 report the expected version, a working broker, and healthy required workers:
 scanner, Ollama proxy, node-info, settings, and any previously running workers
-that are still listed in the new version.
+that are still listed in the new version. If PAIR cannot read the old worker
+snapshot, it requires only the four named workers.
 
 Without confirmation, the helper asks the new app to quit and can force-stop
 it after 60 seconds. It exchanges the bundles back and restores the settings
@@ -1246,9 +1247,9 @@ the one thing to avoid: the broker keeps running whatever is in `build/bin/`.
 The Go binaries can be cross-compiled. Desktop also builds operator tools outside
 `cli-bin/`: `collectlogs` and `inference-dispatcher`; these are not supervised
 service workers. Public electron-builder packaging/installer targets exist but
-produce unsigned, noncertified candidates, not NVIDIA's signed releases. The
-fork's current 0.10.1 release is macOS arm64, unsigned and unnotarized;
-inspect real release assets rather than assuming upstream signing or coverage.
+produce public, noncertified candidates, not NVIDIA's signed releases. Consult
+the [fork release record](release-readiness.mdx) and inspect actual assets rather
+than assuming upstream signing or coverage.
 Mac helper packaging requires the macOS SDK and Swift tools. NVIDIA signing,
 notarization, and helper approval are separate from compilation or downloading
 with `curl`. Refer to [Building PAIR](building.mdx).
