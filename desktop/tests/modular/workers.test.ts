@@ -37,6 +37,7 @@ const worker: JsonRow = {
     attempts: 0,
     pid: 42,
     restartOnHang: true,
+    healthy: true,
     since: '2026-10-18T12:00:00Z'
 }
 
@@ -44,11 +45,8 @@ describe('workers parser', () => {
     it.each(['running', 'degraded', 'restarting', 'exhausted', 'missing'])(
         'accepts %s without changing broker fields',
         state => {
-            expect(parseWorkerStatus({ ...worker, state, lastError: 'probe failed' })).toEqual({
-                ...worker,
-                state,
-                lastError: 'probe failed'
-            })
+            const row = { ...worker, state, healthy: state === 'running', lastError: 'probe failed' }
+            expect(parseWorkerStatus(row)).toEqual(row)
         }
     )
 
@@ -60,7 +58,14 @@ describe('workers parser', () => {
         expect(rejected).toHaveBeenCalledExactlyOnceWith()
     })
 
+    it('rejects a row without health evidence', () => {
+        const row = { ...worker }
+        delete row.healthy
+        expect(parseWorkerStatus(row)).toBeNull()
+    })
+
     it.each<JsonRow>([
+        { healthy: 'false' },
         { attempts: 'one' },
         { restartOnHang: 'false' },
         { since: null },
@@ -101,7 +106,7 @@ describe('workers broker integration', () => {
         noteEpoch('workers-A')
         await flush()
         expect(getModularBridgeState().getWorkers()).toEqual([worker])
-        snapshot = { workers: [{ ...worker, state: 'missing', pid: 0 }] }
+        snapshot = { workers: [{ ...worker, state: 'missing', pid: 0, healthy: false }] }
         noteEpoch('workers-B')
         await flush()
         expect(calls.filter(call => call.method === 'workers:get-status')).toHaveLength(2)
@@ -147,7 +152,7 @@ describe('workers broker integration', () => {
                     : Promise.resolve(noteEpoch('held-recovery'))
             await flush()
             expect(calls.some(call => call.method === 'workers:get-status')).toBe(true)
-            const degraded = { ...worker, state: 'degraded' }
+            const degraded = { ...worker, state: 'degraded', healthy: false }
             supervisor['handleNotification']({
                 source: 'broker',
                 method: 'workers:update',
@@ -190,7 +195,7 @@ describe('workers broker integration', () => {
                 await supervisor.stop()
                 supervisor['shuttingDown'] = false
             }
-            snapshot = { workers: [{ ...worker, state: 'exhausted' }] }
+            snapshot = { workers: [{ ...worker, state: 'exhausted', healthy: false }] }
             noteEpoch('replacement-epoch')
             await flush()
             expect(getModularBridgeState().getWorkers()[0]?.state).toBe('exhausted')

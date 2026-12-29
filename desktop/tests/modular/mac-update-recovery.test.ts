@@ -60,6 +60,7 @@ const running = (name: string, state: WorkerStatus['state'] = 'running'): Worker
     state,
     attempts: 0,
     restartOnHang: false,
+    healthy: state === 'running',
     since: ''
 })
 const healthy = () => fixed.map(name => running(name))
@@ -294,6 +295,13 @@ describe.skipIf(platformDescriptor?.value === 'win32')('workers and confirmation
         expect(workersReady(required, [...healthy(), running('scheduler', 'restarting')])).toBe(
             false
         )
+    })
+
+    it.each(['scanner', 'scheduler'])('requires proof from a present running %s', name => {
+        const workers = [...healthy(), running('scheduler')].map(worker =>
+            worker.name === name ? { ...worker, healthy: false } : worker
+        )
+        expect(workersReady([...fixed, 'scheduler'], workers)).toBe(false)
     })
 
     it.each(['opening', 'confirming'])(

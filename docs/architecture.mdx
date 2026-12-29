@@ -139,9 +139,12 @@ cannot report its own death into itself, so its crashes go to stderr instead.
 
 The broker registry is independent of the errors service. `workers:get-status`
 returns all thirteen workers with `running`, `degraded`, `restarting`, `exhausted`,
-or `missing` state. Unconditional `workers:update` notifications carry full
-snapshots, not deltas. `workers:restart {name}` initiates restart/retry, including
-from exhaustion; a missing default is rechecked and only starts if found.
+or `missing` state and an always-present `healthy` boolean. `running` alone
+means the process started; `healthy` requires a successful probe of the current
+process and clears when the worker degrades, restarts or stops. Unconditional
+`workers:update` notifications carry full snapshots, not deltas.
+`workers:restart {name}` initiates restart/retry, including from exhaustion;
+a missing default is rechecked and only starts if found.
 Desktop **Settings → Service → Workers** renders state, PID, attempts and last
 error; engine-manager and proxy restarts require confirmation. TUI **Overview**
 shows all thirteen workers and uses **`R`** with confirmation. Both clients recover

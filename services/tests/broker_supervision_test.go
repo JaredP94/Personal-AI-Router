@@ -788,6 +788,7 @@ type workerHealthStatus struct {
 	State     string `json:"state"`
 	PID       int    `json:"pid"`
 	LastError string `json:"lastError"`
+	Healthy   *bool  `json:"healthy"`
 }
 
 func waitWorkerState(t *testing.T, msgs <-chan jsonrpc.Message, name, state string, timeout time.Duration) workerHealthStatus {
@@ -811,6 +812,9 @@ func waitWorkerState(t *testing.T, msgs <-chan jsonrpc.Message, name, state stri
 			}
 			for _, status := range snapshot.Workers {
 				if status.Name == name && status.State == state {
+					if status.Healthy == nil || (state != "running" && *status.Healthy) {
+						t.Fatalf("invalid health proof for %s in workers:update: %+v", name, status)
+					}
 					return status
 				}
 			}
@@ -925,7 +929,9 @@ func TestHungEngineManagerOnlyDegrades(t *testing.T) {
 		}
 	}
 	signalWorker(t, pid, "CONT")
-	waitWorkerState(t, msgs, "engine-manager", "running", 5*time.Second)
+	if status := waitWorkerState(t, msgs, "engine-manager", "running", 5*time.Second); !*status.Healthy {
+		t.Fatal("recovered engine-manager did not publish health proof")
+	}
 }
 
 func TestMissingWorkerThenRestart(t *testing.T) {
@@ -948,7 +954,7 @@ func TestMissingWorkerThenRestart(t *testing.T) {
 	for _, s := range snapshot.Workers {
 		if s.Name == "manual-nodes" {
 			found = true
-			if s.State != "missing" || s.PID != 0 || s.LastError == "" {
+			if s.State != "missing" || s.PID != 0 || s.LastError == "" || s.Healthy == nil || *s.Healthy {
 				t.Fatalf("missing status = %+v", s)
 			}
 		}

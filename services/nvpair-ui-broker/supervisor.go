@@ -50,6 +50,7 @@ type WorkerStatus struct {
 	PID           int         `json:"pid,omitempty"`
 	LastError     string      `json:"lastError,omitempty"`
 	RestartOnHang bool        `json:"restartOnHang"`
+	Healthy       bool        `json:"healthy"`
 	Since         time.Time   `json:"since"`
 }
 
@@ -364,20 +365,32 @@ func (s *supervisor) monitor(h supervisedHandle, spawnErr error) {
 	attempts := 0
 	lastError := ""
 	status := WorkerStatus{Name: s.name, RestartOnHang: s.hang.probe != nil && s.hang.restart}
+	publishStatus := func() {
+		if s.onState != nil {
+			s.onState(status)
+		}
+	}
+	defer func() {
+		if status.Healthy {
+			status.Healthy = false
+			publishStatus()
+		}
+	}()
 	publish := func(state WorkerState, live supervisedHandle, reason string) {
 		if status.State != state {
 			status.Since = time.Now()
 		}
 		status.State, status.Attempts, status.LastError = state, attempts, reason
+		if state != WorkerRunning {
+			status.Healthy = false
+		}
 		status.PID = 0
 		// Concrete handles may expose their process ID without widening the
 		// minimal lifecycle interface (including existing test doubles).
 		if process, ok := live.(interface{ PID() int }); ok {
 			status.PID = process.PID()
 		}
-		if s.onState != nil {
-			s.onState(status)
-		}
+		publishStatus()
 	}
 
 	crashed := false
@@ -408,6 +421,7 @@ func (s *supervisor) monitor(h supervisedHandle, spawnErr error) {
 					}
 				}
 			}, func(err error) {
+				status.Healthy = err == nil
 				if err != nil {
 					publish(WorkerDegraded, h, err.Error())
 				} else {
@@ -557,10 +571,13 @@ func (s *supervisor) watch(h supervisedHandle, onStable func(), onHealth func(er
 		cancel()
 		probeC, deadlineC = nil, nil
 		if err == nil {
+			firstSuccess := !probeSucceeded
 			failures, probeSucceeded = 0, true
-			if degraded {
+			if firstSuccess || degraded {
 				degraded = false
-				onHealth(nil)
+				if onHealth != nil {
+					onHealth(nil)
+				}
 			}
 			markStable()
 			return false
@@ -568,7 +585,9 @@ func (s *supervisor) watch(h supervisedHandle, onStable func(), onHealth func(er
 		failures++
 		if !degraded && failures >= policy.degradeAfter {
 			degraded = true
-			onHealth(err)
+			if onHealth != nil {
+				onHealth(err)
+			}
 		}
 		return policy.restart && failures >= policy.restartAfter
 	}

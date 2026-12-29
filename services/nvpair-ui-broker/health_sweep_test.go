@@ -5,12 +5,118 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func expectWorkerHealth(t *testing.T, status WorkerStatus, want bool) {
+	t.Helper()
+	wire, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Healthy *bool `json:"healthy"`
+	}
+	if err := json.Unmarshal(wire, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Healthy == nil || *got.Healthy != want {
+		t.Errorf("want healthy:%t in %s", want, wire)
+	}
+}
+
+func TestWorkerHealthSnapshotLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 30 * time.Second
+		fail := errors.New("not responding")
+		h := newFakeHandle()
+		s := newSupervisor("proxy", fastPolicy(0, 0), func() (supervisedHandle, error) { return h, nil })
+		probes := []error{nil, fail, fail, nil}
+		s.hang = hangPolicy{sweep: &healthSweep{interval: interval}, probe: func(context.Context) error {
+			err := probes[0]
+			probes = probes[1:]
+			return err
+		}}
+		var updates []WorkerStatus
+		s.onState = func(status WorkerStatus) { updates = append(updates, status) }
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer s.Stop()
+		assertUpdate := func(count int, state WorkerState, healthy bool) {
+			t.Helper()
+			synctest.Wait()
+			if len(updates) != count || updates[len(updates)-1].State != state {
+				t.Fatalf("want %d updates, latest %s: %+v", count, state, updates)
+			}
+			expectWorkerHealth(t, updates[len(updates)-1], healthy)
+		}
+		assertUpdate(1, WorkerRunning, false)
+		time.Sleep(interval)
+		assertUpdate(2, WorkerRunning, true)
+		if !updates[0].Since.Equal(updates[1].Since) {
+			t.Error("health proof changed the running state's timestamp")
+		}
+		time.Sleep(interval)
+		assertUpdate(2, WorkerRunning, true)
+		time.Sleep(interval)
+		assertUpdate(3, WorkerDegraded, false)
+		time.Sleep(interval)
+		assertUpdate(4, WorkerRunning, true)
+		s.Stop()
+		assertUpdate(5, WorkerRunning, false)
+	})
+}
+
+func TestWorkerHealthSnapshotFencesLateProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 30 * time.Second
+		old, next := newFakeHandle(), newFakeHandle()
+		h := old
+		s := newSupervisor("proxy", fastPolicy(1, 0), func() (supervisedHandle, error) {
+			result := h
+			h = next
+			return result, nil
+		})
+		late := make(chan struct{})
+		var calls atomic.Int32
+		s.hang = hangPolicy{sweep: &healthSweep{interval: interval}, probe: func(ctx context.Context) error {
+			if calls.Add(1) == 1 {
+				<-late
+				return nil
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		var updates []WorkerStatus
+		s.onState = func(status WorkerStatus) { updates = append(updates, status) }
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer s.Stop()
+		synctest.Wait()
+		time.Sleep(interval)
+		synctest.Wait()
+		old.crash()
+		time.Sleep(s.policy.backoff(1) + time.Millisecond)
+		synctest.Wait()
+		close(late)
+		time.Sleep(3 * interval)
+		synctest.Wait()
+		if calls.Load() < 3 || len(updates) != 4 || updates[2].State != WorkerRunning || updates[3].State != WorkerDegraded {
+			t.Fatalf("want unresponsive replacement to degrade, got %d calls and statuses %+v", calls.Load(), updates)
+		}
+		for _, status := range updates {
+			expectWorkerHealth(t, status, false)
+		}
+	})
+}
 
 // An expired RPC may take time to unwind. It must not multiply calls to the
 // same generation, nor keep the watchdog from charging later missed probes.

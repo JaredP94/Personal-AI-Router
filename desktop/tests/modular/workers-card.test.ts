@@ -20,6 +20,7 @@ const worker: WorkerStatus = {
     attempts: 2,
     lastError: 'probe failed',
     restartOnHang: false,
+    healthy: false,
     since: '2026-10-18T12:00:00Z'
 }
 const container = document.createElement('div')

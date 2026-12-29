@@ -126,7 +126,8 @@ Worker health is a separate broker-owned layer: each worker answers
 interval. Optional initial-spawn retries, crashes and eligible hangs share the
 1 s → 16 s / five-replacement budget; healthy reset needs 60 s uptime and a
 successful probe since spawn. Missing defaults wait for `workers:restart`.
-`workers:update` is an unconditional full snapshot; desktop and TUI recover
+`workers:update` is an unconditional full snapshot, including `healthy` changes.
+Desktop and TUI recover
 `workers:get-status` after epoch changes, render the reported state, and relay
 `workers:restart` without implementing policy. Settings → Service → Workers
 and TUI Overview (`R`, with confirmation) expose the controls. Engine-manager

@@ -572,6 +572,10 @@ func TestBusyProbeSuccessKeepsRunning(t *testing.T) {
 	}
 	defer sup.Stop()
 	receiveStatus(t, states, "running", 0)
+	replyProbe(t, calls, nil)
+	if !receiveStatus(t, states, "running", 0).Healthy {
+		t.Fatal("first successful probe did not publish health")
+	}
 	for i := 0; i < 8; i++ {
 		replyProbe(t, calls, nil)
 	}
@@ -696,6 +700,7 @@ func TestHealthyResetAfterLateProbeSuccess(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 	replyProbe(t, calls, nil)
+	receiveStatus(t, states, "running", 1) // health proof precedes budget reset
 	got := receiveStatus(t, states, "running", 0)
 	if got.LastError != "" {
 		t.Fatalf("healthy reset did not clear error: %+v", got)
@@ -791,6 +796,7 @@ func TestHealthyResetIgnoresPreviousHandleProbe(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 	replyProbe(t, calls, nil)
+	receiveStatus(t, states, "running", 1) // health proof precedes budget reset
 	receiveStatus(t, states, "running", 0)
 }
 

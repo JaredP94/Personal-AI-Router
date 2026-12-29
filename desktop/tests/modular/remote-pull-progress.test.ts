@@ -138,6 +138,7 @@ describe('interrupted downloads', () => {
                 state: 'restarting',
                 attempts: 1,
                 restartOnHang: false,
+                healthy: false,
                 since: 'now'
             }
         ])

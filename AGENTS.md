@@ -65,7 +65,8 @@ change belongs in a Go service instead.
   errors, settings, node-info, workload-manager, manual-nodes, cluster-manager,
   and scheduler. Engine-manager and the four proxies never auto-restart on a
   hang; desktop shows "Not responding — restart manually".
-- `workers:get-status` and full-snapshot `workers:update` expose all 13 workers;
+- `workers:get-status` and full-snapshot `workers:update` expose all 13 workers,
+  with `healthy` reporting successful health proof for the current process;
   `workers:restart` requests an explicit retry/restart, including after exhaustion.
   Desktop renders these under Settings → Service → Workers; TUI Overview uses
   the same registry, with `R` and confirmation to restart. Unix cross-process

@@ -45,7 +45,7 @@ export function requiredWorkers(running: WorkerStatus[]): string[] {
 export function workersReady(required: string[], current: WorkerStatus[]): boolean {
     return [...new Set([...FIXED_WORKERS, ...required])].every(name => {
         const worker = current.find(entry => entry.name === name)
-        return worker ? worker.state === 'running' : !FIXED_WORKERS.includes(name)
+        return worker ? worker.state === 'running' && worker.healthy : !FIXED_WORKERS.includes(name)
     })
 }
 

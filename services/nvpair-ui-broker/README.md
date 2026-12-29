@@ -270,11 +270,15 @@ Shared lifecycle for all workers:
 
 `WorkerStatus` contains `name`, `state` (`running`, `degraded`, `restarting`,
 `exhausted`, or `missing`), `attempts`, optional `pid` and `lastError`,
-`restartOnHang`, and `since` (RFC 3339 timestamp of the last state transition).
+`restartOnHang`, `since` (RFC 3339 timestamp of the last state transition), and
+an always-present boolean `healthy`. A newly started process reports `false`
+even when `running`. The first successful `worker/health` probe publishes
+`true`; one failed probe does not clear it. Degradation, restart or stop clears
+it; a successful probe after degradation sets it again.
 Missing status names the expected binary path in `lastError`; it never applies
 to scanner. Snapshots always list all thirteen names in startup order:
 `scanner`, `errors`, `settings`, `engine-manager`, `node-info`, `proxy`,
-`lmstudio-proxy`, `omlx-proxy`, `workload-manager`, `manual-nodes`,
+`lmstudio-proxy`, `omlx-proxy`, `llamacpp-proxy`, `workload-manager`, `manual-nodes`,
 `cluster-manager`, `scheduler`. Clients should fetch this snapshot after epoch changes;
 worker health is distinct from broker heartbeat/channel liveness.
 

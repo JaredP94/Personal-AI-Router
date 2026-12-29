@@ -609,7 +609,12 @@ export function parseWorkerStatus(value: JsonValue | undefined): WorkerStatus | 
     const attempts = obj.attempts
     const since = stringValue(obj.since)
     if (!name || !since || !isWorkerState(state)) return null
-    if (typeof attempts !== 'number' || typeof obj.restartOnHang !== 'boolean') return null
+    if (
+        typeof attempts !== 'number' ||
+        typeof obj.restartOnHang !== 'boolean' ||
+        typeof obj.healthy !== 'boolean'
+    )
+        return null
 
     const pid = obj.pid
     if (pid !== undefined && typeof pid !== 'number') return null
@@ -621,6 +626,7 @@ export function parseWorkerStatus(value: JsonValue | undefined): WorkerStatus | 
         state,
         attempts,
         restartOnHang: obj.restartOnHang,
+        healthy: obj.healthy,
         since
     }
     if (typeof pid === 'number') worker.pid = pid

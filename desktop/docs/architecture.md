@@ -125,7 +125,9 @@ The Go broker separately probes `worker/health` every 30 s (5 s deadline),
 reports `degraded` after two failures, and restarts the eight eligible workers
 after three. Engine-manager and the four proxies never auto-restart on a hang.
 The bridge recovers `workers:get-status` on each epoch and replaces its cache on
-full `workers:update` snapshots. Settings → Service → Workers renders all thirteen
+full `workers:update` snapshots, including the broker's `healthy` boolean: a
+running worker is not healthy until its current process answers a probe.
+Settings → Service → Workers renders all thirteen
 rows and relays `workers:restart`; ineligible degraded rows say "Not responding —
 restart manually". Engine-manager and proxy restarts require confirmation because
 they may interrupt engines or inference. Health, initial-spawn retry, missing
