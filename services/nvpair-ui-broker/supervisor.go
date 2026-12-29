@@ -435,6 +435,10 @@ func (s *supervisor) monitor(h supervisedHandle, spawnErr error) {
 			if res == watchRestart || res == watchUnresponsive {
 				// Both paths use the handle's existing bounded Stop escalation.
 				// Only a hang is charged as a crash; requested restarts are free.
+				if status.Healthy {
+					status.Healthy = false
+					publishStatus()
+				}
 				h.Stop()
 			}
 			h = nil
@@ -613,6 +617,14 @@ func (s *supervisor) watch(h supervisedHandle, onStable func(), onHealth func(er
 		case err := <-probeC:
 			if probeCtx.Err() != nil {
 				err = probeCtx.Err() // A late success cannot beat the deadline.
+			}
+			if err == nil {
+				// Select can choose a successful probe over an already pending exit.
+				select {
+				case <-h.Done():
+					return watchExited
+				default:
+				}
 			}
 			if probeFinished(err) {
 				return watchUnresponsive

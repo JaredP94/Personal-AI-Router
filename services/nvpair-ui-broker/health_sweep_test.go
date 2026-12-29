@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -93,9 +94,144 @@ func TestWorkerHealthSnapshotClearsOnRestart(t *testing.T) {
 		time.Sleep(interval)
 		expectWorkerHealth(t, receiveStatus(t, states, "running", 0), true)
 		s.Retry()
+		expectWorkerHealth(t, receiveStatus(t, states, "running", 0), false)
 		expectWorkerHealth(t, receiveStatus(t, states, "restarting", 0), false)
 		expectWorkerHealth(t, receiveStatus(t, states, "running", 0), false)
 	})
+}
+
+type blockingHealthStopHandle struct {
+	pidHandle
+	stopping chan struct{}
+	release  chan struct{}
+}
+
+func (h *blockingHealthStopHandle) Stop() {
+	close(h.stopping)
+	<-h.release
+}
+
+func TestWorkerHealthSnapshotClearsBeforeBlockingStop(t *testing.T) {
+	for _, how := range []string{"restart", "hang"} {
+		t.Run(how, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const interval = 30 * time.Second
+				h := &blockingHealthStopHandle{
+					pidHandle: pidHandle{newFakeHandle()},
+					stopping:  make(chan struct{}),
+					release:   make(chan struct{}),
+				}
+				var spawned bool
+				s := newSupervisor("test", noRestartPolicy(), func() (supervisedHandle, error) {
+					if spawned {
+						return newFakeHandle(), nil
+					}
+					spawned = true
+					return h, nil
+				})
+				var calls atomic.Int32
+				s.hang = hangPolicy{
+					sweep: &healthSweep{interval: interval},
+					// Exercise teardown while still healthy. The default hang
+					// policy already degrades before deciding to restart.
+					restart: how == "hang", restartAfter: 1, degradeAfter: 2,
+					probe: func(context.Context) error {
+						if calls.Add(1) == 1 {
+							return nil
+						}
+						return errors.New("miss")
+					},
+				}
+				b := &Broker{codec: NewCodec(&bytes.Buffer{}), workerEntries: []*workerEntry{{status: WorkerStatus{Name: s.name}}}}
+				s.onState = b.updateWorker
+				if err := s.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer s.Stop()
+				defer close(h.release)
+				synctest.Wait()
+				time.Sleep(interval)
+				synctest.Wait()
+				before := b.workerSnapshot().Workers[0]
+				expectWorkerHealth(t, before, true)
+				if how == "restart" {
+					s.Retry()
+				} else {
+					time.Sleep(interval)
+				}
+				select {
+				case <-h.stopping:
+				case <-time.After(time.Second):
+					t.Fatal("worker did not enter Stop")
+				}
+				latest := b.workerSnapshot().Workers[0]
+				before.Healthy = false
+				if latest != before {
+					t.Fatalf("snapshot during blocked Stop = %+v, want %+v", latest, before)
+				}
+			})
+		})
+	}
+}
+
+// Pause the select after starting the first probe so the test can queue both
+// events. Returning nil for that select only forces it to choose the probe,
+// rather than letting Go randomly choose between two ready cases. Subsequent
+// Done calls observe the actual (closed) channel, just like the exit recheck.
+type simultaneousProbeExitHandle struct {
+	*fakeHandle
+	selecting, release chan struct{}
+	doneCalls          int
+	forceProbe         bool
+}
+
+func (h *simultaneousProbeExitHandle) Done() <-chan struct{} {
+	h.doneCalls++
+	if h.doneCalls == 2 {
+		close(h.selecting)
+		<-h.release
+		if h.forceProbe {
+			return nil
+		}
+	}
+	return h.fakeHandle.Done()
+}
+
+func TestWorkerHealthSnapshotPrefersReadyExit(t *testing.T) {
+	for _, branch := range []string{"both select cases", "probe selected"} {
+		t.Run(branch, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const interval = 30 * time.Second
+				h := &simultaneousProbeExitHandle{
+					fakeHandle: newFakeHandle(),
+					selecting:  make(chan struct{}),
+					release:    make(chan struct{}),
+					forceProbe: branch == "probe selected",
+				}
+				s := newSupervisor("test", noRestartPolicy(), func() (supervisedHandle, error) { return h, nil })
+				s.hang = hangPolicy{sweep: &healthSweep{interval: interval}, probe: func(context.Context) error { return nil }}
+				states := captureStates(s)
+				if err := s.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer s.Stop()
+				synctest.Wait()
+				time.Sleep(interval)
+				<-h.selecting
+				synctest.Wait() // The successful probe result is buffered before either case can run.
+				h.crash()
+				close(h.release)
+				synctest.Wait()
+				var updates []WorkerStatus
+				for len(states) > 0 {
+					updates = append(updates, <-states)
+				}
+				if len(updates) != 2 || updates[0].Healthy || updates[1].State != WorkerExhausted || updates[1].Healthy {
+					t.Fatalf("want only unproved running and exhausted snapshots, got %+v", updates)
+				}
+			})
+		})
+	}
 }
 
 func TestWorkerHealthSnapshotFencesLateProbe(t *testing.T) {
