@@ -166,7 +166,12 @@ It expects `NVPAIR-Setup-1.4.0-arm64.dmg` for the baseline and the corresponding
 `1.4.1` image for the update. The `second-update` case also needs `1.4.2`.
 Fault cases use separate fixtures with `corrupt`, `other-id`, `wrong-version`,
 `exit`, or `blank` between `1.4.1-` and `arm64.dmg`. The `blank` app's services
-run but its main page never loads; the script refuses to start without it.
+run but its main page never loads; the script refuses to start without it. The
+`blank-new-app` case shows that the same service processes and main process
+still run shortly before the two-minute limit and that the update is then
+undone. The unit test
+`desktop/tests/modular/mac-update-overview-ready.test.ts` shows that the missing
+page is what stops confirmation.
 
 ```bash
 bash scripts/test-app-update-mac.sh --list

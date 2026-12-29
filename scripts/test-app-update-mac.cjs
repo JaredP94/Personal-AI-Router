@@ -955,10 +955,31 @@ async function killCase(target, url, old, before) {
     })
 }
 
+// Running is not healthy: this shows only that no service exited or restarted while the page was missing.
+async function servicesOutlastBlankPage(r, suspect, confirmingAt) {
+    step = 'services of the blank 1.4.1 keep running until shortly before the confirmation limit'
+    const main = mainsWithStart().find(p => p.pid === suspect.pid)
+    equal(Boolean(main), true, 'blank app main running')
+    const broker = `${cli}nvpair-ui-broker`
+    const paths = [broker, ...Object.values(workerBins).map(b => `${cli}${b}`)]
+    const services = () => processes().filter(p => paths.includes(p.path))
+    const wanted = [broker, ...r.requiredWorkers.map(w => `${cli}${workerBins[w]}`)]
+    const first = await until('broker and every worker of the blank app running', services,
+        up => wanted.every(w => up.some(p => p.path === w)), 45)
+    await sleep(confirmingAt + 110000 - performance.now())
+    const later = services()
+    const lost = first.filter(p => !later.some(q => q.pid === p.pid && q.path === p.path))
+    equal(lost.map(p => `${path.basename(p.path)} ${p.pid}`).join(', '), '',
+        'services of the blank app that exited or restarted before the confirmation limit')
+    equal(mainsWithStart().some(p => sameMain(p, main)), true, 'same blank app main just before the confirmation limit')
+    equal(record()?.step, 'confirming', 'still confirming when the services were checked')
+}
+
 async function failedLaunch(name, url, old, before) {
     step = 'install faulty 1.4.1'
     await kickInstall(url)
     const r = await until('new app reaches confirming', record, x => x?.step === 'confirming', 80)
+    const confirmingAt = performance.now()
     rememberStage(r)
     const hung = name === 'hung-new-app'
     const suspect = await until('new main opens (with broker for hang case)', () => {
@@ -995,6 +1016,7 @@ async function failedLaunch(name, url, old, before) {
         console.log(`TIME hung-new-app undo-stopping-to-exit=${seconds.toFixed(3)}s`)
         if (seconds < 58 || seconds > 75) throw new Error(`new main force-stop: expected about 60s; actual ${seconds.toFixed(3)}s`)
     }
+    if (name === 'blank-new-app') await servicesOutlastBlankPage(r, suspect, confirmingAt)
     await collectOutcome('undone', '1.4.0', 'not-confirmed', before, suspect)
     equal(confirmation()?.id === r.id, false, 'faulty app never confirmed')
     return 'undone/not-confirmed'
