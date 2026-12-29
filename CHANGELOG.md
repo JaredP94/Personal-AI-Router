@@ -12,9 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- On macOS, an in-app update download is kept only if its size and SHA-512 match the release, redirects to unencrypted addresses are refused, and a cached download is checked again before it is offered or installed.
+- On macOS, PAIR checks each in-app update image against the release's size and SHA-512. The image downloader refuses unencrypted redirects in release builds and checks a cached image again before offering or installing it.
 
-- On Apple Silicon Macs, **Restart & install** stages the new app before quitting and can restore the previous app and settings if the new version doesn't start successfully.
+- On Apple Silicon, **Restart & install** stages the new app beside the old one and waits for PAIR to quit before exchanging them. If the new version doesn't confirm that its broker and required workers are ready, the installer can restore the previous app and settings.
+
+- PAIR 1.3.1 and older still use their old method to install this release. The new installer protects subsequent in-app updates started from this release.
 
 ## [1.3.1] - 2026-12-28
 

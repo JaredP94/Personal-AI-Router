@@ -78,8 +78,9 @@ flowchart TB
     TuiBroker --> TuiWorkers
 ```
 
-Electron starts only `nvpair-ui-broker` as a Go service. The service inventory
-contains 15 executables: broker + 13 workers (including `omlx-proxy` and `llamacpp-proxy`) + TUI.
+Electron starts only `nvpair-ui-broker` as a Go service. The build produces 16
+executables: the broker, 13 workers (including `omlx-proxy` and `llamacpp-proxy`),
+the TUI, and the unsupervised app updater.
 The broker attempts to start available workers, probes their control health,
 reports lifecycle state, and retries crashes, optional initial spawn failures,
 and eligible hangs within a shared budget. Workers log to stderr; stdout is
@@ -159,6 +160,51 @@ automatic recovery attempt after 45 seconds of inbound silence, waits for
 readiness, and refreshes state; an unexpected broker exit still takes the crash
 path. The broker's 15-second heartbeat is not a worker-health signal. Do not
 infer unconditional crash reconnect from the silence-recovery mechanism.
+
+### Safe App Install on macOS
+
+On Apple Silicon, **Restart & install** rechecks the downloaded disk image,
+copies the new app beside `/Applications/PAIR.app`, and checks the staged app's
+seal, ID, version, architecture, and required executables. PAIR starts a copy
+of `nvpair-app-updater` outside the bundle and quits normally once the helper
+records `waiting-for-exit`. The helper is not a broker worker.
+
+The helper waits up to 90 seconds for the old app to stop. It backs up settings
+and checks again that the old app is idle. It then exchanges the bundles in one
+filesystem operation and asks macOS to open the new app. The two-minute
+confirmation window starts after that first launch request returns. It does not
+include staging, shutdown, the settings backup, or undo. The new app must
+report the expected version, a working broker, and healthy required workers:
+scanner, Ollama proxy, node-info, settings, and any previously running workers
+that are still listed in the new version.
+
+Without confirmation, the helper asks the new app to quit and can force-stop
+it after 60 seconds. It exchanges the bundles back and restores the settings
+before reopening the old app. It does not force-stop the old app. If the helper
+cannot safely finish, it may leave the update for recovery. A confirmed update
+keeps the old app and its settings copy until a later update is confirmed.
+
+Under the PAIR data folder, `app-update/` contains:
+
+| File or folder | Writer and purpose |
+| --- | --- |
+| `record.json` | PAIR writes `prepared`. The helper records subsequent steps and the outcome. |
+| `lock` | The helper takes this lock while working on the record. |
+| `helper` | PAIR copies the bundled executable here so it can run outside the app being exchanged. |
+| `<id>/backup/` | The helper writes the settings snapshot, `manifest.json`, and the `complete` marker. It does not copy model weights, engine binaries, logs, or telemetry. |
+| `confirmed.json` | The new PAIR writes the update ID and version when the broker and required workers are ready. |
+| `handoff.json` | PAIR records the one startup handoff that asks recovery to take over before PAIR exits. |
+| `acknowledged.json` | PAIR records that the corresponding update notice was shown. |
+
+On the next start after an interruption, PAIR checks the record before opening
+its settings. At `opening` and `confirming`, PAIR can start normally and confirm
+while the helper resumes. At other unfinished steps, PAIR exits if the helper is
+still active, or gives recovery one handoff to resume. Recovery aborts work
+interrupted before `swapping`. At `swapping` or `undo-swapping` it checks which
+version is installed before deciding whether to exchange. Resuming confirmation
+starts a fresh two-minute window. Finished records are not
+replayed. If the startup handoff is used up and the update is still unfinished,
+see [Restoring PAIR by hand](known-issues.mdx#restoring-pair-by-hand).
 
 ## Control Flow
 
@@ -1185,8 +1231,8 @@ desktop build compiles the sibling tree directly.
 
 | Build In | Output | Contents |
 | --- | --- | --- |
-| `desktop/` | `desktop/cli-bin/` | 15 service executables including the unsupervised TUI, one OS/arch |
-| `services/` | `services/build/bin/` | All 15 service executables, for standalone use |
+| `desktop/` | `desktop/cli-bin/` | 16 executables including the unsupervised TUI and app updater, one OS/arch |
+| `services/` | `services/build/bin/` | All 16 executables, for standalone use |
 
 `desktop/scripts/build-modular-binaries.ts` compiles the runtime inventory for a
 selected target and writes a manifest recording the source identity, versions,

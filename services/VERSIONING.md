@@ -20,7 +20,10 @@ Product release notes are maintained outside this tree. Do not add or edit
 `services/changelog.md`.
 
 `desktop/package.json` `version` is **out of scope** for automated service
-bumps. Bump it manually when cutting an Electron / update-feed release.
+bumps. Bump it manually when cutting an Electron / update-feed release. The
+macOS installer checks the app's release version, not the component version
+of `nvpair-app-updater`. That helper has its own entry under `components.*`
+even though the broker does not supervise it.
 
 `product` / `installer` follow the product release series (for example
 `0.82.0`), not a separate services-only major line.
