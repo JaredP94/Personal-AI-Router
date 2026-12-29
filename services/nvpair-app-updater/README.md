@@ -81,6 +81,15 @@ never prune those earlier copies. If the new app cannot start after an abrupt
 interruption and no helper is running, the retained old copy can be recovered
 manually.
 
+From `swapping` on, the record also holds `oldApp` and `newApp`, the identity of
+both app folders taken before the first exchange: `inode` and `created` (creation
+time in nanoseconds), as strings. The exchange keeps both. Every later check of
+version and owner also requires the recorded identity, so an app installed again
+by hand, even of the same version, ends the update as `needs-attention` /
+`unexpected-app` with nothing moved, restored, stopped or deleted. An identity
+that cannot be read is "could not tell", not a mismatch. The endings keep the
+two fields when they were recorded.
+
 ## Steps and time limits
 
 - `prepared` → `waiting-for-exit` → `backing-up` → `swapping` → `opening` →

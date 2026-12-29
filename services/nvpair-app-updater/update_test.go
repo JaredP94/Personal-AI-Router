@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build darwin || linux
+
 package main
 
 import (
@@ -10,9 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const previousID = "1111111111111111"
@@ -25,6 +30,8 @@ type fakeUpdateSystem struct {
 	t                 *testing.T
 	data, dir, app    string
 	record            Record
+	oldID, newID      AppIdentity // of the two folders the fixture creates
+	identityHook      func(dir string) error
 	time              time.Time
 	pollJump          time.Duration
 	trace             []string
@@ -62,6 +69,7 @@ func newUpdateFixture(t *testing.T) (*fakeUpdateSystem, *updater) {
 	writeFixture(t, f.app, "version", f.record.FromVersion, 0o600)
 	writeFixture(t, f.staged(), "version", f.record.ToVersion, 0o600)
 	writeFixture(t, f.data, "settings.json", "original", 0o640)
+	f.oldID, f.newID = f.identity(f.app), f.identity(f.staged())
 	if err := os.Mkdir(f.stateDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +160,35 @@ func (f *fakeUpdateSystem) OwnsDir(dir string) (bool, error) {
 		}
 	}
 	return !f.foreign[dir] && requireRealDir(dir) == nil, nil
+}
+
+// Identity uses the real inode, which follows a folder through the fake's
+// renames. The creation time is fixed: Linux Lstat does not report it.
+func (f *fakeUpdateSystem) Identity(dir string) (AppIdentity, error) {
+	f.mark("before Identity")
+	defer f.mark("after Identity")
+	if f.identityHook != nil {
+		if err := f.identityHook(dir); err != nil {
+			return AppIdentity{}, err
+		}
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return AppIdentity{}, nil
+		}
+		return AppIdentity{}, err
+	}
+	return AppIdentity{Inode: strconv.FormatUint(uint64(st.Ino), 10), Created: "1"}, nil
+}
+
+func (f *fakeUpdateSystem) identity(dir string) AppIdentity {
+	f.t.Helper()
+	id, err := f.Identity(dir)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return id
 }
 
 func (f *fakeUpdateSystem) BundleVersion(bundle string, deadline time.Time) (string, error) {
@@ -931,11 +968,7 @@ func TestResumeWithUnexpectedAppMovesNothing(t *testing.T) {
 		t.Run(step, func(t *testing.T) {
 			f, u := newUpdateFixture(t)
 			writeFixture(t, f.app, "version", "9.9.9", 0o600)
-			r := f.record
-			r.Step = step
-			if err := saveRecord(f.stateDir(), r); err != nil {
-				t.Fatal(err)
-			}
+			f.saveStep(step)
 			if err := u.resume(); err != nil {
 				t.Fatal(err)
 			}

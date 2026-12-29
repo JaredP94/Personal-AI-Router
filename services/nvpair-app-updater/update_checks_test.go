@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build darwin || linux
+
 package main
 
 import (
@@ -45,6 +47,10 @@ func (f *fakeUpdateSystem) confirmed() ([]byte, bool) {
 func (f *fakeUpdateSystem) saveStep(step string) {
 	r := f.record
 	r.Step = step
+	switch step {
+	case "swapping", "opening", "confirming", "undo-stopping", "undo-swapping", "undo-restoring":
+		r.OldApp, r.NewApp = f.oldID, f.newID
+	}
 	if step == "undo-stopping" || step == "undo-swapping" || step == "undo-restoring" {
 		r.Reason = "not-confirmed"
 	}
@@ -404,8 +410,14 @@ func resumeFingerprint(f *fakeUpdateSystem) string {
 		}
 		return fmt.Sprintf("%o:%x", info.Mode().Perm(), b)
 	}
-	return fmt.Sprintf("%v/%s/%s/%t/%t/%t/%t/%t/%s/%s/%s",
-		f.load(),
+	// Identities differ from one fixture to the next; keep only whether they are
+	// the fixture's own.
+	r := f.load()
+	ownFolders := r.OldApp == f.oldID && r.NewApp == f.newID
+	r.OldApp, r.NewApp = AppIdentity{}, AppIdentity{}
+	return fmt.Sprintf("%t/%v/%s/%s/%t/%t/%t/%t/%t/%s/%s/%s",
+		ownFolders,
+		r,
 		f.installedVersion(),
 		fileState(filepath.Join(f.staged(), "version")),
 		f.newRunning,

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,6 +49,21 @@ func (darwinSystem) OwnsDir(dir string) (bool, error) {
 		return false, err
 	}
 	return st.Mode&unix.S_IFMT == unix.S_IFDIR && int(st.Uid) == os.Geteuid(), nil
+}
+
+// Identity is empty when there is no folder at dir.
+func (darwinSystem) Identity(dir string) (AppIdentity, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		if isMissing(err) {
+			return AppIdentity{}, nil
+		}
+		return AppIdentity{}, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return AppIdentity{}, nil
+	}
+	return AppIdentity{Inode: strconv.FormatUint(st.Ino, 10), Created: strconv.FormatInt(st.Btim.Nano(), 10)}, nil
 }
 
 func (darwinSystem) Swap(a, b string) error {

@@ -58,6 +58,16 @@ func TestLoadRecordRefusesUnsafeValues(t *testing.T) {
 		"wrong id":               func(r *Record) { r.StagedApp = "/Applications/.PAIR-update-0123456789abcdee.app" },
 		"relative":               func(r *Record) { r.InstalledApp = "Applications/PAIR.app" },
 		"not installed location": func(r *Record) { r.InstalledApp = "/Applications/Other.app" },
+		"identity missing":       func(r *Record) { r.Step = "swapping" },
+		"one identity":           func(r *Record) { r.Step, r.OldApp = "confirmed", AppIdentity{Inode: "2", Created: "3"} },
+		"identity too early": func(r *Record) {
+			r.Step = "backing-up"
+			r.OldApp, r.NewApp = AppIdentity{Inode: "2", Created: "3"}, AppIdentity{Inode: "4", Created: "5"}
+		},
+		"identity not a number": func(r *Record) {
+			r.Step = "opening"
+			r.OldApp, r.NewApp = AppIdentity{Inode: "2", Created: "3"}, AppIdentity{Inode: "4e1", Created: "5"}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()

@@ -32,8 +32,23 @@ func TestDarwinSwap(t *testing.T) {
 	writeFixture(t, a, "value", "first", 0o600)
 	writeFixture(t, b, "value", "second", 0o600)
 	sys := darwinSystem{}
+	identity := func(path string) AppIdentity {
+		t.Helper()
+		id, err := sys.Identity(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first, second := identity(a), identity(b)
+	if !first.valid() || !second.valid() || first == second {
+		t.Fatalf("identities %v and %v do not tell the folders apart", first, second)
+	}
 	if err := sys.Swap(a, b); err != nil {
 		t.Fatal(err)
+	}
+	if identity(a) != second || identity(b) != first {
+		t.Fatal("the exchange did not keep the folder identities")
 	}
 	assertFile(t, a, "value", "second", 0o600)
 	assertFile(t, b, "value", "first", 0o600)
@@ -44,6 +59,19 @@ func TestDarwinSwap(t *testing.T) {
 	assertFile(t, a, "value", "second", 0o600)
 	assertFile(t, b, "value", "first", 0o600)
 	assertAbsent(t, dir, "missing")
+	if identity(missing) != (AppIdentity{}) {
+		t.Fatal("a missing folder has an identity")
+	}
+	// A hand install makes a new folder at the same path. The replaced one is
+	// kept aside so that its inode cannot be reused.
+	kept := identity(a)
+	if err := os.Rename(a, filepath.Join(dir, "aside")); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, a, "value", "second", 0o600)
+	if identity(a) == kept {
+		t.Fatal("a new folder kept the old identity")
+	}
 }
 
 func TestDarwinProcessQueryOmitsItself(t *testing.T) {

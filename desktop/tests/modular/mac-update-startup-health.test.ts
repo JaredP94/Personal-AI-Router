@@ -129,7 +129,9 @@ beforeEach(async () => {
             toVersion: '1.4.1',
             installedApp: '/Applications/PAIR.app',
             stagedApp: `/Applications/.PAIR-update-${id}.app`,
-            requiredWorkers: fixed
+            requiredWorkers: fixed,
+            oldApp: { inode: '7', created: '1' },
+            newApp: { inode: '8', created: '2' }
         })
     )
 })

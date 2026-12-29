@@ -41,6 +41,16 @@ const VERSION =
     /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?(\+([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?$(?!\s)/
 const WORKER = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$(?!\s)/
 
+const NOT_EXCHANGED_STEPS = ['prepared', 'waiting-for-exit', 'backing-up']
+const INODE = /^[1-9][0-9]{0,19}$(?!\s)/
+const CREATED = /^(0|[1-9][0-9]{0,19})$(?!\s)/
+
+/** Strings, because these numbers need more digits than a JavaScript number keeps. */
+export interface AppIdentity {
+    inode: string
+    created: string
+}
+
 export interface MacUpdateRecord {
     schema: 1
     id: string
@@ -51,6 +61,8 @@ export interface MacUpdateRecord {
     installedApp: string
     stagedApp: string
     requiredWorkers: string[]
+    oldApp?: AppIdentity
+    newApp?: AppIdentity
 }
 
 export const maxWorkers = 32
@@ -99,6 +111,29 @@ export const updateEnded = (record: MacUpdateRecord): boolean => ENDINGS.include
 export const updateConfirmable = (record: MacUpdateRecord): boolean =>
     record.step === 'opening' || record.step === 'confirming'
 
+function appIdentity(value: JsonValue): AppIdentity | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+    const { inode, created } = value
+    if (typeof inode !== 'string' || !INODE.test(inode)) return null
+    if (typeof created !== 'string' || !CREATED.test(created)) return null
+    return { inode, created }
+}
+
+/** Both or neither: absent until the exchange begins, then required while it is unfinished. */
+function appIdentities(
+    step: string,
+    oldValue: JsonValue | undefined,
+    newValue: JsonValue | undefined
+): { oldApp?: AppIdentity; newApp?: AppIdentity } | null {
+    if (oldValue === undefined && newValue === undefined) {
+        return NOT_EXCHANGED_STEPS.includes(step) || ENDINGS.includes(step) ? {} : null
+    }
+    if (NOT_EXCHANGED_STEPS.includes(step)) return null
+    const oldApp = appIdentity(oldValue ?? null)
+    const newApp = appIdentity(newValue ?? null)
+    return oldApp && newApp ? { oldApp, newApp } : null
+}
+
 function updateRecord(value: JsonValue): MacUpdateRecord | null {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null
     const {
@@ -110,7 +145,9 @@ function updateRecord(value: JsonValue): MacUpdateRecord | null {
         toVersion,
         installedApp,
         stagedApp,
-        requiredWorkers
+        requiredWorkers,
+        oldApp,
+        newApp
     } = value
     if (
         schema !== 1 ||
@@ -134,7 +171,10 @@ function updateRecord(value: JsonValue): MacUpdateRecord | null {
         !requiredWorkers.every(validWorkerName)
     )
         return null
+    const apps = appIdentities(step, oldApp, newApp)
+    if (!apps) return null
     return {
+        ...apps,
         schema,
         id,
         step,

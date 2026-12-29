@@ -49,6 +49,7 @@ type system interface {
 	BundleVersion(bundle string, deadline time.Time) (string, error)
 	Open(bundle string, deadline time.Time) error
 	OwnsDir(path string) (bool, error)
+	Identity(dir string) (AppIdentity, error)
 	Terminate(pid int) error
 	Kill(pid int) error
 	Now() time.Time
@@ -147,7 +148,11 @@ func (r *updateRun) action(name string, fn func() error) error {
 func (r *updateRun) step(step, reason string) error {
 	next := r.rec
 	next.Step, next.Reason = step, reason
-	if err := r.action("save "+step, func() error {
+	return r.save(next)
+}
+
+func (r *updateRun) save(next Record) error {
+	if err := r.action("save "+next.Step, func() error {
 		if err := r.requireCurrent(); err != nil {
 			return err
 		}
@@ -169,7 +174,8 @@ func (r *updateRun) requireCurrent() error {
 	current, err := readUpdateRecord(r.dir)
 	if err != nil || current.ID != r.rec.ID || current.Step != r.rec.Step ||
 		current.Reason != r.rec.Reason || current.FromVersion != r.rec.FromVersion || current.ToVersion != r.rec.ToVersion ||
-		!slices.Equal(current.RequiredWorkers, r.rec.RequiredWorkers) {
+		!slices.Equal(current.RequiredWorkers, r.rec.RequiredWorkers) ||
+		current.OldApp != r.rec.OldApp || current.NewApp != r.rec.NewApp {
 		return errInvalidRecord
 	}
 	return nil
@@ -231,7 +237,15 @@ func (r *updateRun) prepare() error {
 		}
 		return r.abort("backup-failed")
 	}
-	if err := r.step("swapping", ""); err != nil {
+	next := r.rec
+	next.Step, next.Reason = "swapping", ""
+	oldApp, oldRead := r.readIdentity(r.installed, deadline)
+	newApp, newRead := r.readIdentity(r.staged, deadline)
+	if !oldRead || !newRead {
+		return r.abort("swap-failed")
+	}
+	next.OldApp, next.NewApp = oldApp, newApp
+	if err := r.save(next); err != nil {
 		return err
 	}
 	return r.exchange(deadline)
@@ -263,15 +277,15 @@ func (r *updateRun) exchangeWithVersion(version string, deadline time.Time) erro
 		if !r.waitForExit(deadline, r.installed) {
 			return r.abort("did-not-quit")
 		}
-		switch r.checkOwner(r.installed, deadline) {
+		switch r.checkApp(r.installed, r.rec.OldApp, deadline) {
 		case checkMismatch:
 			return r.unexpectedApp()
 		case checkUnknown:
 			return r.abort("swap-failed")
 		}
-		// The versions were proven above. Only owners here, so that nothing slow
-		// runs between the last process scan and the exchange.
-		if r.checkOwner(r.staged, deadline) != checkMatch {
+		// The versions were proven above. Only the folders here, so that nothing
+		// slow runs between the last process scan and the exchange.
+		if r.checkApp(r.staged, r.rec.NewApp, deadline) != checkMatch {
 			return r.abort("swap-failed")
 		}
 		if !r.sys.Now().Before(deadline) {
@@ -287,7 +301,7 @@ func (r *updateRun) exchangeWithVersion(version string, deadline time.Time) erro
 			return r.abort("swap-failed")
 		}
 	case r.rec.ToVersion:
-		switch r.checkOwners(deadline) {
+		switch r.checkPair(r.rec.ToVersion, deadline) {
 		case checkMismatch:
 			return r.unexpectedApp()
 		case checkUnknown:
@@ -482,10 +496,17 @@ func (r *updateRun) exchangeBack() error {
 		case checkUnknown:
 			return errCheckFailed
 		}
+		// Before waiting: a running app that was installed by hand is not ours.
+		switch r.checkPair(r.rec.ToVersion, deadline) {
+		case checkMismatch:
+			return r.unexpectedApp()
+		case checkUnknown:
+			return errCheckFailed
+		}
 		if !r.waitForExit(deadline, r.installed) {
 			return r.step("needs-attention", "did-not-quit")
 		}
-		switch r.checkOwners(deadline) {
+		switch r.checkPair(r.rec.ToVersion, deadline) {
 		case checkMismatch:
 			return r.unexpectedApp()
 		case checkUnknown:
@@ -536,10 +557,16 @@ func (r *updateRun) restore() error {
 	case checkUnknown:
 		return errCheckFailed
 	}
+	switch r.checkPair(r.rec.FromVersion, deadline) {
+	case checkMismatch:
+		return r.unexpectedApp()
+	case checkUnknown:
+		return errCheckFailed
+	}
 	if !r.waitForExit(deadline, r.installed, r.staged) {
 		return r.step("needs-attention", "restore-failed")
 	}
-	switch r.checkOwners(deadline) {
+	switch r.checkPair(r.rec.FromVersion, deadline) {
 	case checkMismatch:
 		return r.unexpectedApp()
 	case checkUnknown:
@@ -570,7 +597,7 @@ func (r *updateRun) abort(reason string) error {
 
 func (r *updateRun) discardStaged() error {
 	deadline := r.sys.Now().Add(verifyTimeout)
-	if r.checkOwner(r.staged, deadline) == checkMatch && r.checkVersion(r.staged, r.rec.ToVersion, deadline) == checkMatch {
+	if r.checkApp(r.staged, r.rec.NewApp, deadline) == checkMatch && r.checkVersion(r.staged, r.rec.ToVersion, deadline) == checkMatch {
 		err := r.removeUpdateDir("remove staged", r.applicationsDir, filepath.Base(r.staged))
 		if errors.Is(err, errInvalidRecord) {
 			return err
@@ -613,7 +640,7 @@ func (r *updateRun) finishAndReopen(step, reason string) error {
 			case checkUnknown:
 				return errors.New("could not verify installed app before reopen")
 			}
-			switch r.checkOwner(r.installed, deadline) {
+			switch r.checkApp(r.installed, r.rec.OldApp, deadline) {
 			case checkMismatch:
 				return errors.New("installed app changed before reopen")
 			case checkUnknown:
@@ -669,16 +696,66 @@ func (r *updateRun) checkOwners(deadline time.Time) checkResult {
 	return r.checkOwner(r.staged, deadline)
 }
 
+// checkApp proves that path is a folder this user owns and, once the update has
+// recorded it, that it is still the same folder.
+func (r *updateRun) checkApp(path string, want AppIdentity, deadline time.Time) checkResult {
+	res := r.checkOwner(path, deadline)
+	if res != checkMatch || want == (AppIdentity{}) {
+		return res
+	}
+	got, ok := r.readIdentity(path, deadline)
+	switch {
+	case !ok:
+		return checkUnknown
+	case got != want:
+		return checkMismatch
+	}
+	return checkMatch
+}
+
+// readIdentity reports false only when the folder could not be read. A missing
+// folder reads as the empty identity.
+func (r *updateRun) readIdentity(path string, deadline time.Time) (AppIdentity, bool) {
+	for {
+		got, err := r.sys.Identity(path)
+		if err == nil {
+			return got, true
+		}
+		if !r.pollUntil(deadline) {
+			return AppIdentity{}, false
+		}
+	}
+}
+
+// identities returns the folders expected at the installed and staged paths
+// while the installed app has the version want.
+func (r *updateRun) identities(want string) (installed, staged AppIdentity) {
+	if want == r.rec.FromVersion {
+		return r.rec.OldApp, r.rec.NewApp
+	}
+	return r.rec.NewApp, r.rec.OldApp
+}
+
+func (r *updateRun) checkPair(want string, deadline time.Time) checkResult {
+	installed, staged := r.identities(want)
+	res := r.checkApp(r.installed, installed, deadline)
+	if res != checkMatch {
+		return res
+	}
+	return r.checkApp(r.staged, staged, deadline)
+}
+
 func (r *updateRun) checkInstalledAndOwner(want string, deadline time.Time) checkResult {
 	res := r.checkVersion(r.installed, want, deadline)
 	if res != checkMatch {
 		return res
 	}
-	return r.checkOwner(r.installed, deadline)
+	installed, _ := r.identities(want)
+	return r.checkApp(r.installed, installed, deadline)
 }
 
 func (r *updateRun) checkStaged(deadline time.Time) checkResult {
-	res := r.checkOwner(r.staged, deadline)
+	res := r.checkApp(r.staged, r.rec.NewApp, deadline)
 	if res != checkMatch {
 		return res
 	}
@@ -690,7 +767,7 @@ func (r *updateRun) checkInstalledAndOwners(want string, deadline time.Time) che
 	if res != checkMatch {
 		return res
 	}
-	return r.checkOwners(deadline)
+	return r.checkPair(want, deadline)
 }
 
 func (r *updateRun) checkInstalledAndOwnersOnce(want string, deadline time.Time) checkResult {
@@ -704,12 +781,23 @@ func (r *updateRun) checkInstalledAndOwnersOnce(want string, deadline time.Time)
 	if got != want {
 		return checkMismatch
 	}
-	for _, path := range []string{r.installed, r.staged} {
-		owned, err := r.sys.OwnsDir(path)
+	installed, staged := r.identities(want)
+	for _, app := range []struct {
+		path string
+		want AppIdentity
+	}{{r.installed, installed}, {r.staged, staged}} {
+		owned, err := r.sys.OwnsDir(app.path)
 		if err != nil {
 			return checkUnknown
 		}
 		if !owned {
+			return checkMismatch
+		}
+		identity, err := r.sys.Identity(app.path)
+		if err != nil {
+			return checkUnknown
+		}
+		if identity != app.want {
 			return checkMismatch
 		}
 	}

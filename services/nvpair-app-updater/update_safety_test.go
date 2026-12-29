@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build darwin || linux
+
 package main
 
 import (
@@ -267,11 +269,16 @@ func TestRequiredWorkerBoundsLeaveRoomForEveryStep(t *testing.T) {
 	r.FromVersion = "1.4.0+" + strings.Repeat("a", maxVersionBytes-len("1.4.0+")-len(r.ToVersion))
 	for _, step := range []string{"prepared", "waiting-for-exit", "backing-up", "swapping", "opening", "confirming", "confirmed", "undo-stopping", "undo-swapping", "undo-restoring", "undone", "aborted", "needs-attention"} {
 		r.Step, r.Reason = step, "unexpected-app"
+		if step == "swapping" {
+			// Recorded from here on, so the later steps are sized with them.
+			r.OldApp, r.NewApp = f.oldID, f.newID
+		}
 		if err := saveRecord(f.stateDir(), r); err != nil {
 			t.Fatalf("cannot write %s: %v", step, err)
 		}
 	}
 	r.Step, r.Reason = "prepared", ""
+	r.OldApp, r.NewApp = AppIdentity{}, AppIdentity{}
 	info, err := os.Stat(filepath.Join(f.stateDir(), "record.json"))
 	if err != nil {
 		t.Fatal(err)

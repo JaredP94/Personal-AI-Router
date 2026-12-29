@@ -26,8 +26,18 @@ const (
 var (
 	updateID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	updateWorker  = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
+	updateInode   = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
+	updateCreated = regexp.MustCompile(`^(0|[1-9][0-9]{0,19})$`)
 	updateVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?(\+([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?$`)
 )
+
+// AppIdentity tells one app folder from another of the same version. The values
+// are strings so that the desktop reader keeps every digit, and the device
+// number is left out because it can change at a restart.
+type AppIdentity struct {
+	Inode   string `json:"inode"`
+	Created string `json:"created"` // nanoseconds since 1970
+}
 
 // Record is the durable handoff from the desktop app to the updater.
 type Record struct {
@@ -40,6 +50,9 @@ type Record struct {
 	InstalledApp    string   `json:"installedApp"`
 	StagedApp       string   `json:"stagedApp"`
 	RequiredWorkers []string `json:"requiredWorkers"`
+	// Both are recorded with the step "swapping", before the first exchange.
+	OldApp AppIdentity `json:"oldApp,omitzero"`
+	NewApp AppIdentity `json:"newApp,omitzero"`
 }
 
 func (r Record) Ended() bool {
@@ -84,7 +97,22 @@ func (r Record) validate() error {
 	if r.InstalledApp != installedAppPath || r.StagedApp != "/Applications/.PAIR-update-"+r.ID+".app" {
 		return errors.New("invalid app paths")
 	}
+	recorded := r.OldApp.valid() && r.NewApp.valid()
+	absent := r.OldApp == (AppIdentity{}) && r.NewApp == (AppIdentity{})
+	switch r.Step {
+	case "prepared", "waiting-for-exit", "backing-up":
+		recorded = false
+	case "swapping", "opening", "confirming", "undo-stopping", "undo-swapping", "undo-restoring":
+		absent = false
+	}
+	if !recorded && !absent {
+		return errors.New("invalid app identity")
+	}
 	return nil
+}
+
+func (a AppIdentity) valid() bool {
+	return updateInode.MatchString(a.Inode) && updateCreated.MatchString(a.Created)
 }
 
 func loadRecord(dir string) (Record, error) {

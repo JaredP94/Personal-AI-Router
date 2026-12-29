@@ -11,6 +11,7 @@ import {
     confirmUpdateWhenHealthy,
     reportUpdateOutcome
 } from '@/electron/updater/mac-recovery'
+import { readUpdateRecord } from '@/electron/updater/mac-update-files'
 import { requiredWorkers, workersReady } from '@/electron/updater/mac-install'
 import type { WorkerStatus } from '@/shared/types/workers'
 import type { OverviewMessage } from '@/shared/types/overview'
@@ -41,7 +42,21 @@ const other = '1123456789abcdef'
 const fixed = ['scanner', 'proxy', 'node-info', 'settings']
 const journal = (name = '') => path.join(mocks.data, 'app-update', name)
 const helper = () => journal('helper')
+// Larger than a JavaScript number holds exactly.
+const identities = {
+    oldApp: { inode: '18446744073709551615', created: '1798542000123456789' },
+    newApp: { inode: '12884901889', created: '0' }
+}
+const identified = [
+    'swapping',
+    'opening',
+    'confirming',
+    'undo-stopping',
+    'undo-swapping',
+    'undo-restoring'
+]
 const record = (step: string, reason = '', updateId = id) => ({
+    ...(identified.includes(step) ? identities : {}),
     schema: 1,
     id: updateId,
     step,
@@ -145,6 +160,44 @@ describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () =>
         expect(handle()).toBe('continue')
         expect(mocks.spawn).not.toHaveBeenCalled()
         expect(fs.existsSync(journal('handoff.json'))).toBe(false)
+    })
+
+    it.each([...identified, 'confirmed', 'needs-attention'])(
+        'keeps both app identities of a record at %s',
+        step => {
+            fs.writeFileSync(
+                journal('record.json'),
+                JSON.stringify({ ...record(step), ...identities })
+            )
+            expect(readUpdateRecord(mocks.data)).toEqual({ ...record(step), ...identities })
+        }
+    )
+
+    it.each(['prepared', 'waiting-for-exit', 'backing-up', 'aborted', 'undone'])(
+        'accepts a record without app identities at %s',
+        step => {
+            fs.writeFileSync(journal('record.json'), JSON.stringify(record(step)))
+            expect(readUpdateRecord(mocks.data)).toEqual(record(step))
+        }
+    )
+
+    const { oldApp, newApp } = identities
+    it.each([
+        ['neither identity after the exchange began', 'swapping', {}],
+        ['one identity', 'opening', { oldApp }],
+        ['one identity on an ending', 'aborted', { newApp }],
+        ['identities before the exchange began', 'prepared', identities],
+        ['a number', 'opening', { oldApp, newApp: { inode: 7, created: '1' } }],
+        ['a zero inode', 'opening', { oldApp, newApp: { inode: '0', created: '1' } }],
+        ['a trailing newline', 'opening', { oldApp, newApp: { inode: '7\n', created: '1' } }],
+        ['no creation time', 'opening', { oldApp, newApp: { inode: '7' } }],
+        ['a null identity', 'aborted', { oldApp: null, newApp: null }]
+    ])('rejects a record with %s', (_name, step, apps) => {
+        fs.writeFileSync(
+            journal('record.json'),
+            JSON.stringify({ ...record(step), oldApp: undefined, newApp: undefined, ...apps })
+        )
+        expect(() => readUpdateRecord(mocks.data)).toThrow('Invalid update record')
     })
 
     it('does not read a record through a symlink', () => {
