@@ -33,7 +33,9 @@ const mocks = vi.hoisted(() => {
         }
     }
 
+    let nextContentsId = 1
     class FakeWebContents extends FakeEmitter {
+        id = nextContentsId++
         send = vi.fn()
         setWindowOpenHandler = vi.fn()
         getURL = vi.fn(() => 'file:///index.html')
@@ -92,7 +94,7 @@ vi.mock('@/shared/utils/log', () => {
     }
 })
 
-import { createOverviewWindow } from '@/electron/window'
+import { createOverviewWindow, markOverviewReady, showOverviewMessage } from '@/electron/window'
 import { getModularSupervisor } from '@/electron/service-bridge/modular-supervisor'
 
 /** The reveal reasons recorded so far, in order. */
@@ -127,6 +129,34 @@ describe('overview window reveal', () => {
         // fresh window instead of focusing this one.
         for (const window of mocks.BrowserWindow.instances) window.emit('closed')
         vi.useRealTimers()
+    })
+
+    it('acknowledges a background notice only after sending it to a ready Overview', () => {
+        const first = openOverview()
+        const message = { id: 'test-update', title: 'Application update', body: 'Update complete.' }
+        const delivered = vi.fn()
+        // A closed, not-yet-ready window does not consume the notice.
+        showOverviewMessage({ ...message, kind: 'update' }, delivered)
+        first.emit('closed')
+        expect(first.focus).not.toHaveBeenCalled()
+        expect(first.webContents.send).not.toHaveBeenCalled()
+        expect(delivered).not.toHaveBeenCalled()
+        const next = openOverview()
+        expect(next.webContents.send).not.toHaveBeenCalled()
+        expect(delivered).not.toHaveBeenCalled()
+        markOverviewReady(first.webContents.id)
+        expect(next.webContents.send).not.toHaveBeenCalled()
+        markOverviewReady(next.webContents.id)
+        markOverviewReady(next.webContents.id)
+        expect(next.webContents.send).toHaveBeenCalledExactlyOnceWith('overview:command', {
+            type: 'message',
+            message: { ...message, kind: 'update' }
+        })
+        expect(delivered).toHaveBeenCalledOnce()
+        expect(delivered.mock.invocationCallOrder[0]).toBeGreaterThan(
+            next.webContents.send.mock.invocationCallOrder[0]
+        )
+        expect(next.focus).not.toHaveBeenCalled()
     })
 
     it('keeps an unpainted window hidden when the fallback timer elapses', () => {

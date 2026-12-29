@@ -191,7 +191,7 @@ const devTools = is.dev || process.env.NVPAIR_DEBUG_ELECTRON === '1'
 
 let overviewWindow: BrowserWindow | null = null
 let overviewReady = false
-let pendingOverviewCommands: OverviewCommand[] = []
+const pendingOverviewCommands: Array<{ command: OverviewCommand; delivered?: () => void }> = []
 
 function getOverviewWindow(): BrowserWindow | null {
     return overviewWindow && !overviewWindow.isDestroyed() ? overviewWindow : null
@@ -204,24 +204,31 @@ function getOverviewWindow(): BrowserWindow | null {
  */
 function deliverOverviewCommands(): void {
     const win = getOverviewWindow()
-    if (!win || !overviewReady || pendingOverviewCommands.length === 0) return
-    const commands = pendingOverviewCommands
-    pendingOverviewCommands = []
-    for (const command of commands) {
-        win.webContents.send('overview:command', command)
+    if (!win || !overviewReady || win.webContents.isDestroyed()) return
+    while (pendingOverviewCommands.length > 0) {
+        const { command, delivered } = pendingOverviewCommands[0]
+        try {
+            win.webContents.send('overview:command', command)
+        } catch {
+            // Keep the command for a ready renderer if this one went away.
+            return
+        }
+        pendingOverviewCommands.shift()
+        delivered?.()
     }
 }
 
 /** Called from the renderer (`overview:ready`) after it subscribes to commands. */
-export function markOverviewReady(): void {
-    if (!getOverviewWindow()) return
+export function markOverviewReady(senderId: number): boolean {
+    if (getOverviewWindow()?.webContents.id !== senderId) return false
     overviewReady = true
     deliverOverviewCommands()
+    return true
 }
 
 function isMessageQueued(id: string): boolean {
     return pendingOverviewCommands.some(
-        command => command.type === 'message' && command.message.id === id
+        ({ command }) => command.type === 'message' && command.message.id === id
     )
 }
 
@@ -234,9 +241,13 @@ function isMessageQueued(id: string): boolean {
  * including another app in fullscreen. Because such a command can sit queued
  * indefinitely, repeat messages are collapsed by id.
  */
-function enqueueOverviewCommand(command: OverviewCommand, focus: boolean): void {
+function enqueueOverviewCommand(
+    command: OverviewCommand,
+    focus: boolean,
+    delivered?: () => void
+): void {
     if (command.type === 'message' && isMessageQueued(command.message.id)) return
-    pendingOverviewCommands.push(command)
+    pendingOverviewCommands.push({ command, delivered })
     if (focus) createOverviewWindow()
     deliverOverviewCommands()
 }
@@ -249,10 +260,11 @@ export function focusNodeInOverview(nodeId: string): void {
 /**
  * Surface a one-off message modal on Overview without stealing focus. If the
  * window is closed the message waits and is delivered the next time the user
- * opens Overview themselves.
+ * opens Overview themselves. The callback runs only after sending to a
+ * renderer that reported ready, not when the message is queued.
  */
-export function showOverviewMessage(message: OverviewMessage): void {
-    enqueueOverviewCommand({ type: 'message', message }, false)
+export function showOverviewMessage(message: OverviewMessage, delivered?: () => void): void {
+    enqueueOverviewCommand({ type: 'message', message }, false, delivered)
 }
 
 const webPreferences = {
@@ -318,10 +330,19 @@ export function createOverviewWindow(): void {
         wakeNodeInfoPoller()
     })
 
+    const resetReady = (): void => {
+        if (overviewWindow === window) overviewReady = false
+    }
     const retireInspection = (): void => {
         if (overviewWindow === window) closeOverviewInspectionView()
     }
-    window.webContents.on('render-process-gone', retireInspection)
+    window.webContents.on('did-start-navigation', details => {
+        if (details.isMainFrame && !details.isSameDocument) resetReady()
+    })
+    window.webContents.on('render-process-gone', () => {
+        resetReady()
+        retireInspection()
+    })
     window.webContents.once('destroyed', retireInspection)
     window.on('closed', () => {
         if (overviewWindow !== window) return

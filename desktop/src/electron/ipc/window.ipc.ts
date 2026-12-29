@@ -32,9 +32,8 @@ export function registerWindowIpc(): void {
     // The renderer has mounted and subscribed, so first paint is already done.
     // Warming the hub caches here rather than on service connect keeps a slow or
     // hanging catalog fetch off the startup path the window's first paint shares.
-    safeHandle('overview:ready', () => {
-        markOverviewReady()
-        warmEngineHubs()
+    safeHandle('overview:ready', event => {
+        if (markOverviewReady(event.sender.id)) warmEngineHubs()
     })
 
     safeHandle('window:open-external', (_event, url) => {
