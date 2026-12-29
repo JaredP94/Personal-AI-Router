@@ -17,25 +17,28 @@ The installer was tested in an Apple Silicon VM running macOS 27.3.1, with ad
 hoc signed test builds 1.4.0, 1.4.1, and 1.4.2 and a loopback update feed. None
 of these builds is a published release.
 
-One run of the test script at `7141ad9b` passed 24 of 24 cases. It covered a changed
-byte in the image, a wrong app ID, a wrong app version, `nvpair` open in Terminal,
-low disk space, an app owned by another user, and an old app frozen then resumed
-or force-quit. It also covered a new version whose broker exits, a frozen new app
-(force-stopped after 60 seconds), a second update after a successful one, and the
-helper killed at each of its 13 recorded steps. The script's last change,
-`405076a1`, affects only the `opening` and `confirming` cases. Each passed three
-more times on that commit. In an earlier run, confirmation took about 37 seconds
-from the install request in that VM. This is not a timing promise.
+One run of the test script at `5794229f` passed all 25 unattended cases. It covered
+a changed byte in the image, a wrong app ID, a wrong app version, `nvpair` open in
+Terminal, low disk space, an app owned by another user, and an old app frozen then
+resumed or force-quit. It also covered a new version whose broker exits, one whose
+window never loads, a frozen new app, a second update after a successful one, and
+the helper killed at each of its 13 recorded steps. In an earlier run, confirmation
+took about 37 seconds from the install request in that VM. This is not a timing
+promise.
 
-At `7141ad9b`, recovery also passed after forced VM restarts at `swapping` (the
-script opened PAIR) and `confirming` (macOS reopened PAIR at login). These were
-forced restarts inside the VM after syncing the disk, not real power cuts.
+At `5794229f`, recovery also passed after forced VM restarts at `swapping` and
+`confirming`. These were forced restarts inside the VM after syncing the disk, not
+real power cuts.
+
+In one more run at `5794229f`, version 1.4.1 was reinstalled by hand while its own
+update was stopped at `confirming`. The update ended as `needs-attention` and left
+the installed app, the live settings, the old app and the backup unchanged.
 
 The steps in [Restoring PAIR by hand](known-issues.mdx#restoring-pair-by-hand)
-were rehearsed once from an update stopped at `confirming`. The old app and its
-settings came back, PAIR started, and putting everything back also worked. Shell
-commands stood in for Finder. The other rows of that table were not rehearsed,
-nor was a further update after the repair.
+were rehearsed once, on an earlier build, from an update stopped at `confirming`.
+The old app and its settings came back, PAIR started, and putting everything back
+also worked. Shell commands stood in for Finder. The other rows of that table were
+not rehearsed, nor was a further update after the repair.
 
 - Not yet tested: a normal update watched for macOS permission prompts.
 - Not yet tested: a first install from a quarantined download.
