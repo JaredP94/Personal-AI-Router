@@ -451,14 +451,16 @@ async function successful(url, old, before, want = '1.4.1', prior) {
         const mainSeen = performance.now()
         if (!gone && !main.some(p => p.pid === old.pid)) gone = mainSeen
         rec = record()
-        const recordSeen = performance.now()
+        let recordSeen = performance.now()
         rememberStage(rec)
         if (prior && rec?.toVersion === want && rec.step !== 'confirmed' &&
             (!stat(prior.stagedApp) || !stat(priorBackup))) {
             // Publication and pruning may have occurred between the reads.
             const current = record()
+            recordSeen = performance.now()
             equal(current?.id === rec.id && current.step === 'confirmed', true,
                 'first old app and backup retained until second confirmation')
+            rec = current
         }
         if (gone && rec?.toVersion === want && main.some(p => p.pid !== old.pid)) {
             opened ??= mainSeen
@@ -536,21 +538,37 @@ async function steadyFreeApplicationsBytes() {
     throw new Error('Applications free space did not stay within 50 MiB for 10 seconds within the 90-second wait')
 }
 async function reserveSpace() {
-    step = 'wait for steady Applications free space before reserving APFS space'
+    step = 'reserve space in the Applications APFS container without writing filler'
     const container = diskPlist('info', '-plist', '/System/Volumes/Data').APFSContainerReference
     equal(diskID.test(container), true, 'Data APFS container identifier')
-    const freeBefore = await steadyFreeApplicationsBytes()
-    step = 'reserve space in the Applications APFS container without writing filler'
-    const bytes = Math.floor(freeBefore - 1.2 * 1024 ** 3)
-    equal(bytes > 0, true, 'free space above test target before reserve')
-    const name = `PAIR-VM-${require('node:crypto').randomUUID()}`
-    // Register cleanup even if diskutil creates a volume but then exits nonzero.
-    reservation = { container, name }
-    console.log(`APFS test reservation: ${name} in ${container}`)
-    const output = sudo(diskutil, 'apfs', 'addVolume', container, 'APFS', name, '-reserve', `${bytes}b`, '-nomount')
-    reservation.id = /\bCreated new APFS Volume (disk\d+s\d+)\b/i.exec(output)?.[1]
-    const free = freeApplicationsBytes() / 1024 ** 3
-    if (free < 0.8 || free >= 1.6) throw new Error(`post-reserve free GiB: expected 0.8–1.6; actual ${free.toFixed(3)}`)
+    const gib = 1024 ** 3
+    const limit = 4, readings = []
+    let freeBefore = freeApplicationsBytes()
+    for (let attempt = 1; attempt <= limit; attempt++) {
+        step = 'reserve space in the Applications APFS container without writing filler'
+        const bytes = Math.floor(freeBefore - 1.2 * gib)
+        equal(bytes > 0, true, 'free space above test target before reserve')
+        const name = `PAIR-VM-${require('node:crypto').randomUUID()}`
+        // Register cleanup even if diskutil creates a volume but then exits nonzero.
+        reservation = { container, name }
+        let free
+        try {
+            const output = sudo(diskutil, 'apfs', 'addVolume', container, 'APFS', name, '-reserve', `${bytes}b`, '-nomount')
+            reservation.id = /\bCreated new APFS Volume (disk\d+s\d+)\b/i.exec(output)?.[1]
+            // The reservation itself may trigger macOS to purge files.
+            step = 'wait for steady Applications free space with reservation in place'
+            free = await steadyFreeApplicationsBytes() / gib
+        } finally {
+            console.log(`APFS test reservation ${attempt}/${limit}: ${name} in ${container}; free GiB before=${(freeBefore / gib).toFixed(3)}, steady after=${free?.toFixed(3) ?? 'unavailable'}`)
+        }
+        readings.push(free.toFixed(3))
+        if (free >= 0.8 && free < 1.6) return
+        if (free < 0.8 || attempt === limit)
+            throw new Error(`post-reserve free GiB: expected 0.8–1.6; actual ${free.toFixed(3)} (steady readings: ${readings.join(', ')})`)
+        step = 'release APFS reservation and wait for steady free space before retry'
+        releaseSpace()
+        freeBefore = await steadyFreeApplicationsBytes()
+    }
 }
 function releaseSpace() {
     const { container, name, id } = reservation
@@ -776,14 +794,16 @@ function recoveryBudget(target) {
     if (['opening', 'confirming'].includes(target)) return { handoffs: 0, minResumes: 1, maxResumes: 2 }
     return { handoffs: 0, minResumes: 0, maxResumes: 0 }
 }
+function assertSameRecovery(first, again, launch) {
+    equal(again.witness, first.witness, 'handoff marker not written again')
+    equal(again.handoffs, first.handoffs, `no new handoff observed on ${launch}`)
+    equal(again.resumes, first.resumes, `no new resume helper observed on ${launch}`)
+}
 async function assertNoReplay(read, first) {
     openApp(false)
     await until('PAIR starts again without second handoff', mains, a => a.length === 1, 45)
     await until('PAIR broker starts again', runningBroker, Boolean, 45)
-    const again = await read()
-    equal(again.witness, first.witness, 'handoff marker not written again')
-    equal(again.handoffs, first.handoffs, 'no new handoff observed on second open')
-    equal(again.resumes, first.resumes, 'no new resume helper observed on second open')
+    assertSameRecovery(first, await read(), 'second open')
     equal(helpers().length, 0, 'no second helper')
 }
 async function killCase(target, url, old, before) {
@@ -848,26 +868,41 @@ async function killCase(target, url, old, before) {
         if (target !== 'confirmed') await quitApp({ awaitBroker: inlineTarget })
         const [ending, want, reason] = endings[target]
         const budget = recoveryBudget(target)
+        const waitForHelper = () => until('resume helper finished', helpers, a => a.length === 0, 20)
+        function checkRecovery(first) {
+            equal(Boolean(first.witness), budget.handoffs === 1, 'expected first startup handoff marker')
+            equal(first.handoffs, budget.handoffs, 'startup handoff publications observed')
+            equal(first.resumes >= budget.minResumes && first.resumes <= budget.maxResumes, true,
+                `observed ${first.resumes} resume helpers (allowed ${budget.minResumes}–${budget.maxResumes})`)
+            if (budget.minResumes > 0)
+                equal(first.afterFault >= budget.minResumes, true, 'resume helper seen after killed helper exited')
+        }
+        // Check the watcher, then read the record so an ending published while
+        // sampling takes the ended branch. Sample again after that helper exits.
+        await read()
         const beforeOpen = record()
         const finishedBeforeOpen = beforeOpen?.id === r.id && beforeOpen.step === ending
+        let first
+        if (finishedBeforeOpen) {
+            await waitForHelper()
+            first = await read()
+            checkRecovery(first)
+        }
         openApp(false)
         const recovered = await collectOutcome(ending, want, reason, before, old)
         equal(recovered.id, r.id, 'recovered same update')
-        await until('resume helper finished', helpers, a => a.length === 0, 20)
+        await waitForHelper()
         await quitApp()
-        const first = await read()
-        equal(Boolean(first.witness), budget.handoffs === 1, 'expected first startup handoff marker')
-        equal(first.handoffs, budget.handoffs, 'startup handoff publications observed')
-        equal(first.resumes >= budget.minResumes && first.resumes <= budget.maxResumes, true,
-            `observed ${first.resumes} resume helpers (allowed ${budget.minResumes}–${budget.maxResumes})`)
-        if (budget.minResumes > 0)
-            equal(first.afterFault > 0, true, 'resume helper seen after killed helper exited')
+        const afterOpen = await read()
+        if (finishedBeforeOpen) assertSameRecovery(first, afterOpen, 'controlled open')
+        else {
+            first = afterOpen
+            checkRecovery(first)
+        }
         const route = first.handoffs ? 'exit-and-handoff' : first.resumes ? 'inline resume' : 'finished record'
-        const timing = !inlineTarget ? '' : finishedBeforeOpen
-            ? '; already opened app completed recovery before controlled open'
-            : '; recovery still unfinished at controlled open'
+        const timing = finishedBeforeOpen ? 'ended before controlled open' : 'unfinished before controlled open'
         await assertNoReplay(read, first)
-        console.log(`RECOVERY ${target}: ${route}; handoffs=${first.handoffs}, resume processes seen=${first.resumes}${timing}`)
+        console.log(`RECOVERY ${target}: ${route}; handoffs=${first.handoffs}, resume processes seen=${first.resumes}; ${timing}`)
         return reason ? `${ending}/${reason}` : ending
     })
 }
