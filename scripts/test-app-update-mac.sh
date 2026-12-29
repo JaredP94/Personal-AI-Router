@@ -20,7 +20,9 @@ usage() {
         'non-reboot cases. Use a desktop Terminal (or SSH with a TTY, with someone' \
         'watching the VM desktop). Run in an isolated disposable VM with no PAIR' \
         'app/data and no other installations or privileged setup in progress.' \
-        'Keep a VM snapshot. sudo -v first for the full-volume/unwritable tests.' \
+        'Keep a VM snapshot. Run sudo -v before disk-space, location or' \
+        'kill-needs-attention: they temporarily reserve APFS space or change' \
+        'ownership of a test bundle. Run them separately if sudo may expire.' \
         'Reuse only recognizes private state created by this test; it cannot adopt' \
         'an existing install. Do not rename/remove bundles or test state yourself.' \
         '' \
@@ -43,7 +45,7 @@ case ${1:-} in
     -h|--help) usage; exit 0 ;;
     --list)
         printf '%s\n' normal changed-byte wrong-id wrong-version disk-space location terminal-open \
-            old-resumed old-force-quit broker-exit ignores-term second-update quarantine \
+            old-resumed old-force-quit broker-exit hung-new-app second-update quarantine \
             kill-{prepared,waiting-for-exit,backing-up,swapping,opening,confirming,confirmed,undo-stopping,undo-swapping,undo-restoring,undone,aborted,needs-attention} \
             'prepare/verify only: power-swapping power-confirming reboot'
         exit 0 ;;

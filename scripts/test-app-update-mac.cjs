@@ -9,7 +9,7 @@ const http = require('node:http')
 const { createHash } = require('node:crypto')
 const { execFileSync, spawn } = require('node:child_process')
 const { createInterface } = require('node:readline/promises')
-const { setTimeout: sleep } = require('node:timers/promises')
+const { setImmediate: yieldLoop, setTimeout: sleep } = require('node:timers/promises')
 process.noAsar = true
 // No child, including LaunchServices, should inherit the driver's Node mode.
 delete process.env.ELECTRON_RUN_AS_NODE
@@ -40,14 +40,14 @@ const endings = {
     'needs-attention': ['needs-attention', '1.4.1', 'unexpected-app']
 }
 const simple = ['normal', 'changed-byte', 'wrong-id', 'wrong-version', 'disk-space', 'location', 'terminal-open',
-    'old-resumed', 'old-force-quit', 'broker-exit', 'ignores-term', 'second-update', 'quarantine']
+    'old-resumed', 'old-force-quit', 'broker-exit', 'hung-new-app', 'second-update', 'quarantine']
 const ordinary = [...simple, ...Object.keys(endings).map(s => `kill-${s}`)]
 const split = ['power-swapping', 'power-confirming', 'reboot']
 const appBin = `${app}/Contents/MacOS/PAIR`
 const cli = `${app}/Contents/Resources/cli-bin/`
 const safeStage = /^\.PAIR-update-[a-f0-9]{16}\.app$/
 const boot = () => command('/usr/sbin/sysctl', '-n', 'kern.boottime')
-let caseName, step, stopBatch = false, owned = false, keep = false, appMode, fullVolume = false
+let caseName, step, stopBatch = false, owned = false, keep = false, originalBundle, reservation
 let feed, tui, quarantineApproved = false
 const stopped = new Map()
 class NotRun extends Error {}
@@ -63,7 +63,11 @@ function command(exe, ...argv) {
 }
 function stat(file) { return fs.lstatSync(file, { throwIfNoEntry: false }) }
 function json(file) { return stat(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null }
-const record = () => json(path.join(journal, 'record.json'))
+function record() {
+    // The helper replaces this file atomically; avoid a separate stat in capture().
+    try { return JSON.parse(fs.readFileSync(path.join(journal, 'record.json'), 'utf8')) }
+    catch (err) { if (err.code === 'ENOENT') return null; throw err }
+}
 function checkStage(bundle) {
     equal(path.dirname(bundle) === '/Applications' && safeStage.test(path.basename(bundle)), true, 'canonical staged path')
     equal(stat(bundle)?.isDirectory(), true, 'staged bundle is a real directory')
@@ -114,24 +118,38 @@ const releaseStop = p => { send(p, 'SIGCONT'); stopped.delete(p.pid) }
 const killStopped = p => { equal(send(p, 'SIGKILL'), true, 'signal to observed process'); stopped.delete(p.pid) }
 const openApp = debug => command('/usr/bin/open', app, ...(debug ? ['--args', `--remote-debugging-port=${debugPort}`, '--remote-debugging-address=127.0.0.1'] : []))
 const requestQuit = () => command('/usr/bin/open', '-n', '-g', app, '--args', '--exit-application')
-function logTail() {
-    const dir = path.join(data, 'logs')
-    const file = path.join(dir, 'main.log')
-    if (!stat(file)?.isFile()) return ''
-    const fd = fs.openSync(file, 'r')
+const mainLog = path.join(os.homedir(), 'Library/Logs/Personal AI Router/main.log')
+const lifecycleLog = path.join(data, 'logs/nvpair.jsonl')
+const lifecycleEvents = new Set(['App quitting', 'App shut down', 'Received SIGTERM'])
+let mainLogStart
+function readLog(file, start, tail = false) {
+    let fd
+    try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW) }
+    catch (err) { if (err.code === 'ENOENT') return ''; throw err }
     try {
-        const n = fs.fstatSync(fd).size
-        const b = Buffer.alloc(Math.min(n, 65536))
-        fs.readSync(fd, b, 0, b.length, Math.max(n - b.length, 0))
-        return b.toString('utf8')
+        const s = fs.fstatSync(fd)
+        if (!s.isFile()) return ''
+        const from = tail ? Math.max(0, s.size - 65536) :
+            start?.dev === s.dev && start.ino === s.ino && start.size <= s.size ? start.size : 0
+        const b = Buffer.alloc(s.size - from)
+        const read = fs.readSync(fd, b, 0, b.length, from)
+        return b.toString('utf8', 0, read)
     } finally { fs.closeSync(fd) }
 }
-function logEvent(line) {
-    // Only known step names, reason codes and lifecycle messages, no freeform data.
-    return line.match(/\[updater\].{0,200}\b(checksum|bad-app|disk-space|location|terminal-open|helper-failed):/)?.[1]
-        ?? line.match(/\b(App quitting|App shut down|Received SIGTERM)\b/)?.[1] ?? ''
+const updaterEvent = line => line.match(/\[updater\].{0,200}\b(checksum|bad-app|disk-space|location|terminal-open|helper-failed):/)?.[1]
+function lifecycleEvent(line) {
+    try {
+        const entry = JSON.parse(line)
+        if (entry.source === 'app' && entry.sublevel === 'lifecycle' && lifecycleEvents.has(entry.message)) return entry.message
+    } catch { /* Concurrent or truncated log line. */ }
 }
-function logCount(event) { return logTail().split('\n').map(logEvent).filter(x => x === event).length }
+function logCount(event) {
+    if (lifecycleEvents.has(event)) {
+        return [lifecycleLog, path.join(path.dirname(lifecycleLog), 'nvpair.1.jsonl')]
+            .flatMap(file => readLog(file).split('\n')).filter(line => lifecycleEvent(line) === event).length
+    }
+    return readLog(mainLog, mainLogStart).split('\n').filter(line => updaterEvent(line) === event).length
+}
 function diagnostics(error) {
     console.error(`DIAGNOSTIC ${caseName} step=${step}: ${error.message}`)
     try {
@@ -144,8 +162,12 @@ function diagnostics(error) {
         console.error('bundle processes:', JSON.stringify([app, ...stages()].flatMap(processes)))
         console.error('detached helpers:', JSON.stringify(helpers().map(p => ({ pid: p.pid, status: p.status }))))
     } catch (err) { console.error(`could not inventory processes: ${err.message}`) }
-    console.error('PAIR main.log tail (safe event names only):\n' +
-        (logTail().split('\n').slice(-40).map(logEvent).filter(Boolean).join('\n') || '(no safe events in tail)'))
+    for (const [file, event] of [[mainLog, updaterEvent], [lifecycleLog, lifecycleEvent]]) {
+        try {
+            const tail = readLog(file, undefined, true).split('\n').slice(-40).map(event).filter(Boolean)
+            console.error(`PAIR ${path.basename(file)} tail (safe events):\n${tail.join('\n') || '(no safe events)'}`)
+        } catch { console.error(`PAIR ${path.basename(file)}: unreadable`) }
+    }
 }
 
 async function digest(file) {
@@ -164,7 +186,7 @@ async function offer(v = '1.4.1', variant = '') {
         sum = good // Publish the good digest and serve the actual changed bytes.
     }
     const name = path.basename(dmg(v))
-    feed = { file, size, name, yml: `version: ${v}\nfiles:\n  - url: ${name}\n    sha512: ${sum}\n    size: ${size}\npath: ${name}\nsha512: ${sum}\n` }
+    feed = { file, size, version: v, route: `/v${v}/${name}`, yml: `version: ${v}\nfiles:\n  - url: ${name}\n    sha512: ${sum}\n    size: ${size}\npath: ${name}\nsha512: ${sum}\n` }
     console.log(`FEED ${caseName} ${name} <- ${path.basename(file)} (${size} bytes)`)
 }
 const server = http.createServer((req, res) => {
@@ -172,7 +194,7 @@ const server = http.createServer((req, res) => {
     if (!feed || !['GET', 'HEAD'].includes(req.method)) { res.writeHead(404).end(); return }
     if (pathname === '/latest-mac.yml') {
         res.writeHead(200, { 'Content-Type': 'text/yaml', 'Cache-Control': 'no-store' }).end(req.method === 'HEAD' ? undefined : feed.yml)
-    } else if (pathname === `/${feed.name}`) {
+    } else if (pathname === feed.route) {
         res.writeHead(200, { 'Content-Length': feed.size, 'Content-Type': 'application/octet-stream' })
         if (req.method === 'HEAD') res.end()
         else fs.createReadStream(feed.file).on('error', () => res.destroy()).pipe(res)
@@ -217,13 +239,13 @@ async function download(url, expected = 'downloaded') {
     step = 'check update'
     await update(url, 'check', 30000)
     await until('available feed version', () => update(url, 'getStatus'),
-        s => s.latestVersion === (/\d\.\d\.\d/.exec(feed.name)?.[0]) && ['available', 'downloaded'].includes(s.phase), 30)
+        s => s.latestVersion === feed.version && ['available', 'downloaded'].includes(s.phase), 30)
     step = 'download through preload'
     await update(url, 'download', 180000)
     await until(`updater phase ${expected}`, () => update(url, 'getStatus'), s => s.phase === expected, 10)
 }
 const variantFor = n => ({ 'changed-byte': 'corrupt', 'wrong-id': 'other-id', 'wrong-version': 'wrong-version',
-    'broker-exit': 'exit', 'ignores-term': 'ignore' }[n] ?? (/^kill-undo/.test(n) ? 'exit' : ''))
+    'broker-exit': 'exit' }[n] ?? (/^kill-undo/.test(n) ? 'exit' : ''))
 
 function installBaseline(quarantine) {
     step = 'fresh 1.4.0 and seeded settings'
@@ -279,7 +301,11 @@ async function baseline() {
     }
     return { url, old, before: hash(settings) }
 }
-async function quitApp() {
+const runningBroker = () => processes().some(p => p.path === `${cli}nvpair-ui-broker`)
+async function quitApp({ awaitBroker = false } = {}) {
+    if (awaitBroker && mains().length) {
+        await until('PAIR ready for a quit request', () => !mains().length || runningBroker(), Boolean, 45)
+    }
     if (mains().length) requestQuit()
     await until('PAIR processes to exit gracefully', () => processes().map(p => p.pid), p => p.length === 0, 30)
 }
@@ -292,7 +318,7 @@ async function collectOutcome(expected, want, reason, before, old, seconds = 225
     equal(live.debug, false, 'helper/startup launch has no debugger arguments')
     equal(version(), want, 'installed version')
     equal((await targets()).length, 0, 'no CDP target after app reopened')
-    await until('reopened PAIR broker is running', () => processes().some(p => p.path === `${cli}nvpair-ui-broker`), Boolean, 30)
+    await until('reopened PAIR broker is running', runningBroker, Boolean, 30)
     seal(app)
     equal(hash(settings), before, 'settings SHA-512')
     return record()
@@ -337,11 +363,11 @@ async function successful(url, old, before, want = '1.4.1', prior) {
         }
         if (rec?.toVersion === want && ['aborted', 'undone', 'needs-attention'].includes(rec.step))
             throw new Error(`journal: expected confirmed; actual ${rec.step}/${rec.reason}`)
-        return rec?.step ?? 'absent'
+        return rec?.toVersion === want ? `not yet observed reopened: ${rec.step}` : `no record for ${want}`
     }, x => x === 'confirmed', 200, 80)
     equal(confirmed - opened <= 120000, true, '120s from opening')
+    console.log(`TIME old-gone=${elapsed(gone)}s new-open=${elapsed(opened)}s confirmed=${elapsed(confirmed)}s (since IPC)`)
     if (caseName === 'normal') {
-        console.log(`TIME old-gone=${elapsed(gone)}s new-open=${elapsed(opened)}s confirmed=${elapsed(confirmed)}s (since IPC)`)
         equal(Boolean(healthyBy), true, 'observed current healthy confirmation marker')
         for (const w of rec.requiredWorkers) {
             equal(running.has(w), true, `worker ${w} process observed`)
@@ -368,25 +394,65 @@ async function outcomePrompt() {
     equal(answer === 'clean' ? 'clean' : answer === 'prompt' ? 'prompt' : 'unconfirmed/unreachable', 'clean', 'operator prompt and host checks')
 }
 function sudo(...a) { return command('/usr/bin/sudo', '-n', ...a) }
-function mountSmall() {
-    step = 'mount a disposable small APFS volume at canonical /Applications'
-    const sparse = path.join(scratch, 'apps.sparseimage')
-    const device = fs.statSync('/Applications').dev
-    command('/usr/bin/hdiutil', 'create', '-quiet', '-size', '2g', '-fs', 'APFS', '-type', 'SPARSE', '-volname', 'PAIR VM Test Applications', sparse)
-    sudo('/usr/bin/hdiutil', 'attach', '-quiet', '-owners', 'on', '-nobrowse', '-noautoopen', '-mountpoint', '/Applications', sparse)
-    equal(fs.statSync('/Applications').dev !== device, true, 'test volume mounted at /Applications')
-    fullVolume = true
-    sudo('/bin/chmod', '1777', '/Applications')
+const diskutil = '/usr/sbin/diskutil'
+const diskID = /^disk\d+(?:s\d+)?$/
+function diskPlist(...args) {
+    const file = path.join(scratch, 'diskutil.plist')
+    fs.writeFileSync(file, command(diskutil, ...args))
+    return JSON.parse(command('/usr/bin/plutil', '-convert', 'json', '-o', '-', file))
 }
-function fillSmall() {
-    equal(fullVolume, true, 'test volume mounted before filling')
-    const available = () => {
-        const s = fs.statfsSync('/Applications')
-        return s.bavail * s.bsize
-    }
-    const blocks = Math.floor(available() / 1048576) - 64
-    if (blocks > 0) command('/bin/dd', 'if=/dev/zero', 'of=/Applications/.pair-vm-test-fill', 'bs=1m', `count=${blocks}`)
-    equal(available() < 160 * 1024 * 1024, true, 'small test volume almost full')
+function freeApplicationsBytes() {
+    const s = fs.statfsSync('/Applications')
+    return s.bavail * s.bsize
+}
+function reserveSpace() {
+    step = 'reserve space in the Applications APFS container without writing filler'
+    const container = diskPlist('info', '-plist', '/System/Volumes/Data').APFSContainerReference
+    equal(diskID.test(container), true, 'Data APFS container identifier')
+    const bytes = Math.floor(freeApplicationsBytes() - 1.2 * 1024 ** 3)
+    equal(bytes > 0, true, 'free space above test target before reserve')
+    const name = `PAIR-VM-${require('node:crypto').randomUUID()}`
+    // Register cleanup even if diskutil creates a volume but then exits nonzero.
+    reservation = { container, name }
+    console.log(`APFS test reservation: ${name} in ${container}`)
+    const output = sudo(diskutil, 'apfs', 'addVolume', container, 'APFS', name, '-reserve', `${bytes}b`, '-nomount')
+    reservation.id = /\bCreated new APFS Volume (disk\d+s\d+)\b/i.exec(output)?.[1]
+    const free = freeApplicationsBytes() / 1024 ** 3
+    if (free < 0.8 || free >= 1.6) throw new Error(`post-reserve free GiB: expected 0.8–1.6; actual ${free.toFixed(3)}`)
+}
+function releaseSpace() {
+    const { container, name, id } = reservation
+    // Confirm the identifier and label within this container before deleting.
+    // If creation did not print an ID, the unique test label is the fallback.
+    const apfs = diskPlist('apfs', 'list', '-plist', container)
+    const volumes = apfs.Containers.find(c => c.ContainerReference === container)?.Volumes
+    equal(Array.isArray(volumes), true, 'reservation container inventory')
+    const matches = volumes.filter(v => v.Name === name)
+    if (matches.length === 0) { reservation = undefined; return }
+    equal(matches.length, 1, 'unique reservation volume')
+    const found = matches[0].DeviceIdentifier
+    equal(/^disk\d+s\d+$/.test(found), true, 'reservation volume identifier')
+    if (id) equal(found, id, 'reservation ID still belongs to this test')
+    sudo(diskutil, 'apfs', 'deleteVolume', found)
+    reservation = undefined
+}
+function changeBundleOwner() {
+    step = 'make the installed bundle readable and change its owner to root'
+    const s = fs.lstatSync(app)
+    equal(s.isDirectory() && s.uid === uid, true, 'test-owned installed bundle')
+    originalBundle = { dev: s.dev, ino: s.ino, mode: s.mode & 0o7777,
+        contentsMode: fs.statSync(`${app}/Contents`).mode & 0o7777 }
+    command('/bin/chmod', '755', app, `${app}/Contents`)
+    sudo('/usr/sbin/chown', 'root', app)
+    equal(fs.lstatSync(app).uid, 0, 'installed bundle now belongs to root')
+}
+function restoreBundleOwner() {
+    const s = fs.lstatSync(app)
+    equal(s.isDirectory() && s.dev === originalBundle.dev && s.ino === originalBundle.ino, true, 'same test bundle before restoring owner')
+    if (s.uid !== uid) sudo('/usr/sbin/chown', String(uid), app)
+    command('/bin/chmod', originalBundle.mode.toString(8), app)
+    command('/bin/chmod', originalBundle.contentsMode.toString(8), `${app}/Contents`)
+    originalBundle = undefined
 }
 async function refusal(url, old, before, reason, isDownload = false) {
     const seen = logCount(reason)
@@ -403,29 +469,43 @@ async function refusal(url, old, before, reason, isDownload = false) {
     return reason
 }
 
-async function capture(want, seconds, afterFreeze = async () => {}) {
+async function capture(want, seconds, { known, afterFreeze } = {}) {
     step = `capture helper at ${want}`
     const deadline = performance.now() + seconds * 1000
-    let last = 'absent'
+    let p = known?.p, id = known?.r.id, last = 'absent'
+    let yieldAt = performance.now() + 5
     while (performance.now() < deadline) {
-        const r = record()
-        last = r?.step ?? last
-        if (r?.step === want) {
-            const p = helpers().find(h => h.cmd.startsWith(`${helper} run `))
-            if (p && send(p, 'SIGSTOP')) {
-                stopped.set(p.pid, p)
-                const state = ps().find(x => x.pid === p.pid && x.cmd === p.cmd)
-                if (record()?.id === r.id && record()?.step === want && state?.status.startsWith('T')) {
-                    await afterFreeze()
-                    equal(record()?.id, r.id, 'captured update ID before fault')
-                    equal(record()?.step, want, 'captured journal step before fault')
-                    return { p, r }
-                }
-                releaseStop(p)
-            }
+        let r = record()
+        if (r && !p) {
+            // Learn the PID while the helper is on a longer step (or as soon as
+            // it spawns for prepared). No process scan before the actual signal.
+            p = helpers().find(h => h.cmd === `${helper} run --data-dir ${data}`)
+            if (p) { id = r.id; r = record() }
         }
-        if (['confirmed', 'aborted', 'undone', 'needs-attention'].includes(last)) break
-        await sleep(5)
+        last = r?.step ?? last
+        if (p && r?.id === id && r.step === want) {
+            try { process.kill(p.pid, 'SIGSTOP') }
+            catch (err) { if (err.code === 'ESRCH') break; throw err }
+            const state = ps().find(x => x.pid === p.pid && x.cmd === p.cmd)
+            const current = record()
+            if (state?.status.startsWith('T') && current?.id === id && current.step === want) {
+                stopped.set(p.pid, p)
+                if (afterFreeze) await afterFreeze()
+                const frozen = record()
+                equal(frozen?.id, id, 'captured update ID before fault')
+                equal(frozen?.step, want, 'captured journal step before fault')
+                return { p, r: frozen }
+            }
+            // Resume only the exact helper observed, never an unrelated process.
+            if (state) releaseStop(p)
+            else break
+        }
+        if (['confirmed', 'aborted', 'undone', 'needs-attention'].includes(last) ||
+            (want === 'prepared' && last !== 'absent' && last !== 'prepared')) break
+        if (performance.now() >= yieldAt) {
+            await yieldLoop()
+            yieldAt = performance.now() + 5
+        }
     }
     throw new NotRun(`expected live helper frozen at ${want}; last observed step ${last}`)
 }
@@ -481,11 +561,11 @@ async function killCase(target, url, old, before) {
             // do not modify the installed bundle or its settings.
             const staged = checkStage(first.r.stagedApp)
             sudo('/usr/sbin/chown', 'root', staged)
-            try { releaseStop(first.p); fault = await capture(target, 150) }
+            try { releaseStop(first.p); fault = await capture(target, 150, { known: first }) }
             finally { sudo('/usr/sbin/chown', String(uid), staged) }
-        } else fault = await capture(target, /^undo/.test(target) ? 220 : 80, async () => {
-            if (target === 'waiting-for-exit') await until('old main acknowledges handoff and quits',
-                () => mains().some(p => p.pid === old.pid), running => !running, 30)
+        } else fault = await capture(target, /^undo/.test(target) ? 220 : 80, {
+            afterFreeze: target === 'waiting-for-exit' ? () => until('old main acknowledges handoff and quits',
+                () => mains().some(p => p.pid === old.pid), running => !running, 30) : undefined
         })
     }
     const { p, r } = fault
@@ -512,7 +592,9 @@ async function killCase(target, url, old, before) {
         return 'refused/helper-failed'
     }
     if (target === 'aborted') releaseStop(old)
-    await quitApp()
+    // An already running app cannot perform startup recovery on activation.
+    // Allow the new broker to start before asking that app to quit.
+    if (target !== 'confirmed') await quitApp({ awaitBroker: ['opening', 'confirming'].includes(target) })
     const prior = markerWitness(r.id)
     equal(prior, null, 'no startup marker before recovery launch')
     const [ending, want, reason] = endings[target]
@@ -526,7 +608,7 @@ async function killCase(target, url, old, before) {
     await quitApp()
     openApp(false)
     await until('PAIR starts again without second handoff', mains, a => a.length === 1, 45)
-    await sleep(1000)
+    await until('PAIR broker starts again', runningBroker, Boolean, 45)
     equal(markerWitness(r.id), first, 'handoff marker not written again')
     equal(helpers().length, 0, 'no second helper')
     return reason ? `${ending}/${reason}` : ending
@@ -536,8 +618,20 @@ async function failedLaunch(name, url, old, before) {
     step = 'install faulty 1.4.1'
     await kickInstall(url)
     const r = await until('new app reaches confirming', record, x => x?.step === 'confirming', 80)
-    const suspect = await until('faulty new app opens', () => mains().find(p => p.pid !== old.pid), Boolean, 25)
-    equal(version(), '1.4.1', 'faulty app installed before undo')
+    const hung = name === 'hung-new-app'
+    const suspect = await until('new main opens (with broker for hang case)', () => {
+        const main = mains().find(p => p.pid !== old.pid)
+        return main && (!hung || runningBroker()) ? main : null
+    }, Boolean, 25)
+    if (hung) {
+        step = 'freeze the 1.4.1 main with broker running before confirmation'
+        equal(send(suspect, 'SIGSTOP'), true, 'freeze new main')
+        stopped.set(suspect.pid, suspect)
+        equal(ps().some(p => p.pid === suspect.pid && p.cmd === suspect.cmd && p.status.startsWith('T')), true, 'new main stopped')
+        equal(record()?.step, 'confirming', 'freeze in confirming before undo')
+        equal(json(path.join(journal, 'confirmed.json'))?.id === r.id, false, 'frozen app has not confirmed')
+    }
+    equal(version(), '1.4.1', 'faulty or hung app installed before undo')
     const backup = path.join(journal, r.id, 'backup', 'settings.json')
     equal(hash(backup), before, 'settings snapshot hash before undo')
     let changed
@@ -546,13 +640,18 @@ async function failedLaunch(name, url, old, before) {
     changed.cluster_friendly_name = 'Changed after exchange (VM fixture)'
     fs.writeFileSync(settings, JSON.stringify(changed))
     equal(hash(settings) === before, false, 'live settings differ from snapshot before undo')
-    if (name === 'ignores-term') {
-        const seen = logCount('Received SIGTERM')
-        await until('helper requests new app to stop', () => record()?.step, s => s === 'undo-stopping', 145)
-        await until('stubborn new main logs SIGTERM', () => logCount('Received SIGTERM'), n => n > seen, 15)
+    if (hung) {
+        step = 'undo waits for the frozen new main before force-stop'
+        await until('helper starts undo', () => record()?.step, s => s === 'undo-stopping', 145)
+        const undoAt = performance.now()
         await sleep(5000)
-        equal(mains().some(x => x.pid === suspect.pid), true, 'faulty main survives SIGTERM')
-        await until('stubborn main is eventually gone', () => mains().some(x => x.pid === suspect.pid), x => !x, 85)
+        equal(ps().some(x => x.pid === suspect.pid && x.cmd === suspect.cmd && x.status.startsWith('T')), true,
+            'new main still stopped five seconds after undo-stopping')
+        await until('new main gone after force-stop', () => mains().some(x => x.pid === suspect.pid), x => !x, 75, 100)
+        stopped.delete(suspect.pid)
+        const seconds = (performance.now() - undoAt) / 1000
+        console.log(`TIME hung-new-app undo-stopping-to-exit=${seconds.toFixed(3)}s`)
+        if (seconds < 58 || seconds > 75) throw new Error(`new main force-stop: expected about 60s; actual ${seconds.toFixed(3)}s`)
     }
     await collectOutcome('undone', '1.4.0', 'not-confirmed', before, suspect)
     equal(json(path.join(journal, 'confirmed.json'))?.id === r.id, false, 'faulty app never confirmed')
@@ -598,29 +697,23 @@ async function verify(saved) {
 
 async function doCase(name, mode, saved) {
     if (mode === 'verify') return verify(saved)
-    if (name === 'disk-space') mountSmall()
     await offer('1.4.1', variantFor(name))
     const { url, old, before } = await baseline()
     if (name === 'changed-byte') return refusal(url, old, before, 'checksum', true)
     await download(url)
     if (mode === 'prepare') return prepare(name, url, old, before)
-    if (name === 'disk-space') { fillSmall(); return refusal(url, old, before, 'disk-space') }
-    if (name === 'location') {
-        appMode = (fs.statSync('/Applications').mode & 0o7777).toString(8)
-        sudo('/bin/chmod', 'a-w', '/Applications')
-        equal(Boolean(fs.statSync('/Applications').mode & 0o222), false, 'Applications mode is unwritable')
-        return refusal(url, old, before, 'location')
-    }
+    if (name === 'disk-space') { reserveSpace(); return refusal(url, old, before, 'disk-space') }
+    if (name === 'location') { changeBundleOwner(); return refusal(url, old, before, 'location') }
     if (name === 'terminal-open') {
         step = 'real bundled nvpair TUI in a pseudo-terminal'
-        tui = spawn('/usr/bin/script', ['-q', '/dev/null', `${cli}nvpair-tui`], { stdio: ['pipe', 'ignore', 'ignore'], env: { ...process.env, TERM: 'xterm-256color' } })
+        tui = spawn('/usr/bin/script', ['-q', '/dev/null', `${cli}nvpair-tui`], { stdio: 'ignore', env: { ...process.env, TERM: 'xterm-256color' } })
         tui.on('error', () => {})
         await until('nvpair-tui runs from installed bundle', () => processes().some(p => p.path === `${cli}nvpair-tui`), Boolean, 20)
         return refusal(url, old, before, 'terminal-open')
     }
     if (['wrong-id', 'wrong-version'].includes(name)) return refusal(url, old, before, 'bad-app')
     if (name.startsWith('old-')) return hangCase(url, old, before, name === 'old-force-quit')
-    if (['broker-exit', 'ignores-term'].includes(name)) return failedLaunch(name, url, old, before)
+    if (['broker-exit', 'hung-new-app'].includes(name)) return failedLaunch(name, url, old, before)
     if (name.startsWith('kill-')) return killCase(name.slice(5), url, old, before)
     const r = await successful(url, old, before)
     if (name === 'normal' || name === 'quarantine') await outcomePrompt()
@@ -641,13 +734,15 @@ async function doCase(name, mode, saved) {
 
 async function cleanup() {
     step = 'case cleanup'
-    if (appMode !== undefined) { sudo('/bin/chmod', appMode, '/Applications'); appMode = undefined }
+    if (reservation) releaseSpace()
+    if (originalBundle) restoreBundleOwner()
     for (const p of stopped.values()) releaseStop(p)
-    if (tui) { tui.stdin.end(); tui.kill('SIGTERM'); tui = undefined }
-    if (owned || fullVolume) {
-        // Operate only on exact test bundle paths/UIDs, never sweep by name.
-        const bundles = [app, ...stages()]
-        const list = () => bundles.flatMap(processes)
+    if (tui) { tui.kill('SIGTERM'); tui = undefined }
+    if (owned) {
+        // PAIR can still publish a staged copy while shutting down. Use a
+        // fresh inventory for each scan and again before removing bundles.
+        const bundles = () => [app, ...stages()]
+        const list = () => bundles().flatMap(processes)
         await quitApp().catch(() => {})
         for (const h of helpers()) send(h, 'SIGTERM')
         await until('no detached helpers during cleanup', helpers, a => a.length === 0, 15)
@@ -657,13 +752,10 @@ async function cleanup() {
             if (list().some(x => x.pid === p.pid && x.path === p.path && x.uid === uid)) process.kill(p.pid, 'SIGTERM')
         }
         await until('no test bundle processes during cleanup', () => list().map(x => x.pid), a => a.length === 0, 20)
-        for (const b of bundles) command('/bin/rm', '-rf', '--', b)
-        if (owned) {
-            command('/bin/rm', '-rf', '--', data)
-            fs.unlinkSync(active)
-            owned = false
-        }
-        if (fullVolume) { sudo('/usr/bin/hdiutil', 'detach', '-quiet', '/Applications'); fullVolume = false }
+        for (const b of bundles()) command('/bin/rm', '-rf', '--', b)
+        command('/bin/rm', '-rf', '--', data)
+        fs.unlinkSync(active)
+        owned = false
     }
 }
 
@@ -698,6 +790,7 @@ async function main() {
             const tries = /^(kill-|old-|power-)/.test(name) && mode !== 'verify' ? 3 : 1
             for (let attempt = 1; attempt <= tries; attempt++) {
                 step = 'case setup'
+                mainLogStart = stat(mainLog)
                 try { ending = await doCase(name, mode, saved); installed = version(); status = 'PASS' }
                 catch (err) {
                     diagnostics(err)
