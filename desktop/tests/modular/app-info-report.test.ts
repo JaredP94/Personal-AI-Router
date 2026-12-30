@@ -12,12 +12,19 @@ import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
 import { getModularSupervisor } from '@/electron/service-bridge/modular-supervisor'
 import {
     checkForUpdates,
+    currentRelease,
+    downloadRemoteRelease,
     downloadUpdate,
+    freshLatestVersion,
     getUpdateStatus,
+    holdRemoteRequest,
     initializeUpdater,
-    quitAndInstallUpdate
+    installRemoteRelease,
+    quitAndInstallUpdate,
+    updaterBusy
 } from '@/electron/updater'
 import * as appInfo from '@/electron/updater/app-info'
+import { MacInstallDeclined, type RemoteInstall } from '@/electron/updater/mac-install'
 import { reportUpdateOutcome } from '@/electron/updater/mac-recovery'
 import type { MacUpdateRecord } from '@/electron/updater/mac-update-files'
 import {
@@ -35,7 +42,7 @@ const mocks = vi.hoisted(() => ({
     createEmitter: (): EventEmitter => new EventEmitter(),
     check: vi.fn<() => Promise<void>>(),
     download: vi.fn<() => Promise<void>>(),
-    install: vi.fn<() => Promise<void>>(),
+    install: vi.fn<(release: object, remote?: RemoteInstall) => Promise<void>>(),
     destroyConnector: vi.fn<() => Promise<void>>(),
     quitAndInstall: vi.fn<() => void>(),
     startPoller: vi.fn<() => void>(),
@@ -90,6 +97,7 @@ vi.mock('@/electron/updater/mac-stage', () => ({
 }))
 vi.mock('@/electron/updater/mac-install', () => ({
     installMacUpdate: mocks.install,
+    MacInstallDeclined: class extends Error {},
     workersReady: vi.fn()
 }))
 vi.mock('@/electron/updater/mac-download', () => ({
@@ -297,6 +305,10 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+    appInfo.reportMacUpdateEnd(usableRecord('confirmed'))
+    appInfo.reportRemoteAttempt(null)
+    appInfo.setRemoteUpdatesAllowed(false)
+    holdRemoteRequest(null)
     await supervisor.stop()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
@@ -403,31 +415,25 @@ it.each(['undone', 'aborted', 'needs-attention'])(
     }
 )
 
-it.each([
-    'already running',
-    'older target',
-    'unreadable',
-    'unfinished',
-    'confirmed',
-    'unpackaged',
-    'not macOS'
-])('does not report failure for %s history', scenario => {
-    if (scenario !== 'not macOS') setPlatform('darwin')
-    if (scenario === 'unpackaged') mocks.packaged = false
-    const step =
-        scenario === 'unfinished' ? 'prepared' : scenario === 'confirmed' ? 'confirmed' : 'undone'
-    const target =
-        scenario === 'already running' ? VERSION : scenario === 'older target' ? '0.0.0' : NEXT
-    mocks.readRecord.mockReturnValue(usableRecord(step, target))
-    if (scenario === 'unreadable')
-        mocks.readRecord.mockImplementation(() => {
-            throw new Error('unreadable')
-        })
-    initializeUpdater()
-    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
-    if (scenario === 'unpackaged' || scenario === 'not macOS')
-        expect(mocks.readRecord).not.toHaveBeenCalled()
-})
+it.each(['already running', 'older target', 'unreadable', 'confirmed', 'unpackaged', 'not macOS'])(
+    'does not report failure for %s history',
+    scenario => {
+        if (scenario !== 'not macOS') setPlatform('darwin')
+        if (scenario === 'unpackaged') mocks.packaged = false
+        const step = scenario === 'confirmed' ? 'confirmed' : 'undone'
+        const target =
+            scenario === 'already running' ? VERSION : scenario === 'older target' ? '0.0.0' : NEXT
+        mocks.readRecord.mockReturnValue(usableRecord(step, target))
+        if (scenario === 'unreadable')
+            mocks.readRecord.mockImplementation(() => {
+                throw new Error('unreadable')
+            })
+        initializeUpdater()
+        expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+        if (scenario === 'unpackaged' || scenario === 'not macOS')
+            expect(mocks.readRecord).not.toHaveBeenCalled()
+    }
+)
 
 it('publishes a later terminal outcome even when its notice is acknowledged', async () => {
     setPlatform('darwin')
@@ -436,7 +442,7 @@ it('publishes a later terminal outcome even when its notice is acknowledged', as
     ready()
     reportUpdateOutcome()
     await drain()
-    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+    expect(appInfo.currentAppInfo().updateStep).toBe('installing')
     mocks.readRecord.mockReturnValue({ ...record, step: 'undone' })
     mocks.markerMatches.mockReturnValue(true)
     await vi.advanceTimersByTimeAsync(1000)
@@ -759,6 +765,7 @@ it('shows the timed recovery notice and notifies other observers even when obser
     emitVersionSnapshot(child)
     reportUpdateOutcome()
     await drain()
+    mocks.updaterWarn.mockClear()
     vi.mocked(emitBridgePush).mockImplementationOnce(() => {
         throw new Error('private IPC error')
     })
@@ -832,3 +839,97 @@ it.each<NodeJS.Platform>(['win32', 'linux'])(
         }
     }
 )
+
+const REQUEST = 'f'.repeat(32)
+const remoteInstall: RemoteInstall = {
+    requestId: REQUEST,
+    requestedBy: 'studio',
+    mayContinue: async () => true
+}
+
+it('publishes whether this Mac takes requests, and the step of the latest one', () => {
+    appInfo.setRemoteUpdatesAllowed(true)
+    appInfo.reportRemoteAttempt({ requestId: REQUEST, step: 'waiting' })
+    expect(appInfo.currentAppInfo()).toMatchObject({
+        remoteUpdates: true,
+        updateStep: 'waiting',
+        requestId: REQUEST
+    })
+    appInfo.reportRemoteAttempt({ requestId: REQUEST, step: 'failed', reason: 'busy' })
+    emit('checking-for-update')
+    expect(appInfo.currentAppInfo()).toMatchObject({ updateStep: 'failed', stepReason: 'busy' })
+    appInfo.reportInstallAttempt()
+    expect(appInfo.currentAppInfo().requestId).toBeUndefined()
+    appInfo.setRemoteUpdatesAllowed(false)
+    expect(appInfo.currentAppInfo().remoteUpdates).toBeUndefined()
+})
+
+it.each([
+    { step: 'prepared', target: NEXT, expected: 'installing' },
+    { step: 'undone', target: NEXT, expected: 'failed' },
+    { step: 'undone', target: VERSION, expected: 'failed' },
+    { step: 'confirmed', target: VERSION, expected: undefined }
+])(
+    'after a restart reports a requested $step update to $target as $expected',
+    ({ step, target, expected }) => {
+        setPlatform('darwin')
+        appInfo.reportMacUpdateEnd(usableRecord(step, target), REQUEST)
+        expect(appInfo.currentAppInfo().updateStep).toBe(expected)
+        expect(appInfo.currentAppInfo().requestId).toBe(expected ? REQUEST : undefined)
+    }
+)
+
+it('gives only a version from a check answered after the question', async () => {
+    setPlatform('darwin')
+    available(LATER)
+    await expect(freshLatestVersion(1000)).resolves.toBeNull()
+    mocks.check.mockImplementationOnce(async () => available(NEXT))
+    await expect(freshLatestVersion(1000)).resolves.toBe(NEXT)
+
+    const hung = deferred<void>()
+    mocks.check.mockReturnValueOnce(hung.promise)
+    const late = freshLatestVersion(1000)
+    await vi.advanceTimersByTimeAsync(1000)
+    await expect(late).resolves.toBeNull()
+    const joined = freshLatestVersion(1000)
+    available(LATER)
+    hung.resolve()
+    await expect(joined).resolves.toBe(LATER)
+})
+
+it('returns to downloaded, without a failure, when the last question says no', async () => {
+    setPlatform('darwin')
+    available(NEXT)
+    const release = currentRelease()
+    if (!release) throw new Error('Missing release fixture')
+    await expect(downloadRemoteRelease(release, new AbortController().signal)).resolves.toBe(true)
+    mocks.install.mockRejectedValueOnce(new MacInstallDeclined())
+    await expect(installRemoteRelease(release, remoteInstall)).resolves.toBe('declined')
+    expect(getUpdateStatus()).toMatchObject({ phase: 'downloaded', error: null })
+    expect(updaterBusy()).toBe(false)
+    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+
+    mocks.install.mockRejectedValueOnce(new Error('install failure'))
+    const onLocalInstall = vi.fn()
+    holdRemoteRequest({ requestId: REQUEST, requestedBy: 'studio', onLocalInstall })
+    await quitAndInstallUpdate()
+    const taken = mocks.install.mock.calls.at(-1)?.[1]
+    expect(taken).toMatchObject({ requestId: REQUEST, requestedBy: 'studio' })
+    await expect(taken?.mayContinue()).resolves.toBe(true)
+    await expect(onLocalInstall.mock.calls[0]?.[0]).resolves.toBe('failed')
+})
+
+it('leaves a cancelled download available, with no failure', async () => {
+    setPlatform('darwin')
+    available(LATER)
+    const release = currentRelease()
+    if (!release) throw new Error('Missing release fixture')
+    const cancel = new AbortController()
+    mocks.download.mockImplementationOnce(async () => {
+        cancel.abort()
+        throw new Error('aborted')
+    })
+    await expect(downloadRemoteRelease(release, cancel.signal)).resolves.toBe(false)
+    expect(getUpdateStatus()).toMatchObject({ phase: 'available', error: null })
+    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+})

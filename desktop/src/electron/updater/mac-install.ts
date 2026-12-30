@@ -20,11 +20,13 @@ import {
     macUpdateEnabled,
     maxWorkers,
     readUpdateRecord,
+    removeUpdateRequest,
     spawnUpdateHelper,
     updateDir,
     updateEnded,
     validWorkerName,
-    writeUpdateRecord
+    writeUpdateRecord,
+    writeUpdateRequest
 } from '@/electron/updater/mac-update-files'
 import type { WorkerStatus } from '@/shared/types/workers'
 
@@ -143,12 +145,24 @@ async function awaitHandoff(dataDir: string, id: string): Promise<void> {
     }
 }
 
+/** A paired node's (or this computer's) request behind an installation. */
+export interface RemoteInstall {
+    requestId: string
+    requestedBy: string
+    /** Asked last, directly before the helper's record is written. */
+    mayContinue: () => Promise<boolean>
+}
+
+/** `mayContinue` said no; nothing was handed over. */
+export class MacInstallDeclined extends Error {}
+
 /** Stage and hand off while PAIR is running; only the helper can exchange bundles. */
-export async function installMacUpdate(release: MacRelease): Promise<void> {
+export async function installMacUpdate(release: MacRelease, remote?: RemoteInstall): Promise<void> {
     if (!macUpdateEnabled() || installing) return
     installing = true
     let discardStage: (() => Promise<void>) | undefined
     let writtenAttempt: { dataDir: string; id: string } | undefined
+    let requestDir: string | undefined
     try {
         if (process.arch !== 'arm64')
             throw new MacUpdateError('location', 'Updates need Apple Silicon')
@@ -170,6 +184,12 @@ export async function installMacUpdate(release: MacRelease): Promise<void> {
             workers = await getModularSupervisor().readWorkersSnapshot()
         } catch {
             // The four baseline workers still need to be healthy after restart.
+        }
+        if (remote) {
+            const { requestId, requestedBy } = remote
+            requestDir = dataDir
+            writeUpdateRequest(dataDir, { id, requestId, requestedBy })
+            if (!(await remote.mayContinue())) throw new MacInstallDeclined()
         }
         // Preparation has awaited several operations; refuse a newer unfinished journal too.
         const current = readUpdateRecord(dataDir)
@@ -199,8 +219,11 @@ export async function installMacUpdate(release: MacRelease): Promise<void> {
                 log.warn('[updater] Could not remove the failed handoff record')
             }
         }
+        if (requestDir) removeUpdateRequest(requestDir)
         await discardStage?.()
-        throw err instanceof MacUpdateError ? err : helperFailed()
+        throw err instanceof MacUpdateError || err instanceof MacInstallDeclined
+            ? err
+            : helperFailed()
     } finally {
         installing = false
     }

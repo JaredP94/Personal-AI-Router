@@ -3,7 +3,11 @@
 
 import { expect, it } from 'vitest'
 import type { NodeAppInfo } from '@/shared/types/app-info'
-import { appVersionState, type AppVersionState } from '@/shared/utils/app-version-state'
+import {
+    appVersionState,
+    sameAppInfo,
+    type AppVersionState
+} from '@/shared/utils/app-version-state'
 
 interface VersionCase {
     scenario: string
@@ -20,6 +24,12 @@ it.each<VersionCase>([
         app: { version: '1.4.0', latestVersion: '1.5.0', updateStep: 'downloading' },
         knownLatest: null,
         expected: 'updating'
+    },
+    {
+        scenario: 'waiting for jobs, even with a newer version known',
+        app: { version: '1.4.0', updateStep: 'waiting', requestId: 'a'.repeat(32) },
+        knownLatest: '1.5.0',
+        expected: 'waiting'
     },
     {
         scenario: 'installing takes precedence over unchecked',
@@ -118,4 +128,14 @@ it.each<VersionCase>([
     }
 ])('reports $expected when $scenario', ({ app, knownLatest, localVersion, expected }) => {
     expect(appVersionState(app, knownLatest, localVersion ?? null)).toBe(expected)
+})
+
+it.each<{ field: string; change: Partial<NodeAppInfo> }>([
+    { field: 'requestId', change: { requestId: 'b'.repeat(32) } },
+    { field: 'stepReason', change: { stepReason: 'busy' } },
+    { field: 'remoteUpdates', change: { remoteUpdates: true } }
+])('counts a changed $field as a new record', ({ change }) => {
+    const record: NodeAppInfo = { version: '1.4.0', updateStep: 'failed' }
+    expect(sameAppInfo(record, { ...record })).toBe(true)
+    expect(sameAppInfo(record, { ...record, ...change })).toBe(false)
 })

@@ -36,7 +36,7 @@ import type {
 import type { GpuMemoryKind } from '@/shared/types/hardware'
 import type { NodeItem } from '@/shared/types/nodes'
 import type { NodeAppInfo } from '@/shared/types/app-info'
-import { isAppVersion, sameAppInfo } from '@/shared/utils/app-version-state'
+import { isAppVersion, isRequestId, sameAppInfo } from '@/shared/utils/app-version-state'
 import { currentAppInfo } from '@/electron/updater/app-info'
 import { isPairPeer, nodeRecordKey, type NodeRecordIdentity } from '@/shared/utils/node-record-key'
 import type { ServiceError, ServiceErrorAction, ServiceErrorSeverity } from '@/shared/types/errors'
@@ -1453,7 +1453,7 @@ function parseDownloadedByEngine(value: JsonValue | undefined): ModularNode['dow
 function parseAppInfo(value: JsonValue | undefined): NodeAppInfo | undefined {
     const obj = objectValue(value)
     if (!obj) return undefined
-    const { version, latestVersion, updateStep } = obj
+    const { version, latestVersion, updateStep, remoteUpdates, requestId, stepReason } = obj
     if (typeof version !== 'string' || !isAppVersion(version)) return undefined
     if (
         latestVersion !== undefined &&
@@ -1465,14 +1465,30 @@ function parseAppInfo(value: JsonValue | undefined): NodeAppInfo | undefined {
         updateStep !== undefined &&
         updateStep !== '' &&
         updateStep !== 'downloading' &&
+        updateStep !== 'waiting' &&
         updateStep !== 'installing' &&
         updateStep !== 'failed'
+    )
+        return undefined
+    if (remoteUpdates !== undefined && typeof remoteUpdates !== 'boolean') return undefined
+    if (
+        requestId !== undefined &&
+        (typeof requestId !== 'string' || (requestId !== '' && !isRequestId(requestId)))
+    )
+        return undefined
+    if (
+        stepReason !== undefined &&
+        stepReason !== '' &&
+        ((stepReason !== 'busy' && stepReason !== 'stopped') || updateStep !== 'failed')
     )
         return undefined
     return {
         version,
         ...(latestVersion ? { latestVersion } : {}),
-        ...(updateStep ? { updateStep } : {})
+        ...(updateStep ? { updateStep } : {}),
+        ...(remoteUpdates ? { remoteUpdates } : {}),
+        ...(requestId ? { requestId } : {}),
+        ...(stepReason ? { stepReason } : {})
     }
 }
 

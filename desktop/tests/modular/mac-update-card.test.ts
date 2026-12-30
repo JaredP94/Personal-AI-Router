@@ -31,7 +31,13 @@ async function render() {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     vi.stubGlobal('windowApi', {
         platform: 'MacOS',
-        update: { getStatus, onStatusChanged, check, install }
+        update: {
+            getStatus,
+            onStatusChanged,
+            check,
+            install,
+            getRemoteAllowed: vi.fn(async () => null)
+        }
     })
     const container = document.createElement('div')
     document.body.append(container)

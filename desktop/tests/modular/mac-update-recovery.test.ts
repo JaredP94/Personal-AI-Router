@@ -136,6 +136,26 @@ afterEach(() => {
 })
 
 describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () => {
+    it.each([
+        { updateId: id, requestedBy: 'studio', named: true },
+        { updateId: id, requestedBy: '', named: false },
+        { updateId: other, requestedBy: 'studio', named: false }
+    ])(
+        'names who asked ($requestedBy, record $updateId) in the outcome',
+        ({ updateId, requestedBy, named }) => {
+            save('undone', 'interrupted')
+            fs.writeFileSync(
+                journal('request.json'),
+                JSON.stringify({ id: updateId, requestId: 'f'.repeat(32), requestedBy }),
+                { mode: 0o600 }
+            )
+            reportUpdateOutcome()
+            const body = mocks.overview.mock.calls[0]?.[0].body
+            expect(body).toBeDefined()
+            expect(body?.endsWith(' studio asked for this update.')).toBe(named)
+        }
+    )
+
     it('continues without a record, with unreadable JSON, and with an ending', () => {
         expect(handle()).toBe('continue')
         fs.writeFileSync(journal('record.json'), '{')

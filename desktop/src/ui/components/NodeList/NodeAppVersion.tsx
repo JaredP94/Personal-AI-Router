@@ -12,6 +12,7 @@ import { useNodesStore } from '@/ui/stores/nodes.store'
 const VERSION_STATE_TEXT: Record<AppVersionState, string> = {
     unknown: 'Unknown version, update manually',
     updating: 'Updating',
+    waiting: 'Waiting for jobs to finish',
     failed: 'Update failed',
     available: 'Update available',
     unchecked: '',

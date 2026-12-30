@@ -17,6 +17,7 @@ import {
     markerMatches,
     matchingMarkerTime,
     readUpdateRecord,
+    readUpdateRequest,
     requireSafeUpdateDir,
     spawnUpdateHelper,
     updateConfirmable,
@@ -246,12 +247,17 @@ export function reportUpdateOutcome(): void {
     const follow = (record: MacUpdateRecord | null): void => {
         const remaining = deadline - performance.now()
         // Acknowledgment hides the notice; it doesn't change the update result.
-        if (record?.id === id) reportMacUpdateEnd(record)
+        const request = readUpdateRequest(dir, id)
+        if (record?.id === id) reportMacUpdateEnd(record, request?.requestId)
         if (acknowledged(false) || (record && record.id !== id)) {
             following.delete(key)
         } else if (record && updateEnded(record)) {
             following.delete(key)
-            notify(outcome(record), false)
+            const who = request?.requestedBy
+            notify(
+                who ? `${outcome(record)} ${who} asked for this update.` : outcome(record),
+                false
+            )
         } else {
             if (record && (attention.has(key) || remaining <= 0)) notify(NEEDS_ATTENTION, true)
             if (remaining > 0) {

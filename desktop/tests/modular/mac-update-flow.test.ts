@@ -61,7 +61,10 @@ vi.mock('@/electron/updater/mac-stage', () => ({
     checkMacLocation: mocks.location
 }))
 vi.mock('@/electron/updater/update-notification', () => ({ notifyUpdateAvailable: vi.fn() }))
-vi.mock('@/electron/updater/mac-install', () => ({ installMacUpdate: mocks.install }))
+vi.mock('@/electron/updater/mac-install', () => ({
+    installMacUpdate: mocks.install,
+    MacInstallDeclined: class extends Error {}
+}))
 
 const BODY = Buffer.from('a disk image '.repeat(1000))
 const NEXT = '999.0.0'

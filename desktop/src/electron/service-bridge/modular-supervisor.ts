@@ -54,9 +54,15 @@ import type { ClusterNode } from '@/shared/types/cluster'
 import type { EngineType } from '@/shared/types/engines'
 import type { MacmonInstallOutcome } from '@/shared/types/metrics'
 import { APP_DISPLAY_NAME } from '@/shared/constants/app'
-import { currentAppInfo, onAppInfoChanged } from '@/electron/updater/app-info'
+import {
+    currentAppInfo,
+    onAppInfoChanged,
+    setRemoteUpdatesAllowed
+} from '@/electron/updater/app-info'
+import { canAcceptRemoteUpdates } from '@/electron/updater/mac-update-files'
+import type { RemoteUpdateRequest } from '@/electron/updater/remote-update'
 import type { NodeAppInfo } from '@/shared/types/app-info'
-import { isAppVersion, sameAppInfo } from '@/shared/utils/app-version-state'
+import { isAppVersion, isRequestId, sameAppInfo } from '@/shared/utils/app-version-state'
 
 const log = createStructuredLogger('service-bridge')
 const ENGINE_PREPARE_SHUTDOWN_METHOD = 'engine:prepare-shutdown'
@@ -97,6 +103,9 @@ interface ReadinessWaiter {
     reject: (error: Error) => void
     timeout: ReturnType<typeof setTimeout>
 }
+
+const REMOTE_UPDATES_TIMEOUT_MS = 5_000
+const UPDATE_REQUEST_TIMEOUT_MS = 5_000
 
 /** Ask engine-manager to stop runtime processes without changing saved intent. */
 export async function prepareLocalEnginesForShutdown(
@@ -408,6 +417,10 @@ class ModularSupervisor {
     private brokerReady = false
     private appInfoPublisher: AppInfoPublisher | null = null
     private lastAcceptedAppInfo: NodeAppInfo | undefined
+    /** The remote-app-updates permission; null until read, which counts as off. */
+    private remoteUpdatesValue: boolean | null = null
+    private remoteUpdatesRevision = 0
+    private updateRequestHandler: ((request: RemoteUpdateRequest) => void) | null = null
     private warnedInvalidAppVersion = false
     private isReady = false
     // True only while stop() is intentionally tearing down the subprocess tree.
@@ -1207,7 +1220,91 @@ class ModularSupervisor {
         void this.publishAppInfo(publisher)
     }
 
+    setUpdateRequestHandler(handler: (request: RemoteUpdateRequest) => void): void {
+        this.updateRequestHandler = handler
+    }
+
+    async replyToUpdateRequest(reply: {
+        requestId: string
+        accepted: boolean
+        reason?: string
+    }): Promise<void> {
+        await this.callProcess('broker', 'app:update-reply', reply, UPDATE_REQUEST_TIMEOUT_MS)
+    }
+
+    readUpdateGate(requestId: string): ReturnType<JsonRpcSubprocess['call']> {
+        return this.callProcess(
+            'broker',
+            'app:get-update-gate',
+            { requestId },
+            UPDATE_REQUEST_TIMEOUT_MS
+        )
+    }
+
+    async remoteUpdatesAllowed(): Promise<boolean> {
+        if (this.remoteUpdatesValue === null) await this.readRemoteUpdatesSetting()
+        return this.remoteUpdatesValue === true
+    }
+
+    /** Returns what is saved afterwards: a save can succeed after its call timed out. */
+    async setRemoteUpdatesSetting(value: boolean): Promise<boolean | null> {
+        const revision = ++this.remoteUpdatesRevision
+        try {
+            await this.callProcess(
+                'broker',
+                'settings/set-remote-app-updates',
+                { value },
+                REMOTE_UPDATES_TIMEOUT_MS
+            )
+            if (revision === this.remoteUpdatesRevision) this.applyRemoteUpdates(value)
+        } catch {
+            log.warn({ sublevel: 'broker', message: 'Could not save the remote updates setting' })
+            this.applyRemoteUpdates(null)
+            await this.readRemoteUpdatesSetting()
+        }
+        return this.remoteUpdatesValue
+    }
+
+    private async readRemoteUpdatesSetting(): Promise<void> {
+        const revision = this.remoteUpdatesRevision
+        try {
+            const result = await this.callProcess(
+                'broker',
+                'settings/get-remote-app-updates',
+                undefined,
+                REMOTE_UPDATES_TIMEOUT_MS
+            )
+            const value = objectValue(result)?.value
+            if (typeof value === 'boolean' && revision === this.remoteUpdatesRevision)
+                this.applyRemoteUpdates(value)
+        } catch {
+            log.warn({ sublevel: 'broker', message: 'Could not read the remote updates setting' })
+        }
+    }
+
+    private applyRemoteUpdates(value: boolean | null): void {
+        this.remoteUpdatesValue = value
+        setRemoteUpdatesAllowed(value === true && canAcceptRemoteUpdates())
+    }
+
+    private handleUpdateRequest(params: JsonValue | undefined): void {
+        const obj = objectValue(params)
+        if (!obj) return
+        const { requestId, version, requestedBy, local } = obj
+        if (
+            typeof requestId !== 'string' ||
+            !isRequestId(requestId) ||
+            typeof version !== 'string' ||
+            typeof requestedBy !== 'string' ||
+            typeof local !== 'boolean'
+        )
+            return
+        this.updateRequestHandler?.({ requestId, version, requestedBy, local })
+    }
+
     private retireBrokerAppInfo(): void {
+        this.remoteUpdatesRevision++
+        this.applyRemoteUpdates(null)
         this.appInfoPublisher?.unsubscribe()
         this.appInfoPublisher = null
         for (const row of getModularBridgeState().clearBrokerAppInfo()) {
@@ -1260,6 +1357,7 @@ class ModularSupervisor {
     }
 
     private async onBrokerReady(): Promise<void> {
+        void this.readRemoteUpdatesSetting()
         this.startAppInfoPublisher()
         const subscribe = async (method: string, label: string): Promise<void> => {
             try {
@@ -1749,6 +1847,11 @@ class ModularSupervisor {
             if (notification.epoch) {
                 this.noteEpoch(notification.epoch)
             }
+        }
+
+        if (notification.method === 'app:update-requested') {
+            if (notification.source === 'broker') this.handleUpdateRequest(notification.params)
+            return
         }
 
         if (notification.method === 'broker:engine-updates-source') {

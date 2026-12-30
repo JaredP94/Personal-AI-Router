@@ -140,7 +140,8 @@ async function openResponse(
 async function receive(
     release: MacRelease,
     file: fs.promises.FileHandle,
-    onProgress: (percent: number) => void
+    onProgress: (percent: number) => void,
+    signal?: AbortSignal
 ): Promise<void> {
     const mismatch = (): MacUpdateError =>
         new MacUpdateError('checksum', 'The download does not match the published release')
@@ -150,6 +151,9 @@ async function receive(
         clearTimeout(timer)
         timer = setTimeout(() => stall.abort(), STALL_TIMEOUT_MS)
     }
+    const abort = (): void => stall.abort()
+    signal?.addEventListener('abort', abort)
+    if (signal?.aborted) abort()
     try {
         const response = await openResponse(release.url, stall.signal, alive)
         const hash = createHash('sha512')
@@ -176,6 +180,7 @@ async function receive(
         throw new MacUpdateError('download-failed', 'No data arrived for 60 seconds')
     } finally {
         clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
         stall.abort()
     }
 }
@@ -187,7 +192,8 @@ const remove = (target: string): Promise<void> =>
 export async function downloadMacRelease(
     release: MacRelease,
     dir: string,
-    onProgress: (percent: number) => void
+    onProgress: (percent: number) => void,
+    signal?: AbortSignal
 ): Promise<string> {
     const finalPath = path.join(dir, dmgName(release.version))
     const partPath = `${finalPath}.downloading`
@@ -204,7 +210,7 @@ export async function downloadMacRelease(
         requireDirectory()
         const file = await fs.promises.open(partPath, 'wx', 0o600)
         try {
-            await receive(release, file, onProgress)
+            await receive(release, file, onProgress, signal)
         } finally {
             await file.close()
         }

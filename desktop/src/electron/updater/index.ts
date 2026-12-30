@@ -25,14 +25,22 @@ import {
     readPendingUpdateVersion,
     writePendingUpdateVersion
 } from '@/electron/updater/pending-update-store'
-import { installMacUpdate } from '@/electron/updater/mac-install'
+import {
+    MacInstallDeclined,
+    type RemoteInstall,
+    installMacUpdate
+} from '@/electron/updater/mac-install'
 import {
     reportInstallAttempt,
     reportMacUpdateEnd,
     reportUpdaterStatus,
     type UpdaterStatusCause
 } from '@/electron/updater/app-info'
-import { macUpdateEnabled, readUpdateRecord } from '@/electron/updater/mac-update-files'
+import {
+    macUpdateEnabled,
+    readUpdateRecord,
+    readUpdateRequest
+} from '@/electron/updater/mac-update-files'
 import {
     type MacRelease,
     MacUpdateError,
@@ -81,6 +89,20 @@ const ignoreCheckEvent = (): boolean =>
 /** A cache check's result counts only if no event, download or install followed. */
 let macGeneration = 0
 let macCacheCheck: Promise<void> = Promise.resolve()
+/** Counts accepted feed answers, so that a caller can tell a fresh one. */
+let feedCount = 0
+let feedVersion: string | null = null
+let runningCheck: { done: Promise<void>; feedCountBefore: number } | null = null
+/** The remote request a local Restart & install takes over. */
+let remoteHold: RemoteHold | null = null
+
+export type InstallResult = 'handed-off' | 'declined' | 'failed'
+
+export interface RemoteHold {
+    requestId: string
+    requestedBy: string
+    onLocalInstall: (result: Promise<InstallResult>) => void
+}
 
 async function offerCachedMacDownload(release: MacRelease, generation: number): Promise<void> {
     const cached = await verifiedCachedDmg(release, getMacUpdatesDir(app.getPath('userData')))
@@ -134,7 +156,7 @@ function onMacUpdateAvailable(info: UpdateInfo): void {
     }
 }
 
-async function downloadMac(): Promise<void> {
+async function downloadMac(signal?: AbortSignal): Promise<void> {
     const release = macRelease
     if (!release) return
     macDownloading = true
@@ -144,42 +166,151 @@ async function downloadMac(): Promise<void> {
         await checkMacLocation(macStageHost())
         // A cache check still running could delete the file we are about to write.
         await macCacheCheck
-        await downloadMacRelease(release, getMacUpdatesDir(app.getPath('userData')), percent => {
-            setStatus({ phase: 'downloading', downloadPercent: percent })
-        })
+        await downloadMacRelease(
+            release,
+            getMacUpdatesDir(app.getPath('userData')),
+            percent => {
+                setStatus({ phase: 'downloading', downloadPercent: percent })
+            },
+            signal
+        )
         activeUpdateOperation = null
-        writePendingUpdateVersion(release.version)
-        pendingDownloadedVersion = release.version
-        readyRelease = release
-        setStatus({
-            phase: 'downloaded',
-            latestVersion: release.version,
-            downloadPercent: 100,
-            error: null
-        })
+        markDownloaded(release)
     } catch (err) {
-        failUpdate(err, 'download', 'available')
+        if (signal?.aborted) {
+            activeUpdateOperation = null
+            setStatus({ phase: 'available', downloadPercent: null, error: null })
+        } else {
+            failUpdate(err, 'download', 'available')
+        }
     } finally {
         macDownloading = false
     }
 }
 
+function markDownloaded(release: MacRelease): void {
+    writePendingUpdateVersion(release.version)
+    pendingDownloadedVersion = release.version
+    readyRelease = release
+    setStatus({
+        phase: 'downloaded',
+        latestVersion: release.version,
+        downloadPercent: 100,
+        error: null
+    })
+}
+
 async function installMac(): Promise<void> {
     const release = readyRelease
     if (!release || macInstalling || status.phase !== 'downloaded') return
+    const hold = remoteHold
+    const result = runInstall(
+        release,
+        hold
+            ? {
+                  requestId: hold.requestId,
+                  requestedBy: hold.requestedBy,
+                  // The person at this Mac clicked: no question about running jobs.
+                  mayContinue: async () => true
+              }
+            : undefined
+    )
+    hold?.onLocalInstall(result)
+    await result
+}
+
+async function runInstall(release: MacRelease, remote?: RemoteInstall): Promise<InstallResult> {
     macInstalling = true
     macGeneration++
     activeUpdateOperation = 'install'
     try {
         setStatus({ phase: 'installing', error: null })
-        await installMacUpdate(release)
+        await installMacUpdate(release, remote)
         activeUpdateOperation = null
+        return 'handed-off'
     } catch (err) {
         macInstalling = false
+        if (err instanceof MacInstallDeclined) {
+            activeUpdateOperation = null
+            readyRelease = release
+            setStatus({ phase: 'downloaded', error: null })
+            return 'declined'
+        }
         const lostDownload = err instanceof MacUpdateError && err.reason === 'checksum'
         if (lostDownload) forgetDownload()
         failUpdate(err, 'install', lostDownload ? 'available' : 'downloaded')
+        return 'failed'
     }
+}
+
+/** The feed's version from a check made (or joined) now, or null within `timeoutMs`. */
+export async function freshLatestVersion(timeoutMs: number): Promise<string | null> {
+    const joined = runningCheck
+    const before = joined ? joined.feedCountBefore : feedCount
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+        await Promise.race([
+            joined ? joined.done : checkForUpdates(),
+            new Promise<void>(resolve => {
+                timer = setTimeout(resolve, timeoutMs)
+            })
+        ])
+    } finally {
+        clearTimeout(timer)
+    }
+    return feedCount > before ? feedVersion : null
+}
+
+/** macOS: the release the feed last offered. */
+export function currentRelease(): MacRelease | null {
+    return macRelease
+}
+
+export function updaterBusy(): boolean {
+    return (
+        macDownloading ||
+        macInstalling ||
+        status.phase === 'downloading' ||
+        status.phase === 'installing'
+    )
+}
+
+const sameRelease = (left: MacRelease | null, right: MacRelease): boolean =>
+    left?.version === right.version && left.url === right.url && left.sha512 === right.sha512
+
+/** Downloads `release` unless it is already on disk. True once it is ready to install. */
+export async function downloadRemoteRelease(
+    release: MacRelease,
+    signal: AbortSignal
+): Promise<boolean> {
+    // A cache check still running could offer, or delete, the file.
+    await macCacheCheck
+    if (sameRelease(readyRelease, release)) return true
+    if (macDownloading || macInstalling || !sameRelease(macRelease, release)) return false
+    const cached = await verifiedCachedDmg(release, getMacUpdatesDir(app.getPath('userData')))
+    if (signal.aborted || macDownloading || macInstalling) return false
+    if (cached) {
+        macGeneration++
+        markDownloaded(release)
+        return true
+    }
+    activeUpdateOperation = 'download'
+    setStatus({ phase: 'downloading', downloadPercent: null, error: null })
+    await downloadMac(signal)
+    return sameRelease(readyRelease, release)
+}
+
+/** Installs exactly `release`, after `remote.mayContinue` agrees. */
+export async function installRemoteRelease(
+    release: MacRelease,
+    remote: RemoteInstall
+): Promise<InstallResult> {
+    if (macInstalling || macDownloading || !sameRelease(macRelease, release)) return 'failed'
+    return runInstall(release, remote)
+}
+
+export function holdRemoteRequest(hold: RemoteHold | null): void {
+    remoteHold = hold
 }
 
 function failUpdate<T>(
@@ -273,8 +404,9 @@ export function initializeUpdater(): void {
     // Read a prior outcome before connector startup can publish our first record.
     if (macUpdateEnabled()) {
         try {
-            const record = readUpdateRecord(app.getPath('userData'))
-            if (record) reportMacUpdateEnd(record)
+            const dataDir = app.getPath('userData')
+            const record = readUpdateRecord(dataDir)
+            if (record) reportMacUpdateEnd(record, readUpdateRequest(dataDir, record.id)?.requestId)
         } catch {
             // Display only: an unreadable record must not affect recovery or startup.
         }
@@ -321,6 +453,8 @@ export function initializeUpdater(): void {
         if (ignoreCheckEvent()) return
         macGeneration++
         activeUpdateOperation = null
+        feedCount++
+        feedVersion = info.version
         if (process.platform === 'darwin') {
             onMacUpdateAvailable(info)
             return
@@ -341,6 +475,8 @@ export function initializeUpdater(): void {
     autoUpdater.on('update-not-available', info => {
         if (ignoreCheckEvent()) return
         macGeneration++
+        feedCount++
+        feedVersion = info.version
         macRelease = null
         readyRelease = null
         activeUpdateOperation = null
@@ -391,6 +527,13 @@ export async function checkForUpdates(): Promise<void> {
     }
     if (!app.isPackaged || macInstalling || macDownloading || macCheck) return
     if (process.platform === 'darwin') macCheck = { overtaken: false }
+    let finished = (): void => {}
+    runningCheck = {
+        done: new Promise<void>(resolve => {
+            finished = resolve
+        }),
+        feedCountBefore: feedCount
+    }
     activeUpdateOperation = 'check'
     try {
         await autoUpdater.checkForUpdates()
@@ -399,6 +542,8 @@ export async function checkForUpdates(): Promise<void> {
         if (!ignoreCheckEvent()) failUpdate(err, 'check')
     } finally {
         macCheck = null
+        runningCheck = null
+        finished()
     }
 }
 

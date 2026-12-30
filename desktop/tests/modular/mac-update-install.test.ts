@@ -7,7 +7,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { installMacUpdate } from '@/electron/updater/mac-install'
+import { installMacUpdate, MacInstallDeclined } from '@/electron/updater/mac-install'
 import { macReleaseFrom, MacUpdateError } from '@/electron/updater/mac-download'
 import type { StageHost } from '@/electron/updater/mac-stage'
 
@@ -161,6 +161,38 @@ async function started() {
 }
 
 describe.skipIf(platformDescriptor?.value === 'win32')('install handoff', () => {
+    const request = () => path.join(journal(), 'request.json')
+    const remote = { requestId: 'f'.repeat(32), requestedBy: 'studio' }
+
+    it('writes who asked, under the record id, before the last question', async () => {
+        let asked: { id: string; recorded: boolean } | undefined
+        const install = installMacUpdate(release, {
+            ...remote,
+            mayContinue: async () => {
+                const { id, ...rest } = JSON.parse(fs.readFileSync(request(), 'utf8'))
+                expect(rest).toEqual(remote)
+                asked = { id, recorded: fs.existsSync(record()) }
+                return true
+            }
+        })
+        await started()
+        child.emit('spawn')
+        child.advance('waiting-for-exit')
+        await vi.advanceTimersByTimeAsync(100)
+        await install
+        expect(asked).toEqual({ id: read().id, recorded: false })
+        expect(fs.existsSync(request())).toBe(true)
+    })
+
+    it('hands over nothing when the answer is no', async () => {
+        const install = installMacUpdate(release, { ...remote, mayContinue: async () => false })
+        await expect(install).rejects.toBeInstanceOf(MacInstallDeclined)
+        expect(mocks.spawn).not.toHaveBeenCalled()
+        expect(fs.existsSync(record())).toBe(false)
+        expect(fs.existsSync(request())).toBe(false)
+        expect(mocks.run).toHaveBeenCalledWith('/bin/rm', expect.arrayContaining(['-rf']))
+    })
+
     it('checks before hashing, stages, copies helper bytes, records, and starts detached before quitting', async () => {
         const install = installMacUpdate(release)
         await started()

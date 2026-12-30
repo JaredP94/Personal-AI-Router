@@ -13,7 +13,7 @@
 ## Drift summary
 
 ### Notifications emitted but NOT consumed by the bridge
-- ❌ nvpair-ui-broker → app:update-requested
+- none ✅
 
 ### Requests the backend handles but the bridge never calls (unused capability)
 - ⚠️ llamacpp-proxy → node/selected
@@ -55,14 +55,10 @@
 - ⚠️ nvpair-node-settings → settings/get-cluster-auto-sync
 - ⚠️ nvpair-node-settings → settings/get-engine-allow-lan-bind
 - ⚠️ nvpair-node-settings → settings/get-force-ports
-- ⚠️ nvpair-node-settings → settings/get-remote-app-updates
 - ⚠️ nvpair-node-settings → settings/get-telemetry-config
 - ⚠️ nvpair-node-settings → settings/set-cluster-auto-sync
 - ⚠️ nvpair-node-settings → settings/set-engine-allow-lan-bind
 - ⚠️ nvpair-node-settings → settings/set-force-ports
-- ⚠️ nvpair-node-settings → settings/set-remote-app-updates
-- ⚠️ nvpair-ui-broker → app:get-update-gate
-- ⚠️ nvpair-ui-broker → app:update-reply
 - ⚠️ nvpair-ui-broker → discovery:unsubscribe
 - ⚠️ nvpair-ui-broker → engine:unsubscribe
 - ⚠️ nvpair-ui-broker → metrics:unsubscribe
@@ -308,14 +304,14 @@ _No JSON-RPC methods detected (HTTP-only binary, or source not present)._
 | `settings/get-cluster-id` | request (we call) | ✅ yes |
 | `settings/get-engine-allow-lan-bind` | request (we call) | ⚠️ not called |
 | `settings/get-force-ports` | request (we call) | ⚠️ not called |
-| `settings/get-remote-app-updates` | request (we call) | ⚠️ not called |
+| `settings/get-remote-app-updates` | request (we call) | ✅ yes |
 | `settings/get-telemetry-config` | request (we call) | ⚠️ not called |
 | `settings/set-cluster-auto-sync` | request (we call) | ⚠️ not called |
 | `settings/set-cluster-friendly-name` | request (we call) | ✅ yes |
 | `settings/set-cluster-id` | request (we call) | ✅ yes |
 | `settings/set-engine-allow-lan-bind` | request (we call) | ⚠️ not called |
 | `settings/set-force-ports` | request (we call) | ⚠️ not called |
-| `settings/set-remote-app-updates` | request (we call) | ⚠️ not called |
+| `settings/set-remote-app-updates` | request (we call) | ✅ yes |
 | `settings/set-telemetry-config` | request (we call) | ✅ yes |
 
 ## nvpair-tui
@@ -409,7 +405,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | Method | Direction | In bridge? |
 |---|---|---|
 | `app:ready` | notification (we consume) | ✅ yes |
-| `app:update-requested` | notification (we consume) | ❌ **MISSING** |
+| `app:update-requested` | notification (we consume) | ✅ yes |
 | `broker:engine-updates-changed` | notification (we consume) | ✅ yes |
 | `broker:engine-updates-source` | notification (we consume) | ✅ yes |
 | `broker:epoch` | notification (we consume) | ✅ yes |
@@ -428,9 +424,9 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `workers:update` | notification (we consume) | ✅ yes |
 | `workloads:progress` | notification (we consume) | ✅ yes |
 | `workloads:upsert` | notification (we consume) | ✅ yes |
-| `app:get-update-gate` | request (we call) | ⚠️ not called |
+| `app:get-update-gate` | request (we call) | ✅ yes |
 | `app:set-info` | request (we call) | ✅ yes |
-| `app:update-reply` | request (we call) | ⚠️ not called |
+| `app:update-reply` | request (we call) | ✅ yes |
 | `broker:inspect-engine-updates` | request (we call) | ✅ yes |
 | `broker:resync` | request (we call) | ✅ yes |
 | `connection/cluster-auto-sync` | request (we call) | ➖ ignored |

@@ -83,7 +83,10 @@ vi.mock('@/electron/updater/mac-recovery', () => ({
     reportUpdateOutcome: vi.fn()
 }))
 vi.mock('@/electron/service-bridge/modular-supervisor', () => ({
-    getModularSupervisor: () => ({ readWorkersSnapshot: mocks.readWorkers })
+    getModularSupervisor: () => ({
+        readWorkersSnapshot: mocks.readWorkers,
+        setUpdateRequestHandler: vi.fn()
+    })
 }))
 vi.mock('@/electron/nvpair-command', () => ({ ensureNvpairOnPath: vi.fn() }))
 vi.mock('@/electron/app-data-wipe-orchestrator', () => ({}))

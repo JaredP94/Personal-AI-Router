@@ -7,6 +7,7 @@ import type { UpdateStatus } from '@/shared/types/update'
 import { isElectron } from '@/ui/api/bootstrap'
 import { InlineErrorBanner } from '@/ui/components/InlineErrorBanner'
 import { DismissibleTooltip } from '@/ui/components/DismissibleTooltip/DismissibleTooltip'
+import RemoteUpdatesSetting from '@/ui/components/ServiceSettings/RemoteUpdatesSetting'
 
 const BROWSER_TOOLTIP = 'Only available in the desktop app'
 const MAC_UPDATE_COMMAND =
@@ -176,6 +177,8 @@ export default function ApplicationUpdatesCard() {
                         </DismissibleTooltip>
                     )}
                 </Flex>
+
+                {isMac && <RemoteUpdatesSetting />}
             </Stack>
         </div>
     )

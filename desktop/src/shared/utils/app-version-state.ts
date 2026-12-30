@@ -10,6 +10,10 @@ export function isAppVersion(version: string): boolean {
     return version.length <= 32 && APP_VERSION.test(version)
 }
 
+export function isRequestId(id: string): boolean {
+    return /^[0-9a-f]{32}$(?!\s)/.test(id)
+}
+
 /** Compare canonical versions without losing precision on long components. */
 export function compareAppVersions(left: string, right: string): number {
     const leftParts = left.split('.')
@@ -26,6 +30,7 @@ export function compareAppVersions(left: string, right: string): number {
 export type AppVersionState =
     | 'unknown'
     | 'updating'
+    | 'waiting'
     | 'failed'
     | 'available'
     | 'unchecked'
@@ -38,6 +43,8 @@ export function appVersionState(
 ): AppVersionState {
     if (!app) return 'unknown'
     if (app.updateStep === 'downloading' || app.updateStep === 'installing') return 'updating'
+
+    if (app.updateStep === 'waiting') return 'waiting'
 
     const peerLatest = app.latestVersion
     const newerExists =
@@ -57,6 +64,9 @@ export function sameAppInfo(left?: NodeAppInfo, right?: NodeAppInfo): boolean {
         left === right ||
         (left?.version === right?.version &&
             left?.latestVersion === right?.latestVersion &&
-            left?.updateStep === right?.updateStep)
+            left?.updateStep === right?.updateStep &&
+            left?.remoteUpdates === right?.remoteUpdates &&
+            left?.requestId === right?.requestId &&
+            left?.stepReason === right?.stepReason)
     )
 }

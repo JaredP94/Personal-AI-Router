@@ -140,6 +140,18 @@ describe('accepts only the expected disk image', () => {
 })
 
 describe.skipIf(process.getuid === undefined)('downloads', () => {
+    it.each(['before', 'during'])('stops a download aborted %s the transfer', async when => {
+        const cancel = new AbortController()
+        handler = (_req, res) => {
+            res.writeHead(200)
+            res.write(BODY.subarray(0, 8), () => cancel.abort())
+        }
+        if (when === 'before') cancel.abort()
+        const aborted = downloadMacRelease(release(), dir, () => {}, cancel.signal)
+        await expect(aborted).rejects.toBeInstanceOf(MacUpdateError)
+        expect(fs.readdirSync(dir)).toEqual([])
+    })
+
     it('keeps a download that matches', async () => {
         await expect(download()).resolves.toBe(finalPath())
         expect(fs.readFileSync(finalPath()).equals(BODY)).toBe(true)
