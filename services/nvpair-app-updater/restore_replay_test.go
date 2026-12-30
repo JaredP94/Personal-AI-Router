@@ -61,6 +61,10 @@ func TestRestoreReadOnlyReplay(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Move the fixture out of the live name without deleting a read-only tree.
+				// macOS 15 refuses to rename a directory its owner cannot write.
+				if types.originalDir {
+					chmodFixture(t, live, 0o755)
+				}
 				if err := os.Rename(live, filepath.Join(dataDir, "unrelated")); err != nil {
 					t.Fatal(err)
 				}
