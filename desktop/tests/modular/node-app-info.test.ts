@@ -46,7 +46,11 @@ function proxy(port = 11434): void {
 
 beforeEach(() => {
     snapshot()
-    state.handleNotification({ source: 'proxy', method: 'node/removed', params: { id: peer.hostUuid } })
+    state.handleNotification({
+        source: 'proxy',
+        method: 'node/removed',
+        params: { id: peer.hostUuid }
+    })
     vi.clearAllMocks()
 })
 
