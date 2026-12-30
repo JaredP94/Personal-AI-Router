@@ -134,6 +134,10 @@ func (b *Broker) hasDecisionInventory(hostUUID string) bool {
 	b.store.mu.RLock()
 	sn := b.store.nodes[hostUUID]
 	b.store.mu.RUnlock()
+	return b.hasDecisionClaim(sn)
+}
+
+func (b *Broker) hasDecisionClaim(sn storedNode) bool {
 	return (sn.scanner != nil && b.decisionInventory(*sn.scanner)) || (sn.manual != nil && b.decisionInventory(*sn.manual))
 }
 
@@ -226,6 +230,7 @@ func (b *Broker) withdrawUnauthorizedInventory() {
 			b.failWorkloadsForNode(n.HostUUID, n.ID)
 		}
 	}
+	b.withdrawUnauthorizedManualWorkloadLosses()
 }
 
 func (s *discoveryStore) withdrawProof(source nodeSource, proof string, replacement EnrichedNode) bool {

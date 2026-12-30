@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - PAIR 1.3.1 and older still use their old method to install this release. The new installer protects subsequent in-app updates started from this release.
 
+- One missed check of a paired computer that PAIR knows only because you added it by hand no longer marks its running jobs as failed. PAIR still stops sending it work at once, and marks the jobs as failed after 30 seconds without a successful check.
+
 ## [1.3.1] - 2026-12-28
 
 Desktop 1.3.1 for Apple Silicon Macs; service product and installer 4.0.1. Relay protocol remains v2.

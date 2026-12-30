@@ -686,24 +686,19 @@ func (b *Broker) refreshManualNodesTrust() {
 	defer b.manualCallbackMu.Unlock()
 	generation := b.manualInventoryGeneration.Load()
 	b.manualMu.Lock()
-	seenKeys := make(map[string]struct{}, len(b.manualNodeKeys))
-	entries := make([]manualNodeStatusEntry, 0, len(b.manualNodeKeys))
-	for _, key := range b.manualNodeKeys {
-		if key == "" {
-			continue
-		}
-		if _, dup := seenKeys[key]; dup {
-			continue
-		}
-		seenKeys[key] = struct{}{}
-		if canonical, ok := b.survivingAliasLocked(key); ok && canonical.generation == generation {
-			entries = append(entries, canonical)
+	// Replay each alias's own status, not the projected route. Every alias
+	// must leave a retired peer key; upsert chooses the route independently
+	// of replay order.
+	statuses := make([]manualNodeStatus, 0, len(b.manualNodeKeys))
+	for id, key := range b.manualNodeKeys {
+		if entry, ok := b.manualNodeStatuses[id]; key != "" && ok && entry.generation == generation {
+			statuses = append(statuses, entry.status)
 		}
 	}
 	b.manualMu.Unlock()
 
-	for _, entry := range entries {
-		b.upsertManualNode(entry.status)
+	for _, status := range statuses {
+		b.upsertManualNode(status)
 	}
 }
 
