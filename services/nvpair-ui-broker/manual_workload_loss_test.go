@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -78,6 +79,70 @@ func (f *manualLossFixture) expect(t *testing.T, step, local, remote string) {
 		if !ok || got.State != job.want {
 			t.Errorf("%s: %s workload = %q (inferred=%v), want %q", step, job.id, got.State, got.Inferred, job.want)
 		}
+	}
+}
+
+func TestManualWorkloadLossTrustRefreshAliases(t *testing.T) {
+	for _, outcome := range []string{"recovery", "deadline", "trust-ends"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupManualLoss(t)
+				// The display alias only has node-info; the other alias supplies the engine route.
+				a, b := f.good, f.good
+				meta := *a.PeerMetadata
+				meta.Services = map[noderec.ServiceKey]int{noderec.ServiceNodeInfo: a.NodeInfoPort}
+				a.PeerMetadata, a.OllamaUp, a.OllamaPort = &meta, false, 0
+				b.ID, b.Address = "b", "192.0.2.3"
+				f.manual(t, "node/updated", a)
+				f.manual(t, "node/discovered", b)
+				f.b.refreshManualNodesTrust()
+				for _, want := range []manualNodeStatus{a, b} {
+					if !reflect.DeepEqual(f.b.manualNodeStatuses[want.ID].status, want) {
+						t.Errorf("trust refresh changed cached status for %s", want.ID)
+					}
+				}
+				routes := f.b.relayDir.Snapshot(noderec.ServiceOllama)
+				if len(routes) != 1 || routes[0].Name != a.ID || routes[0].IP != b.Address {
+					t.Fatalf("refresh changed the projected display identity or engine route: %+v", routes)
+				}
+				if outcome == "trust-ends" {
+					clustertrusttest.RemovePeerPin(t, f.b.clusterDir, "peer")
+					f.b.refreshManualNodesTrust()
+					for _, id := range []string{a.ID, b.ID} {
+						if f.b.manualNodeKeys[id] == "peer" || f.b.manualNodeStatuses[id].status.PeerRecordID != "" {
+							t.Errorf("alias %s retained the retired peer proof", id)
+						}
+					}
+					if f.b.hasDecisionInventory("peer") || len(f.b.relayDir.Snapshot(noderec.ServiceOllama)) != 0 {
+						t.Error("trust refresh did not withdraw the peer")
+					}
+					f.expect(t, "when trust ends", "failed", "failed")
+					return
+				}
+				missB := f.miss
+				missB.ID, missB.Address = b.ID, b.Address
+				f.manual(t, "node/updated", missB)
+				f.expect(t, "after the engine alias misses", "running", "running")
+				f.manual(t, "node/updated", f.miss)
+				f.expect(t, "after the last alias misses at its unchanged address", "running", "running")
+				if f.b.hasDecisionInventory("peer") || len(f.b.relayDir.Snapshot(noderec.ServiceOllama)) != 0 {
+					t.Error("last miss did not withdraw proof and route")
+				}
+				time.Sleep(30*time.Second - time.Nanosecond)
+				synctest.Wait()
+				f.expect(t, "just before the deadline", "running", "running")
+				if outcome == "recovery" {
+					f.manual(t, "node/updated", b)
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				if outcome == "recovery" {
+					f.expect(t, "past the cancelled deadline", "running", "running")
+				} else {
+					f.expect(t, "at the deadline", "failed", "failed")
+				}
+			})
+		})
 	}
 }
 
