@@ -975,7 +975,7 @@ device`, `the device is busy, try again` or `unexpected response`.
 `engine:get-activity` reports `busy` while engine-manager installs or uninstalls
 an engine, installs a tool, downloads or deletes a model, or applies settings or
 load options, whether the work is its own, a peer's, or one it sent to a peer
-(installs, downloads and settings changes).
+(engine and tool installs, model downloads and deletes, and settings changes).
 
 ## Model download cancellation
 

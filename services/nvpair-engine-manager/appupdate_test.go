@@ -433,6 +433,7 @@ func TestActivityCountsOutboundWork(t *testing.T) {
 		"engine:remote-install":            {`{"node":"target","engine":"ollama"}`, true},
 		"engine:remote-install-tool":       {`{"node":"target","tool":"macmon"}`, true},
 		"engine:remote-pull-model":         {`{"node":"target","engine":"ollama","model":"m"}`, true},
+		"engine:remote-delete-model":       {`{"node":"target","engine":"ollama","model":"m"}`, true},
 		"engine:remote-apply-settings":     {`{"nodeId":"target","engine":"ollama","requestId":"a"}`, true},
 		"engine:remote-apply-load-profile": {`{"nodeId":"target","engine":"lmstudio","requestId":"b"}`, true},
 		"engine:remote-get-settings":       {`{"nodeId":"target","engine":"ollama"}`, false},

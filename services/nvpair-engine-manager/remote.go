@@ -66,7 +66,7 @@ func (m *Manager) runRemote(ctx context.Context, msg *Message) {
 		return
 	}
 	switch msg.Method {
-	case "engine:remote-install", "engine:remote-install-tool", "engine:remote-pull-model":
+	case "engine:remote-install", "engine:remote-install-tool", "engine:remote-pull-model", "engine:remote-delete-model":
 		defer m.exec.working()()
 	}
 
