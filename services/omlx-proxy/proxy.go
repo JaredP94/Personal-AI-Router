@@ -477,6 +477,7 @@ type Proxy struct {
 	// orchestrator side via the proxy:stopped → proxy:ready event
 	// pair.
 	nextRequestID atomic.Uint64
+	activeHTTP    atomic.Int64 // interruptible requests on both HTTP personalities
 
 	// Routing metrics totals, accumulated in nvpair-shared/routingmetrics rather
 	// than by each consumer. See routing_metrics.go.
@@ -724,13 +725,13 @@ func (p *Proxy) listen() (net.Listener, error) {
 func (p *Proxy) serveHTTP(ctx context.Context, ln net.Listener) {
 	base := func(_ net.Listener) context.Context { return ctx }
 	plainSrv := &http.Server{
-		Handler:           http.HandlerFunc(p.handlePlain),
+		Handler:           proxyguard.TrackActivity(&p.activeHTTP, p.handlePlain),
 		BaseContext:       base,
 		ReadHeaderTimeout: proxyReadHeaderTimeout,
 		IdleTimeout:       proxyServerIdleTimeout,
 	}
 	tlsSrv := &http.Server{
-		Handler:           http.HandlerFunc(p.handleClusterIngress),
+		Handler:           proxyguard.TrackActivity(&p.activeHTTP, p.handleClusterIngress),
 		BaseContext:       base,
 		ReadHeaderTimeout: proxyReadHeaderTimeout,
 		IdleTimeout:       proxyServerIdleTimeout,
@@ -2498,6 +2499,9 @@ func (p *Proxy) handleMessage(msg *Message) {
 		if err := p.codec.Respond(msg.ID, workerhealth.OK()); err != nil {
 			slog.Error("failed to respond to worker/health", "err", err)
 		}
+
+	case "proxy/get-activity":
+		_ = p.codec.Respond(msg.ID, map[string]bool{"busy": p.activeHTTP.Load() > 0})
 
 	case "telemetry/configure":
 		p.handleTelemetryConfigure(msg)

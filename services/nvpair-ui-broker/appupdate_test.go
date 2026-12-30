@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nvpair-shared/clustertrust"
@@ -590,6 +591,84 @@ func TestAppUpdateRepeatAndTimeout(t *testing.T) {
 		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", "peer"), updateOutcome{accepted: true, reason: ""})
 		if got := f.notifications(); len(got) != 0 {
 			t.Errorf("desktop was asked again: %v", got)
+		}
+	})
+}
+
+func TestUpdateGateProxyActivity(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply string
+		busy        bool
+	}{
+		{"busy", `{"busy":true}`, true},
+		{"idle", `{"busy":false}`, false},
+		{"missing_boolean", `{}`, true},
+		{"null_boolean", `{"busy":null}`, true},
+		{"error", "", true},
+		{"absent", "", false},
+		{"exited", "", false},
+		{"disconnected_but_running", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUpdateFixture(t)
+			switch tc.name {
+			case "absent":
+			case "exited":
+				done := make(chan struct{})
+				close(done)
+				f.b.proxy = &proxyProcess{done: done}
+			case "disconnected_but_running":
+				f.b.proxy = &proxyProcess{done: make(chan struct{})}
+			default:
+				f.b.proxy = newTelemetryProxyPeer(t, func(c *Codec, msg *Message) {
+					if msg.Method != "proxy/get-activity" {
+						t.Errorf("unexpected proxy request %q", msg.Method)
+						_ = c.RespondError(msg.ID, -32601, "unknown request")
+					} else if tc.reply == "" {
+						_ = c.RespondError(msg.ID, -32000, "not available")
+					} else {
+						_ = c.Respond(msg.ID, json.RawMessage(tc.reply))
+					}
+				})
+			}
+			if got := f.b.busyForUpdate(context.Background()); got != tc.busy {
+				t.Errorf("busyForUpdate = %v, want %v", got, tc.busy)
+			}
+		})
+	}
+}
+
+func TestUpdateGateParallelHungProxies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newUpdateFixture(t)
+		arrived := make(chan string, 4)
+		makeProxy := func(name string, hung bool) *proxyProcess {
+			return newTelemetryProxyPeer(t, func(c *Codec, msg *Message) {
+				if msg.Method != "proxy/get-activity" {
+					t.Errorf("unexpected proxy request %q", msg.Method)
+				}
+				arrived <- name
+				if !hung {
+					_ = c.Respond(msg.ID, map[string]bool{"busy": false})
+				}
+			})
+		}
+		f.b.proxy = makeProxy("ollama", true)
+		f.b.lmstudioProxy = makeProxy("lmstudio", true)
+		f.b.omlxProxy = makeProxy("omlx", false)
+		f.b.llamacppProxy = makeProxy("llamacpp", false)
+		const limit = 50 * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		started := time.Now()
+		result := make(chan bool, 1)
+		go func() { result <- f.b.busyForUpdate(ctx) }()
+		synctest.Wait()
+		if n := len(arrived); n != 4 {
+			t.Errorf("contacted %d proxies before the deadline, want 4", n)
+		}
+		if !<-result || time.Since(started) != limit {
+			t.Errorf("hung proxies did not report busy at the single %s deadline", limit)
 		}
 	})
 }

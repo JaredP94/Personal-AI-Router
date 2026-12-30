@@ -18,10 +18,12 @@
 ### Requests the backend handles but the bridge never calls (unused capability)
 - ⚠️ llamacpp-proxy → node/selected
 - ⚠️ llamacpp-proxy → node/set-local-backend
+- ⚠️ llamacpp-proxy → proxy/get-activity
 - ⚠️ llamacpp-proxy → telemetry/configure
 - ⚠️ llamacpp-proxy → telemetry/status
 - ⚠️ lmstudio-proxy → node/selected
 - ⚠️ lmstudio-proxy → node/set-local-backend
+- ⚠️ lmstudio-proxy → proxy/get-activity
 - ⚠️ lmstudio-proxy → telemetry/configure
 - ⚠️ lmstudio-proxy → telemetry/status
 - ⚠️ nvpair-engine-manager → engine:configure-launch
@@ -69,10 +71,12 @@
 - ⚠️ nvpair-ui-broker → workloads:unsubscribe
 - ⚠️ ollama-proxy → node/selected
 - ⚠️ ollama-proxy → node/set-local-backend
+- ⚠️ ollama-proxy → proxy/get-activity
 - ⚠️ ollama-proxy → telemetry/configure
 - ⚠️ ollama-proxy → telemetry/status
 - ⚠️ omlx-proxy → node/selected
 - ⚠️ omlx-proxy → node/set-local-backend
+- ⚠️ omlx-proxy → proxy/get-activity
 - ⚠️ omlx-proxy → telemetry/configure
 - ⚠️ omlx-proxy → telemetry/status
 
@@ -101,6 +105,7 @@
 | `node/set-local-backend` | request (we call) | ⚠️ not called |
 | `node/set-priority` | request (we call) | ✅ yes |
 | `nodes/list` | request (we call) | ✅ yes |
+| `proxy/get-activity` | request (we call) | ⚠️ not called |
 | `telemetry/configure` | request (we call) | ⚠️ not called |
 | `telemetry/status` | request (we call) | ⚠️ not called |
 
@@ -129,6 +134,7 @@
 | `node/set-local-backend` | request (we call) | ⚠️ not called |
 | `node/set-priority` | request (we call) | ✅ yes |
 | `nodes/list` | request (we call) | ✅ yes |
+| `proxy/get-activity` | request (we call) | ⚠️ not called |
 | `telemetry/configure` | request (we call) | ⚠️ not called |
 | `telemetry/status` | request (we call) | ⚠️ not called |
 
@@ -518,6 +524,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `node/set-local-backend` | request (we call) | ⚠️ not called |
 | `node/set-priority` | request (we call) | ✅ yes |
 | `nodes/list` | request (we call) | ✅ yes |
+| `proxy/get-activity` | request (we call) | ⚠️ not called |
 | `telemetry/configure` | request (we call) | ⚠️ not called |
 | `telemetry/status` | request (we call) | ⚠️ not called |
 
@@ -546,6 +553,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `node/set-local-backend` | request (we call) | ⚠️ not called |
 | `node/set-priority` | request (we call) | ✅ yes |
 | `nodes/list` | request (we call) | ✅ yes |
+| `proxy/get-activity` | request (we call) | ⚠️ not called |
 | `telemetry/configure` | request (we call) | ⚠️ not called |
 | `telemetry/status` | request (we call) | ⚠️ not called |
 

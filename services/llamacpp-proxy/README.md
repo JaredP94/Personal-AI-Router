@@ -51,6 +51,15 @@ and relays client calls and subscribed events under **`llamacpp-proxy:`**.
   `node/selection-changed`, `proxy/request-started`, `proxy/request`,
   `workload:started`, `workload:completed`, `workload:errored`, progress/activity.
 
+`proxy/get-activity` takes no parameters and returns `{ "busy": true }` while
+any interruptible HTTP request is in flight on either the plaintext or cluster
+listener. It counts every method except GET, HEAD and OPTIONS, plus requests
+of any method with a nonempty `Upgrade` header and the `upgrade` token in
+`Connection` (case-insensitive, across all values). Requests count until the
+handler returns, including streamed responses, rejected upgrade attempts and,
+for successful cluster-ingress upgrades, until the hijacked connection closes.
+Ordinary GET, HEAD and OPTIONS requests do not count.
+
 A buffered body rejected before routing emits one `proxy/request` with `target: "rejected"` and `status: 413` (too large) or `400` (incomplete read). No `proxy/request-started` or workload is emitted.
 
 Workloads use `engine:"llamacpp"`, with per-process run identity. The broker

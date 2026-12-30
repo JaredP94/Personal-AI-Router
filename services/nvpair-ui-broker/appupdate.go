@@ -271,17 +271,31 @@ func (b *Broker) handleGetUpdateGate(msg *Message) {
 }
 
 // busyForUpdate reports work a restart would interrupt: jobs this node runs or
-// sent elsewhere, setting changes, and engine installs or model downloads.
+// sent elsewhere, settings, engine operations, and requests on any proxy.
 func (b *Broker) busyForUpdate(ctx context.Context) bool {
 	engines := b.getEngineMgr()
-	if engines == nil {
-		return true
+	proxies := [...]*proxyProcess{b.getProxy(), b.getLMStudioProxy(), b.getOMLXProxy(), b.getLlamaCPPProxy()}
+	// Each worker uses its usual call timeout, concurrently. In particular, a
+	// running proxy with broken stdio must not make the next proxy wait to probe.
+	var calls sync.WaitGroup
+	engineBusy := true // missing engine-manager is not evidence of idle
+	if engines != nil {
+		calls.Go(func() { engineBusy = activityBusy(engines.Call(ctx, "engine:get-activity", nil)) })
 	}
-	raw, rpcErr, err := engines.Call(ctx, "engine:get-activity", nil)
-	var result struct {
-		Busy *bool `json:"busy"`
+	var proxyBusy [len(proxies)]bool
+	for i, proxy := range proxies {
+		if proxy == nil {
+			continue
+		}
+		select {
+		case <-proxy.Done():
+			continue // an exited process cannot still be serving HTTP
+		default:
+		}
+		calls.Go(func() { proxyBusy[i] = activityBusy(proxy.Call(ctx, "proxy/get-activity", nil)) })
 	}
-	if err != nil || rpcErr != nil || json.Unmarshal(raw, &result) != nil || result.Busy == nil || *result.Busy {
+	calls.Wait()
+	if engineBusy || slices.Contains(proxyBusy[:], true) {
 		return true
 	}
 	if b.workloads != nil && len(b.workloads.ActiveForNode(b.nodeID)) > 0 {
@@ -290,4 +304,9 @@ func (b *Broker) busyForUpdate(ctx context.Context) bool {
 	b.settingsRelayMu.Lock()
 	defer b.settingsRelayMu.Unlock()
 	return b.settingsChanges.Load() > 0 || len(b.activeSettings) > 0
+}
+
+func activityBusy(raw json.RawMessage, rpcErr *RPCError, err error) bool {
+	var result map[string]json.RawMessage
+	return err != nil || rpcErr != nil || json.Unmarshal(raw, &result) != nil || string(result["busy"]) != "false"
 }

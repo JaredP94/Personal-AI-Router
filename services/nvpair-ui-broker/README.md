@@ -590,8 +590,12 @@ it hands over to the installer.
 - `busy` reports work a restart would interrupt: jobs this node runs or sent
   elsewhere; engine setting changes; load option changes; engine and tool
   installs, engine uninstalls, model downloads and model deletes on this node;
-  and engine and tool installs and model downloads sent to a paired node. If
-  engine-manager can't say, the node counts as busy.
+  engine and tool installs, model downloads and model deletes sent to a paired
+  node; and interruptible HTTP requests (including streams and upgrades) on
+  the plaintext and cluster entrances of all four proxies. The broker asks the
+  workers concurrently before checking permission. A stopped or missing proxy
+  counts as idle; a running proxy or engine-manager that cannot confirm it is
+  idle counts as busy. A missing engine-manager also counts as busy.
 
 #### `broker:resync`
 
