@@ -316,7 +316,7 @@ function PeerNodeCardDetails({ node }: NodeCardDetailsProps) {
                                 gpuLabels={gpuLabels}
                                 isLocal={isLocal}
                             />
-                            <NodeAppVersion app={node.app} />
+                            <NodeAppVersion app={node.app} appUnreported={node.appUnreported} />
                         </div>
                         <Flex
                             align="center"

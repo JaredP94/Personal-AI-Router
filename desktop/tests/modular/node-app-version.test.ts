@@ -52,10 +52,30 @@ function card(id: string) {
     return element
 }
 
+function versionLine(id: string) {
+    return card(id).querySelector('[data-node-app-version]')
+}
+
 function expectLine(id: string, text: string) {
-    expect(Array.from(card(id).querySelectorAll('*'), element => element.textContent)).toContain(
-        text
-    )
+    expect(versionLine(id)?.textContent).toBe(text)
+}
+
+function setPeerMember() {
+    useClusterInvitationsStore.setState({
+        members: [
+            {
+                id: peer.name,
+                nodeUuid: peer.id,
+                name: peer.name,
+                ipAddress: peer.ipAddress,
+                port: peer.port,
+                clusterId: 'cluster',
+                state: 'member',
+                joinedAt: null,
+                lastSeen: null
+            }
+        ]
+    })
 }
 
 beforeEach(() => {
@@ -91,7 +111,6 @@ interface DisplayCase {
 }
 
 const cases: DisplayCase[] = [
-    { text: 'Unknown version, update manually' },
     {
         app: { version: '1.4.0', latestVersion: '1.5.0', updateStep: 'downloading' },
         text: '1.4.0 · Updating'
@@ -118,7 +137,6 @@ describe.each([local, peer])('$name', node => {
         setNodes(row)
         await renderCards(row)
         expectLine(row.id, text)
-        if (text === '1.4.0') expect(card(row.id).textContent).not.toContain('1.4.0 ·')
     })
 })
 
@@ -138,21 +156,7 @@ it('does not expose app info on an unverified row even when supplied', async () 
 it('shows no app info in the offline list even if discovery still has it', async () => {
     setNodes({ ...peer, status: 'offline', app: { version: '1.4.0', latestVersion: '1.5.0' } })
     useConnectionStore.setState({ selfId: null })
-    useClusterInvitationsStore.setState({
-        members: [
-            {
-                id: peer.name,
-                nodeUuid: peer.id,
-                name: peer.name,
-                ipAddress: peer.ipAddress,
-                port: peer.port,
-                clusterId: 'cluster',
-                state: 'member',
-                joinedAt: null,
-                lastSeen: null
-            }
-        ]
-    })
+    setPeerMember()
     await act(async () => root.render(createElement(NodeList)))
     expect(container.textContent).toContain('(Offline)')
     expect(container.textContent).not.toMatch(/1\.4\.0|Unknown version/)
@@ -168,28 +172,32 @@ it('uses a peer’s false high latest version only on its own row', async () => 
     expectLine(other.id, '1.4.0 · Up to date')
 })
 
-it('updates mounted peers when the local row’s latest version changes in the store', async () => {
-    const row = { ...peer, app: { version: '1.4.0' } }
-    const other = { ...row, id: 'other', hostUuid: 'other' }
-    const self = { ...local, app: { version: '1.4.0', latestVersion: '1.4.0' } }
-    setNodes(self, row, other)
-    await renderCards(row, other)
-    expectLine(row.id, '1.4.0 · Up to date')
-    expectLine(other.id, '1.4.0 · Up to date')
-
-    await act(async () =>
-        setNodes({ ...self, app: { ...self.app, latestVersion: '1.5.0' } }, row, other)
-    )
+it('uses the verified self alias by selfId and reacts to its mounted updates', async () => {
+    const row = { ...peer, app: { version: '1.4.0', latestVersion: '1.4.0' } }
+    const self = {
+        ...local,
+        identityVerification: 'verified',
+        app: { version: '1.4.0', latestVersion: '1.5.0' }
+    }
+    setNodes(row, self)
+    await renderCards(row)
     expectLine(row.id, '1.4.0 · Update available')
-    expectLine(other.id, '1.4.0 · Update available')
+
+    await act(async () => setNodes(row, { ...self, app: { ...self.app, latestVersion: '1.4.0' } }))
+    expectLine(row.id, '1.4.0 · Up to date')
 })
 
-it('shows only the version on an unchecked peer when the local row is missing', async () => {
+it('shows only the version when neither selfId nor a broker-local row is available', async () => {
+    useConnectionStore.setState({ selfId: null })
     const row = { ...peer, app: { version: '1.4.0' } }
-    setNodes(row)
+    setNodes(row, {
+        ...peer,
+        id: 'other',
+        hostUuid: 'other',
+        app: { version: '1.4.0', latestVersion: '1.5.0' }
+    })
     await renderCards(row)
     expectLine(row.id, '1.4.0')
-    expect(card(row.id).textContent).not.toMatch(/Up to date|Update available/)
 })
 
 it('uses the broker-local row even before the connection store knows its ID', async () => {
@@ -198,4 +206,38 @@ it('uses the broker-local row even before the connection store knows its ID', as
     setNodes(row, { ...local, app: { version: '1.4.0', latestVersion: '1.5.0' } })
     await renderCards(row)
     expectLine(row.id, '1.4.0 · Update available')
+})
+
+it('does not fall back to a different broker-local key once selfId is known', async () => {
+    const row = { ...peer, app: { version: '1.4.0' } }
+    setNodes(row, {
+        ...local,
+        id: 'other',
+        hostUuid: 'other',
+        app: { version: '1.5.0', latestVersion: '1.5.0' }
+    })
+    await renderCards(row)
+    expectLine(row.id, '1.4.0')
+})
+
+it('hides the local placeholder version line until discovery supplies the local record', async () => {
+    setNodes()
+    await act(async () => root.render(createElement(NodeList)))
+    expect(versionLine(local.id)).toBeNull()
+
+    await act(async () => setNodes({ ...local, app: { version: '1.4.0' } }))
+    expectLine(local.id, '1.4.0')
+})
+
+it('shows the no-record text for a 1.3.1 peer only while its proof is current', async () => {
+    setPeerMember()
+    const legacy = { ...peer, appUnreported: true }
+    setNodes(legacy)
+    await act(async () => root.render(createElement(NodeList)))
+    expectLine(peer.id, 'Unknown version, update manually')
+
+    // The retiring row still has its verified label, address, and membership.
+    await act(async () => setNodes(peer))
+    expect(card(peer.id).textContent).toContain(peer.name.toUpperCase())
+    expect(versionLine(peer.id)).toBeNull()
 })
