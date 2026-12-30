@@ -199,6 +199,7 @@ func TestFailedProofExpiresVerifiedRecordWithOriginalToken(t *testing.T) {
 	}
 	proof := node.PeerRecordID
 	node.LastSeen = time.Now().Add(-time.Minute).Unix()
+	node.App = &noderec.AppInfo{Version: "1.4.0"}
 	d.dir.upsert(node)
 	capture := &notifyCapture{}
 	d.codec = NewCodec(capture)
@@ -211,6 +212,7 @@ func TestFailedProofExpiresVerifiedRecordWithOriginalToken(t *testing.T) {
 	if len(events) != 1 || events[0].HostUUID != "uuid-peer" || events[0].PeerRecordID != proof || events[0].IdentityVerification != "verified" {
 		t.Fatalf("withdrawal lost original proof identity: %+v", events)
 	}
+	assertScannerApp(t, events[0], nil)
 	var removed bool
 	for _, n := range d.dir.snapshot("") {
 		removed = removed || n.IdentityVerification == "unverified" && n.Name == "genuine" && n.HostUUID == "uuid-peer"

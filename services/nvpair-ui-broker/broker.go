@@ -143,6 +143,10 @@ type AvailableNode struct {
 	// observedAt is when the reading was taken, and it advances on every
 	// sweep: a consumer computes staleness as now - observedAt.
 	EngineNative *enginenative.Stats `json:"engineNative,omitempty"`
+	// App reports the verified peer's desktop version and update state. It is display only.
+	App *noderec.AppInfo `json:"app,omitempty"`
+	// AppUnreported is set only for a currently authorized remote peer without App.
+	AppUnreported bool `json:"appUnreported,omitempty"`
 }
 
 // GetNodesResult is the response to "discovery:get-nodes". Wrapped in an
@@ -308,6 +312,11 @@ type Broker struct {
 	// policy-derived), relaying the set to the daemon and replaying it whenever
 	// the daemon (re)starts.
 	regCache *relay.RegistrationCache
+
+	// The desktop app's display-only record, retained across node-info spawns.
+	// Published records are immutable; writers replace the pointer.
+	appInfoMu sync.Mutex
+	appInfo   *noderec.AppInfo
 
 	// workersMu guards the supervised worker handles below. They are no
 	// longer assigned once in Serve and then treated as read-only: each
@@ -1724,15 +1733,13 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 	s = b.normalizeManualStatus(s)
 	incoming := manualToEnriched(s)
 	b.annotateManualTrust(&incoming, s)
-	if incoming.Trusted {
-		b.rememberManualPeer(s)
-	}
 	key := incoming.storeKey()
 	receivedAt := time.Now()
 
 	b.manualMu.Lock()
 	oldKey, existed := b.manualNodeKeys[s.ID]
 	prior := b.manualNodeStatuses[s.ID].status
+	appOnly := existed && oldKey == key && manualAppOnlyChange(prior, s)
 	b.manualNodeKeys[s.ID] = key
 	b.manualNodeStatuses[s.ID] = manualNodeStatusEntry{generation: b.manualInventoryGeneration.Load(), status: s, receivedAt: receivedAt}
 	canonical, ok := b.survivingAliasLocked(key)
@@ -1741,11 +1748,17 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 		canonical = manualNodeStatusEntry{generation: b.manualInventoryGeneration.Load(), status: s, receivedAt: receivedAt}
 	}
 
-	if existed && oldKey == key && prior.PeerRecordID != canonical.status.PeerRecordID {
+	if incoming.Trusted {
+		b.rememberManualPeer(s)
+	}
+	if !appOnly && existed && oldKey == key && prior.PeerRecordID != canonical.status.PeerRecordID {
 		b.removeTelemetry(sourceManual, key)
 	}
 	en := manualToEnriched(canonical.status)
 	b.annotateManualTrust(&en, canonical.status)
+	if existed && oldKey != key {
+		b.store.clearManualApp(oldKey)
+	}
 	b.store.Upsert(en, sourceManual)
 	b.cancelManualWorkloadLosses(key)
 	replacement := ""
@@ -1755,6 +1768,10 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 	b.finishManualWorkloadLoss(s.ID, s.Address, replacement)
 	if b.relayDir != nil {
 		b.relayDir.ApplySource(relay.SourceManual, noderec.NotifyNodeDiscovered, b.manualToDirectoryNode(canonical.status, key))
+	}
+	if appOnly {
+		// The winning alias and service routes did not change.
+		return
 	}
 	// Bridge a reachable manual node into each engine's proxy (ollama-proxy /
 	// lmstudio-proxy) so inference can route to it; an unreachable engine is
@@ -2416,7 +2433,7 @@ func (b *Broker) fanDiscoveryToScheduler() {
 // path via emitNodesChanged; the subscribe path because it has just set
 // the flag true and wants an immediate baseline regardless of races).
 func (b *Broker) pushNodesChanged() {
-	if err := b.codec.Notify("discovery:nodes-changed", b.store.Snapshot()); err != nil {
+	if err := b.codec.Notify("discovery:nodes-changed", b.desktopNodes()); err != nil {
 		slog.Warn("emit discovery:nodes-changed failed", "err", err)
 	}
 }
@@ -3391,6 +3408,8 @@ func (b *Broker) handleMessage(msg *Message) {
 	}
 
 	switch msg.Method {
+	case "app:set-info":
+		b.handleSetAppInfo(msg)
 	case "workers:get-status":
 		_ = b.codec.Respond(msg.ID, b.workerSnapshot())
 	case "workers:restart":
@@ -3415,7 +3434,7 @@ func (b *Broker) handleMessage(msg *Message) {
 		}
 
 	case "discovery:get-nodes":
-		if err := b.codec.Respond(msg.ID, GetNodesResult{Nodes: b.store.Snapshot()}); err != nil {
+		if err := b.codec.Respond(msg.ID, GetNodesResult{Nodes: b.desktopNodes()}); err != nil {
 			log.Printf("failed to respond to discovery:get-nodes: %v", err)
 		}
 

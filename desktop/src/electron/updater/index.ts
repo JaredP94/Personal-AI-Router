@@ -27,6 +27,13 @@ import {
 } from '@/electron/updater/pending-update-store'
 import { installMacUpdate } from '@/electron/updater/mac-install'
 import {
+    reportInstallAttempt,
+    reportMacUpdateEnd,
+    reportUpdaterStatus,
+    type UpdaterStatusCause
+} from '@/electron/updater/app-info'
+import { macUpdateEnabled, readUpdateRecord } from '@/electron/updater/mac-update-files'
+import {
     type MacRelease,
     MacUpdateError,
     cleanOldMacDmgs,
@@ -108,12 +115,15 @@ function onMacUpdateAvailable(info: UpdateInfo): void {
         failUpdate(err, 'check')
         return
     }
-    setStatus({
-        phase: 'available',
-        latestVersion: info.version,
-        downloadPercent: null,
-        error: null
-    })
+    setStatus(
+        {
+            phase: 'available',
+            latestVersion: info.version,
+            downloadPercent: null,
+            error: null
+        },
+        'feed-result'
+    )
     if (!macDownloading && pendingDownloadedVersion === info.version) {
         // One at a time, so that a download can wait for all of them.
         const next = macRelease
@@ -188,15 +198,16 @@ function failUpdate<T>(
     activeUpdateOperation = null
     setStatus(
         { phase, error: message, ...(phase === 'available' ? { downloadPercent: null } : {}) },
-        false
+        operation
     )
 }
 
-function setStatus(patch: Partial<UpdateStatus>, notify = true): void {
+function setStatus(patch: Partial<UpdateStatus>, cause?: UpdaterStatusCause): void {
     const prev = status
     status = { ...status, ...patch }
+    reportUpdaterStatus(status, cause)
     if (
-        notify &&
+        (!cause || cause === 'feed-result') &&
         status.phase === 'available' &&
         status.latestVersion &&
         status.latestVersion !== pendingDownloadedVersion &&
@@ -259,6 +270,15 @@ function loadPendingDownloadedVersion(): void {
 }
 
 export function initializeUpdater(): void {
+    // Read a prior outcome before connector startup can publish our first record.
+    if (macUpdateEnabled()) {
+        try {
+            const record = readUpdateRecord(app.getPath('userData'))
+            if (record) reportMacUpdateEnd(record)
+        } catch {
+            // Display only: an unreadable record must not affect recovery or startup.
+        }
+    }
     if (devMockUpdaterEnabled()) {
         // The mock writes no disk image, so on macOS there is nothing to resume.
         if (process.platform !== 'darwin') loadPendingDownloadedVersion()
@@ -305,12 +325,15 @@ export function initializeUpdater(): void {
             onMacUpdateAvailable(info)
             return
         }
-        setStatus({
-            phase: 'available',
-            latestVersion: info.version,
-            downloadPercent: null,
-            error: null
-        })
+        setStatus(
+            {
+                phase: 'available',
+                latestVersion: info.version,
+                downloadPercent: null,
+                error: null
+            },
+            'feed-result'
+        )
         if (pendingDownloadedVersion === info.version) {
             void downloadUpdate()
         }
@@ -321,12 +344,15 @@ export function initializeUpdater(): void {
         macRelease = null
         readyRelease = null
         activeUpdateOperation = null
-        setStatus({
-            phase: 'not-available',
-            latestVersion: info.version,
-            downloadPercent: null,
-            error: null
-        })
+        setStatus(
+            {
+                phase: 'not-available',
+                latestVersion: info.version,
+                downloadPercent: null,
+                error: null
+            },
+            'feed-result'
+        )
     })
     autoUpdater.on('download-progress', progress => {
         if (macInstalling) return
@@ -413,6 +439,7 @@ export async function quitAndInstallUpdate(): Promise<void> {
     }
     activeUpdateOperation = 'install'
     try {
+        reportInstallAttempt()
         await destroyConnector({ force: true })
         autoUpdater.quitAndInstall()
         activeUpdateOperation = null

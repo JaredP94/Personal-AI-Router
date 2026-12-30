@@ -4,6 +4,7 @@
 import { NodeStatuses } from '@/shared/constants/nodes'
 import { SystemTopology } from '@/shared/types/hardware'
 import type { EngineNativeView } from '@/shared/types/metrics'
+import type { NodeAppInfo } from '@/shared/types/app-info'
 import { PlatformDisplayName } from '@/shared/types/platform'
 
 import type { NodeRecordIdentity } from '@/shared/utils/node-record-key'
@@ -28,4 +29,7 @@ export interface NodeItem extends NodeRecordIdentity {
      * is shown beside PAIR's own counters, never merged into them.
      */
     engineNative?: EngineNativeView
+    app?: NodeAppInfo
+    /** The broker confirmed a current verified remote source without an app record. */
+    appUnreported?: boolean
 }

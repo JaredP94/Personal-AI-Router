@@ -35,6 +35,9 @@ import type {
 } from '@/shared/types/metrics'
 import type { GpuMemoryKind } from '@/shared/types/hardware'
 import type { NodeItem } from '@/shared/types/nodes'
+import type { NodeAppInfo } from '@/shared/types/app-info'
+import { isAppVersion, sameAppInfo } from '@/shared/utils/app-version-state'
+import { currentAppInfo } from '@/electron/updater/app-info'
 import { isPairPeer, nodeRecordKey, type NodeRecordIdentity } from '@/shared/utils/node-record-key'
 import type { ServiceError, ServiceErrorAction, ServiceErrorSeverity } from '@/shared/types/errors'
 import type {
@@ -222,6 +225,8 @@ interface ModularNode extends NodeRecordIdentity {
     // PAIR's own numbers and never merged into them. Absent when the engine
     // publishes no native view.
     engineNative?: EngineNativeView
+    app?: NodeAppInfo
+    appUnreported?: boolean
     lastSeen: number
 }
 
@@ -1232,7 +1237,13 @@ function modelItem(name: string, loaded = false): ModelItem {
     }
 }
 
+function isLocalAppRow(node: ModularNode, selfId: string | null): boolean {
+    // Broker-local provenance is sufficient for display, not for setting selfId.
+    return node.id === selfId || node.identityVerification === 'local'
+}
+
 function toNodeItem(node: ModularNode, selfId: string | null): NodeItem {
+    const isLocal = isLocalAppRow(node, selfId)
     const ipAddress = primaryNodeAddress(node)
     const addresses = nodeAddresses(node)
     // `NodeItem.port` is the node's primary reachable service port: a live
@@ -1284,7 +1295,9 @@ function toNodeItem(node: ModularNode, selfId: string | null): NodeItem {
         // one. It is the engine's own account of its work — including the
         // traffic PAIR did not route — so the card shows it as a separate,
         // labelled view and never mixes it into PAIR's own numbers.
-        engineNative: node.engineNative
+        engineNative: node.engineNative,
+        app: isLocal ? currentAppInfo() : node.app,
+        appUnreported: isLocal ? undefined : node.appUnreported
     }
 }
 
@@ -1437,7 +1450,37 @@ function parseDownloadedByEngine(value: JsonValue | undefined): ModularNode['dow
     return result
 }
 
-function parseBrokerNode(params: JsonValue | undefined): ModularNode | null {
+function parseAppInfo(value: JsonValue | undefined): NodeAppInfo | undefined {
+    const obj = objectValue(value)
+    if (!obj) return undefined
+    const { version, latestVersion, updateStep } = obj
+    if (typeof version !== 'string' || !isAppVersion(version)) return undefined
+    if (
+        latestVersion !== undefined &&
+        (typeof latestVersion !== 'string' ||
+            (latestVersion !== '' && !isAppVersion(latestVersion)))
+    )
+        return undefined
+    if (
+        updateStep !== undefined &&
+        updateStep !== '' &&
+        updateStep !== 'downloading' &&
+        updateStep !== 'installing' &&
+        updateStep !== 'failed'
+    )
+        return undefined
+    return {
+        version,
+        ...(latestVersion ? { latestVersion } : {}),
+        ...(updateStep ? { updateStep } : {})
+    }
+}
+
+function parseBrokerNode(
+    params: JsonValue | undefined,
+    acceptAppInfo: boolean,
+    selfId: string | null
+): ModularNode | null {
     const obj = objectValue(params)
     if (!obj) return null
     const identity = {
@@ -1455,6 +1498,9 @@ function parseBrokerNode(params: JsonValue | undefined): ModularNode | null {
     // when it published a single address (where it would only repeat ipAddress).
     const ipAddresses = stringArrayValue(obj.ipAddresses)
     const brokerAddresses = ipAddresses.length > 0 ? ipAddresses : ipAddress ? [ipAddress] : []
+    const acceptPeerApp =
+        acceptAppInfo && identity.identityVerification === 'verified' && id !== selfId
+    const app = acceptPeerApp ? parseAppInfo(obj.app) : undefined
     return {
         id,
         ...identity,
@@ -1509,17 +1555,23 @@ function parseBrokerNode(params: JsonValue | undefined): ModularNode | null {
         // `omitempty` on the wire — absent for a node whose engine publishes no
         // native view, which is a normal state and never a zero.
         engineNative: parseEngineNativeView(obj.engineNative),
+        app,
+        appUnreported: acceptPeerApp && !app && obj.appUnreported === true ? true : undefined,
         engines: emptyEngines(),
         lastSeen: normalizeLastSeen(numberValue(obj.lastSeen) || numberValue(obj.last_seen))
     }
 }
 
-function brokerNodesValue(value: JsonValue | undefined): ModularNode[] {
+function brokerNodesValue(
+    value: JsonValue | undefined,
+    acceptAppInfo: boolean,
+    selfId: string | null
+): ModularNode[] {
     const obj = objectValue(value)
     const entries = Array.isArray(value) ? value : Array.isArray(obj?.nodes) ? obj.nodes : []
     const nodes = new Map<string, ModularNode>()
     for (const entry of entries) {
-        const node = parseBrokerNode(entry)
+        const node = parseBrokerNode(entry, acceptAppInfo, selfId)
         if (node) nodes.set(node.id, node)
     }
     return Array.from(nodes.values())
@@ -1570,6 +1622,8 @@ function sameNode(left: ModularNode, right: ModularNode): boolean {
         // fresher reading is not the same as the one it replaces, because the
         // stamp is what tells the card how old the reading is.
         sameEngineNativeView(left.engineNative, right.engineNative) &&
+        sameAppInfo(left.app, right.app) &&
+        left.appUnreported === right.appUnreported &&
         left.lastSeen === right.lastSeen
     )
 }
@@ -1770,6 +1824,24 @@ class ModularBridgeState {
             nodes,
             fetchedNodes: true
         }
+    }
+
+    refreshLocalAppInfo(): void {
+        for (const node of this.nodes.values()) {
+            if (isLocalAppRow(node, this.selfId))
+                emitBridgePush('nodes:upsert', toNodeItem(node, this.selfId))
+        }
+    }
+
+    clearBrokerAppInfo(): NodeItem[] {
+        const changed: NodeItem[] = []
+        for (const [id, node] of this.nodes) {
+            if (!node.app && !node.appUnreported) continue
+            const cleared = { ...node, app: undefined, appUnreported: undefined }
+            this.nodes.set(id, cleared)
+            if (!isLocalAppRow(node, this.selfId)) changed.push(toNodeItem(cleared, this.selfId))
+        }
+        return changed
     }
 
     getSelfId(): string | null {
@@ -3171,7 +3243,7 @@ class ModularBridgeState {
         }
     }
 
-    handleNotification(notification: JsonRpcNotification): void {
+    handleNotification(notification: JsonRpcNotification, acceptBrokerAppInfo = true): void {
         if (notification.source === 'proxy') {
             this.handleProxyNotification(notification, 'ollama')
             return
@@ -3189,7 +3261,7 @@ class ModularBridgeState {
             return
         }
         if (notification.source === 'broker') {
-            this.handleBrokerNotification(notification)
+            this.handleBrokerNotification(notification, acceptBrokerAppInfo)
         }
     }
 
@@ -3299,10 +3371,13 @@ class ModularBridgeState {
         this.emitNodeChanged(next)
     }
 
-    private handleBrokerNotification(notification: JsonRpcNotification): void {
+    private handleBrokerNotification(
+        notification: JsonRpcNotification,
+        acceptAppInfo: boolean
+    ): void {
         if (notification.method !== 'discovery:nodes-changed') return
 
-        const nodes = brokerNodesValue(notification.params)
+        const nodes = brokerNodesValue(notification.params, acceptAppInfo, this.selfId)
         const verified = new Set(nodes.filter(node => isPairPeer(node)).map(node => node.id))
         for (const progress of this.activePulls.values()) {
             if (progress.nodeId !== this.selfId && !verified.has(progress.nodeId)) {
@@ -3489,6 +3564,8 @@ class ModularBridgeState {
             // A proxy event carries no engine-native view; keep the
             // broker-enriched one we already merged.
             engineNative: existing.engineNative,
+            app: existing.app,
+            appUnreported: existing.appUnreported,
             engines: setEngine(existing.engines, engine, next.engines[engine]),
             lastSeen: Math.max(existing.lastSeen, next.lastSeen)
         }

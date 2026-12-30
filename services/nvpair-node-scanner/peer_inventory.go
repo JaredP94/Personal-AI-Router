@@ -55,6 +55,7 @@ func applyAuthenticatedInfo(node *noderec.DirectoryNode, info NodeInfoResponse, 
 	node.IdentityVerification = "verified"
 	node.PeerRecordID = info.PeerRecordID
 	node.Name = meta.Name
+	node.App = noderec.ValidAppInfo(meta.App)
 	// Only the endpoint which actually proved its identity is promoted. Other
 	// mDNS addresses remain hints for a later authentication, never routing data.
 	node.IP = host
@@ -111,6 +112,7 @@ func (d *daemon) publishVerified(node noderec.DirectoryNode, candidateKey string
 		if node.EngineNative == nil {
 			node.EngineNative = prior.EngineNative
 		}
+		// App belongs to this proof's latest response, not a last-good view.
 		if sameIgnoringLastSeen(prior, node) {
 			d.dir.replaceIfCurrent(prior, node)
 			return false
@@ -130,6 +132,7 @@ func (d *daemon) expireVerified(node noderec.DirectoryNode) {
 		return
 	}
 	d.forget(node.HostUUID)
+	node.App = nil
 	d.emit(noderec.NotifyNodeRemoved, node)
 }
 
@@ -142,4 +145,5 @@ func withdrawPeer(node *noderec.DirectoryNode) {
 	node.DownloadedByEngine = nil
 	node.DownloadErrorsByEngine = nil
 	node.EngineNative = nil
+	node.App = nil
 }

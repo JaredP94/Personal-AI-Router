@@ -119,13 +119,18 @@ Explicitly user-added bare engines retain independent manual routes: Ollama on `
 
 `engineNative` is the remote engine's own report of itself — the counters, the rates and the active models the node's engine-manager publishes at `GET /v1/engine-stats`. It is read over the same transport as the model list beside it, because it is the same kind of data: a peer's engine counters are cluster data, so a clustered peer is read over cluster mTLS pinned to the principal the node advertises, and there is no weaker fallback for a peer. The field is absent when the node publishes no view — an engine with no admin API, an engine that could not be reached, or a node this one cannot read. A node whose view could not be re-read keeps the view it had (the last-good rule the node-scanner follows for a discovered node). It is read on a slower cadence than the probe (once a minute), because the engine's counters move slowly and every reading is a fresh observation.
 
+A verified PAIR status may carry display-only `peerMetadata.app` from its current
+node-info read. Missing or invalid app data is omitted without dropping verified
+inventory. A failed proof clears `peerMetadata` entirely; manual engine and
+unverified preview statuses carry no app data.
+
 ### `node/updated`
 
-Emitted when a periodic 10-second probe detects a topology change (service going up/down, models,
-or GPU inventory changed). Topology updates keep engine inventory and topology in sync; scheduling telemetry
-is delivered separately via `node/telemetry`. The engine's own view (`engineNative`) counts as a change
-when its numbers move or when the reading is newer, so a node's view is re-announced as often as a
-discovered node's is.
+Emitted when a periodic probe detects a service, model inventory, GPU inventory,
+or verified app record change. Scheduling telemetry is delivered separately via
+`node/telemetry`. The engine's own view (`engineNative`) counts as a change when
+its numbers move or when the reading is newer, so a node's view is re-announced
+as often as a discovered node's is.
 
 ### `node/telemetry`
 

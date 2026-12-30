@@ -144,6 +144,7 @@ func (e directoryEntry) projected() (noderec.DirectoryNode, bool) {
 }
 
 func directoryNodeEqual(a, b noderec.DirectoryNode) bool {
+	// App is display-only. It must not wake service directory subscribers.
 	if a.PeerRecordID != b.PeerRecordID || a.IdentityVerification != b.IdentityVerification || a.HostUUID != b.HostUUID || a.Name != b.Name || a.IP != b.IP || a.ClusterUUID != b.ClusterUUID || a.Trusted != b.Trusted {
 		return false
 	}
@@ -304,6 +305,7 @@ func (d *Directory) serviceView(n noderec.DirectoryNode) noderec.DirectoryNode {
 	n.DownloadedByEngine = nil
 	n.DownloadErrorsByEngine = nil
 	n.EngineNative = nil
+	n.App = nil
 	return n
 }
 

@@ -15,6 +15,7 @@ import { useNodeActiveJobCount } from '@/ui/stores/workloads.store'
 import { getGpuColor, getVramColor } from '@/ui/utils/colors'
 import GpuRadialChartSvg from '@/ui/components/GpuRadialChartSvg'
 import NodeLabel from './NodeLabel'
+import NodeAppVersion from './NodeAppVersion'
 import NodeActive from '@/ui/components/NodeActive/NodeActive'
 import { hasFirstMetrics } from '@/ui/utils/has-first-metrics'
 import type { CpuFallbackInfo, GpuInfo } from '@/ui/types/node-hardware'
@@ -315,6 +316,7 @@ function PeerNodeCardDetails({ node }: NodeCardDetailsProps) {
                                 gpuLabels={gpuLabels}
                                 isLocal={isLocal}
                             />
+                            <NodeAppVersion app={node.app} appUnreported={node.appUnreported} />
                         </div>
                         <Flex
                             align="center"

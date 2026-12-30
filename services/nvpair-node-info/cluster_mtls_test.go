@@ -99,9 +99,10 @@ func TestNodeInfoHandler_MTLSGate(t *testing.T) {
 		t.Fatal("a populated cluster dir must read as clustered")
 	}
 
-	const wantBody = `{"GPUs":[]}`
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/node-info", nodeInfoHandler(meshA, func(*http.Request) []byte { return []byte(wantBody) }))
+	mux.HandleFunc("/v1/node-info", nodeInfoHandler(meshA, &peerMetadata{}, "uuid-a", func(*http.Request) NodeInfoResponse {
+		return NodeInfoResponse{HostUUID: "uuid-a", GPUs: []GPUInfo{{Name: "test GPU"}}}
+	}))
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = meshA.ServerTLSConfig()
 	srv.StartTLS()
@@ -122,14 +123,14 @@ func TestNodeInfoHandler_MTLSGate(t *testing.T) {
 		return resp.StatusCode, string(b)
 	}
 
-	// Pinned member B -> A: accepted, real body.
-	if code, body := get(meshB, "uuid-a"); code != http.StatusOK || body != wantBody {
-		t.Fatalf("pinned member read: code=%d body=%q, want 200 %q", code, body, wantBody)
-	}
-
-	// Self-read A -> A: accepted via self-trust (A isn't in its own trusted/).
-	if code, body := get(meshA, "uuid-a"); code != http.StatusOK || body != wantBody {
-		t.Fatalf("self read: code=%d body=%q, want 200 %q (self-trust)", code, body, wantBody)
+	// Pinned member B -> A and self-read A -> A (A isn't in its own trusted/).
+	for _, clientMesh := range []*clustertrust.Mesh{meshB, meshA} {
+		code, body := get(clientMesh, "uuid-a")
+		var info NodeInfoResponse
+		if code != http.StatusOK || json.Unmarshal([]byte(body), &info) != nil || info.HostUUID != "uuid-a" ||
+			info.IdentityVerification != "verified" || len(info.GPUs) != 1 || info.GPUs[0].Name != "test GPU" {
+			t.Fatalf("%s read: code=%d body=%q, want verified inventory", clientMesh.NodeUUID(), code, body)
+		}
 	}
 
 	// C completes the handshake (it pins A) but A doesn't pin C -> 403 at the gate.

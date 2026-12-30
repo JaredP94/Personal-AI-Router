@@ -8,6 +8,7 @@ import { app } from 'electron'
 import log from 'electron-log'
 import { overviewHasMounted, showOverviewMessage } from '@/electron/window'
 import { workersReady } from '@/electron/updater/mac-install'
+import { reportMacUpdateEnd } from '@/electron/updater/app-info'
 import {
     type MacUpdateRecord,
     INSTALLED_APP,
@@ -244,6 +245,8 @@ export function reportUpdateOutcome(): void {
     }
     const follow = (record: MacUpdateRecord | null): void => {
         const remaining = deadline - performance.now()
+        // Acknowledgment hides the notice; it doesn't change the update result.
+        if (record?.id === id) reportMacUpdateEnd(record)
         if (acknowledged(false) || (record && record.id !== id)) {
             following.delete(key)
         } else if (record && updateEnded(record)) {

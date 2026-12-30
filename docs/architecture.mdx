@@ -453,6 +453,36 @@ collection age), decoupled from the slower 10-second node topology and model pro
 The broker relays telemetry straight to the job scheduler; routing never depends
 on renderer metrics.
 
+### Paired Node Versions
+
+Each node's row shows which PAIR version that computer runs. The desktop app
+reports itself to its own broker with `app:set-info`: its `version`, the newest
+version it has seen (`latestVersion`, if any), and an update step (`updateStep`:
+`downloading`, `installing` or `failed`, if any). On Windows and Linux no
+`installing` step is reported, because the broker is being stopped at that point.
+A node without the desktop app has no record.
+
+The broker adds the record to the peer metadata it hands to
+`nvpair-node-info`. Node-info sends it only over a pinned cluster mutual TLS
+connection, and only if the caller's admission to the cluster and its pin still
+match after the response is collected. Plaintext previews and standalone HTTPS
+never carry it. The relay directory and the scheduler inventory drop it.
+
+The record is checked when it arrives: versions must be three plain numbers of at
+most 32 characters in all, and the step must be one of those above. An invalid
+record is dropped, and the rest of the node's inventory is kept. It is for
+display only. PAIR never uses it for routing, scheduling or trust.
+
+The broker also sets `appUnreported` on a row for a currently verified remote
+peer that sent no usable record. PAIR 1.3.1 and older send none. The signal is
+needed because a missing record alone can also mean that the row is not verified,
+its proof was withdrawn, or the broker is restarting. In those cases the row has
+no version line.
+
+The relay protocol stays v2. The new fields are additive, and nodes without them
+keep working in both directions. There is no request that updates another
+computer.
+
 ## Inference Data Flow
 
 Inference HTTP does not travel through the renderer-to-broker JSON-RPC path.

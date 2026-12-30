@@ -91,6 +91,7 @@ type EnrichedNode struct {
 	// never merged into them. Absent means the engine reported no view: it
 	// publishes no admin API, or it could not be reached.
 	EngineNative *enginenative.Stats `json:"engineNative,omitempty"`
+	App          *noderec.AppInfo    `json:"app,omitempty"`
 }
 
 // directoryToEnriched projects the promoted daemon's DirectoryNode onto the
@@ -129,6 +130,7 @@ func directoryToEnriched(n noderec.DirectoryNode) EnrichedNode {
 		IdentityVerification:   n.IdentityVerification,
 		ClusterUUID:            n.ClusterUUID,
 		Clustered:              n.Clustered(),
+		App:                    n.App,
 		Models:                 n.Models,
 		ModelsByEngine:         n.ModelsByEngine,
 		LoadedByEngine:         n.LoadedByEngine,
@@ -166,9 +168,11 @@ const (
 // re-projected from the surviving source when the other is removed. lastSeen is
 // bumped on every discovered/updated event, giving clients a freshness signal.
 type storedNode struct {
-	scanner  *EnrichedNode
-	manual   *EnrichedNode
-	lastSeen time.Time
+	scanner *EnrichedNode
+	manual  *EnrichedNode
+	// manualRetiring marks a manual slot whose alias has moved off this key.
+	manualRetiring bool
+	lastSeen       time.Time
 }
 
 // projected returns the EnrichedNode a consumer sees. When both sources claim
@@ -180,30 +184,38 @@ type storedNode struct {
 // are merged into the scanner node's address list as fallback candidates behind
 // the scanner's own ranked candidates.
 func (sn storedNode) projected() EnrichedNode {
-	if sn.scanner != nil {
-		if sn.manual == nil || len(sn.manual.Addresses) == 0 {
-			return *sn.scanner
-		}
-		res := *sn.scanner
-		seen := make(map[string]bool, len(res.Addresses)+len(sn.manual.Addresses))
-		for _, a := range res.Addresses {
-			seen[a] = true
-		}
-		merged := append([]string(nil), res.Addresses...)
-		for _, a := range sn.manual.Addresses {
-			if !seen[a] && a != "" {
-				seen[a] = true
-				merged = append(merged, a)
-			}
-		}
-		res.Addresses = merged
+	chosen := sn.chosen()
+	if chosen == nil {
+		return EnrichedNode{}
+	}
+	res := *chosen
+	if sn.scanner == nil || sn.manual == nil || len(sn.manual.Addresses) == 0 {
 		return res
 	}
-	if sn.manual != nil {
-		return *sn.manual
+	seen := make(map[string]bool, len(res.Addresses)+len(sn.manual.Addresses))
+	for _, a := range res.Addresses {
+		seen[a] = true
 	}
-	return EnrichedNode{}
+	merged := append([]string(nil), res.Addresses...)
+	for _, a := range sn.manual.Addresses {
+		if !seen[a] && a != "" {
+			seen[a] = true
+			merged = append(merged, a)
+		}
+	}
+	res.Addresses = merged
+	return res
 }
+
+func (sn storedNode) chosen() *EnrichedNode {
+	if sn.scanner != nil {
+		return sn.scanner
+	}
+	return sn.manual
+}
+
+// retiringChosen reports whether the row a consumer sees is a retiring slot.
+func (sn storedNode) retiringChosen() bool { return sn.scanner == nil && sn.manualRetiring }
 
 // claimed reports whether any source still owns this record.
 func (sn storedNode) claimed() bool { return sn.scanner != nil || sn.manual != nil }
@@ -215,6 +227,7 @@ func (sn *storedNode) setSource(source nodeSource, n *EnrichedNode) {
 		sn.scanner = n
 	case sourceManual:
 		sn.manual = n
+		sn.manualRetiring = false
 	}
 }
 
@@ -279,16 +292,36 @@ func (s *discoveryStore) Upsert(n EnrichedNode, source nodeSource) {
 	sn := s.nodes[key]
 	hadPrior := sn.claimed()
 	prevProjected := sn.projected()
+	wasRetiring := sn.retiringChosen()
 	sn.setSource(source, &cp)
 	sn.lastSeen = time.Now()
 	s.nodes[key] = sn
 	newProjected := sn.projected()
-	changed := !hadPrior || !enrichedNodeEqual(prevProjected, newProjected)
+	changed := !hadPrior || wasRetiring && source == sourceManual ||
+		!enrichedNodeEqual(prevProjected, newProjected)
 	cb := s.onChange
 	s.mu.Unlock()
 	if cb != nil && changed {
 		cb()
 	}
+}
+
+// clearManualApp retires an alias's display data before the new key is
+// published, and marks the slot so its missing App is not reported. Leave both
+// claims and lastSeen intact; the preview upsert and
+// subsequent release or reprojection own the change notifications.
+func (s *discoveryStore) clearManualApp(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sn := s.nodes[key]
+	if sn.manual == nil {
+		return
+	}
+	manual := *sn.manual
+	manual.App = nil
+	sn.manual = &manual
+	sn.manualRetiring = true
+	s.nodes[key] = sn
 }
 
 // Remove drops one source's claim on a node and reports whether that removed the
@@ -376,23 +409,48 @@ func enrichedNodeEqual(a, b EnrichedNode) bool {
 	if !enginenative.SameView(a.EngineNative, b.EngineNative) {
 		return false
 	}
-	return true
+	return reflect.DeepEqual(a.App, b.App)
 }
 
-// Snapshot returns the narrow wire-format view used by
-// discovery:get-nodes and discovery:nodes-changed, sorted by id for
-// stable rendering. The rich EnrichedNode payload stays in the store
-// for future RPCs; only the fields the external schema requires are
-// projected out here.
+// Snapshot returns the narrow stored view, sorted by ID. Use desktopNodes
+// instead when sending rows to a client, so App is rechecked against trust.
 func (s *discoveryStore) Snapshot() []AvailableNode {
+	return s.snapshotAvailable(nil)
+}
+
+func (s *discoveryStore) snapshotAvailable(currentAppSource func(*EnrichedNode) bool) []AvailableNode {
 	s.mu.RLock()
-	out := make([]AvailableNode, 0, len(s.nodes))
+	records := make([]storedNode, 0, len(s.nodes))
 	for _, sn := range s.nodes {
-		out = append(out, sn.toAvailable())
+		records = append(records, sn)
 	}
 	s.mu.RUnlock()
+
+	out := make([]AvailableNode, 0, len(records))
+	for _, sn := range records {
+		node := sn.toAvailable()
+		if currentAppSource != nil {
+			if currentAppSource(sn.chosen()) {
+				node.AppUnreported = node.App == nil && !sn.retiringChosen()
+			} else {
+				node.App = nil
+			}
+		}
+		out = append(out, node)
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// desktopNodes is the shared get/notify projection. A cached verified label is
+// not proof that the chosen source is still authorized. Check after taking
+// the store snapshot and never borrow App from the other source. Only a
+// currently authorized remote source can report that its App record is missing.
+func (b *Broker) desktopNodes() []AvailableNode {
+	return b.store.snapshotAvailable(func(n *EnrichedNode) bool {
+		return n.HostUUID != "" && n.HostUUID != b.nodeID && n.IdentityVerification == "verified" &&
+			!n.ManualEngine && b.decisionInventory(*n)
+	})
 }
 
 // toAvailable projects a storedNode onto the wire format. Name currently mirrors
@@ -432,6 +490,7 @@ func (sn storedNode) toAvailable() AvailableNode {
 		LastSeen:               sn.lastSeen.Unix(),
 		Trusted:                n.Trusted,
 		Clustered:              n.Clustered,
+		App:                    n.App,
 		Models:                 n.Models,
 		ModelsByEngine:         n.ModelsByEngine,
 		LoadedByEngine:         n.LoadedByEngine,
@@ -701,6 +760,28 @@ func (s *scannerProcess) pushUnregister(svc noderec.ServiceKey) {
 	}
 }
 
+// decodeScannerNode keeps an ill-typed display field from invalidating the
+// worker's core inventory. Authorization and value validation follow decoding.
+func decodeScannerNode(params json.RawMessage) (noderec.DirectoryNode, error) {
+	var wire struct {
+		Node struct {
+			noderec.DirectoryNode
+			App json.RawMessage `json:"app"`
+		} `json:"node"`
+	}
+	if err := json.Unmarshal(params, &wire); err != nil {
+		return noderec.DirectoryNode{}, err
+	}
+	node := wire.Node.DirectoryNode
+	if len(wire.Node.App) > 0 {
+		var app noderec.AppInfo
+		if json.Unmarshal(wire.Node.App, &app) == nil {
+			node.App = &app
+		}
+	}
+	return node, nil
+}
+
 // handleNotify routes the scanner's notifications, running on the peer's
 // read-pump goroutine. Post-cutover the scanner speaks only the promoted
 // daemon's discovery:node-* stream (the legacy node/* stream is gone); those
@@ -715,46 +796,53 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 	}
 	switch method {
 	case noderec.NotifyNodeDiscovered, noderec.NotifyNodeUpdated, noderec.NotifyNodeRemoved:
-		var ev noderec.NodeEvent
-		if err := json.Unmarshal(params, &ev); err != nil {
+		node, err := decodeScannerNode(params)
+		if err != nil {
 			slog.Warn("daemon emitted invalid node event", "method", method, "err", err)
 			return
 		}
-		if s.authorize != nil && !s.authorize(ev.Node) {
+		authorized := s.authorize != nil && s.authorize(node)
+		if s.authorize != nil && !authorized {
 			if s.store != nil {
 				s.store.mu.RLock()
-				prior := s.store.nodes[ev.Node.RecordKey()].scanner
+				prior := s.store.nodes[node.RecordKey()].scanner
 				s.store.mu.RUnlock()
 				if prior != nil && s.authorize(noderec.DirectoryNode{HostUUID: prior.HostUUID, ClusterUUID: prior.ClusterUUID, Trusted: prior.Trusted, PeerRecordID: prior.PeerRecordID, IdentityVerification: prior.IdentityVerification}) {
 					return
 				}
 			}
-			ev.Node.Trusted = false
+			node.Trusted = false
 			if method != noderec.NotifyNodeRemoved {
-				ev.Node.PeerRecordID = noderec.PreviewRecordID(ev.Node.Name, ev.Node.HostUUID)
-				ev.Node.IdentityVerification = "unverified"
+				node.PeerRecordID = noderec.PreviewRecordID(node.Name, node.HostUUID)
+				node.IdentityVerification = "unverified"
 			}
-			ev.Node.Models, ev.Node.ModelsByEngine, ev.Node.LoadedByEngine = nil, nil, nil
-			ev.Node.DownloadedByEngine = nil
-			ev.Node.DownloadErrorsByEngine = nil
-			ev.Node.EngineNative = nil
+			node.Models, node.ModelsByEngine, node.LoadedByEngine = nil, nil, nil
+			node.DownloadedByEngine = nil
+			node.DownloadErrorsByEngine = nil
+			node.EngineNative = nil
 		}
-		if s.store != nil && method != noderec.NotifyNodeRemoved && ev.Node.ServicePeer() {
+		if !authorized || node.IdentityVerification != "verified" {
+			node.App = nil
+		} else {
+			node.App = noderec.ValidAppInfo(node.App)
+		}
+		enriched := directoryToEnriched(node)
+		if s.store != nil && method != noderec.NotifyNodeRemoved && node.ServicePeer() {
 			s.store.mu.RLock()
-			prior := s.store.nodes[ev.Node.HostUUID].scanner
+			prior := s.store.nodes[node.HostUUID].scanner
 			s.store.mu.RUnlock()
-			if prior != nil && prior.PeerRecordID != ev.Node.PeerRecordID && s.onTelemetryRemoved != nil {
-				s.onTelemetryRemoved(ev.Node.HostUUID)
+			if prior != nil && prior.PeerRecordID != node.PeerRecordID && s.onTelemetryRemoved != nil {
+				s.onTelemetryRemoved(node.HostUUID)
 			}
 		}
 		// Fold into the relay directory (internal subscribers: proxies, mesh
 		// services) and the client-facing store (discovery:get-nodes /
 		// nodes-changed, merging manual nodes), carrying the trusted annotation.
 		if s.relayDir != nil {
-			s.relayDir.ApplySource(relay.SourceScanner, method, ev.Node)
+			s.relayDir.ApplySource(relay.SourceScanner, method, node)
 		}
-		if method == noderec.NotifyNodeRemoved && ev.Node.IdentityVerification != "unverified" && ev.Node.IdentityVerification != "manual" && s.onTelemetryRemoved != nil {
-			s.onTelemetryRemoved(ev.Node.HostUUID)
+		if method == noderec.NotifyNodeRemoved && node.IdentityVerification != "unverified" && node.IdentityVerification != "manual" && s.onTelemetryRemoved != nil {
+			s.onTelemetryRemoved(node.HostUUID)
 		}
 		if s.store != nil {
 			if method == noderec.NotifyNodeRemoved {
@@ -767,14 +855,14 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 				// present, so we must not fail its jobs. Identify the departed
 				// node by HostUUID, the value workloads are stamped/keyed with,
 				// not the display hostname.
-				gone := s.store.Remove(directoryToEnriched(ev.Node).storeKey(), sourceScanner)
-				if (gone || (ev.Node.ServicePeer() && s.authorize != nil)) && s.onNodeLost != nil {
-					s.onNodeLost(ev.Node.HostUUID, ev.Node.Name)
+				gone := s.store.Remove(enriched.storeKey(), sourceScanner)
+				if (gone || (node.ServicePeer() && s.authorize != nil)) && s.onNodeLost != nil {
+					s.onNodeLost(node.HostUUID, node.Name)
 				}
 			} else {
-				s.store.Upsert(directoryToEnriched(ev.Node), sourceScanner)
-				if s.onNodeProven != nil && s.authorize != nil && ev.Node.ServicePeer() {
-					s.onNodeProven(ev.Node.HostUUID)
+				s.store.Upsert(enriched, sourceScanner)
+				if s.onNodeProven != nil && s.authorize != nil && node.ServicePeer() {
+					s.onNodeProven(node.HostUUID)
 				}
 			}
 		}

@@ -200,11 +200,22 @@ Emitted as the directory changes. Each carries the affected `DirectoryNode`, inc
 
 - `discovery:node-discovered` — a new node entered the directory
 - `discovery:node-updated` — a known node's record or enrichment changed. A re-observation that changes nothing emits no event, so `lastSeen` is a last-*change* stamp rather than a liveness heartbeat
-- `discovery:node-removed` — a node aged out (identity + last-known fields)
+- `discovery:node-removed` — a node aged out (identity and last-known fields, without `app`)
 - `discovery:node-telemetry` — compact maximum-GPU utilization, validity, and
   sample age for broker-internal scheduling
 
 A one-shot `ready` notification is sent on startup carrying the daemon version. The broker replays its service registrations on every scanner spawn, so a restarted daemon is repopulated without needing to compare an epoch.
+
+### Peer app version
+
+A currently verified PAIR peer can include `{version, latestVersion?, updateStep?}`
+as `peerMetadata.app` in its authenticated node-info response. The scanner checks
+it and sends it as `app` on the directory node. A change of value emits
+`discovery:node-updated`; an equal observation does not. The field is omitted
+when invalid, missing, or withdrawn, and never appears on local or preview rows.
+A verified removal keeps the original proof identity but omits `app`.
+Unlike engine-native readings it is not carried forward to a new peer snapshot.
+It is display data, not a service or trust claim.
 
 ### The engine-native field
 

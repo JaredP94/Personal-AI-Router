@@ -410,19 +410,40 @@ type UnregisterParams struct {
 	Service ServiceKey `json:"service"`
 }
 
-// ClusterIdentityParams carries the cluster principal for
-// MethodSetClusterIdentity. Empty means this node belongs to no cluster, which is
-// a meaningful value rather than an absent one — it is how a departure is
-// announced — so the field is always sent.
 // PeerMetadataParams is broker-owned metadata authenticated with node-info.
-// Public HTTP copies are display-only and cannot authorize service decisions.
+// Public HTTP copies omit App and cannot authorize service decisions.
 type PeerMetadataParams struct {
 	HostUUID string             `json:"hostUuid"`
 	Name     string             `json:"name"`
 	IPs      []string           `json:"ips,omitempty"`
 	Services map[ServiceKey]int `json:"services"`
+	App      *AppInfo           `json:"app,omitempty"`
 }
 
+// UnmarshalJSON leaves core inventory fields strict while keeping malformed
+// display-only app metadata from invalidating the inventory.
+func (p *PeerMetadataParams) UnmarshalJSON(data []byte) error {
+	type plain PeerMetadataParams
+	wire := struct {
+		*plain
+		App json.RawMessage `json:"app"`
+	}{plain: (*plain)(p)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	p.App = nil
+	if wire.App != nil {
+		var app *AppInfo
+		if err := json.Unmarshal(wire.App, &app); err != nil {
+			app = nil
+		}
+		p.App = ValidAppInfo(app)
+	}
+	return nil
+}
+
+// ClusterIdentityParams carries the cluster principal for MethodSetClusterIdentity.
+// An empty value announces a departure, so the field is always sent.
 type ClusterIdentityParams struct {
 	ClusterUUID string `json:"clusterUuid"`
 }
@@ -628,7 +649,9 @@ type DirectoryNode struct {
 	// did not route, so a consumer must present it beside PAIR's own numbers
 	// and never merged into them.
 	EngineNative *enginenative.Stats `json:"engineNative,omitempty"`
-	LastSeen     int64               `json:"lastSeen"` // Unix seconds
+	// App is a display-only report from this node's current verified peer inventory.
+	App      *AppInfo `json:"app,omitempty"`
+	LastSeen int64    `json:"lastSeen"` // Unix seconds
 }
 
 // PreviewRecordID namespaces unauthenticated claims independently of host IDs.

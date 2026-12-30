@@ -430,6 +430,45 @@ func TestManualWorkloadLossReviewWithdrawnRecovery(t *testing.T) {
 	}
 }
 
+func TestManualWorkloadLossAppOnlyRecoveryRestartsGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupManualLoss(t)
+		f.manual(t, "node/updated", f.miss)
+		f.b.store.SetOnChange(func() {
+			if f.b.hasDecisionInventory("peer") {
+				f.b.store.SetOnChange(nil)
+				f.b.store.Remove("peer", sourceManual)
+			}
+		})
+		f.manual(t, "node/updated", f.good)
+		if f.b.hasDecisionInventory("peer") {
+			t.Fatal("first recovery survived withdrawal")
+		}
+		time.Sleep(10 * time.Second)
+		updated := f.good
+		meta := *updated.PeerMetadata
+		meta.App = &noderec.AppInfo{Version: "1.4.0"}
+		updated.PeerMetadata = &meta
+		f.manual(t, "node/updated", updated)
+		if !f.b.hasDecisionInventory("peer") {
+			t.Fatal("app-only recovery did not restore decision inventory")
+		}
+		f.manual(t, "node/updated", f.miss)
+		if f.b.hasDecisionInventory("peer") {
+			t.Fatal("second miss left decision inventory")
+		}
+		time.Sleep(manualWorkloadLossGrace - 10*time.Second)
+		synctest.Wait()
+		f.expect(t, "at the superseded deadline", "running", "running")
+		time.Sleep(10*time.Second - time.Nanosecond)
+		synctest.Wait()
+		f.expect(t, "just before the new deadline", "running", "running")
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		f.expect(t, "at the new deadline", "failed", "failed")
+	})
+}
+
 func TestManualWorkloadLossReviewAddressReplacement(t *testing.T) {
 	for _, timing := range []string{"before-miss", "during-miss", "after-worker-restart", "same-hostname"} {
 		t.Run(timing, func(t *testing.T) {

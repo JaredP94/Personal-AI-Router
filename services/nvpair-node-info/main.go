@@ -284,24 +284,6 @@ func mergeGPUInventory(static, recovered []GPUInfo) []GPUInfo {
 	return merged
 }
 
-// nodeInfoHandler keeps plaintext hardware previews public. The TLS personality
-// admits only currently pinned cluster clients. A public copy of the same JSON
-// is never an identity proof: service consumers independently require pinned
-// mTLS, matching identities and current authorization after the read.
-func nodeInfoHandler(mesh *clustertrust.Mesh, body func(*http.Request) []byte) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		mesh.Refresh()
-		if r.TLS != nil && mesh.Clustered() {
-			if _, ok := mesh.VerifyClientPin(r); !ok {
-				http.Error(w, "forbidden: not a pinned cluster peer", http.StatusForbidden)
-				return
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(body(r))
-	}
-}
-
 func isBackgroundNodeInfoPoll(r *http.Request) bool {
 	if r == nil {
 		return false
@@ -463,7 +445,7 @@ func main() {
 
 	metadata := &peerMetadata{}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/node-info", nodeInfoHandler(mesh, func(r *http.Request) []byte {
+	mux.HandleFunc("/v1/node-info", nodeInfoHandler(mesh, metadata, hostUUID, func(r *http.Request) NodeInfoResponse {
 		var snap statsSnapshot
 		intent := effectivePollIntent(r, powerMonitor.OnBattery())
 		switch intent {
@@ -474,10 +456,7 @@ func main() {
 		default: // PollIntentForeground
 			snap = collector.Snapshot()
 		}
-		resp := buildResponseStructAt(gpus, cpu, memTotal, snap, hostUUID, clusterPrincipal(), time.Now())
-		metadata.decorateResponse(&resp, hostUUID, r.TLS != nil && mesh.Clustered())
-		body, _ := json.Marshal(resp)
-		return body
+		return buildResponseStructAt(gpus, cpu, memTotal, snap, hostUUID, clusterPrincipal(), time.Now())
 	}))
 
 	// Listener layout (set up below depending on flags). Exactly one of the two

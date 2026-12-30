@@ -411,6 +411,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `workers:update` | notification (we consume) | ✅ yes |
 | `workloads:progress` | notification (we consume) | ✅ yes |
 | `workloads:upsert` | notification (we consume) | ✅ yes |
+| `app:set-info` | request (we call) | ✅ yes |
 | `broker:inspect-engine-updates` | request (we call) | ✅ yes |
 | `broker:resync` | request (we call) | ✅ yes |
 | `connection/cluster-auto-sync` | request (we call) | ➖ ignored |

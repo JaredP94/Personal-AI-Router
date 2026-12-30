@@ -1,0 +1,834 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+import { EventEmitter } from 'events'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import { emitBridgePush } from '@/electron/service-bridge/broadcaster'
+import { JsonRpcSubprocess, type JsonValue } from '@/electron/service-bridge/json-rpc-subprocess'
+import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
+import { getModularSupervisor } from '@/electron/service-bridge/modular-supervisor'
+import {
+    checkForUpdates,
+    downloadUpdate,
+    getUpdateStatus,
+    initializeUpdater,
+    quitAndInstallUpdate
+} from '@/electron/updater'
+import * as appInfo from '@/electron/updater/app-info'
+import { reportUpdateOutcome } from '@/electron/updater/mac-recovery'
+import type { MacUpdateRecord } from '@/electron/updater/mac-update-files'
+import {
+    MODULAR_RUNTIME_BINARIES,
+    modularBinaryFileName
+} from '@/shared/constants/modular-binaries'
+import { currentPlatform } from '@/shared/utils/platform'
+import { compareAppVersions } from '@/shared/utils/app-version-state'
+import { DEFAULT_UPDATE_BASE_URL } from '@/shared/utils/update-feed'
+import pkg from '@/../package.json'
+
+const mocks = vi.hoisted(() => ({
+    directory: '',
+    packaged: true,
+    createEmitter: (): EventEmitter => new EventEmitter(),
+    check: vi.fn<() => Promise<void>>(),
+    download: vi.fn<() => Promise<void>>(),
+    install: vi.fn<() => Promise<void>>(),
+    destroyConnector: vi.fn<() => Promise<void>>(),
+    quitAndInstall: vi.fn<() => void>(),
+    startPoller: vi.fn<() => void>(),
+    readRecord: vi.fn<(directory: string) => MacUpdateRecord | null>(),
+    markerMatches: vi.fn(() => false),
+    warn: vi.fn(),
+    updaterWarn: vi.fn(),
+    showOverviewMessage: vi.fn()
+}))
+const updaterEvents = mocks.createEmitter()
+
+vi.mock('electron', () => ({
+    app: {
+        get isPackaged() {
+            return mocks.packaged
+        },
+        getAppPath: () => mocks.directory,
+        getPath: () => mocks.directory
+    },
+    BrowserWindow: { getAllWindows: () => [] }
+}))
+vi.mock('electron-log', () => ({
+    default: { info: vi.fn(), warn: mocks.updaterWarn, error: vi.fn() }
+}))
+vi.mock('electron-updater', () => ({
+    default: {
+        autoUpdater: {
+            on: (event: string, listener: (...args: object[]) => void) =>
+                updaterEvents.on(event, listener),
+            checkForUpdates: mocks.check,
+            downloadUpdate: mocks.download,
+            quitAndInstall: mocks.quitAndInstall,
+            setFeedURL: vi.fn()
+        }
+    }
+}))
+vi.mock('@/shared/utils/log', () => ({
+    createStructuredLogger: () => ({
+        info: vi.fn(),
+        warn: mocks.warn,
+        error: vi.fn(),
+        verbose: vi.fn()
+    })
+}))
+vi.mock('@/electron/connector', () => ({ destroyConnector: mocks.destroyConnector }))
+vi.mock('@/electron/config/ui-config', () => ({ isFirstRun: () => false }))
+vi.mock('@/electron/window', () => ({ showOverviewMessage: mocks.showOverviewMessage }))
+vi.mock('@/electron/updater/update-notification', () => ({ notifyUpdateAvailable: vi.fn() }))
+vi.mock('@/electron/updater/mac-stage', () => ({
+    macStageHost: vi.fn(),
+    checkMacLocation: vi.fn()
+}))
+vi.mock('@/electron/updater/mac-install', () => ({
+    installMacUpdate: mocks.install,
+    workersReady: vi.fn()
+}))
+vi.mock('@/electron/updater/mac-download', () => ({
+    MacUpdateError: class extends Error {},
+    cleanOldMacDmgs: vi.fn(),
+    downloadMacRelease: mocks.download,
+    getMacUpdatesDir: vi.fn(),
+    macReleaseFrom: (info: { version: string }) => info,
+    verifiedCachedDmg: vi.fn()
+}))
+vi.mock('@/electron/updater/pending-update-store', () => ({
+    readPendingUpdateVersion: () => null,
+    writePendingUpdateVersion: vi.fn(),
+    clearPendingUpdate: vi.fn()
+}))
+vi.mock('@/electron/updater/mac-update-files', async importOriginal => ({
+    ...(await importOriginal<typeof import('@/electron/updater/mac-update-files')>()),
+    readUpdateRecord: mocks.readRecord,
+    markerMatches: mocks.markerMatches,
+    writeUpdateMarker: vi.fn()
+}))
+vi.mock('@/electron/service-bridge/broadcaster', () => ({ emitBridgePush: vi.fn() }))
+vi.mock('@/electron/service-bridge/node-info-poller', () => ({
+    startNodeInfoPoller: mocks.startPoller,
+    stopNodeInfoPoller: vi.fn()
+}))
+
+const VERSION = pkg.version
+const NEXT = '90071992547409931.0.0'
+const LATER = '90071992547409932.0.0'
+const supervisor = getModularSupervisor()
+const state = getModularBridgeState()
+const brokers: JsonRpcSubprocess[] = []
+const appCalls: Array<{ broker: JsonRpcSubprocess; params: JsonValue | undefined }> = []
+const calls: string[] = []
+let sendInfo: () => Promise<JsonValue>
+let prepareShutdown: () => Promise<JsonValue>
+let historyId = 0
+let nextEpoch = 0
+
+function deferred<T = JsonValue>() {
+    let resolve: (value: T) => void = () => {}
+    let reject: (error: Error) => void = () => {}
+    const promise = new Promise<T>((pass, fail) => {
+        resolve = pass
+        reject = fail
+    })
+    return { promise, resolve, reject }
+}
+
+async function drain(): Promise<void> {
+    for (let i = 0; i < 100; i++) await Promise.resolve()
+}
+
+function ready(): JsonRpcSubprocess {
+    supervisor.start()
+    const broker = brokers.at(-1)
+    if (!broker) throw new Error('Missing broker fixture')
+    announceReady(broker)
+    return broker
+}
+
+function announceReady(broker: JsonRpcSubprocess): void {
+    broker.emit('notification', {
+        source: 'broker',
+        method: 'app:ready',
+        epoch: `test-broker-${++nextEpoch}`,
+        seq: 1n
+    })
+}
+
+const peerApp = { version: '1.4.0' }
+const peerNode = {
+    hostUuid: 'version-peer',
+    identityVerification: 'verified',
+    name: 'version-peer',
+    ipAddress: '192.0.2.1',
+    port: 14318,
+    trusted: true,
+    app: peerApp
+}
+const otherPeerNode = { ...peerNode, hostUuid: 'second-version-peer' }
+const localNode = {
+    hostUuid: 'local-app-info',
+    identityVerification: 'local',
+    ipAddress: '192.0.2.2',
+    port: 14318,
+    app: peerApp
+}
+
+function emitVersionSnapshot(broker: JsonRpcSubprocess): void {
+    broker.emit('notification', {
+        source: 'broker',
+        method: 'discovery:nodes-changed',
+        params: { nodes: [peerNode, otherPeerNode, localNode] }
+    })
+}
+
+function emitProxyUpdate(broker: JsonRpcSubprocess): void {
+    broker.emit('notification', {
+        source: 'broker',
+        method: 'proxy:node/updated',
+        params: { id: peerNode.hostUuid, host: peerNode.name, ip: peerNode.ipAddress, port: 11434 }
+    })
+}
+
+function setPlatform(platform: NodeJS.Platform): void {
+    vi.stubGlobal(
+        'process',
+        Object.create(process, {
+            platform: { value: platform },
+            arch: { value: 'arm64' },
+            resourcesPath: { get: () => mocks.directory }
+        })
+    )
+}
+
+function emit(event: string, info: object = {}): void {
+    updaterEvents.emit(event, info)
+}
+
+function available(version = NEXT): void {
+    emit('update-available', { version })
+}
+
+function usableRecord(step: string, toVersion = NEXT): MacUpdateRecord {
+    const id = (++historyId).toString(16).padStart(16, '0')
+    return {
+        schema: 1,
+        id,
+        step,
+        reason: 'interrupted',
+        fromVersion: '0.0.0',
+        toVersion,
+        installedApp: '/Applications/PAIR.app',
+        stagedApp: `/Applications/.PAIR-update-${id}.app`,
+        requiredWorkers: []
+    }
+}
+
+// The updater has one periodic timer per process. Keep it alive across cases.
+beforeAll(() => {
+    vi.useFakeTimers()
+})
+afterAll(() => {
+    vi.useRealTimers()
+})
+
+beforeEach(async () => {
+    vi.stubGlobal('__PAIR_UPDATE_BASE_URL__', DEFAULT_UPDATE_BASE_URL)
+    setPlatform('linux')
+    mocks.destroyConnector.mockReset().mockResolvedValue(undefined)
+    mocks.quitAndInstall.mockReset()
+    mocks.startPoller.mockReset()
+    mocks.directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pair-app-info-'))
+    mocks.packaged = true
+    mocks.check.mockReset().mockResolvedValue(undefined)
+    mocks.download.mockReset().mockResolvedValue(undefined)
+    mocks.install.mockReset().mockResolvedValue(undefined)
+    mocks.readRecord.mockReset().mockReturnValue(null)
+    mocks.markerMatches.mockReset().mockReturnValue(false)
+    sendInfo = () => Promise.resolve({ ok: true })
+    prepareShutdown = () => Promise.resolve(null)
+    state.handleNotification({ source: 'broker', method: 'discovery:nodes-changed', params: [] })
+    state.handleNotification({
+        source: 'proxy',
+        method: 'node/removed',
+        params: { id: peerNode.hostUuid }
+    })
+    brokers.length = appCalls.length = calls.length = 0
+    vi.spyOn(JsonRpcSubprocess.prototype, 'start').mockImplementation(function (
+        this: JsonRpcSubprocess
+    ) {
+        brokers.push(this)
+    })
+    vi.spyOn(JsonRpcSubprocess.prototype, 'stop').mockResolvedValue(undefined)
+    vi.spyOn(JsonRpcSubprocess.prototype, 'call').mockImplementation(function (
+        this: JsonRpcSubprocess,
+        rpc: string,
+        params?: JsonValue
+    ) {
+        calls.push(rpc)
+        if (rpc === 'app:set-info') {
+            appCalls.push({ broker: this, params })
+            return sendInfo()
+        }
+        if (rpc === 'engine:prepare-shutdown') return prepareShutdown()
+        return Promise.resolve(undefined)
+    })
+    const binDir = path.join(mocks.directory, 'cli-bin')
+    fs.mkdirSync(binDir)
+    for (const binary of MODULAR_RUNTIME_BINARIES) {
+        fs.writeFileSync(
+            path.join(binDir, modularBinaryFileName(binary.baseName, currentPlatform())),
+            ''
+        )
+    }
+    updaterEvents.removeAllListeners()
+    initializeUpdater()
+    await downloadUpdate()
+    emit('update-downloaded', { version: VERSION })
+    emit('update-not-available', { version: VERSION })
+    await vi.advanceTimersByTimeAsync(5000)
+    vi.clearAllMocks()
+})
+
+afterEach(async () => {
+    await supervisor.stop()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    fs.rmSync(mocks.directory, { recursive: true, force: true })
+})
+
+it('reports idle, checking, available, not-available, downloading and downloaded', async () => {
+    appInfo.reportUpdaterStatus({
+        phase: 'idle',
+        currentVersion: VERSION,
+        latestVersion: null,
+        error: null,
+        downloadPercent: null
+    })
+    expect(appInfo.currentAppInfo()).toEqual({ version: VERSION })
+    emit('checking-for-update')
+    expect(getUpdateStatus().phase).toBe('checking')
+    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+    available()
+    expect(appInfo.currentAppInfo()).toEqual({ version: VERSION, latestVersion: NEXT })
+    const download = downloadUpdate()
+    expect(appInfo.currentAppInfo().updateStep).toBe('downloading')
+    await download
+    emit('update-downloaded', { version: NEXT })
+    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+    emit('update-not-available', { version: VERSION })
+    expect(appInfo.currentAppInfo()).toEqual({ version: VERSION, latestVersion: VERSION })
+})
+
+it('keeps latest after a failed check and leaves invalid latest versions out', async () => {
+    available()
+    mocks.check.mockRejectedValueOnce(new Error('check failed'))
+    await checkForUpdates()
+    expect(appInfo.currentAppInfo()).toEqual({ version: VERSION, latestVersion: NEXT })
+    available('2.0.0-preview')
+    expect(appInfo.currentAppInfo()).toEqual({ version: VERSION })
+})
+
+it('keeps a failed download across checks, clears on retry, and resends failure to a restarted broker', async () => {
+    ready()
+    await drain()
+    available()
+    mocks.download.mockRejectedValueOnce(new Error('download failure'))
+    await downloadUpdate()
+    expect(appInfo.currentAppInfo().updateStep).toBe('failed')
+    emit('checking-for-update')
+    expect(appInfo.currentAppInfo().updateStep).toBe('failed')
+    mocks.check.mockRejectedValueOnce(new Error('check failure'))
+    await checkForUpdates()
+    expect(appInfo.currentAppInfo()).toEqual({
+        version: VERSION,
+        latestVersion: NEXT,
+        updateStep: 'failed'
+    })
+    available(LATER)
+    expect(appInfo.currentAppInfo()).toEqual({
+        version: VERSION,
+        latestVersion: LATER,
+        updateStep: 'failed'
+    })
+    await drain()
+    await supervisor.stop()
+    const broker = ready()
+    await drain()
+    expect(appCalls.at(-1)).toEqual({ broker, params: appInfo.currentAppInfo() })
+    const retry = downloadUpdate()
+    expect(appInfo.currentAppInfo().updateStep).toBe('downloading')
+    await retry
+    emit('update-downloaded', { version: LATER })
+    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+})
+
+it('reports macOS download and install failures despite returning to available and downloaded', async () => {
+    setPlatform('darwin')
+    available(LATER)
+    mocks.download.mockRejectedValueOnce(new Error('download failure'))
+    await downloadUpdate()
+    expect(getUpdateStatus().phase).toBe('available')
+    expect(appInfo.currentAppInfo().updateStep).toBe('failed')
+    await downloadUpdate()
+    mocks.install.mockRejectedValueOnce(new Error('install failure'))
+    await quitAndInstallUpdate()
+    expect(getUpdateStatus().phase).toBe('downloaded')
+    expect(appInfo.currentAppInfo().updateStep).toBe('failed')
+    mocks.install.mockRejectedValueOnce(new Error('install failure'))
+    const retry = quitAndInstallUpdate()
+    expect(appInfo.currentAppInfo().updateStep).toBe('installing')
+    await retry
+})
+
+it.each(['undone', 'aborted', 'needs-attention'])(
+    'keeps terminal %s failure, not its target, after a successful check before the first send',
+    async step => {
+        setPlatform('darwin')
+        mocks.readRecord.mockReturnValue(usableRecord(step))
+        initializeUpdater()
+        ready()
+        expect(appCalls[0]?.params).toEqual({
+            version: VERSION,
+            latestVersion: VERSION,
+            updateStep: 'failed'
+        })
+        await drain()
+    }
+)
+
+it.each([
+    'already running',
+    'older target',
+    'unreadable',
+    'unfinished',
+    'confirmed',
+    'unpackaged',
+    'not macOS'
+])('does not report failure for %s history', scenario => {
+    if (scenario !== 'not macOS') setPlatform('darwin')
+    if (scenario === 'unpackaged') mocks.packaged = false
+    const step =
+        scenario === 'unfinished' ? 'prepared' : scenario === 'confirmed' ? 'confirmed' : 'undone'
+    const target =
+        scenario === 'already running' ? VERSION : scenario === 'older target' ? '0.0.0' : NEXT
+    mocks.readRecord.mockReturnValue(usableRecord(step, target))
+    if (scenario === 'unreadable')
+        mocks.readRecord.mockImplementation(() => {
+            throw new Error('unreadable')
+        })
+    initializeUpdater()
+    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+    if (scenario === 'unpackaged' || scenario === 'not macOS')
+        expect(mocks.readRecord).not.toHaveBeenCalled()
+})
+
+it('publishes a later terminal outcome even when its notice is acknowledged', async () => {
+    setPlatform('darwin')
+    const record = usableRecord('prepared')
+    mocks.readRecord.mockReturnValue(record)
+    ready()
+    reportUpdateOutcome()
+    await drain()
+    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+    mocks.readRecord.mockReturnValue({ ...record, step: 'undone' })
+    mocks.markerMatches.mockReturnValue(true)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(mocks.showOverviewMessage).not.toHaveBeenCalled()
+    expect(appCalls.at(-1)?.params).toEqual({
+        version: VERSION,
+        latestVersion: VERSION,
+        updateStep: 'failed'
+    })
+})
+
+it('sends before discovery startup, and sends exactly once for 100 progress events', async () => {
+    const broker = ready()
+    await drain()
+    expect(calls).toContain('discovery:subscribe')
+    expect(calls).toContain('app:set-info')
+    expect(calls.indexOf('app:set-info')).toBeLessThan(calls.indexOf('discovery:subscribe'))
+    available()
+    await drain()
+    appCalls.length = 0
+    const listener = vi.fn()
+    const unsubscribe = appInfo.onAppInfoChanged(listener)
+    try {
+        for (let percent = 0; percent < 100; percent++) emit('download-progress', { percent })
+        await drain()
+        expect(listener).toHaveBeenCalledExactlyOnceWith({
+            version: VERSION,
+            latestVersion: NEXT,
+            updateStep: 'downloading'
+        })
+    } finally {
+        unsubscribe()
+    }
+    expect(appCalls).toEqual([
+        { broker, params: { version: VERSION, latestVersion: NEXT, updateStep: 'downloading' } }
+    ])
+})
+
+it('coalesces in-flight changes and sends the newest record after the reply', async () => {
+    const pending = deferred()
+    sendInfo = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({ ok: true })
+    const broker = ready()
+    available()
+    available(LATER)
+    await drain()
+    expect(appCalls).toEqual([{ broker, params: { version: VERSION, latestVersion: VERSION } }])
+    expect(calls).toContain('discovery:subscribe')
+    pending.resolve({ ok: true })
+    await drain()
+    expect(appCalls).toHaveLength(2)
+    expect(appCalls.at(-1)?.params).toEqual({ version: VERSION, latestVersion: LATER })
+})
+
+it('does not resend equal values when an in-flight change is superseded', async () => {
+    const pending = deferred()
+    sendInfo = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({ ok: true })
+    ready()
+    available()
+    emit('update-not-available', { version: VERSION })
+    pending.resolve({ ok: true })
+    await drain()
+    expect(appCalls).toHaveLength(1)
+})
+
+it('resends the last accepted value if a different in-flight write has an uncertain outcome', async () => {
+    const pending = deferred()
+    sendInfo = vi
+        .fn()
+        .mockResolvedValueOnce({ ok: true })
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValue({ ok: true })
+    const broker = ready()
+    await drain()
+    available()
+    emit('update-not-available', { version: VERSION })
+    pending.reject(new Error('write timed out'))
+    await drain()
+    expect(appCalls).toEqual([
+        { broker, params: { version: VERSION, latestVersion: VERSION } },
+        { broker, params: { version: VERSION, latestVersion: NEXT } },
+        { broker, params: { version: VERSION, latestVersion: VERSION } }
+    ])
+})
+
+it('resends an unchanged record after restart and keeps just one listener through three restarts', async () => {
+    const active = new Set<(info: ReturnType<typeof appInfo.currentAppInfo>) => void>()
+    const subscribe = appInfo.onAppInfoChanged
+    vi.spyOn(appInfo, 'onAppInfoChanged').mockImplementation(listener => {
+        active.add(listener)
+        const remove = subscribe(listener)
+        return () => {
+            remove()
+            active.delete(listener)
+        }
+    })
+    const first = ready()
+    await drain()
+    expect(active.size).toBe(1)
+    const params = appCalls[0]?.params
+    expect(appCalls).toEqual([{ broker: first, params }])
+    for (let restart = 0; restart < 3; restart++) {
+        await supervisor.stop()
+        expect(active.size).toBe(0)
+        const broker = ready()
+        await drain()
+        expect(active.size).toBe(1)
+        expect(appCalls).toHaveLength(restart + 2)
+        expect(appCalls.at(-1)).toEqual({ broker, params })
+    }
+})
+
+it('isolates completions from a broker that exits mid-send', async () => {
+    const old = deferred()
+    sendInfo = vi.fn().mockReturnValueOnce(old.promise).mockResolvedValue({ ok: true })
+    const first = ready()
+    await drain()
+    first.emit('exit', { source: 'broker', code: 1 })
+    available()
+    const broker = ready()
+    await drain()
+    expect(appCalls).toEqual([
+        { broker: first, params: { version: VERSION, latestVersion: VERSION } },
+        { broker, params: { version: VERSION, latestVersion: NEXT } }
+    ])
+    old.resolve({ ok: true })
+    await drain()
+    emit('update-not-available', { version: VERSION })
+    await drain()
+    expect(appCalls).toHaveLength(3)
+    expect(appCalls.at(-1)).toEqual({
+        broker,
+        params: { version: VERSION, latestVersion: VERSION }
+    })
+})
+
+it.each(['refused', 'rejected'])(
+    'logs a %s send without its contents and waits for a change',
+    async scenario => {
+        available(NEXT)
+        sendInfo =
+            scenario === 'refused'
+                ? () => Promise.resolve({ ok: false, detail: NEXT })
+                : () => Promise.reject(new Error(NEXT))
+        ready()
+        await drain()
+        expect(supervisor.ready).toBe(true)
+        expect(calls).toContain('discovery:subscribe')
+        expect(appCalls).toHaveLength(1)
+        expect(mocks.warn).toHaveBeenCalledWith(
+            expect.objectContaining({ message: expect.stringContaining('app info') })
+        )
+        expect(JSON.stringify(mocks.warn.mock.calls)).not.toContain(NEXT)
+        sendInfo = () => Promise.resolve({ ok: true })
+        available(LATER)
+        await drain()
+        expect(appCalls).toHaveLength(2)
+        expect(appCalls.at(-1)?.params).toEqual({ version: VERSION, latestVersion: LATER })
+    }
+)
+
+it('compares decimal version components without precision loss', () => {
+    expect(compareAppVersions(NEXT, LATER)).toBeLessThan(0)
+    expect(compareAppVersions('1.10.0', '1.2.5')).toBeGreaterThan(0)
+    expect(compareAppVersions(NEXT, NEXT)).toBe(0)
+})
+
+it('does not send an invalid running version and logs the problem only once', async () => {
+    vi.spyOn(appInfo, 'currentAppInfo').mockReturnValue({ version: '1.3.1-dev' })
+    ready()
+    await drain()
+    await supervisor.stop()
+    ready()
+    await drain()
+    expect(appCalls).toEqual([])
+    const warnings = mocks.warn.mock.calls.filter(([entry]) =>
+        entry.message.includes('invalid running version')
+    )
+    expect(warnings).toHaveLength(1)
+    expect(JSON.stringify(warnings)).not.toContain('1.3.1-dev')
+})
+
+it('pushes the broker-local row on an app change before resolving self identity', async () => {
+    expect(state.getSelfId()).toBeNull()
+    emitVersionSnapshot(ready())
+    await drain()
+    vi.mocked(emitBridgePush).mockClear()
+    available()
+    expect(emitBridgePush).toHaveBeenCalledWith(
+        'nodes:upsert',
+        expect.objectContaining({
+            id: 'local-app-info',
+            app: { version: VERSION, latestVersion: NEXT }
+        })
+    )
+    expect(state.getSelfId()).toBeNull()
+})
+
+it.each(['exit', 'stop'])(
+    'clears remote reports on broker %s and waits for fresh proof',
+    async ending => {
+        const first = ready()
+        emitVersionSnapshot(first)
+        await drain()
+        const { [peerNode.hostUuid]: before } = state.getNodesInitial().nodes
+        expect(before).toMatchObject({ port: 14318, app: peerApp })
+        const cleared = { ...before, app: undefined }
+        const other = state.getNodesInitial().nodes[otherPeerNode.hostUuid]
+        expect(other.app).toEqual(peerApp)
+        const otherCleared = { ...other, app: undefined }
+        vi.mocked(emitBridgePush).mockClear()
+
+        const shutdown = deferred()
+        if (ending === 'stop') prepareShutdown = () => shutdown.promise
+        const stopping = ending === 'stop' ? supervisor.stop() : undefined
+        if (ending === 'exit') first.emit('exit', { source: 'broker', code: 1 })
+        try {
+            expect(state.getNodesInitial().nodes[peerNode.hostUuid]).toEqual(cleared)
+            expect(emitBridgePush).toHaveBeenCalledWith('nodes:upsert', cleared)
+            expect(state.getNodesInitial().nodes[otherPeerNode.hostUuid]).toEqual(otherCleared)
+            expect(emitBridgePush).toHaveBeenCalledWith('nodes:upsert', otherCleared)
+            expect(state.getNodesInitial().nodes[localNode.hostUuid].app).toEqual(
+                appInfo.currentAppInfo()
+            )
+            expect(
+                vi
+                    .mocked(emitBridgePush)
+                    .mock.calls.filter(([channel]) => channel === 'nodes:upsert')
+            ).toHaveLength(2)
+            emitVersionSnapshot(first)
+            expect(state.getNodesInitial().nodes[peerNode.hostUuid].app).toBeUndefined()
+        } finally {
+            shutdown.resolve(null)
+            await stopping
+        }
+        const second = ready()
+        emitVersionSnapshot(first)
+        emitProxyUpdate(second)
+        expect(state.getNodesInitial().nodes[peerNode.hostUuid]).toMatchObject({ port: 11434 })
+        expect(state.getNodesInitial().nodes[peerNode.hostUuid].app).toBeUndefined()
+        emitVersionSnapshot(second)
+        expect(state.getNodesInitial().nodes[peerNode.hostUuid].app).toEqual(peerApp)
+        await drain()
+    }
+)
+
+it('retires the subscriber and peer record when startup fails after the broker comes up', async () => {
+    mocks.startPoller.mockImplementationOnce(() => {
+        const child = brokers.at(-1)
+        if (!child) throw new Error('Missing broker fixture')
+        announceReady(child)
+        emitVersionSnapshot(child)
+        throw new Error('Startup failed after spawning broker')
+    })
+    expect(() => supervisor.start()).toThrow('Startup failed after spawning broker')
+    const first = brokers.at(-1)
+    if (!first) throw new Error('Missing abandoned broker fixture')
+    expect(state.getNodesInitial().nodes[peerNode.hostUuid].app).toBeUndefined()
+    emitVersionSnapshot(first)
+    expect(state.getNodesInitial().nodes[peerNode.hostUuid].app).toBeUndefined()
+    available()
+    await drain()
+    expect(appCalls).toHaveLength(1)
+    expect(JsonRpcSubprocess.prototype.stop).toHaveBeenCalledTimes(1)
+    const second = ready()
+    await drain()
+    expect(appCalls.at(-1)).toEqual({ broker: second, params: appInfo.currentAppInfo() })
+    emitVersionSnapshot(second)
+    expect(state.getNodesInitial().nodes[peerNode.hostUuid].app).toEqual(peerApp)
+})
+
+it('continues a download past a throwing app-info listener', async () => {
+    available()
+    const listener = vi.fn()
+    const removeBroken = appInfo.onAppInfoChanged(() => {
+        throw new Error('private listener error')
+    })
+    const removeListener = appInfo.onAppInfoChanged(listener)
+    try {
+        await downloadUpdate()
+        expect(listener).toHaveBeenCalledExactlyOnceWith(appInfo.currentAppInfo())
+        expect(mocks.download).toHaveBeenCalledTimes(1)
+        expect(mocks.updaterWarn).toHaveBeenCalledExactlyOnceWith(
+            '[updater] App info listener failed'
+        )
+    } finally {
+        removeBroken()
+        removeListener()
+    }
+})
+
+it('sends the broker record and starts the download even when the local upsert throws', async () => {
+    const child = ready()
+    emitVersionSnapshot(child)
+    available()
+    await drain()
+    vi.mocked(emitBridgePush).mockImplementationOnce(() => {
+        throw new Error('private IPC error')
+    })
+    await downloadUpdate()
+    await drain()
+    expect(mocks.download).toHaveBeenCalledTimes(1)
+    expect(appCalls.at(-1)).toEqual({
+        broker: child,
+        params: { version: VERSION, latestVersion: NEXT, updateStep: 'downloading' }
+    })
+    expect(mocks.warn).toHaveBeenCalledExactlyOnceWith({
+        sublevel: 'broker',
+        message: 'Could not refresh a local app info row'
+    })
+})
+
+it('shows the timed recovery notice and notifies other observers even when observers throw', async () => {
+    setPlatform('darwin')
+    const record = usableRecord('prepared')
+    mocks.readRecord.mockReturnValue(record)
+    const removeBroken = appInfo.onAppInfoChanged(() => {
+        throw new Error('private recovery error')
+    })
+    const child = ready()
+    emitVersionSnapshot(child)
+    reportUpdateOutcome()
+    await drain()
+    vi.mocked(emitBridgePush).mockImplementationOnce(() => {
+        throw new Error('private IPC error')
+    })
+    try {
+        mocks.readRecord.mockReturnValue({ ...record, step: 'undone' })
+        await vi.advanceTimersByTimeAsync(1000)
+        expect(mocks.showOverviewMessage).toHaveBeenCalledWith(
+            expect.objectContaining({ id: `app-update:${record.id}` }),
+            expect.any(Function)
+        )
+        expect(appCalls.at(-1)).toEqual({
+            broker: child,
+            params: { version: VERSION, latestVersion: VERSION, updateStep: 'failed' }
+        })
+        expect(mocks.updaterWarn).toHaveBeenCalledExactlyOnceWith(
+            '[updater] App info listener failed'
+        )
+        expect(mocks.warn).toHaveBeenCalledExactlyOnceWith({
+            sublevel: 'broker',
+            message: 'Could not refresh a local app info row'
+        })
+    } finally {
+        removeBroken()
+    }
+})
+
+it.each<NodeJS.Platform>(['win32', 'linux'])(
+    'keeps %s downloaded through a six-hour tick and a no-op quit, but reports a refusal',
+    async platform => {
+        setPlatform(platform)
+        available()
+        emit('update-downloaded', { version: NEXT })
+        mocks.check.mockImplementation(async () => {
+            emit('checking-for-update')
+        })
+        const observedSteps = vi.fn()
+        const unsubscribe = appInfo.onAppInfoChanged(observedSteps)
+        const shutdown = deferred<void>()
+        mocks.destroyConnector.mockReturnValueOnce(shutdown.promise)
+        const install = quitAndInstallUpdate()
+        const duringShutdown = getUpdateStatus().phase
+        await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1000)
+        const afterTick = getUpdateStatus().phase
+        shutdown.resolve(undefined)
+        await install
+        try {
+            expect(duringShutdown).toBe('downloaded')
+            expect(afterTick).toBe('downloaded')
+            expect(mocks.check).not.toHaveBeenCalled()
+            expect(mocks.quitAndInstall).toHaveBeenCalledTimes(1)
+            expect(getUpdateStatus().phase).toBe('downloaded')
+            expect(observedSteps).not.toHaveBeenCalled()
+            mocks.quitAndInstall.mockImplementationOnce(() => emit('error', new Error('refused')))
+            await quitAndInstallUpdate()
+            expect(appInfo.currentAppInfo().updateStep).toBe('failed')
+            expect(observedSteps).toHaveBeenCalledExactlyOnceWith(appInfo.currentAppInfo())
+            await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1000)
+            expect(mocks.check).toHaveBeenCalledTimes(1)
+            expect(getUpdateStatus().phase).toBe('checking')
+            emit('update-downloaded', { version: NEXT })
+            expect(appInfo.currentAppInfo().updateStep).toBe('failed')
+            observedSteps.mockClear()
+            await quitAndInstallUpdate()
+            expect(getUpdateStatus().phase).toBe('downloaded')
+            expect(observedSteps).toHaveBeenCalledExactlyOnceWith({
+                version: VERSION,
+                latestVersion: NEXT
+            })
+        } finally {
+            unsubscribe()
+        }
+    }
+)

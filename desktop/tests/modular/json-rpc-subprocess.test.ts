@@ -49,6 +49,42 @@ function isJsonObject(value: JsonValue | undefined): value is Record<string, Jso
     return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+it('delivers app:set-info frames without putting their request or reply bodies in the service log', async () => {
+    const fakeBroker = `
+const readline = require('readline').createInterface({ input: process.stdin })
+readline.on('line', line => {
+  const frame = JSON.parse(line)
+  if (frame.method === 'app:set-info') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: frame.method, params: frame.params, epoch: 'fake-epoch', seq: 1 }) + '\\n')
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { ok: false, detail: frame.params } }) + '\\n')
+  } else if (frame.method === 'public-control') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: 'public-control' }) + '\\n')
+  } else {
+    process.exit(0)
+  }
+})
+`
+    const rpc = new JsonRpcSubprocess('broker', process.execPath)
+    const logs: string[] = []
+    const notices: (JsonValue | undefined)[] = []
+    rpc.on('log', entry => logs.push(entry.text))
+    rpc.on('notification', notice => notices.push(notice.params))
+    rpc.start(['-e', fakeBroker])
+    try {
+        const params = { version: '87654.3.21', latestVersion: '87654.3.22', updateStep: 'failed' }
+        await expect(rpc.call('app:set-info', params)).resolves.toEqual({
+            ok: false,
+            detail: params
+        })
+        expect(notices).toEqual([params])
+        await expect(rpc.call('public-control')).resolves.toBe('public-control')
+        expect(logs.join('\n')).toContain('public-control')
+        expect(logs.join('\n')).not.toMatch(/87654\.3\.|latestVersion|updateStep|"detail"/)
+    } finally {
+        await rpc.stop()
+    }
+})
+
 describe('JsonRpcSubprocess.sendWithResponse', () => {
     it('retains numeric error codes and response-error identity without changing the message', async () => {
         const rpc = new JsonRpcSubprocess('fake', process.execPath)

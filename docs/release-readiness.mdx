@@ -13,6 +13,34 @@ firewall setup, updates and rollback are in scope; Developer ID signing,
 notarization and new platforms are not. Evidence below applies only to the
 stated build and scenario.
 
+## Unreleased: Paired node versions
+
+Each online paired computer's row shows its PAIR version and, where known,
+whether that version is current. See
+[Paired Node Versions](architecture.mdx#paired-node-versions). This is not in any
+published release.
+
+Tested:
+
+- Go tests in the Linux and macOS guests.
+- A cross-process test with two real brokers.
+- The packaged app in a macOS VM with **simulated** paired computers. Row texts and
+  layout were checked at window widths from 420 to 1100.
+- Two copies of the packaged app in one macOS VM, paired with a PIN over loopback.
+  The viewing copy had its own home folder and wrappers that moved four services
+  to other ports. It showed the other copy's version, then **Update available**,
+  **Updating** and **Update failed** as a local test feed offered an update and
+  broke off its download. After the other copy quit, its version line was gone.
+- The released 1.3.1 app started in place of that other copy, with the same data.
+  Its row showed **Unknown version, update manually**.
+
+Not tested:
+
+- Two real Macs, or two computers with separate network addresses.
+- Both directions between two app copies. Only one copy could use the standard
+  port, so only that copy's version was read.
+- A completed update as seen from a paired computer.
+
 ## Unreleased: Safe App Install on macOS
 
 The installer was tested in an Apple Silicon VM running macOS 27.3.1, with ad

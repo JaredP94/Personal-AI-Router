@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"time"
 
@@ -539,6 +540,19 @@ func manualToEnriched(s manualNodeStatus) EnrichedNode {
 	return en
 }
 
+// manualAppOnlyChange compares the same alias's consecutive status records.
+// The worker does not consider telemetry age alone a change, either.
+func manualAppOnlyChange(prior, next manualNodeStatus) bool {
+	if prior.PeerMetadata == nil || next.PeerMetadata == nil || reflect.DeepEqual(prior.PeerMetadata.App, next.PeerMetadata.App) {
+		return false
+	}
+	a, b := *prior.PeerMetadata, *next.PeerMetadata
+	a.App, b.App = nil, nil
+	prior.PeerMetadata, next.PeerMetadata = &a, &b
+	prior.MSSince = next.MSSince
+	return reflect.DeepEqual(prior, next)
+}
+
 func (b *Broker) annotateManualTrust(en *EnrichedNode, s manualNodeStatus) {
 	if b.mesh == nil {
 		return
@@ -552,6 +566,9 @@ func (b *Broker) annotateManualTrust(en *EnrichedNode, s manualNodeStatus) {
 	if en.Trusted {
 		en.Clustered = true
 		en.IdentityVerification = "verified"
+		if s.HostUUID != b.nodeID {
+			en.App = noderec.ValidAppInfo(s.PeerMetadata.App)
+		}
 	}
 }
 
@@ -561,7 +578,18 @@ func (b *Broker) manualToDirectoryNode(s manualNodeStatus, key string) noderec.D
 		for service, port := range s.PeerMetadata.Services {
 			services[service] = noderec.ServiceStatus{Port: port}
 		}
-		return noderec.DirectoryNode{HostUUID: s.HostUUID, Name: s.PeerMetadata.Name, IP: s.Address, IPs: []string{s.Address}, ClusterUUID: s.ClusterUUID, Trusted: true, IdentityVerification: "verified", PeerRecordID: s.PeerRecordID, Services: services, GPUs: s.GPUs, CPU: s.CPU, Memory: s.Memory, Models: s.Models, ModelsByEngine: s.ModelsByEngine, LoadedByEngine: s.LoadedByEngine, DownloadedByEngine: s.DownloadedByEngine, DownloadErrorsByEngine: s.DownloadErrorsByEngine, EngineNative: s.EngineNative, LastSeen: time.Now().Unix()}
+		var app *noderec.AppInfo
+		if s.HostUUID != b.nodeID {
+			app = noderec.ValidAppInfo(s.PeerMetadata.App)
+		}
+		return noderec.DirectoryNode{
+			HostUUID: s.HostUUID, Name: s.PeerMetadata.Name, IP: s.Address, IPs: []string{s.Address},
+			ClusterUUID: s.ClusterUUID, Trusted: true, IdentityVerification: "verified", PeerRecordID: s.PeerRecordID,
+			Services: services, GPUs: s.GPUs, CPU: s.CPU, Memory: s.Memory,
+			Models: s.Models, ModelsByEngine: s.ModelsByEngine, LoadedByEngine: s.LoadedByEngine,
+			DownloadedByEngine: s.DownloadedByEngine, DownloadErrorsByEngine: s.DownloadErrorsByEngine,
+			EngineNative: s.EngineNative, App: app, LastSeen: time.Now().Unix(),
+		}
 	}
 	hostUUID := s.HostUUID
 	if hostUUID == "" {
