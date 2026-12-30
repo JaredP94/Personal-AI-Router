@@ -466,6 +466,21 @@ func TestUpdateRunOffline(t *testing.T) {
 			h.expect("peer-a=failed/timed-out finished")
 		})
 	})
+	for name, back := range map[string]struct{ version, step, want string }{
+		"updated":        {"1.5.0", "", "peer-a=updated finished"},
+		"old and failed": {"1.4.0", "failed", "peer-a=failed/stopped finished"},
+	} {
+		t.Run("away for the install, back "+name, func(t *testing.T) {
+			runInBubble(t, func(t *testing.T, h *runHarness) {
+				h.run("peer-a")
+				h.report("peer-a", "1.4.0", "downloading", h.id("peer-a"), "")
+				h.offline("peer-a")
+				h.after(9 * time.Minute)
+				h.report("peer-a", back.version, back.step, h.id("peer-a"), "stopped")
+				h.expect(back.want)
+			})
+		})
+	}
 	t.Run("when its turn comes", func(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a", "peer-b", "local-node")
