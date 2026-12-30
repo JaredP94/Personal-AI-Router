@@ -30,4 +30,6 @@ export interface NodeItem extends NodeRecordIdentity {
      */
     engineNative?: EngineNativeView
     app?: NodeAppInfo
+    /** The broker confirmed a current verified remote source without an app record. */
+    appUnreported?: boolean
 }

@@ -130,10 +130,87 @@ it('does not let proxy events retain or resurrect a withdrawn broker report', ()
     expect(state.getNodesInitial().nodes.peer.app).toBeUndefined()
 })
 
-it('uses this app’s own record for self and ignores a local wire record', () => {
+it.each<JsonValue>([false, null, 'true', 1, [true], { value: true }])(
+    'ignores a non-literal appUnreported value %j',
+    value => {
+        snapshot({ ...peer, appUnreported: value })
+        expect(state.getNodesInitial().nodes.peer).toMatchObject({ name: peer.name })
+        expect(state.getNodesInitial().nodes.peer.appUnreported).toBeUndefined()
+    }
+)
+
+it('ignores the unreported signal when a record is present or the row is not verified', () => {
+    snapshot(
+        { ...peer, app, appUnreported: true },
+        {
+            ...peer,
+            appUnreported: true,
+            identityVerification: 'unverified',
+            peerRecordId: 'preview:peer'
+        },
+        {
+            ...peer,
+            appUnreported: true,
+            identityVerification: 'manual',
+            peerRecordId: 'manual:peer'
+        },
+        { ...peer, appUnreported: true, identityVerification: 'local', hostUuid: 'self' }
+    )
+    const nodes = state.getNodesInitial().nodes
+    expect(nodes.peer.app).toEqual(app)
+    for (const id of ['peer', 'preview:peer', 'manual:peer', 'self']) {
+        expect(nodes[id].appUnreported).toBeUndefined()
+    }
+})
+
+it('pushes changes to the unreported signal without pushing duplicate values', () => {
+    snapshot(peer)
+    vi.mocked(emitBridgePush).mockClear()
+    snapshot({ ...peer, appUnreported: true })
+    expect(emitBridgePush).toHaveBeenCalledWith(
+        'nodes:upsert',
+        expect.objectContaining({ appUnreported: true })
+    )
+    vi.mocked(emitBridgePush).mockClear()
+    snapshot({ ...peer, appUnreported: true })
+    expect(emitBridgePush).not.toHaveBeenCalled()
+    snapshot(peer)
+    expect(emitBridgePush).toHaveBeenCalledWith(
+        'nodes:upsert',
+        expect.not.objectContaining({ appUnreported: true })
+    )
+})
+
+it('preserves the unreported signal across proxy events until the broker projection drops it', () => {
+    snapshot({ ...peer, appUnreported: true })
+    proxy()
+    expect(state.getNodesInitial().nodes.peer).toMatchObject({ port: 11434, appUnreported: true })
+    snapshot(peer)
+    proxy(11435)
+    const node = state.getNodesInitial().nodes.peer
+    expect(node.port).toBe(11435)
+    expect(node.appUnreported).toBeUndefined()
+})
+
+it('clears the unreported signal at the end of a broker lifetime', () => {
+    snapshot({ ...peer, appUnreported: true })
+    expect(state.getNodesInitial().nodes.peer).toHaveProperty('appUnreported', true)
+    const cleared = state.clearBrokerAppInfo()
+    expect(cleared.map(node => node.id)).toEqual([peer.hostUuid])
+    expect(cleared[0].appUnreported).toBeUndefined()
+    proxy()
+    const node = state.getNodesInitial().nodes.peer
+    expect(node.port).toBe(11434)
+    expect(node.appUnreported).toBeUndefined()
+})
+
+it('uses this app’s own record for self and ignores a local wire record or signal', () => {
     snapshot({ ...peer, app, identityVerification: 'local', hostUuid: 'self' })
     expect(state.getSelfId()).toBeNull()
     expect(state.getNodesInitial().nodes.self.app).toEqual(currentAppInfo())
     state.setSelfId('self')
-    expect(state.getNodesInitial().nodes.self.app).toEqual(currentAppInfo())
+    snapshot({ ...peer, appUnreported: true, hostUuid: 'self' })
+    const self = state.getNodesInitial().nodes.self
+    expect(self.app).toEqual(currentAppInfo())
+    expect(self.appUnreported).toBeUndefined()
 })
