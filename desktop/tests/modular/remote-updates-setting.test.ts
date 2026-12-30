@@ -14,8 +14,10 @@ const BODY =
     'Any paired node can restart PAIR on this Mac into the latest published release. Engines stop during the restart.'
 const SAVE_FAILED = "PAIR couldn't save this setting."
 
+type Stored = { allowed: boolean | null } | null
+
 async function render(
-    stored: boolean | null,
+    stored: Stored,
     save: (next: boolean) => Promise<boolean | null> = async next => next,
     platform = 'MacOS'
 ) {
@@ -39,6 +41,7 @@ async function render(
         container,
         setRemoteAllowed,
         checked: () => toggle()?.checked,
+        disabled: () => toggle()?.disabled,
         offered: () => toggle() !== null,
         click: () => act(async () => toggle()?.click()),
         close: () => {
@@ -51,7 +54,7 @@ async function render(
 afterEach(() => vi.unstubAllGlobals())
 
 it('shows the switch with its text, off by default', async () => {
-    const card = await render(false)
+    const card = await render({ allowed: false })
     expect(card.checked()).toBe(false)
     expect(card.container.textContent).toContain(TITLE)
     expect(card.container.textContent?.replace(/\s+/g, ' ')).toContain(BODY)
@@ -60,7 +63,7 @@ it('shows the switch with its text, off by default', async () => {
 
 it.each([
     { where: 'a Mac that cannot take requests', stored: null, platform: 'MacOS' },
-    { where: 'another platform', stored: false, platform: 'Windows' }
+    { where: 'another platform', stored: { allowed: false }, platform: 'Windows' }
 ])('shows no switch on $where', async ({ stored, platform }) => {
     const card = await render(stored, undefined, platform)
     expect(card.offered()).toBe(false)
@@ -68,8 +71,15 @@ it.each([
     card.close()
 })
 
+it('is off and disabled while the saved value is unread', async () => {
+    const card = await render({ allowed: null })
+    expect(card.checked()).toBe(false)
+    expect(card.disabled()).toBe(true)
+    card.close()
+})
+
 it('saves the new position', async () => {
-    const card = await render(false)
+    const card = await render({ allowed: false })
     await card.click()
     expect(card.setRemoteAllowed).toHaveBeenCalledExactlyOnceWith(true)
     expect(card.checked()).toBe(true)
@@ -78,18 +88,20 @@ it('saves the new position', async () => {
 })
 
 it.each([
-    { how: 'the old value is still saved', save: async () => false },
-    { how: 'what is saved cannot be read', save: async () => null },
+    { how: 'the old value is still saved', save: async () => false, disabled: false },
+    { how: 'what is saved cannot be read', save: async () => null, disabled: true },
     {
         how: 'the call rejects',
+        disabled: true,
         save: async (): Promise<boolean> => {
             throw new Error('no broker')
         }
     }
-])('returns to its old position when saving fails and $how', async ({ save }) => {
-    const card = await render(false, save)
+])('returns to its old position when saving fails and $how', async ({ save, disabled }) => {
+    const card = await render({ allowed: false }, save)
     await card.click()
     expect(card.checked()).toBe(false)
+    expect(card.disabled()).toBe(disabled)
     expect(card.container.textContent).toContain(SAVE_FAILED)
     card.close()
 })

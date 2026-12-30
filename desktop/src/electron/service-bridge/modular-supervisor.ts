@@ -1242,8 +1242,13 @@ class ModularSupervisor {
     }
 
     async remoteUpdatesAllowed(): Promise<boolean> {
+        return (await this.remoteUpdatesSetting()) === true
+    }
+
+    /** null while the saved value can't be read. */
+    async remoteUpdatesSetting(): Promise<boolean | null> {
         if (this.remoteUpdatesValue === null) await this.readRemoteUpdatesSetting()
-        return this.remoteUpdatesValue === true
+        return this.remoteUpdatesValue
     }
 
     /** Returns what is saved afterwards: a save can succeed after its call timed out. */

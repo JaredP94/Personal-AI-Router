@@ -933,3 +933,75 @@ it('leaves a cancelled download available, with no failure', async () => {
     expect(getUpdateStatus()).toMatchObject({ phase: 'available', error: null })
     expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
 })
+
+it('keeps installing through the startup check while the record is unconfirmed', () => {
+    setPlatform('darwin')
+    appInfo.reportMacUpdateEnd(usableRecord('prepared'), REQUEST)
+    emit('checking-for-update')
+    emit('update-not-available', { version: VERSION })
+    expect(appInfo.currentAppInfo()).toMatchObject({
+        updateStep: 'installing',
+        requestId: REQUEST
+    })
+})
+
+function brokerSettings(handle: (rpc: string) => Promise<JsonValue>): void {
+    vi.mocked(JsonRpcSubprocess.prototype.call).mockImplementation(function (
+        this: JsonRpcSubprocess,
+        rpc: string
+    ) {
+        calls.push(rpc)
+        return rpc.startsWith('settings/') ? handle(rpc) : Promise.resolve({ ok: true })
+    })
+}
+
+function setInstalledMac(): void {
+    setPlatform('darwin')
+    vi.spyOn(process, 'execPath', 'get').mockReturnValue(
+        '/Applications/PAIR.app/Contents/MacOS/PAIR'
+    )
+}
+
+it.each([
+    { saved: true, where: 'an installed Mac', installed: true, published: true },
+    { saved: false, where: 'an installed Mac', installed: true, published: undefined },
+    { saved: true, where: 'Linux', installed: false, published: undefined }
+])('reads a saved $saved on connecting on $where', async ({ saved, installed, published }) => {
+    if (installed) setInstalledMac()
+    brokerSettings(async () => ({ value: saved }))
+    ready()
+    await drain()
+    expect(calls).toContain('settings/get-remote-app-updates')
+    expect(appInfo.currentAppInfo().remoteUpdates).toBe(published)
+})
+
+it('reads what is saved when the save call fails', async () => {
+    setInstalledMac()
+    let saved = false
+    brokerSettings(async rpc => {
+        if (rpc === 'settings/get-remote-app-updates') return { value: saved }
+        saved = true
+        throw new Error('timed out')
+    })
+    ready()
+    await drain()
+    await expect(supervisor.setRemoteUpdatesSetting(true)).resolves.toBe(true)
+    expect(appInfo.currentAppInfo().remoteUpdates).toBe(true)
+})
+
+it('has no value, and takes no requests, while the setting cannot be read', async () => {
+    setInstalledMac()
+    let readable = false
+    brokerSettings(async () => {
+        if (!readable) throw new Error('no settings worker')
+        return { value: true }
+    })
+    ready()
+    await drain()
+    await expect(supervisor.remoteUpdatesSetting()).resolves.toBeNull()
+    await expect(supervisor.remoteUpdatesAllowed()).resolves.toBe(false)
+    expect(appInfo.currentAppInfo().remoteUpdates).toBeUndefined()
+    readable = true
+    await expect(supervisor.remoteUpdatesSetting()).resolves.toBe(true)
+    expect(appInfo.currentAppInfo().remoteUpdates).toBe(true)
+})

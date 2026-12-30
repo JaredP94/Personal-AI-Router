@@ -28,7 +28,9 @@ export function registerUpdateIpc(): void {
 
     // null: this computer can't take update requests, so there is no setting to show.
     safeHandle('update:get-remote-allowed', async () =>
-        canAcceptRemoteUpdates() ? getModularSupervisor().remoteUpdatesAllowed() : null
+        canAcceptRemoteUpdates()
+            ? { allowed: await getModularSupervisor().remoteUpdatesSetting() }
+            : null
     )
 
     safeHandle('update:set-remote-allowed', async (_event, allowed) =>

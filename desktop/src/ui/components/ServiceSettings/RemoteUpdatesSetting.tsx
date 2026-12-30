@@ -9,34 +9,34 @@ const TITLE = 'Allow paired nodes to update PAIR'
 const SAVE_FAILED = "PAIR couldn't save this setting."
 
 export default function RemoteUpdatesSetting() {
-    // null: not offered on this computer, or not read yet.
-    const [allowed, setAllowed] = useState<boolean | null>(null)
+    // null: not offered on this computer. allowed is null while the saved value is unread.
+    const [setting, setSetting] = useState<{ allowed: boolean | null } | null>(null)
     const [saving, setSaving] = useState(false)
     const [failed, setFailed] = useState(false)
 
     useEffect(() => {
         window.windowApi.update
             .getRemoteAllowed()
-            .then(setAllowed)
+            .then(setSetting)
             .catch(() => {})
     }, [])
 
     const save = useCallback(async (next: boolean) => {
         setSaving(true)
         setFailed(false)
-        setAllowed(next)
+        setSetting({ allowed: next })
         let saved: boolean | null = null
         try {
             saved = await window.windowApi.update.setRemoteAllowed(next)
         } catch {
             // Unsaved, below.
         }
-        setAllowed(saved ?? !next)
+        setSetting({ allowed: saved })
         setFailed(saved !== next)
         setSaving(false)
     }, [])
 
-    if (allowed === null) return null
+    if (setting === null) return null
 
     return (
         <Stack gap="3">
@@ -51,8 +51,8 @@ export default function RemoteUpdatesSetting() {
                 </Stack>
                 <Switch
                     size="small"
-                    checked={allowed}
-                    disabled={saving}
+                    checked={setting.allowed === true}
+                    disabled={saving || setting.allowed === null}
                     onCheckedChange={next => void save(next)}
                     aria-label={TITLE}
                 />

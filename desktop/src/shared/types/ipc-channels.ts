@@ -145,7 +145,10 @@ export interface IpcChannelMap {
     'update:download': { request: void; response: void }
     'update:install': { request: void; response: void }
     // Whether paired nodes may update PAIR here; null while it cannot be read.
-    'update:get-remote-allowed': { request: void; response: boolean | null }
+    'update:get-remote-allowed': {
+        request: void
+        response: { allowed: boolean | null } | null
+    }
     'update:set-remote-allowed': { request: boolean; response: boolean | null }
 
     // -- Telemetry (Arize Phoenix container lifecycle & status) --
