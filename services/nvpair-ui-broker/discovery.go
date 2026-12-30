@@ -168,9 +168,11 @@ const (
 // re-projected from the surviving source when the other is removed. lastSeen is
 // bumped on every discovered/updated event, giving clients a freshness signal.
 type storedNode struct {
-	scanner  *EnrichedNode
-	manual   *EnrichedNode
-	lastSeen time.Time
+	scanner *EnrichedNode
+	manual  *EnrichedNode
+	// manualRetiring marks a manual slot whose alias has moved off this key.
+	manualRetiring bool
+	lastSeen       time.Time
 }
 
 // projected returns the EnrichedNode a consumer sees. When both sources claim
@@ -212,6 +214,9 @@ func (sn storedNode) chosen() *EnrichedNode {
 	return sn.manual
 }
 
+// retiringChosen reports whether the row a consumer sees is a retiring slot.
+func (sn storedNode) retiringChosen() bool { return sn.scanner == nil && sn.manualRetiring }
+
 // claimed reports whether any source still owns this record.
 func (sn storedNode) claimed() bool { return sn.scanner != nil || sn.manual != nil }
 
@@ -222,6 +227,7 @@ func (sn *storedNode) setSource(source nodeSource, n *EnrichedNode) {
 		sn.scanner = n
 	case sourceManual:
 		sn.manual = n
+		sn.manualRetiring = false
 	}
 }
 
@@ -286,11 +292,13 @@ func (s *discoveryStore) Upsert(n EnrichedNode, source nodeSource) {
 	sn := s.nodes[key]
 	hadPrior := sn.claimed()
 	prevProjected := sn.projected()
+	wasRetiring := sn.retiringChosen()
 	sn.setSource(source, &cp)
 	sn.lastSeen = time.Now()
 	s.nodes[key] = sn
 	newProjected := sn.projected()
-	changed := !hadPrior || !enrichedNodeEqual(prevProjected, newProjected)
+	changed := !hadPrior || wasRetiring && source == sourceManual ||
+		!enrichedNodeEqual(prevProjected, newProjected)
 	cb := s.onChange
 	s.mu.Unlock()
 	if cb != nil && changed {
@@ -299,18 +307,21 @@ func (s *discoveryStore) Upsert(n EnrichedNode, source nodeSource) {
 }
 
 // clearManualApp retires an alias's display data before the new key is
-// published. Leave both claims and lastSeen intact; the preview upsert and
+// published, and marks the slot so its missing App is not reported. Leave both
+// claims and lastSeen intact; the preview upsert and
 // subsequent release or reprojection own the change notifications.
 func (s *discoveryStore) clearManualApp(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sn := s.nodes[key]
-	if sn.manual != nil && sn.manual.App != nil {
-		manual := *sn.manual
-		manual.App = nil
-		sn.manual = &manual
-		s.nodes[key] = sn
+	if sn.manual == nil {
+		return
 	}
+	manual := *sn.manual
+	manual.App = nil
+	sn.manual = &manual
+	sn.manualRetiring = true
+	s.nodes[key] = sn
 }
 
 // Remove drops one source's claim on a node and reports whether that removed the
@@ -420,7 +431,7 @@ func (s *discoveryStore) snapshotAvailable(currentAppSource func(*EnrichedNode) 
 		node := sn.toAvailable()
 		if currentAppSource != nil {
 			if currentAppSource(sn.chosen()) {
-				node.AppUnreported = node.App == nil
+				node.AppUnreported = node.App == nil && !sn.retiringChosen()
 			} else {
 				node.App = nil
 			}

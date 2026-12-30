@@ -162,60 +162,111 @@ func testAppInfoPinWithdrawal(t *testing.T, app *noderec.AppInfo) {
 }
 
 func TestAppInfoDesktopManualMiss(t *testing.T) {
-	for _, survivor := range []string{"none", "alias", "scanner"} {
-		t.Run(survivor, func(t *testing.T) {
-			const peer = "peer"
-			b := newManualTestBroker(t, peer)
-			var client syncBuffer
-			b.codec = NewCodec(writeOnlyReadWriter{&client})
-			b.subscribed = true
-			winner := manualStatus(t, b, "a", "127.0.0.2", peer)
-			winner.PeerMetadata.App = &noderec.AppInfo{Version: "1.4.0"}
-			b.upsertManualNode(winner)
-			survivingApp := noderec.AppInfo{Version: "1.5.0"}
-			var firstApp, finalApp *noderec.AppInfo
-			switch survivor {
-			case "alias":
-				alias := manualStatus(t, b, "b", "127.0.0.3", peer)
-				alias.PeerMetadata.App = &survivingApp
-				b.upsertManualNode(alias)
-				finalApp = &survivingApp
-			case "scanner":
-				scanner := &scannerProcess{store: b.store, relayDir: b.relayDir, authorize: b.authorizedDirectoryNode}
-				feedScannerApp(t, scanner, scannerAppFixture(b, peer), &survivingApp)
-				firstApp, finalApp = &survivingApp, &survivingApp
-			}
-			before := winner.PeerMetadata.App
-			if survivor == "scanner" {
-				before = &survivingApp
-			}
-			assertAppDiscovery(t, b, &client, before, true, false)
-
-			hooks := 0
-			b.store.SetOnChange(func() {
-				b.emitNodesChanged()
-				if hooks == 0 {
-					requestAppInfoSnapshot(b)
-				}
-				hooks++
+	for _, survivor := range []string{"none", "alias", "scanner", "scanner without record"} {
+		for name, reported := range map[string]bool{"reported": true, "unreported": false} {
+			t.Run(survivor+"/"+name, func(t *testing.T) {
+				testAppInfoManualMiss(t, survivor, reported)
 			})
-			b.upsertManualNode(manualNodeStatus{ID: winner.ID, Address: winner.Address, Kind: "pair", IdentityVerification: "unverified"})
+		}
+	}
+}
+
+func testAppInfoManualMiss(t *testing.T, survivor string, reported bool) {
+	t.Helper()
+	const peer = "peer"
+	b := newManualTestBroker(t, peer)
+	var client syncBuffer
+	b.codec = NewCodec(writeOnlyReadWriter{&client})
+	b.subscribed = true
+	winner := manualStatus(t, b, "a", "127.0.0.2", peer)
+	if reported {
+		winner.PeerMetadata.App = &noderec.AppInfo{Version: "1.4.0"}
+	}
+	b.upsertManualNode(winner)
+	before := winner.PeerMetadata.App
+	var firstApp, finalApp *noderec.AppInfo
+	// A chosen scanner row keeps its own signal throughout.
+	intermediateSignal := false
+	switch survivor {
+	case "alias":
+		alias := manualStatus(t, b, "b", "127.0.0.3", peer)
+		if reported {
+			finalApp = &noderec.AppInfo{Version: "1.5.0"}
+			alias.PeerMetadata.App = finalApp
+		}
+		b.upsertManualNode(alias)
+	case "scanner", "scanner without record":
+		var app *noderec.AppInfo
+		if survivor == "scanner" {
+			app = &noderec.AppInfo{Version: "1.5.0"}
+		}
+		scanner := &scannerProcess{store: b.store, relayDir: b.relayDir, authorize: b.authorizedDirectoryNode}
+		feedScannerApp(t, scanner, scannerAppFixture(b, peer), app)
+		before, firstApp, finalApp = app, app, app
+		intermediateSignal = app == nil
+	}
+	assertAppDiscovery(t, b, &client, before, true, false)
+
+	hooks := 0
+	b.store.SetOnChange(func() {
+		b.emitNodesChanged()
+		if hooks == 0 {
 			requestAppInfoSnapshot(b)
-			flushAppInfoTestCodec(t, b.codec)
-			frames := client.Frames()
-			// One preview publication and one removal/reprojection; no App-only event.
-			if hooks != 2 || len(frames) != hooks+2 {
-				t.Fatalf("got %d hooks and %d frames, want two hooks plus two get responses", hooks, len(frames))
-			}
-			for i := range 2 {
-				nodes := appInfoFrameNodes(t, frames[i], i == 0)
-				if len(nodes) != 2 {
-					t.Fatalf("frame %d: want preview and old row, got %+v", i, nodes)
-				}
-				assertManualMissApp(t, nodes, peer, firstApp, true)
-			}
-			assertManualMissApp(t, appInfoFrameNodes(t, frames[len(frames)-1], false), peer, finalApp, survivor != "none")
-		})
+		}
+		hooks++
+	})
+	b.upsertManualNode(manualNodeStatus{ID: winner.ID, Address: winner.Address, Kind: "pair", IdentityVerification: "unverified"})
+	requestAppInfoSnapshot(b)
+	flushAppInfoTestCodec(t, b.codec)
+	frames := client.Frames()
+	// One preview publication and one removal/reprojection; no App-only event.
+	if hooks != 2 || len(frames) != hooks+2 {
+		t.Fatalf("got %d hooks and %d frames, want two hooks plus two get responses", hooks, len(frames))
+	}
+	for i := range 2 {
+		nodes := appInfoFrameNodes(t, frames[i], i == 0)
+		if len(nodes) != 2 {
+			t.Fatalf("frame %d: want preview and old row, got %+v", i, nodes)
+		}
+		assertManualMissApp(t, nodes, peer, firstApp, true)
+		assertMissSignal(t, i, nodes, peer, intermediateSignal)
+	}
+	for i := 2; i < len(frames); i++ {
+		nodes := appInfoFrameNodes(t, frames[i], i == 2)
+		assertManualMissApp(t, nodes, peer, finalApp, survivor != "none")
+		assertMissSignal(t, i, nodes, peer, survivor != "none" && finalApp == nil)
+	}
+}
+
+func assertMissSignal(t *testing.T, frame int, nodes []AvailableNode, peer string, want bool) {
+	t.Helper()
+	for _, n := range nodes {
+		if wantRow := want && n.HostUUID == peer; n.AppUnreported != wantRow {
+			t.Errorf("frame %d: row %q appUnreported=%v, want %v", frame, n.ID, n.AppUnreported, wantRow)
+		}
+	}
+}
+
+// The slot keeps the smallest alias, so another alias leaving it reprojects an
+// identical payload; dropping the retiring mark must still be published.
+func TestAppInfoDesktopRetiringEqualSurvivor(t *testing.T) {
+	const peer = "peer"
+	b := newManualTestBroker(t, peer)
+	var client syncBuffer
+	b.codec = NewCodec(writeOnlyReadWriter{&client})
+	b.subscribed = true
+	b.upsertManualNode(manualStatus(t, b, "a", "127.0.0.2", peer))
+	leaver := manualStatus(t, b, "b", "127.0.0.3", peer)
+	b.upsertManualNode(leaver)
+	b.store.SetOnChange(b.emitNodesChanged)
+	b.upsertManualNode(manualNodeStatus{ID: leaver.ID, Address: leaver.Address, Kind: "pair", IdentityVerification: "unverified"})
+	flushAppInfoTestCodec(t, b.codec)
+	frames := client.Frames()
+	if len(frames) != 2 {
+		t.Fatalf("want the preview and one reprojection notification, got %d frames", len(frames))
+	}
+	for i, frame := range frames {
+		assertMissSignal(t, i, appInfoFrameNodes(t, frame, true), peer, i == 1)
 	}
 }
 
