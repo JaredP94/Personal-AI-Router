@@ -27,6 +27,7 @@ import {
 import * as appInfo from '@/electron/updater/app-info'
 import { MacInstallDeclined, type RemoteInstall } from '@/electron/updater/mac-install'
 import { reportUpdateOutcome } from '@/electron/updater/mac-recovery'
+import { initializeRemoteUpdates } from '@/electron/updater/remote-update'
 import type { MacUpdateRecord } from '@/electron/updater/mac-update-files'
 import {
     MODULAR_RUNTIME_BINARIES,
@@ -1137,4 +1138,53 @@ it('keeps a download ready when the check for a request fails', async () => {
     mocks.check.mockImplementationOnce(offline)
     await checkForUpdates()
     expect(getUpdateStatus().phase).toBe('error')
+})
+
+it.each([
+    { id: REQUEST, replies: [{ requestId: REQUEST, accepted: false, reason: 'unsupported' }] },
+    { id: 'not-a-request-id', replies: [] }
+])('answers app:update-requested for request $id', async ({ id, replies }) => {
+    initializeRemoteUpdates()
+    const broker = ready()
+    await drain()
+    broker.emit('notification', {
+        source: 'broker',
+        method: 'app:update-requested',
+        params: { requestId: id, version: NEXT, requestedBy: 'studio', local: false }
+    })
+    await drain()
+    const sent = vi
+        .mocked(JsonRpcSubprocess.prototype.call)
+        .mock.calls.filter(call => call[0] === 'app:update-reply')
+    expect(sent.map(call => call[1])).toEqual(replies)
+})
+
+it('installs nothing but the release on offer', async () => {
+    const release = macReleaseOnOffer(NEXT)
+    await downloadRemoteRelease(release, anySignal())
+    const other = { ...release, version: LATER }
+    await expect(installRemoteRelease(other, remoteInstall)).resolves.toBe('failed')
+    expect(mocks.install).not.toHaveBeenCalled()
+})
+
+it('starts no second installation, and is busy while one runs', async () => {
+    const release = macReleaseOnOffer(NEXT)
+    const downloading = deferred<void>()
+    mocks.download.mockReturnValueOnce(downloading.promise)
+    const download = downloadRemoteRelease(release, anySignal())
+    await drain()
+    expect(updaterBusy()).toBe(true)
+    downloading.resolve()
+    await download
+    expect(updaterBusy()).toBe(false)
+
+    const installing = deferred<void>()
+    mocks.install.mockReturnValueOnce(installing.promise)
+    const first = installRemoteRelease(release, remoteInstall)
+    expect(updaterBusy()).toBe(true)
+    await expect(installRemoteRelease(release, remoteInstall)).resolves.toBe('failed')
+    await quitAndInstallUpdate()
+    expect(mocks.install).toHaveBeenCalledTimes(1)
+    installing.reject(new MacInstallDeclined())
+    await expect(first).resolves.toBe('declined')
 })

@@ -15,12 +15,14 @@ const mocks = vi.hoisted(() => {
         data: '/unused-test-data',
         status: 'connecting'
     }
+    const listeners = new Map<string, (event: { preventDefault: () => void }) => void>()
     const app = {
         isPackaged: true,
         getPath: () => startup.data,
         getVersion: () => '1.4.1',
         requestSingleInstanceLock: () => true,
-        on: vi.fn(),
+        on: (event: string, listener: (event: { preventDefault: () => void }) => void) =>
+            listeners.set(event, listener),
         commandLine: { appendSwitch: vi.fn() },
         whenReady: () => ({
             then: (ready: () => Promise<void>) => {
@@ -38,6 +40,9 @@ const mocks = vi.hoisted(() => {
         startup,
         app,
         readWorkers,
+        listeners,
+        startRemoteUpdates: vi.fn(),
+        stopRemoteUpdates: vi.fn(),
         connect: vi.fn(),
         confirm: vi.fn<(read: () => Promise<WorkerStatus[]>) => Promise<void>>()
     }
@@ -64,8 +69,10 @@ vi.mock('@/electron/window', () => ({
 }))
 vi.mock('electron-log', () => ({ default: { warn: vi.fn() } }))
 vi.mock('@/electron/window-shortcuts', () => ({}))
-vi.mock('@/electron/tray', () => ({ initTray: vi.fn() }))
-vi.mock('@/shared/utils/log', () => ({ createStructuredLogger: () => ({ error: vi.fn() }) }))
+vi.mock('@/electron/tray', () => ({ initTray: vi.fn(), destroyTray: vi.fn() }))
+vi.mock('@/shared/utils/log', () => ({
+    createStructuredLogger: () => ({ info: vi.fn(), error: vi.fn() })
+}))
 vi.mock('@/electron/config/ui-config', () => ({ loadUiConfig: vi.fn() }))
 vi.mock('@/shared/utils/platform', () => ({ currentPlatform: () => 'darwin' }))
 vi.mock('@/electron/path', () => ({ migrateAppData: vi.fn() }))
@@ -74,7 +81,13 @@ vi.mock('@/electron/services/mac-helper-setup', () => ({ runMacHelperSetup: vi.f
 vi.mock('@/electron/ipc', () => ({ registerAllIpc: vi.fn() }))
 vi.mock('@/electron/connector', () => ({
     initializeConnector: mocks.connect,
-    getConnectorStatus: () => mocks.startup.status
+    getConnectorStatus: () => mocks.startup.status,
+    // Never settles, so that quitting does not exit the test process.
+    destroyConnector: () => new Promise(() => {})
+}))
+vi.mock('@/electron/updater/remote-update', () => ({
+    initializeRemoteUpdates: mocks.startRemoteUpdates,
+    stopRemoteUpdates: mocks.stopRemoteUpdates
 }))
 vi.mock('@/electron/updater', () => ({ initializeUpdater: vi.fn() }))
 vi.mock('@/electron/updater/mac-recovery', () => ({
@@ -89,8 +102,10 @@ vi.mock('@/electron/service-bridge/modular-supervisor', () => ({
     })
 }))
 vi.mock('@/electron/nvpair-command', () => ({ ensureNvpairOnPath: vi.fn() }))
-vi.mock('@/electron/app-data-wipe-orchestrator', () => ({}))
-vi.mock('@/electron/inference-demo', () => ({}))
+vi.mock('@/electron/app-data-wipe-orchestrator', () => ({
+    isAppDataWipeScheduled: () => false
+}))
+vi.mock('@/electron/inference-demo', () => ({ stopInferenceDemo: vi.fn() }))
 vi.mock('@/electron/event-loop-monitor', () => ({ startEventLoopMonitor: vi.fn() }))
 
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')
@@ -207,3 +222,13 @@ it.skipIf(platform?.value === 'win32')(
         expect(fs.existsSync(marker())).toBe(true)
     }
 )
+
+it('takes remote update requests before the broker starts, and stops on quit', async () => {
+    mocks.startup.status = 'connected'
+    mocks.connect.mockResolvedValueOnce(undefined)
+    await mocks.startup.ready()
+    expect(mocks.startRemoteUpdates).toHaveBeenCalledBefore(mocks.connect)
+    expect(mocks.stopRemoteUpdates).not.toHaveBeenCalled()
+    mocks.listeners.get('before-quit')?.({ preventDefault: vi.fn() })
+    expect(mocks.stopRemoteUpdates).toHaveBeenCalledOnce()
+})

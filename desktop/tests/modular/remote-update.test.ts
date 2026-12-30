@@ -412,6 +412,20 @@ describe('an accepted request', () => {
         expect(mocks.install).not.toHaveBeenCalled()
     })
 
+    it.each([{ url: 'other' }, { sha512: 'other' }])(
+        'fails when the same version is replaced by %o',
+        async change => {
+            gate.busy = true
+            await handleRemoteUpdateRequest(request())
+            await advance(4_000)
+            mocks.release.mockReturnValue({ ...release, ...change })
+            gate.busy = false
+            await advance(60_000)
+            expect(currentAppInfo()).toMatchObject({ updateStep: 'failed' })
+            expect(mocks.install).not.toHaveBeenCalled()
+        }
+    )
+
     it('fails without a reason when the install fails', async () => {
         mocks.install.mockResolvedValue('failed')
         await handleRemoteUpdateRequest(request())
