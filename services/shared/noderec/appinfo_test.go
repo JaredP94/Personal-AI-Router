@@ -4,9 +4,26 @@
 package noderec
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
+
+func TestPeerMetadataOmittedAppResetsReusedTarget(t *testing.T) {
+	var metadata PeerMetadataParams
+	if err := json.Unmarshal([]byte(`{"app":{"version":"1.4.0"}}`), &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata.App == nil || metadata.App.Version != "1.4.0" {
+		t.Fatalf("valid record was not decoded: %+v", metadata.App)
+	}
+	if err := json.Unmarshal([]byte(`{}`), &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata.App != nil {
+		t.Fatalf("omitted app retained a previous record: %+v", metadata.App)
+	}
+}
 
 func TestValidAppInfo(t *testing.T) {
 	for _, step := range []string{"", "downloading", "installing", "failed"} {

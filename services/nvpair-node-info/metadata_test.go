@@ -248,6 +248,14 @@ func TestAppInfoOnlyInVerifiedResponse(t *testing.T) {
 		}
 		return resp.StatusCode, body, reused.Load()
 	}
+	warmConnection := func(t *testing.T) {
+		t.Helper()
+		pinned.CloseIdleConnections()
+		mustChange(t, os.WriteFile(pinPath, pin, 0600))
+		mustChange(t, os.WriteFile(admissionPath, admission, 0600))
+		status, body, _ := readPooled(t)
+		assertPreview(t, status, body, "verified", true)
+	}
 	readSameConnection := func(t *testing.T, verification string, wantApp bool) {
 		t.Helper()
 		status, body, reused := readPooled(t)
@@ -262,6 +270,7 @@ func TestAppInfoOnlyInVerifiedResponse(t *testing.T) {
 		{"retired", `{"counter":1,"clusterId":"test-cluster","epoch":1,"retired":true}`},
 	} {
 		t.Run("pin-with-admission-"+state.name, func(t *testing.T) {
+			warmConnection(t)
 			if state.admission == "" {
 				mustChange(t, os.Remove(admissionPath))
 			} else {
@@ -271,6 +280,7 @@ func TestAppInfoOnlyInVerifiedResponse(t *testing.T) {
 		})
 	}
 	t.Run("leave-and-rejoin", func(t *testing.T) {
+		warmConnection(t)
 		mustChange(t, os.Remove(pinPath))
 		mustChange(t, os.Remove(admissionPath))
 		readSameConnection(t, "unverified", false)

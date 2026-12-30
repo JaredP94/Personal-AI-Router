@@ -431,6 +431,7 @@ func (p *PeerMetadataParams) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
+	p.App = nil
 	if wire.App != nil {
 		var app *AppInfo
 		if err := json.Unmarshal(wire.App, &app); err != nil {
