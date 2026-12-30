@@ -472,6 +472,9 @@ type Broker struct {
 	manualMu                sync.Mutex
 	manualNodeKeys          map[string]string
 	manualNodeStatuses      map[string]manualNodeStatusEntry
+	manualWorkloadLosses    map[string]*manualWorkloadLoss // by alias; guarded by manualMu
+	manualLossStopped       bool                           // guarded by manualMu
+	manualLossWork          sync.WaitGroup
 	manualPersistMu         sync.Mutex
 	manualMutationMu        sync.Mutex
 	manualCleanupMu         sync.Mutex
@@ -855,6 +858,7 @@ var (
 					b.failWorkloadsForNode(uuid, name)
 				}
 			},
+			b.cancelManualWorkloadLosses,
 			func(telemetry noderec.NodeTelemetry) { b.ingestTelemetry(sourceScanner, telemetry) },
 			func(hostUUID string) { b.removeTelemetry(sourceScanner, hostUUID) },
 			b.authorizedDirectoryNode,
@@ -1703,11 +1707,6 @@ func (b *Broker) forwardManualNodesNotification(method string, params json.RawMe
 	}
 }
 
-// trackManualNode records the discovery-store key a manual node currently
-// occupies and reports the previous key when it changed (a manual node's
-// node-info first reported its real hostUuid, moving it off the manual id). On a
-// rekey it drops the manual claim under the old key (the scanner's claim, if
-// any, survives); the caller rebridges the proxy overlay off the old key.
 // upsertManualNode ingests a manual node status: it records the alias's payload,
 // keys the discovery store by the node's operational identity (its hostUuid once
 // node-info reports one, else the manual id), and bridges the proxy candidate
@@ -1715,6 +1714,7 @@ func (b *Broker) forwardManualNodesNotification(method string, params json.RawMe
 // the alias's key changed (node-info revealed its real UUID) the
 // old key is reprojected from a surviving alias or released.
 func (b *Broker) upsertManualNode(s manualNodeStatus) {
+	missedProof := s.Kind != "engine" && s.HostUUID == "" && s.PeerRecordID == ""
 	s = b.normalizeManualStatus(s)
 	incoming := manualToEnriched(s)
 	b.annotateManualTrust(&incoming, s)
@@ -1726,7 +1726,7 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 
 	b.manualMu.Lock()
 	oldKey, existed := b.manualNodeKeys[s.ID]
-	priorProof := b.manualNodeStatuses[s.ID].status.PeerRecordID
+	prior := b.manualNodeStatuses[s.ID].status
 	b.manualNodeKeys[s.ID] = key
 	b.manualNodeStatuses[s.ID] = manualNodeStatusEntry{generation: b.manualInventoryGeneration.Load(), status: s, receivedAt: receivedAt}
 	canonical, ok := b.survivingAliasLocked(key)
@@ -1735,12 +1735,18 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 		canonical = manualNodeStatusEntry{generation: b.manualInventoryGeneration.Load(), status: s, receivedAt: receivedAt}
 	}
 
-	if existed && oldKey == key && priorProof != canonical.status.PeerRecordID {
+	if existed && oldKey == key && prior.PeerRecordID != canonical.status.PeerRecordID {
 		b.removeTelemetry(sourceManual, key)
 	}
 	en := manualToEnriched(canonical.status)
 	b.annotateManualTrust(&en, canonical.status)
 	b.store.Upsert(en, sourceManual)
+	if incoming.Trusted {
+		b.cancelManualWorkloadLosses(key)
+	}
+	if incoming.Trusted || incoming.ManualEngine {
+		b.finishManualWorkloadLoss(s.ID, key)
+	}
 	if b.relayDir != nil {
 		b.relayDir.ApplySource(relay.SourceManual, noderec.NotifyNodeDiscovered, b.manualToDirectoryNode(canonical.status, key))
 	}
@@ -1752,7 +1758,11 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 	if existed && oldKey != key {
 		// This alias moved off oldKey: refresh oldKey from a surviving alias, or
 		// release its store/proxy claim if this was its last owner.
-		b.reprojectOrRelease(oldKey)
+		missedAlias := ""
+		if missedProof && b.currentPeerProof(prior.ClusterUUID, prior.PeerRecordID) {
+			missedAlias = s.ID
+		}
+		b.reprojectOrRelease(oldKey, missedAlias)
 	}
 }
 
@@ -1768,18 +1778,19 @@ func (b *Broker) removeManualNode(id string) {
 	delete(b.manualNodeKeys, id)
 	delete(b.manualNodeStatuses, id)
 	b.manualMu.Unlock()
-	if !ok {
-		return
+	if ok {
+		b.reprojectOrRelease(key, "")
 	}
-	b.reprojectOrRelease(key)
+	b.finishManualWorkloadLoss(id, "")
 }
 
 // reprojectOrRelease refreshes or drops a key's manual claim after an alias
 // stopped pointing at it. If another manual alias still resolves to key, that
 // survivor's payload is re-projected into the store's single manual slot and its
 // proxy candidate rebridged; otherwise the store and proxy manual claim is
-// released.
-func (b *Broker) reprojectOrRelease(key string) {
+// released. A nonempty missedAlias denotes a probe miss rather than removal
+// or reassignment: withdraw the route now but allow time for re-proof.
+func (b *Broker) reprojectOrRelease(key, missedAlias string) {
 	if key == "" {
 		return
 	}
@@ -1796,11 +1807,14 @@ func (b *Broker) reprojectOrRelease(key string) {
 		b.bridgeManualNode(survivor.status, key)
 		return
 	}
+	if b.workloads != nil && missedAlias != "" {
+		b.deferManualWorkloadLoss(missedAlias, key)
+	}
 	b.store.Remove(key, sourceManual)
 	if b.relayDir != nil {
 		b.relayDir.ApplySource(relay.SourceManual, noderec.NotifyNodeRemoved, noderec.RecordSelector(key))
 	}
-	if b.workloads != nil && !b.hasDecisionInventory(key) {
+	if b.workloads != nil && missedAlias == "" && !b.hasDecisionInventory(key) {
 		b.failWorkloadsForNode(key, key)
 	}
 	b.removeManualNodeFromProxies(key)
@@ -1849,7 +1863,8 @@ func (b *Broker) survivingAliasLocked(key string) (manualNodeStatusEntry, bool) 
 // clearManualNodesState is the manual-nodes supervisor's clearHandle: on a
 // crash it drops the worker handle and evicts every manual-origin node from
 // the discovery store. The durable broker-owned list is left intact and is
-// replayed into the replacement worker after it starts.
+// replayed into the replacement worker after it starts. An already unproven
+// alias keeps its original workload deadline across replay.
 func (b *Broker) clearManualNodesState() {
 	b.manualCallbackMu.Lock()
 	defer b.manualCallbackMu.Unlock()
@@ -2175,6 +2190,10 @@ func (b *Broker) Serve(ctx context.Context) error {
 		stopFlusher := b.runWorkloadHistoryFlusher(ctx)
 		defer stopFlusher()
 	}
+
+	// Join probe-loss callbacks after the workers are stopped, before the
+	// workload history flusher exits with the final state.
+	defer b.stopManualWorkloadLoss()
 
 	// Bound how long a lost terminal event can keep a remote workload displaying
 	// as in-flight. Independent of persistence above: it guards the live set.
@@ -3116,17 +3135,12 @@ func (b *Broker) applyWorkloadEvent(method string, params json.RawMessage, sourc
 	}
 }
 
-// failWorkloadsForNode marks every non-terminal workload pinned to a node that
-// just dropped out of discovery as failed. A node leaves the directory only
-// after the scanner's miss-threshold + TCP-probe liveness guard has given up on
-// it — a full minute of unbroken silence, a failed probe on every scan of the
-// last three quarters of it, and no inference traffic from the node in that time
-// either, not a transient mDNS miss — so this is a strong
-// "the node is really gone" signal. That node's own proxy can no
-// longer emit a terminal workload:completed/errored (its process or host is
-// gone), so the broker synthesizes a workloads:upsert transition to "failed"
-// for each affected workload — clearing the stale "in progress" line while
-// keeping the entry in clients' history (we upsert, never remove).
+// failWorkloadsForNode marks every non-terminal workload pinned to a lost node
+// as failed. The caller supplies the departure signal: scanner liveness
+// eviction, explicit removal or retirement, or a manual probe loss that
+// outlasted its re-proof window. The broker synthesizes a workloads:upsert
+// transition to "failed" for each affected workload, clearing the stale
+// "in progress" line while keeping the entry in clients' history.
 //
 // A workload is affected if the departed node is either its origin
 // (originatedFrom — the node that submitted it) or its executor (scheduledOn —
@@ -3148,10 +3162,9 @@ func (b *Broker) applyWorkloadEvent(method string, params json.RawMessage, sourc
 // overrides B's inferred guess — un-sticking it. If A is truly gone, nothing
 // overrides the guess and it stands. The origin is the single writer and the
 // convergence authority; this sweep only supplies a fast, provisional local
-// answer in the gap before the next re-sync. It relies on the scanner's
-// eviction being a reasonable "offline" signal — a false positive is corrected,
-// not permanent, but until the correcting re-sync arrives (≤ a couple of
-// heartbeats) a briefly-partitioned node's jobs show as failed here.
+// answer in the gap before the next re-sync or lifecycle event. When this node
+// is the origin, discovery recovery alone does not correct the guess: this
+// broker needs another local proxy event, normally the job's actual ending.
 func (b *Broker) failWorkloadsForNode(nodeUUID, nodeName string) {
 	if nodeUUID == "" {
 		return

@@ -461,6 +461,7 @@ type scannerProcess struct {
 	// message). Kept distinct from the store's own onChange (which is id-less)
 	// because the sweep needs to know *which* node departed.
 	onNodeLost         func(uuid, name string)
+	onNodeProven       func(uuid string)
 	onTelemetry        func(noderec.NodeTelemetry)
 	onTelemetryRemoved func(hostUUID string)
 	authorize          func(noderec.DirectoryNode) bool
@@ -514,6 +515,7 @@ func startScanner(
 	store *discoveryStore,
 	relayDir *relay.Directory,
 	onNodeLost func(uuid, name string),
+	onNodeProven func(uuid string),
 	onTelemetry func(noderec.NodeTelemetry),
 	onTelemetryRemoved func(hostUUID string),
 	authorize func(noderec.DirectoryNode) bool,
@@ -546,6 +548,7 @@ func startScanner(
 		store:              store,
 		relayDir:           relayDir,
 		onNodeLost:         onNodeLost,
+		onNodeProven:       onNodeProven,
 		onTelemetry:        onTelemetry,
 		onTelemetryRemoved: onTelemetryRemoved,
 		authorize:          authorize,
@@ -770,6 +773,9 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 				}
 			} else {
 				s.store.Upsert(directoryToEnriched(ev.Node), sourceScanner)
+				if s.onNodeProven != nil && s.authorize != nil && ev.Node.ServicePeer() {
+					s.onNodeProven(ev.Node.HostUUID)
+				}
 			}
 		}
 	case noderec.NotifyNodeTelemetry:

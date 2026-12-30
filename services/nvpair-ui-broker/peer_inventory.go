@@ -160,7 +160,9 @@ func (b *Broker) onlyUnprovenWorkloadInventory(id string) bool {
 			return false
 		}
 	}
-	return len(candidates) != 0
+	// A manual probe strips the stable UUID from the preview. Keep the
+	// formerly proven association for workload admission only, never routing.
+	return len(candidates) != 0 || b.hasUnprovenManualWorkloadPeer(id)
 }
 
 func (b *Broker) authorizedTelemetry(source nodeSource, hostUUID, proof string) bool {
