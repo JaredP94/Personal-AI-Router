@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"nvpair-shared/clustertrust"
+	"nvpair-shared/clustertrusttest"
 	settings "nvpair-shared/enginesettings"
 	"nvpair-shared/noderec"
 )
@@ -78,6 +79,8 @@ func TestAppUpdateNeedsPinnedPeer(t *testing.T) {
 	settingsPin(t, a, "b", certB)
 	settingsPin(t, b, "a", certA)
 	settingsPin(t, stranger, "a", certA)
+	admit := func() { clustertrusttest.WriteAdmission(t, a, "fixture-cluster", 1) }
+	admit()
 	mesh := clustertrust.Open(a)
 
 	var mu sync.Mutex
@@ -197,14 +200,17 @@ func TestAppUpdateNeedsPinnedPeer(t *testing.T) {
 	}
 
 	// Repeats of an open question hold only a few relay slots.
-	release := make(chan struct{})
+	const limit = 4
+	held4 := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held4) })
+	defer release()
 	mu.Lock()
 	answer = func() (json.RawMessage, error) { return json.RawMessage(`{"accepted":true}`), nil }
-	wait = func(context.Context) { <-release }
+	wait = func(context.Context) { <-held4 }
 	held := len(asked)
 	mu.Unlock()
-	codes := make(chan int, maxPeerUpdateRequests)
-	for range maxPeerUpdateRequests {
+	codes := make(chan int, limit)
+	for range limit {
 		go func() {
 			code, _ := send(peer, http.MethodPost, url, updateBody())
 			codes <- code
@@ -214,7 +220,7 @@ func TestAppUpdateNeedsPinnedPeer(t *testing.T) {
 		mu.Lock()
 		n := len(asked) - held
 		mu.Unlock()
-		if n == maxPeerUpdateRequests {
+		if n == limit {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -234,8 +240,8 @@ func TestAppUpdateNeedsPinnedPeer(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Error("one request too many waited for the broker")
 	}
-	close(release)
-	for range maxPeerUpdateRequests {
+	release()
+	for range limit {
 		if code := <-codes; code != http.StatusOK {
 			t.Errorf("held request: HTTP %d", code)
 		}
@@ -246,6 +252,35 @@ func TestAppUpdateNeedsPinnedPeer(t *testing.T) {
 	if code, _ := send(peer, http.MethodPost, url, updateBody()); code != http.StatusOK {
 		t.Errorf("after the held requests ended: HTTP %d", code)
 	}
+
+	// Membership lost while the broker decides, with the pin kept.
+	for name, tc := range map[string]struct {
+		reply func() (json.RawMessage, error)
+		code  int
+		body  string
+	}{
+		"accepted": {func() (json.RawMessage, error) { return json.RawMessage(`{"accepted":true}`), nil },
+			http.StatusOK, `{"accepted":false,"reason":"disabled"}`},
+		"refused": {func() (json.RawMessage, error) {
+			return json.RawMessage(`{"accepted":false,"reason":"already-current"}`), nil
+		}, http.StatusOK, `{"accepted":false,"reason":"disabled"}`},
+		"no decision": {func() (json.RawMessage, error) { return nil, errors.New("broker gone") },
+			http.StatusServiceUnavailable, "no answer yet"},
+	} {
+		admit()
+		mu.Lock()
+		answer = tc.reply
+		wait = func(context.Context) {
+			if err := os.Remove(filepath.Join(a, "admission.json")); err != nil {
+				t.Error(err)
+			}
+		}
+		mu.Unlock()
+		if code, got := send(peer, http.MethodPost, url, updateBody()); code != tc.code || got != tc.body {
+			t.Errorf("membership lost, %s: HTTP %d %s, want %d %s", name, code, got, tc.code, tc.body)
+		}
+	}
+	admit()
 
 	// A peer removed while the question is open gets no answer.
 	mu.Lock()
@@ -284,10 +319,18 @@ func TestRemoteUpdateAppNeedsVerifiedPeer(t *testing.T) {
 	var connections int
 	var received []string
 	status, reply := http.StatusOK, `{"accepted":true}`
+	var stall bool
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(r.Body)
 		mu.Lock()
-		defer mu.Unlock()
+		stalled := stall
+		defer func() {
+			mu.Unlock()
+			if stalled {
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}
+		}()
 		received = append(received, r.Method+" "+r.URL.Path+" "+string(data))
 		if status == http.StatusTemporaryRedirect {
 			w.Header().Set("Location", "/elsewhere")
@@ -384,6 +427,17 @@ func TestRemoteUpdateAppNeedsVerifiedPeer(t *testing.T) {
 			t.Errorf("HTTP %d: peer received %q", tc.status, received)
 		}
 		mu.Unlock()
+	}
+
+	// The answer arrives but the response never ends.
+	mu.Lock()
+	status, reply, stall = 200, `{"accepted":true}`, true
+	mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	m.handleMessage(ctx, request("99999999999999999999", "engine:remote-update-app", params))
+	if msg := out.reply(t, "99999999999999999999"); msg.Error == nil || msg.Error.Message != "update request failed: no answer from the device" {
+		t.Errorf("unfinished response: result %s error %+v", msg.Result, msg.Error)
 	}
 
 	// Nothing listens: the error names no address.
@@ -520,6 +574,80 @@ func TestAppUpdateRelayCarriesCallerAndVersion(t *testing.T) {
 	}
 }
 
+// Update waits don't take any of the 64 slots of ordinary settings requests.
+func TestSettingsRelayUpdateCapacity(t *testing.T) {
+	var out lockedBuffer
+	ex := NewExecutor(NewRegistry(), NewReporter(nil), nil, t.TempDir())
+	m := NewManager(NewCodec(&out), ex, nil)
+	r := &m.settingsRelay
+	// The bind permission is answered at once, so it shows whether a slot is free.
+	send := r.send
+	r.send = func(method string, v any) error {
+		if p, ok := v.(map[string]string); ok && p["method"] == lanBindSettingMethod {
+			r.reply(json.RawMessage(`{"id":"` + p["id"] + `","result":{"value":true}}`))
+			return nil
+		}
+		return send(method, v)
+	}
+	var held sync.WaitGroup
+	defer held.Wait()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	updates, cancelUpdates := context.WithCancel(ctx)
+	defer cancelUpdates()
+	update := func(ctx context.Context) {
+		held.Go(func() { _, _ = ex.appUpdateParent(ctx, updateID, "1.5.0", "peer") })
+	}
+	ordinary := func() {
+		held.Go(func() { _, _ = r.call(ctx, "get", settings.Request{}, "peer") })
+	}
+	pending := func(want int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			r.mu.Lock()
+			n := len(r.pending)
+			r.mu.Unlock()
+			if n == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d requests waiting, want %d", n, want)
+			}
+		}
+	}
+	full := func(when string) {
+		t.Helper()
+		short, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		if _, err := r.call(short, "get", settings.Request{}, "peer"); err == nil || !strings.Contains(err.Error(), "too many") {
+			t.Errorf("%s: request 65 was not refused: %v", when, err)
+		}
+		if m.lanBindAllowed(ctx) {
+			t.Errorf("%s: the bind permission was read past the limit", when)
+		}
+	}
+
+	for range 4 {
+		update(updates)
+	}
+	pending(4)
+	for range 63 {
+		ordinary()
+	}
+	pending(67)
+	if !m.lanBindAllowed(ctx) {
+		t.Error("the bind permission was refused with a slot free")
+	}
+	ordinary()
+	pending(68)
+	full("with updates waiting")
+	cancelUpdates()
+	pending(64)
+	full("after the updates ended")
+	update(ctx)
+	pending(65)
+}
+
 func TestActivityCountsPeerWork(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("blocking fixtures use /bin/sh")
@@ -645,18 +773,19 @@ func TestActivityCountsPeerWork(t *testing.T) {
 		start func(context.Context) <-chan string
 		// locked holds the engine so that admitted work waits.
 		locked, cancel bool
-		fails          bool
+		// want is part of the final outcome; empty means success.
+		want string
 	}{
 		{name: "install here", start: local("engine:install", `{"engine":"ollama"}`), locked: true},
 		{name: "install for a peer", start: peer(controlInstallPath, `{"opId":"a","engine":"ollama"}`), locked: true},
-		{name: "uninstall here", start: local("engine:uninstall", `{"engine":"ollama"}`), locked: true},
-		{name: "tool here, failing", start: local("engine:install-tool", `{"tool":"macmon"}`), fails: true},
-		{name: "tool for a peer, failing", start: peer(controlToolInstallPath, `{"opId":"b","tool":"macmon"}`), fails: true},
+		{name: "uninstall here", start: local("engine:uninstall", `{"engine":"ollama"}`), locked: true, want: "PAIR cannot uninstall Fake Engine on this computer."},
+		{name: "tool here, failing", start: local("engine:install-tool", `{"tool":"macmon"}`), want: "install tool macmon: exit status 1"},
+		{name: "tool for a peer, failing", start: peer(controlToolInstallPath, `{"opId":"b","tool":"macmon"}`), want: "install tool macmon: exit status 1"},
 		{name: "download here", start: local("engine:action", `{"engine":"omlx","action":"pull_model","params":{"model":"m"}}`)},
 		{name: "download for a peer", start: peer(controlPullPath, `{"opId":"c","engine":"omlx","model":"m"}`)},
-		{name: "failed download", start: local("engine:action", `{"engine":"ollama","action":"pull_model","params":{"model":"m"}}`), fails: true},
-		{name: "canceled download", start: local("engine:action", `{"engine":"ollama","action":"pull_model","params":{"model":"m"}}`), cancel: true, fails: true},
-		{name: "canceled peer download", start: peer(controlPullPath, `{"opId":"d","engine":"ollama","model":"m"}`), cancel: true, fails: true},
+		{name: "failed download", start: local("engine:action", `{"engine":"ollama","action":"pull_model","params":{"model":"m"}}`), want: "error while downloading a model: exit status 1"},
+		{name: "canceled download", start: local("engine:action", `{"engine":"ollama","action":"pull_model","params":{"model":"m"}}`), cancel: true, want: "error while downloading a model: signal: killed"},
+		{name: "canceled peer download", start: peer(controlPullPath, `{"opId":"d","engine":"ollama","model":"m"}`), cancel: true, want: "context canceled"},
 		{name: "delete here", start: local("engine:action", `{"engine":"omlx","action":"delete_model","params":{"model":"m"}}`)},
 		{name: "delete for a peer", start: peer(controlDeletePath, `{"engine":"omlx","model":"m"}`)},
 	} {
@@ -698,8 +827,8 @@ func TestActivityCountsPeerWork(t *testing.T) {
 			until(false)
 			select {
 			case outcome := <-done:
-				if !tc.fails && !tc.locked && outcome != "" {
-					t.Errorf("work failed: %s", outcome)
+				if (tc.want == "") != (outcome == "") || !strings.Contains(outcome, tc.want) {
+					t.Errorf("outcome %q, want %q", outcome, tc.want)
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("no final result")

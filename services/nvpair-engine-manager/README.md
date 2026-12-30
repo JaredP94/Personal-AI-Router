@@ -959,10 +959,12 @@ engine-manager puts the question to its broker (`engine:settings-request` with
 method `update-app`) and waits at most 25 s; the broker waits 20 s for the app.
 The answer is `{ "accepted": true }` or `{ "accepted": false, "reason" }`, where
 `reason` is `disabled`, `already-current`, `not-latest`, `undone-before`,
-`updating`, `unsupported`, `check-failed` or `unavailable`. A node that has
-stopped being a member but still pins the caller answers `disabled`. `503` means
-there is no answer yet: the broker was lost or too slow, or 4 update requests
-are already waiting. Ask again with the same `requestId`.
+`updating`, `unsupported`, `check-failed` or `unavailable`. A node that has no
+current membership for the caller, though it still pins it, answers `disabled`
+whatever was decided. `503` means there is no answer yet: the broker was lost or
+too slow, or 4 update requests are already waiting. Ask again with the same
+`requestId`. Waiting update requests don't count against the limit on ordinary
+settings requests.
 
 `engine:remote-update-app` sends that request to a verified pinned peer and opens
 no connection to any other. It follows no redirect, takes at most 35 s including
@@ -973,9 +975,11 @@ or not paired`, or `update request failed:` followed by `no answer from the
 device`, `the device is busy, try again` or `unexpected response`.
 
 `engine:get-activity` reports `busy` while engine-manager installs or uninstalls
-an engine, installs a tool, downloads or deletes a model, or applies settings or
-load options, whether the work is its own, a peer's, or one it sent to a peer
-(engine and tool installs, model downloads and deletes, and settings changes).
+an engine, installs a tool, downloads or deletes a model, or saves load options,
+for itself or for a peer, and while an engine or tool install, model download or
+delete, or engine settings or load options change that it sent to a peer is
+outstanding. It does not count engine settings changes applied on this node; the
+broker counts those in `app:get-update-gate`.
 
 ## Model download cancellation
 

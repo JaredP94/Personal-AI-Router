@@ -18,8 +18,7 @@ import (
 
 const appUpdatePath = "/v1/app-update"
 
-// maxPeerUpdateRequests keeps repeated requests from filling the relay, which
-// settings changes also use.
+// maxPeerUpdateRequests bounds the update requests from peers that wait at once.
 const maxPeerUpdateRequests = 4
 
 // appUpdateRemoteBudget outlasts the peer's own wait and its response header limit.
@@ -94,6 +93,10 @@ func (s *controlServer) handleAppUpdate(w http.ResponseWriter, r *http.Request, 
 		// No decision yet; a refusal would tell the caller to give up.
 		http.Error(w, "no answer yet", http.StatusServiceUnavailable)
 		return
+	}
+	// A pin can outlast the membership that let the caller ask.
+	if s.mesh.PeerRecordID(caller) == "" {
+		answer = noderec.NewAppUpdateAnswer(false, noderec.AppUpdateDisabled)
 	}
 	data, err := json.Marshal(answer)
 	if err != nil {
