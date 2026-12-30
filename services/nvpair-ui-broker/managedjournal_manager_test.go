@@ -387,7 +387,7 @@ func TestRunningJournaledMoveWithRealManager(t *testing.T) {
 			a, peer := newSettingsHarness(t), newSettingsHarness(t)
 			b := a.b
 			peer.b.clusterDir = b.clusterDir
-			source, target := reserveLoopbackPort(t), reserveLoopbackPort(t)
+			source := reserveLoopbackPort(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			barrier := make(chan settings.Relay, 1)
@@ -405,6 +405,9 @@ func TestRunningJournaledMoveWithRealManager(t *testing.T) {
 				}
 			}
 			fixture := managedMoveCLIWithStop(t, source, true, beforeStop)
+			// Pick the target after the fixture binds its control listener so
+			// the engine's presence probe cannot hit the CLI control server.
+			target := reserveLoopbackPort(t)
 			path := managedMoveOverride(t, engine)
 			if err := writeManagedMoveOverride(path, engine, source); err != nil {
 				t.Fatal(err)
