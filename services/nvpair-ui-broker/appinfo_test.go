@@ -41,8 +41,18 @@ func TestSetAppInfoPublishesToNodeInfo(t *testing.T) {
 
 	notifications.Reset()
 	assertSetAppInfoReply(t, b, &replies, string(params), 0)
-	for _, invalid := range []string{`{"version":"1.4.0","updateStep":"bad"}`, `{"version":123}`, `null`, ``, `[]`} {
-		assertSetAppInfoReply(t, b, &replies, invalid, -32602)
+	for _, invalid := range []struct{ name, params string }{
+		{"invalid-step", `{"version":"1.4.0","updateStep":"bad"}`},
+		{"wrong-type-latest", `{"version":"1.6.0","latestVersion":123}`},
+		{"wrong-type-step", `{"version":"1.6.0","updateStep":[]}`},
+		{"wrong-type-version", `{"version":123}`},
+		{"null", `null`},
+		{"missing", ``},
+		{"array", `[]`},
+	} {
+		t.Run(invalid.name, func(t *testing.T) {
+			assertSetAppInfoReply(t, b, &replies, invalid.params, -32602)
+		})
 	}
 	flushAppInfoTestCodec(t, childCodec)
 	if n := len(notifications.Frames()); n != 0 {
