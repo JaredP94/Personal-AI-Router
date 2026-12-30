@@ -368,6 +368,11 @@ Answer with `app:update-reply`.
 asking node, or `""` if it has none. `local` is true when this computer asked itself, which needs no
 permission.
 
+#### `app:update-run`
+
+The whole update run, sent each time a node's state changes and when the run
+finishes. The shape is under [`app:update-nodes`](#appupdate-nodes).
+
 #### `discovery:nodes-changed`
 
 **Opt-in.** Only delivered to a peer that has called `discovery:subscribe`; until then (and after `discovery:unsubscribe`) the stream is silent. Once subscribed, it's fired every time the discovery store mutates — that is, whenever the daemon reports a `discovery:node-discovered`, `discovery:node-updated`, or `discovery:node-removed` (or a manual node changes). The payload is the full current snapshot as a **bare array** of `AvailableNode` objects (same shape as the array element in `discovery:get-nodes`), sorted by `id`.
@@ -600,6 +605,46 @@ it hands over to the installer.
   workers concurrently before checking permission. A stopped or missing proxy
   counts as idle; a running proxy or engine-manager that cannot confirm it is
   idle counts as busy. A missing engine-manager also counts as busy.
+
+#### `app:update-nodes`
+
+Takes `{nodes, version}` and starts an update run over those node IDs. It is
+answered with the run, before any node is asked. It is refused with `-32602` when
+the list is empty, repeats an ID, or names a node that is neither this computer
+nor a verified paired node, and with `-32000` while another run is unfinished.
+Peers can't call it.
+
+```json
+{"id":"0123456789abcdef0123456789abcdef","version":"1.5.0","nodes":[{"nodeId":"6f1c0d2e-1111-4222-8333-944455556666","name":"studio","state":"updating","reason":""},{"nodeId":"7a2d1e3f-1111-4222-8333-944455556666","name":"mini","state":"pending","reason":""}],"finished":false}
+```
+
+Nodes are updated one at a time, sorted by name, with this computer last. A
+node's `state` is `pending`, `asking`, `updating`, `updated`, `failed` or
+`not-started`. It is `updated` once its verified `app` record shows the target
+version or newer with no install in progress, or it answers `already-current`.
+Any other end is `failed`; the run finishes there and the later nodes are
+`not-started`.
+
+A `failed` node's `reason` is one of:
+
+- the answer's reason, such as `disabled`, `not-latest` or `unavailable`;
+- `busy` or `stopped`, as the node's own failed update reports it, or empty;
+- `offline`: unreachable when its turn came, or after three unanswered requests;
+- `undone`: it reached the target version and then went back;
+- `timed-out`: 10 minutes after its install began, 10 minutes unreachable before
+  that, or 75 minutes in all.
+
+An unanswered request is sent again with the same request ID, three times in
+all, 5 seconds apart. A record that carries that request ID shows it was
+accepted.
+
+The run is held in memory only. It is not resumed after the broker stops, so the
+run that updates this computer ends when this computer restarts.
+
+#### `app:get-update-run`
+
+Returns `{"run": <run>}`: the current or last finished run, or `null` if this
+broker has not started one.
 
 #### `broker:resync`
 

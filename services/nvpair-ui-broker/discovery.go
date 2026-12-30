@@ -447,10 +447,14 @@ func (s *discoveryStore) snapshotAvailable(currentAppSource func(*EnrichedNode) 
 // the store snapshot and never borrow App from the other source. Only a
 // currently authorized remote source can report that its App record is missing.
 func (b *Broker) desktopNodes() []AvailableNode {
-	return b.store.snapshotAvailable(func(n *EnrichedNode) bool {
-		return n.HostUUID != "" && n.HostUUID != b.nodeID && n.IdentityVerification == "verified" &&
-			!n.ManualEngine && b.decisionInventory(*n)
-	})
+	return b.store.snapshotAvailable(b.verifiedPeer)
+}
+
+// verifiedPeer reports whether a row is a paired node on a source that is
+// still authorized, the only kind whose App record is believed.
+func (b *Broker) verifiedPeer(n *EnrichedNode) bool {
+	return n.HostUUID != "" && n.HostUUID != b.nodeID && n.IdentityVerification == "verified" &&
+		!n.ManualEngine && b.decisionInventory(*n)
 }
 
 // toAvailable projects a storedNode onto the wire format. Name currently mirrors

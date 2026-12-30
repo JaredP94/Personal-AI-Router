@@ -204,4 +204,40 @@ func TestAppUpdateBetweenPairedNodes(t *testing.T) {
 			t.Fatalf("desktop was asked again: %s", m.Params)
 		}
 	}
+
+	// A run of one, started on the asker and followed through the target's record.
+	target.call("settings/set-remote-app-updates", map[string]bool{"value": true})
+	type run struct {
+		ID    string `json:"id"`
+		Nodes []struct {
+			NodeID string `json:"nodeId"`
+			State  string `json:"state"`
+			Reason string `json:"reason"`
+		} `json:"nodes"`
+		Finished bool `json:"finished"`
+	}
+	started := decodeResult[run](t, asker.call("app:update-nodes", map[string]any{"nodes": []string{targetID}, "version": "1.5.0"}))
+	var question appUpdateAsked
+	if err := json.Unmarshal(target.pump(asked, 20*time.Second).Params, &question); err != nil {
+		t.Fatal(err)
+	}
+	if question.Version != "1.5.0" || question.RequestID == requestID || question.RequestID == lostID {
+		t.Fatalf("desktop was asked %+v by the run", question)
+	}
+	target.call("app:update-reply", map[string]any{"requestId": question.RequestID, "accepted": true})
+	target.call("app:set-info", noderec.AppInfo{Version: "1.4.0", UpdateStep: "installing", RequestID: question.RequestID})
+	target.call("app:set-info", noderec.AppInfo{Version: "1.5.0"})
+	var ended run
+	asker.pump(func(m jsonrpc.Message) bool {
+		if m.Method != "app:update-run" {
+			return false
+		}
+		if err := json.Unmarshal(m.Params, &ended); err != nil {
+			t.Fatal(err)
+		}
+		return ended.Finished
+	}, time.Minute)
+	if ended.ID != started.ID || len(ended.Nodes) != 1 || ended.Nodes[0].NodeID != targetID || ended.Nodes[0].State != "updated" {
+		t.Fatalf("run ended as %+v", ended)
+	}
 }

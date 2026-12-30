@@ -218,6 +218,7 @@ type Broker struct {
 	testBeforeManagedHandoff  func(string)       // test barrier before acquiring the port operation
 	settingsJournalHook       atomic.Pointer[settingsJournalHook]
 	appUpdates                appUpdates
+	updateRuns                updateRuns
 	settingsRelayMu           sync.Mutex
 	settingsCancels           map[string]context.CancelFunc
 	settingsUpdates           int // entries of settingsCancels that are update waits
@@ -2200,6 +2201,7 @@ func (b *Broker) Serve(ctx context.Context) error {
 	b.codec.BindWriteContext(ctx)
 	stopClose := context.AfterFunc(ctx, b.closeClientTransport)
 	defer stopClose()
+	b.updateRuns.ctx = ctx
 
 	// Enable durable workload history: load the prior session's terminal
 	// records so a late-subscribing client / workloads:get-initial has a
@@ -2352,6 +2354,7 @@ func (b *Broker) Serve(ctx context.Context) error {
 	err := b.readLoop(ctx)
 	beginTeardown() // include the heartbeat writer join in the shared budget
 	cancel()
+	b.updateRuns.wg.Wait()
 	stopHeartbeat()
 	heartbeatStopped = true
 	b.shutdownInferenceStack()
@@ -2404,6 +2407,7 @@ func (b *Broker) emitNodesChanged() {
 	// internal consumer, not a subscribing client), independent of whether the
 	// external peer opted into discovery:nodes-changed.
 	b.fanDiscoveryToScheduler()
+	b.updateRuns.signal()
 
 	b.subMu.Lock()
 	subscribed := b.subscribed
@@ -2928,6 +2932,7 @@ func (b *Broker) forwardClusterManagerNotification(method string, params json.Ra
 // principal we have already stopped advertising.
 func (b *Broker) applyClusterTrustChange() {
 	b.withdrawUnauthorizedInventory()
+	b.updateRuns.signal()
 	slog.Info("cluster pin set changed; re-deriving peer trust")
 	if sc := b.getScanner(); sc != nil {
 		go sc.reloadTrust()
@@ -3418,6 +3423,10 @@ func (b *Broker) handleMessage(msg *Message) {
 		b.handleAppUpdateReply(msg)
 	case "app:get-update-gate":
 		go b.handleGetUpdateGate(msg)
+	case "app:update-nodes":
+		b.handleUpdateNodes(msg)
+	case "app:get-update-run":
+		b.handleGetUpdateRun(msg)
 	case "workers:get-status":
 		_ = b.codec.Respond(msg.ID, b.workerSnapshot())
 	case "workers:restart":

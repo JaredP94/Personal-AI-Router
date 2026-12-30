@@ -30,6 +30,7 @@ func (b *Broker) handleSetAppInfo(msg *Message) {
 
 	if changed {
 		b.pushPeerMetadataToNodeInfo()
+		b.updateRuns.signal()
 	}
 	_ = b.codec.Respond(msg.ID, map[string]bool{"ok": true})
 }
