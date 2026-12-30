@@ -31,7 +31,7 @@ function snapshot(...nodes: JsonObject[]): void {
     })
 }
 
-function proxy(): void {
+function proxy(port = 11434): void {
     state.handleNotification({
         source: 'proxy',
         method: 'node/updated',
@@ -39,7 +39,7 @@ function proxy(): void {
             id: 'peer',
             host: 'peer-computer',
             ip: '192.0.2.1',
-            port: 11434
+            port
         }
     })
 }
@@ -51,9 +51,9 @@ beforeEach(() => {
 
 it('projects a verified report to NodeItem and preserves it through a proxy overlay', () => {
     snapshot({ ...peer, app })
-    expect(state.getNodesInitial().nodes.peer.app).toEqual(app)
+    expect(state.getNodesInitial().nodes.peer).toMatchObject({ port: 14318, app })
     proxy()
-    expect(state.getNodesInitial().nodes.peer.app).toEqual(app)
+    expect(state.getNodesInitial().nodes.peer).toMatchObject({ port: 11434, app })
 })
 
 it.each<JsonValue>([
@@ -106,15 +106,19 @@ it('clears a report on an app-less broker row even with a proxy overlay', () => 
     snapshot({ ...peer, app })
     proxy()
     snapshot(peer)
+    expect(state.getNodesInitial().nodes.peer.port).toBe(11434)
     expect(state.getNodesInitial().nodes.peer.app).toBeUndefined()
-    proxy()
+    proxy(11435)
+    expect(state.getNodesInitial().nodes.peer.port).toBe(11435)
     expect(state.getNodesInitial().nodes.peer.app).toBeUndefined()
 })
 
 it('does not let proxy events retain or resurrect a withdrawn broker report', () => {
     snapshot({ ...peer, app })
     proxy()
+    expect(state.getNodesInitial().nodes.peer).toMatchObject({ port: 11434, app })
     snapshot()
+    expect(state.getNodesInitial().nodes.peer).toBeUndefined()
     proxy()
     expect(state.getNodesInitial().nodes.peer).toBeUndefined()
     snapshot(peer)
@@ -123,7 +127,8 @@ it('does not let proxy events retain or resurrect a withdrawn broker report', ()
 
 it('uses this app’s own record for self and ignores a local wire record', () => {
     snapshot({ ...peer, app, identityVerification: 'local', hostUuid: 'self' })
-    expect(state.getNodesInitial().nodes.self.app).toBeUndefined()
+    expect(state.getSelfId()).toBeNull()
+    expect(state.getNodesInitial().nodes.self.app).toEqual(currentAppInfo())
     state.setSelfId('self')
     expect(state.getNodesInitial().nodes.self.app).toEqual(currentAppInfo())
 })

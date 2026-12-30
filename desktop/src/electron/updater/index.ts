@@ -26,7 +26,12 @@ import {
     writePendingUpdateVersion
 } from '@/electron/updater/pending-update-store'
 import { installMacUpdate } from '@/electron/updater/mac-install'
-import { reportMacUpdateEnd, reportUpdaterStatus } from '@/electron/updater/app-info'
+import {
+    reportInstallAttempt,
+    reportMacUpdateEnd,
+    reportUpdaterStatus,
+    type UpdaterStatusCause
+} from '@/electron/updater/app-info'
 import { macUpdateEnabled, readUpdateRecord } from '@/electron/updater/mac-update-files'
 import {
     type MacRelease,
@@ -110,12 +115,15 @@ function onMacUpdateAvailable(info: UpdateInfo): void {
         failUpdate(err, 'check')
         return
     }
-    setStatus({
-        phase: 'available',
-        latestVersion: info.version,
-        downloadPercent: null,
-        error: null
-    })
+    setStatus(
+        {
+            phase: 'available',
+            latestVersion: info.version,
+            downloadPercent: null,
+            error: null
+        },
+        'feed-result'
+    )
     if (!macDownloading && pendingDownloadedVersion === info.version) {
         // One at a time, so that a download can wait for all of them.
         const next = macRelease
@@ -194,12 +202,12 @@ function failUpdate<T>(
     )
 }
 
-function setStatus(patch: Partial<UpdateStatus>, failure?: UpdateOperation): void {
+function setStatus(patch: Partial<UpdateStatus>, cause?: UpdaterStatusCause): void {
     const prev = status
     status = { ...status, ...patch }
-    reportUpdaterStatus(status, failure)
+    reportUpdaterStatus(status, cause)
     if (
-        !failure &&
+        (!cause || cause === 'feed-result') &&
         status.phase === 'available' &&
         status.latestVersion &&
         status.latestVersion !== pendingDownloadedVersion &&
@@ -317,12 +325,15 @@ export function initializeUpdater(): void {
             onMacUpdateAvailable(info)
             return
         }
-        setStatus({
-            phase: 'available',
-            latestVersion: info.version,
-            downloadPercent: null,
-            error: null
-        })
+        setStatus(
+            {
+                phase: 'available',
+                latestVersion: info.version,
+                downloadPercent: null,
+                error: null
+            },
+            'feed-result'
+        )
         if (pendingDownloadedVersion === info.version) {
             void downloadUpdate()
         }
@@ -333,12 +344,15 @@ export function initializeUpdater(): void {
         macRelease = null
         readyRelease = null
         activeUpdateOperation = null
-        setStatus({
-            phase: 'not-available',
-            latestVersion: info.version,
-            downloadPercent: null,
-            error: null
-        })
+        setStatus(
+            {
+                phase: 'not-available',
+                latestVersion: info.version,
+                downloadPercent: null,
+                error: null
+            },
+            'feed-result'
+        )
     })
     autoUpdater.on('download-progress', progress => {
         if (macInstalling) return
@@ -425,7 +439,7 @@ export async function quitAndInstallUpdate(): Promise<void> {
     }
     activeUpdateOperation = 'install'
     try {
-        setStatus({ phase: 'installing', error: null })
+        reportInstallAttempt()
         await destroyConnector({ force: true })
         autoUpdater.quitAndInstall()
         activeUpdateOperation = null

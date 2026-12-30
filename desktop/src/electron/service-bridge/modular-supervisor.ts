@@ -744,7 +744,7 @@ class ModularSupervisor {
      */
     private abandonPartialStart(spawned: SpawnedChild[]): void {
         this.shuttingDown = true
-        this.stopAppInfoPublisher()
+        this.retireBrokerAppInfo()
         this.unsubscribePowerEvents?.()
         this.unsubscribePowerEvents = null
         stopNodeInfoPoller()
@@ -777,11 +777,11 @@ class ModularSupervisor {
     }
 
     private async stopProcesses(): Promise<void> {
-        this.invalidateEpochRecovery()
-        // Mark teardown first so the broker's exit during stop() is treated as a
-        // deliberate shutdown, not a crash.
+        // Mark teardown first so late discovery cannot re-establish app records
+        // while the broker still owns engine shutdown, and exit isn't a crash.
         this.shuttingDown = true
-        this.stopAppInfoPublisher()
+        this.retireBrokerAppInfo()
+        this.invalidateEpochRecovery()
         this.unsubscribePowerEvents?.()
         this.unsubscribePowerEvents = null
         stopNodeInfoPoller()
@@ -1096,7 +1096,7 @@ class ModularSupervisor {
             if (!isCurrent()) return
             this.processes.delete(child.name as ModularProcessName)
             if (child.name === 'broker') {
-                this.stopAppInfoPublisher()
+                this.retireBrokerAppInfo()
                 this.brokerReady = false
                 this.brokerHydrationDone = false
                 this.isReady = false
@@ -1191,7 +1191,14 @@ class ModularSupervisor {
             revision: 0,
             uncertain: false,
             unsubscribe: onAppInfoChanged(() => {
-                getModularBridgeState().refreshLocalAppInfo()
+                try {
+                    getModularBridgeState().refreshLocalAppInfo()
+                } catch {
+                    log.warn({
+                        sublevel: 'broker',
+                        message: 'Could not refresh a local app info row'
+                    })
+                }
                 publisher.revision++
                 void this.publishAppInfo(publisher)
             })
@@ -1200,9 +1207,16 @@ class ModularSupervisor {
         void this.publishAppInfo(publisher)
     }
 
-    private stopAppInfoPublisher(): void {
+    private retireBrokerAppInfo(): void {
         this.appInfoPublisher?.unsubscribe()
         this.appInfoPublisher = null
+        for (const row of getModularBridgeState().clearBrokerAppInfo()) {
+            try {
+                emitBridgePush('nodes:upsert', row)
+            } catch {
+                log.warn({ sublevel: 'broker', message: 'Could not clear a remote app info row' })
+            }
+        }
     }
 
     private async publishAppInfo(publisher: AppInfoPublisher): Promise<void> {
@@ -1831,7 +1845,7 @@ class ModularSupervisor {
         // refresh) observe the fresh proxy port / node set this event carries —
         // a `<proxy>:ready` updates the bound proxy port, which the self-forward
         // guard in reconcileLocalNodeBridge depends on.
-        getModularBridgeState().handleNotification(event)
+        getModularBridgeState().handleNotification(event, !this.shuttingDown)
 
         if (event.source === 'broker' && event.method === 'discovery:nodes-changed') {
             this.scheduleRemoteEngineStatusRefresh()

@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
     bridgeState: {
         interruptModelPulls: vi.fn(),
         handleNotification: vi.fn(),
+        clearBrokerAppInfo: vi.fn(() => []),
         getSelfId: vi.fn(() => null),
         getProxyPort: vi.fn(() => null)
     },
@@ -144,11 +145,10 @@ describe('modular supervisor readiness', () => {
 
         expect(supervisor.ready).toBe(true)
         expect(onReady).toHaveBeenCalledOnce()
-        expect(mocks.bridgeState.handleNotification).toHaveBeenLastCalledWith({
-            source: 'proxy',
-            method: 'ready',
-            params: { port: 11435 }
-        })
+        expect(mocks.bridgeState.handleNotification).toHaveBeenLastCalledWith(
+            { source: 'proxy', method: 'ready', params: { port: 11435 } },
+            true
+        )
         expect(mocks.emitBridgePush).toHaveBeenCalledWith('state:request-refresh', undefined)
     })
 

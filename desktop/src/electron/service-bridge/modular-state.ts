@@ -1236,6 +1236,11 @@ function modelItem(name: string, loaded = false): ModelItem {
     }
 }
 
+function isLocalAppRow(node: ModularNode, selfId: string | null): boolean {
+    // Broker-local provenance is sufficient for display, not for setting selfId.
+    return node.id === selfId || node.identityVerification === 'local'
+}
+
 function toNodeItem(node: ModularNode, selfId: string | null): NodeItem {
     const ipAddress = primaryNodeAddress(node)
     const addresses = nodeAddresses(node)
@@ -1289,7 +1294,7 @@ function toNodeItem(node: ModularNode, selfId: string | null): NodeItem {
         // traffic PAIR did not route — so the card shows it as a separate,
         // labelled view and never mixes it into PAIR's own numbers.
         engineNative: node.engineNative,
-        app: node.id === selfId ? currentAppInfo() : node.app
+        app: isLocalAppRow(node, selfId) ? currentAppInfo() : node.app
     }
 }
 
@@ -1468,7 +1473,10 @@ function parseAppInfo(value: JsonValue | undefined): NodeAppInfo | undefined {
     }
 }
 
-function parseBrokerNode(params: JsonValue | undefined): ModularNode | null {
+function parseBrokerNode(
+    params: JsonValue | undefined,
+    acceptAppInfo: boolean
+): ModularNode | null {
     const obj = objectValue(params)
     if (!obj) return null
     const identity = {
@@ -1540,18 +1548,21 @@ function parseBrokerNode(params: JsonValue | undefined): ModularNode | null {
         // `omitempty` on the wire — absent for a node whose engine publishes no
         // native view, which is a normal state and never a zero.
         engineNative: parseEngineNativeView(obj.engineNative),
-        app: identity.identityVerification === 'verified' ? parseAppInfo(obj.app) : undefined,
+        app:
+            acceptAppInfo && identity.identityVerification === 'verified'
+                ? parseAppInfo(obj.app)
+                : undefined,
         engines: emptyEngines(),
         lastSeen: normalizeLastSeen(numberValue(obj.lastSeen) || numberValue(obj.last_seen))
     }
 }
 
-function brokerNodesValue(value: JsonValue | undefined): ModularNode[] {
+function brokerNodesValue(value: JsonValue | undefined, acceptAppInfo: boolean): ModularNode[] {
     const obj = objectValue(value)
     const entries = Array.isArray(value) ? value : Array.isArray(obj?.nodes) ? obj.nodes : []
     const nodes = new Map<string, ModularNode>()
     for (const entry of entries) {
-        const node = parseBrokerNode(entry)
+        const node = parseBrokerNode(entry, acceptAppInfo)
         if (node) nodes.set(node.id, node)
     }
     return Array.from(nodes.values())
@@ -1806,8 +1817,21 @@ class ModularBridgeState {
     }
 
     refreshLocalAppInfo(): void {
-        const node = this.selfId ? this.nodes.get(this.selfId) : undefined
-        if (node) emitBridgePush('nodes:upsert', toNodeItem(node, this.selfId))
+        for (const node of this.nodes.values()) {
+            if (isLocalAppRow(node, this.selfId))
+                emitBridgePush('nodes:upsert', toNodeItem(node, this.selfId))
+        }
+    }
+
+    clearBrokerAppInfo(): NodeItem[] {
+        const changed: NodeItem[] = []
+        for (const [id, node] of this.nodes) {
+            if (!node.app) continue
+            const cleared = { ...node, app: undefined }
+            this.nodes.set(id, cleared)
+            if (!isLocalAppRow(node, this.selfId)) changed.push(toNodeItem(cleared, this.selfId))
+        }
+        return changed
     }
 
     getSelfId(): string | null {
@@ -3209,7 +3233,7 @@ class ModularBridgeState {
         }
     }
 
-    handleNotification(notification: JsonRpcNotification): void {
+    handleNotification(notification: JsonRpcNotification, acceptBrokerAppInfo = true): void {
         if (notification.source === 'proxy') {
             this.handleProxyNotification(notification, 'ollama')
             return
@@ -3227,7 +3251,7 @@ class ModularBridgeState {
             return
         }
         if (notification.source === 'broker') {
-            this.handleBrokerNotification(notification)
+            this.handleBrokerNotification(notification, acceptBrokerAppInfo)
         }
     }
 
@@ -3337,10 +3361,13 @@ class ModularBridgeState {
         this.emitNodeChanged(next)
     }
 
-    private handleBrokerNotification(notification: JsonRpcNotification): void {
+    private handleBrokerNotification(
+        notification: JsonRpcNotification,
+        acceptAppInfo: boolean
+    ): void {
         if (notification.method !== 'discovery:nodes-changed') return
 
-        const nodes = brokerNodesValue(notification.params)
+        const nodes = brokerNodesValue(notification.params, acceptAppInfo)
         const verified = new Set(nodes.filter(node => isPairPeer(node)).map(node => node.id))
         for (const progress of this.activePulls.values()) {
             if (progress.nodeId !== this.selfId && !verified.has(progress.nodeId)) {
