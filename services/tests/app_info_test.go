@@ -6,8 +6,10 @@ package tests
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,6 +35,11 @@ func TestAppInfoBetweenPairedNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	receiverPort := freePort(t)
+	workloadShim := filepath.Join(t.TempDir(), "workload-manager")
+	if err := os.WriteFile(workloadShim, []byte("#!/bin/sh\nexec \"$PAIR_APP_WORKLOAD_MANAGER\" --port \"$PAIR_APP_WORKLOAD_PORT\" \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	receiverWorkloadPort := freePort(t)
 	start := func(base string, env []string, args ...string) *cmProc {
 		in, messages, stderr, stop := startBrokerWithDirsAndEnv(t, base, filepath.Join(base, "cluster"), env, args...)
 		t.Cleanup(stop)
@@ -45,8 +52,11 @@ func TestAppInfoBetweenPairedNodes(t *testing.T) {
 		return broker
 	}
 	receiverBase := t.TempDir()
-	receiver := start(receiverBase, []string{"PAIR_APP_CLUSTER_MANAGER=" + clusterMgrBin, "PAIR_APP_CLUSTER_PORT=" + strconv.Itoa(receiverPort)},
-		"--cluster-manager-path", shim, "--manual-nodes-path", manualNodesBin)
+	receiver := start(receiverBase, []string{
+		"PAIR_APP_CLUSTER_MANAGER=" + clusterMgrBin, "PAIR_APP_CLUSTER_PORT=" + strconv.Itoa(receiverPort),
+		"PAIR_APP_WORKLOAD_MANAGER=" + workloadMgrBin, "PAIR_APP_WORKLOAD_PORT=" + strconv.Itoa(receiverWorkloadPort), "OLLAMA_HOST=",
+	}, "--cluster-manager-path", shim, "--manual-nodes-path", manualNodesBin,
+		"--workload-manager-path", workloadShim, "--proxy-path", proxyBin)
 	sender := start(t.TempDir(), nil, "--cluster-manager-path", clusterMgrBin, "--node-info-path", nodeInfoBin, "--workload-manager-path", workloadMgrBin)
 	receiverID := decodeResult[cmNodeID](t, receiver.call("cluster:get-node-id", nil)).NodeUUID
 	peer := decodeResult[cmNodeID](t, sender.call("cluster:get-node-id", nil)).NodeUUID
@@ -138,6 +148,7 @@ func TestAppInfoBetweenPairedNodes(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("old-style peer workload route returned HTTP %d", res.StatusCode)
 	}
+	assertAppLessWorkloadRelay(t, receiver, sender, receiverID)
 
 	app := noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "installing"}
 	sender.call("app:set-info", app)
@@ -186,5 +197,76 @@ func TestAppInfoBetweenPairedNodes(t *testing.T) {
 			t.Fatalf("peer %s stopped being verified after app update", peer)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Prove that the receiver's broker passed the App-less route to its real
+// workload worker: only that worker can broadcast this local proxy request
+// to the other broker. The direct pinned HTTP check above cannot prove this.
+func assertAppLessWorkloadRelay(t *testing.T, receiver, sender *cmProc, receiverID string) {
+	t.Helper()
+	const model = "app-less-relay-model"
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"done":true}`)
+	}))
+	defer ollama.Close()
+	host, portString, err := net.SplitHostPort(ollama.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portString)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var proxyPort int
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		status := decodeResult[struct {
+			Ready bool `json:"ready"`
+			Port  int  `json:"port"`
+		}](t, receiver.call("proxy:get-status", nil))
+		if status.Ready && status.Port > 0 {
+			proxyPort = status.Port
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("receiver proxy did not become ready")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	receiver.call("proxy:node/add-manual", map[string]any{
+		"id": "app-less-upstream", "host": host, "port": port, "addresses": []string{host}, "models": []string{model},
+	})
+	receiver.call("proxy:node/select", map[string]string{"id": "app-less-upstream"})
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	url := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort)) + "/api/chat"
+	for deadline := time.Now().Add(15 * time.Second); ; {
+		res, err := client.Post(url, "application/json", strings.NewReader(`{"model":"`+model+`","messages":[]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("receiver proxy returned HTTP %d", res.StatusCode)
+		}
+		result := decodeResult[struct {
+			Workloads []struct {
+				Model          string `json:"model"`
+				OriginatedFrom string `json:"originatedFrom"`
+			} `json:"workloads"`
+		}](t, sender.call("workloads:get-initial", nil))
+		for _, workload := range result.Workloads {
+			if workload.Model == model && workload.OriginatedFrom == receiverID {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("App-less peer never received the receiver workload broadcast")
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
