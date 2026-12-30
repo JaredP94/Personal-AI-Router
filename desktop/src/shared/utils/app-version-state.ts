@@ -23,6 +23,32 @@ export function compareAppVersions(left: string, right: string): number {
     return 0
 }
 
+export type AppVersionState =
+    | 'unknown'
+    | 'updating'
+    | 'failed'
+    | 'available'
+    | 'unchecked'
+    | 'current'
+
+export function appVersionState(
+    app: NodeAppInfo | undefined,
+    knownLatest: string | null
+): AppVersionState {
+    if (!app) return 'unknown'
+    if (app.updateStep === 'downloading' || app.updateStep === 'installing') return 'updating'
+
+    const peerLatest = app.latestVersion
+    const newerExists =
+        (knownLatest !== null && compareAppVersions(knownLatest, app.version) > 0) ||
+        (peerLatest !== undefined && compareAppVersions(peerLatest, app.version) > 0)
+
+    if (app.updateStep === 'failed' && newerExists) return 'failed'
+    if (newerExists) return 'available'
+    if (knownLatest === null && peerLatest === undefined) return 'unchecked'
+    return 'current'
+}
+
 export function sameAppInfo(left?: NodeAppInfo, right?: NodeAppInfo): boolean {
     return (
         left === right ||
