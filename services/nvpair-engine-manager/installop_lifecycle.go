@@ -234,6 +234,7 @@ func (e *Executor) RestoreEnabled(ctx context.Context, excluded ...string) error
 
 // Install installs and, if asked, starts under one hold of both locks.
 func (e *Executor) Install(ctx context.Context, engine string, start bool, opts startOpts) (err error) {
+	defer e.working()()
 	defer e.clearRepaired(engine, &err)
 	st, err := e.state(engine)
 	if err != nil {
@@ -267,6 +268,7 @@ func (e *Executor) Install(ctx context.Context, engine string, start bool, opts 
 }
 
 func (e *Executor) Uninstall(ctx context.Context, engine string) (err error) {
+	defer e.working()()
 	defer e.clearRepaired(engine, &err)
 	st, err := e.state(engine)
 	if err != nil {

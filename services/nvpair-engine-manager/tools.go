@@ -72,6 +72,7 @@ func firstToolExecutable(paths []string) string {
 // InstallTool installs an allowlisted tool as the current user. It does not
 // alter engine state, search PATH, or override the user's Homebrew environment.
 func (e *Executor) InstallTool(ctx context.Context, name string) error {
+	defer e.working()()
 	e.toolInstallMu.Lock()
 	defer e.toolInstallMu.Unlock()
 	spec, ok := e.tools.Tools[name]

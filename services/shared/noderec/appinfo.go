@@ -5,6 +5,7 @@ package noderec
 
 import (
 	"cmp"
+	"encoding/json"
 	"slices"
 	"strings"
 )
@@ -79,4 +80,49 @@ func ValidAppVersion(version string) bool {
 		}
 	}
 	return true
+}
+
+// Reasons a node gives for not accepting an app update request.
+const (
+	AppUpdateDisabled       = "disabled"
+	AppUpdateAlreadyCurrent = "already-current"
+	AppUpdateNotLatest      = "not-latest"
+	AppUpdateUndoneBefore   = "undone-before"
+	AppUpdateUpdating       = "updating"
+	AppUpdateUnsupported    = "unsupported"
+	AppUpdateCheckFailed    = "check-failed"
+	AppUpdateUnavailable    = "unavailable"
+)
+
+// AppUpdateAnswer is a node's answer to an app update request.
+type AppUpdateAnswer struct {
+	Accepted bool   `json:"accepted"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// MaxAppUpdateBytes bounds an app update request or answer.
+const MaxAppUpdateBytes = 4096
+
+// NewAppUpdateAnswer builds an answer, dropping the reason from an acceptance
+// and replacing an unknown refusal reason with AppUpdateUnavailable.
+func NewAppUpdateAnswer(accepted bool, reason string) AppUpdateAnswer {
+	if accepted {
+		return AppUpdateAnswer{Accepted: true}
+	}
+	switch reason {
+	case AppUpdateDisabled, AppUpdateAlreadyCurrent, AppUpdateNotLatest, AppUpdateUndoneBefore,
+		AppUpdateUpdating, AppUpdateUnsupported, AppUpdateCheckFailed, AppUpdateUnavailable:
+		return AppUpdateAnswer{Reason: reason}
+	}
+	return AppUpdateAnswer{Reason: AppUpdateUnavailable}
+}
+
+// ParseAppUpdateAnswer reads an untrusted answer; anything malformed or over
+// MaxAppUpdateBytes is AppUpdateUnavailable.
+func ParseAppUpdateAnswer(raw []byte) AppUpdateAnswer {
+	var answer AppUpdateAnswer
+	if len(raw) > MaxAppUpdateBytes || json.Unmarshal(raw, &answer) != nil {
+		return NewAppUpdateAnswer(false, AppUpdateUnavailable)
+	}
+	return NewAppUpdateAnswer(answer.Accepted, answer.Reason)
 }

@@ -43,24 +43,8 @@ func (s *controlServer) settingsRoutes(mux *http.ServeMux) {
 			}
 			// A peer can only address this target node, never forward another hop.
 			p.NodeID = ""
-			ctx, cancel := context.WithCancel(r.Context())
+			ctx, cancel := s.whilePinned(r)
 			defer cancel()
-			go func() {
-				ticker := time.NewTicker(time.Second)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-ticker.C:
-						s.mesh.Refresh()
-						if _, ok := s.mesh.VerifyClientPin(r); !ok {
-							cancel()
-							return
-						}
-					}
-				}
-			}()
 			var result json.RawMessage
 			var err error
 			if strings.HasSuffix(method, "-load-profile") {
@@ -81,6 +65,28 @@ func (s *controlServer) settingsRoutes(mux *http.ServeMux) {
 		}))
 	}
 	mux.HandleFunc(settingsPath+"events", s.requirePin(s.streamSettings))
+}
+
+// whilePinned is the request's context, cancelled once the caller is unpaired.
+func (s *controlServer) whilePinned(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(r.Context())
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.mesh.Refresh()
+				if _, ok := s.mesh.VerifyClientPin(r); !ok {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, cancel
 }
 
 func (s *controlServer) streamSettings(w http.ResponseWriter, r *http.Request) {

@@ -12,7 +12,7 @@
     "nvpair-errors": "1.1.5",
     "nvpair-node-settings": "3.3.0",
     "nvpair-ui-broker": "2.9.0",
-    "nvpair-engine-manager": "1.7.2",
+    "nvpair-engine-manager": "1.8.0",
     "nvpair-cluster-manager": "2.4.1",
     "nvpair-job-scheduler": "1.2.2",
     "nvpair-tui": "1.7.0",

@@ -385,6 +385,8 @@ Requests (caller → service):
 | `engine:remote-pull-model` | `{ node, engine, model?, params?, opId? }` | `{ opId, result }` after a successful remote pull (live progress via `engine:remote-progress`); engine-level failures, including HTTP 200 streams containing `error`, return a JSON-RPC error |
 | `engine:remote-start` | `{ node, engine, port? }` | `EngineStatus` from the remote node (always loopback `127.0.0.1`; no per-call bind override on the remote path) |
 | `engine:remote-stop` | `{ node, engine }` | `EngineStatus` from the remote node |
+| `engine:get-activity` | — | `{ busy }`: an install, uninstall, tool install, model download or model delete is running here, whether this app or a paired node asked for it |
+| `engine:remote-update-app` | `{ node, requestId, version }` | `{ accepted, reason? }` from the node; see [App update requests](#app-update-requests) |
 | `shutdown` | — | `null` |
 | `log/set-level` | `{ level }` | `{ level }` |
 
@@ -919,6 +921,7 @@ Endpoints (all under `/v1`):
 | `POST /v1/models/cancel-pull` | JSON | `{ engine, model, opId }` → `{ accepted: bool }`, without waiting for transfer stop |
 | `POST /v1/engines/start` | JSON | remote start → `EngineStatus` |
 | `POST /v1/engines/stop` | JSON | remote stop → `EngineStatus` |
+| `POST /v1/app-update` | JSON | `{ requestId, version }` → `{ accepted, reason? }` |
 
 The streaming routes emit zero or more `{"type":"progress",...}` frames followed
 by exactly one terminal `{"type":"result",...}` or `{"type":"error",...}` frame.
@@ -942,6 +945,26 @@ relays engine-manager's `discovery:subscribe{services:[ec]}` into the relay
 directory so the peer directory stays current. It does **not** restart
 engine-manager on `cluster:identity-changed` — the surface follows membership on
 its own.
+
+### App update requests
+
+`POST /v1/app-update` asks a paired node to update the app there. It takes
+exactly `requestId` (32 lowercase hex characters) and `version` (`X.Y.Z`), at
+most 4 KiB, and nothing that says where to download from. The caller is named
+only by its pinned certificate. A bad body is `400`, another method `405`, and a
+caller unpaired while the node decides gets `403`.
+
+engine-manager puts the question to its broker (`engine:settings-request` with
+method `update-app`) and waits at most 25 s; the broker waits 20 s for the app.
+The answer is `{ "accepted": true }` or `{ "accepted": false, "reason" }`, where
+`reason` is `disabled`, `already-current`, `not-latest`, `undone-before`,
+`updating`, `unsupported`, `check-failed` or `unavailable`.
+
+`engine:remote-update-app` sends that request to a verified pinned peer and opens
+no connection to any other. It follows no redirect, gives up after 35 s (30 s
+without response headers), reads at most 4 KiB and reports anything unreadable
+as `unavailable`. A peer without the route (`404`) is `unsupported`; other
+failures are JSON-RPC errors.
 
 ## Model download cancellation
 

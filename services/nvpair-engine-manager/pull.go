@@ -58,6 +58,7 @@ func modelFromParams(params json.RawMessage) string {
 // params is empty it defaults to {"name","model"} (covering Ollama's `name` body
 // key and the {model} CLI placeholder), so a caller can pass just a model name.
 func (e *Executor) PullModelStream(ctx context.Context, engine, model string, params json.RawMessage, operationID ...string) (json.RawMessage, error) {
+	defer e.working()()
 	if fromParams := modelFromParams(params); fromParams != "" {
 		model = fromParams
 	}
