@@ -33,6 +33,30 @@ func TestValidAppInfo(t *testing.T) {
 			t.Errorf("step %q: want equal, independent copy; got %+v", step, got)
 		}
 	}
+	id := strings.Repeat("0123456789abcdef", 2)
+	accepted := []AppInfo{{Version: "1.4.0", RemoteUpdates: true}}
+	for _, step := range []string{"", "downloading", "waiting", "installing", "failed"} {
+		accepted = append(accepted, AppInfo{Version: "1.4.0", UpdateStep: step, RemoteUpdates: true, RequestID: id})
+	}
+	for _, reason := range []string{"busy", "stopped"} {
+		accepted = append(accepted, AppInfo{Version: "1.4.0", UpdateStep: "failed", RequestID: id, StepReason: reason})
+	}
+	for _, in := range accepted {
+		if got := ValidAppInfo(&in); got == nil || *got != in {
+			t.Errorf("record %+v: got %+v", in, got)
+		}
+	}
+	for _, in := range []AppInfo{
+		{Version: "1.4.0", UpdateStep: "downloading", RequestID: "abc"},
+		{Version: "1.4.0", UpdateStep: "downloading", RequestID: strings.ToUpper(id)},
+		{Version: "1.4.0", UpdateStep: "failed", StepReason: "disabled"},
+		{Version: "1.4.0", StepReason: "busy"},
+		{Version: "1.4.0", UpdateStep: "waiting", StepReason: "stopped"},
+	} {
+		if ValidAppInfo(&in) != nil {
+			t.Errorf("invalid record %+v accepted", in)
+		}
+	}
 	boundary := AppInfo{Version: strings.Repeat("1", 28) + ".0.0"}
 	if got := ValidAppInfo(&boundary); got == nil || *got != boundary {
 		t.Errorf("32-character version with optional fields omitted rejected: %+v", got)
@@ -52,6 +76,54 @@ func TestValidAppInfo(t *testing.T) {
 	} {
 		if ValidAppInfo(&in) != nil {
 			t.Errorf("invalid record %+v accepted", in)
+		}
+	}
+}
+
+func TestAppInfoWireNames(t *testing.T) {
+	data, err := json.Marshal(AppInfo{Version: "1.4.0", RemoteUpdates: true, RequestID: "r", StepReason: "busy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"version":"1.4.0","remoteUpdates":true,"requestId":"r","stepReason":"busy"}`; string(data) != want {
+		t.Errorf("record = %s, want %s", data, want)
+	}
+	if data, err = json.Marshal(AppInfo{Version: "1.4.0"}); err != nil || string(data) != `{"version":"1.4.0"}` {
+		t.Errorf("empty optional fields must be omitted: %s, %v", data, err)
+	}
+}
+
+func TestValidRequestID(t *testing.T) {
+	if !ValidRequestID(strings.Repeat("0123456789abcdef", 2)) {
+		t.Error("32 lowercase hex characters rejected")
+	}
+	for _, id := range []string{
+		"", strings.Repeat("a", 31), strings.Repeat("a", 33), strings.Repeat("A", 32),
+		strings.Repeat("g", 32), strings.Repeat("a", 31) + "\n", strings.Repeat("a", 30) + "é",
+	} {
+		if ValidRequestID(id) {
+			t.Errorf("invalid request ID %q accepted", id)
+		}
+	}
+}
+
+func TestCompareAppVersions(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{
+		{"1.10.0", "1.9.0", 1},
+		{"2.0.0", "10.0.0", -1},
+		{"1.4.1", "1.4.0", 1},
+		{"1.4.0", "1.4.0", 0},
+		{"1.4.12345678901234567890", "1.4.12345678901234567889", 1},
+		{"12345678901234567890.0.0", "9.0.0", 1},
+	} {
+		if got := CompareAppVersions(tc.a, tc.b); got != tc.want {
+			t.Errorf("CompareAppVersions(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+		if got := CompareAppVersions(tc.b, tc.a); got != -tc.want {
+			t.Errorf("CompareAppVersions(%q, %q) = %d, want %d", tc.b, tc.a, got, -tc.want)
 		}
 	}
 }
