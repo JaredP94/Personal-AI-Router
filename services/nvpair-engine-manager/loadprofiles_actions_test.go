@@ -42,8 +42,9 @@ func profileActionExecutor(t *testing.T) (*Executor, string, string) {
 	}
 	// A link, not a copy: each test keeps its own image path, and no write
 	// descriptor can leave the binary busy.
+	// A link fails across volumes, where only a copy works.
 	if err := os.Link(built, bin); err != nil {
-		t.Fatalf("link profile CLI fixture: %v", err)
+		copyFile(t, built, bin)
 	}
 	root := t.TempDir()
 	m := deleteModelRestartManifest(t, root, fakeEngineForTest(t))
