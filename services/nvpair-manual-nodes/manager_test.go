@@ -1389,6 +1389,10 @@ func TestAddNodeSupersedesClusterSeededEntryAtSameAddress(t *testing.T) {
 	}
 	bindTestManager(t, m)
 	m.client = &http.Client{Transport: newFakeRoundTripper(), Timeout: time.Second}
+	// Hold probes: a failed probe of the seed clears its roster identity before addNode can inherit it.
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	m.now = func() time.Time { <-release; return time.Now() }
 
 	m.syncClusterMembers()
 	if got := len(m.listNodes()); got != 1 {

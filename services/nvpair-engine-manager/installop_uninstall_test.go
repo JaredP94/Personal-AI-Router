@@ -194,8 +194,9 @@ func TestUninstallOpNotEverythingRemoved(t *testing.T) {
 		f.set("hang-uninstall")
 		bound := installOpCommandBound
 		t.Cleanup(func() { installOpCommandBound = bound })
-		// Long enough for the re-executed test binary to start.
-		installOpCommandBound = 2 * time.Second
+		// Long enough for the re-executed test binary to start. Each of the
+		// uninstall attempts waits it out.
+		installOpCommandBound = time.Second
 		if err := f.uninstall("ollama"); err == nil || f.phase("ollama") != "effects" {
 			t.Fatalf("T6 %s", plain(err))
 		}

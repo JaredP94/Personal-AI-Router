@@ -960,10 +960,10 @@ func (m *Manager) probeNode(entry ManualEntry) {
 	defer m.mu.Unlock()
 	prev := tn.status
 	prevFails := tn.consecutiveFails
-	// A failed node-info probe returns no HostUUID; preserve the last-learned one
-	// so a transient node-info blip (while Ollama stays reachable) doesn't rekey
-	// a live node UUID -> manual-id -> UUID — the broker keys the discovery store
-	// by HostUUID.
+	// A probe that did not prove the peer's identity returns no HostUUID, and
+	// that clears the last one: an identity counts only while it is proven. The
+	// broker then keys the node by a preview id made from its manual id, until a
+	// probe over pinned mTLS proves the identity again.
 	if newStatus.PeerRecordID != prev.PeerRecordID {
 		tn.engineNative = nil
 	}

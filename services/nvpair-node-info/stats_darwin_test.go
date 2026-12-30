@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -258,51 +259,53 @@ func TestDynamicGPUReadingFromIORegistry(t *testing.T) {
 }
 
 func TestDarwinCollectorAdaptiveGPUInterval(t *testing.T) {
-	var gpuReads atomic.Uint64
-	readGPU := func(ctx context.Context) (darwinGPUReading, error) {
-		gpuReads.Add(1)
-		return darwinGPUReading{
-			inventory:          []GPUInfo{{Name: "Apple M3 Max", statsKey: "ioreg:2a"}},
-			stats:              map[string]gpuStat{"ioreg:2a": {UtilizationValid: true, UtilizationPct: 50}},
-			utilizationSamples: 1,
-		}, nil
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var gpuReads atomic.Uint64
+		readGPU := func(ctx context.Context) (darwinGPUReading, error) {
+			gpuReads.Add(1)
+			return darwinGPUReading{
+				inventory:          []GPUInfo{{Name: "Apple M3 Max", statsKey: "ioreg:2a"}},
+				stats:              map[string]gpuStat{"ioreg:2a": {UtilizationValid: true, UtilizationPct: 50}},
+				utilizationSamples: 1,
+			}, nil
+		}
 
-	interval := 10 * time.Millisecond
-	c := newDarwinStatsCollector(
-		func() darwinCPUTimes { return darwinCPUTimes{idle: 20, total: 100, valid: true} },
-		func() (uint64, bool) { return 8 << 30, true },
-		readGPU,
-		interval,
-	)
-	defer c.Stop()
+		interval := 10 * time.Millisecond
+		c := newDarwinStatsCollector(
+			func() darwinCPUTimes { return darwinCPUTimes{idle: 20, total: 100, valid: true} },
+			func() (uint64, bool) { return 8 << 30, true },
+			readGPU,
+			interval,
+		)
+		defer c.Stop()
 
-	// Initially active: initial read happens right away.
-	time.Sleep(35 * time.Millisecond)
-	initialReads := gpuReads.Load()
-	if initialReads == 0 {
-		t.Fatal("expected at least 1 GPU read during active phase")
-	}
+		// Initially active: initial read happens right away.
+		time.Sleep(35 * time.Millisecond)
+		initialReads := gpuReads.Load()
+		if initialReads == 0 {
+			t.Fatal("expected at least 1 GPU read during active phase")
+		}
 
-	// Wait long enough for idle threshold (3 * interval = 30ms) to trigger.
-	// We wait 70ms without calling Snapshot().
-	time.Sleep(70 * time.Millisecond)
-	idleReads := gpuReads.Load()
+		// Wait long enough for idle threshold (3 * interval = 30ms) to trigger.
+		// We wait 70ms without calling Snapshot().
+		time.Sleep(70 * time.Millisecond)
+		idleReads := gpuReads.Load()
 
-	// Calling PeekSnapshot() (background poll) must NOT wake the collector from idle.
-	c.PeekSnapshot()
-	time.Sleep(5 * time.Millisecond)
-	if peekReads := gpuReads.Load(); peekReads != idleReads {
-		t.Fatalf("expected PeekSnapshot() not to wake collector from idle: idleReads=%d, peekReads=%d", idleReads, peekReads)
-	}
+		// Calling PeekSnapshot() (background poll) must NOT wake the collector from idle.
+		c.PeekSnapshot()
+		synctest.Wait()
+		if peekReads := gpuReads.Load(); peekReads != idleReads {
+			t.Fatalf("expected PeekSnapshot() not to wake collector from idle: idleReads=%d, peekReads=%d", idleReads, peekReads)
+		}
 
-	// Calling Snapshot() should immediately wake the collector from idle.
-	c.Snapshot()
-	time.Sleep(5 * time.Millisecond)
-	wokenReads := gpuReads.Load()
-	if wokenReads <= idleReads {
-		t.Fatalf("expected Snapshot() to wake collector from idle: idleReads=%d, wokenReads=%d", idleReads, wokenReads)
-	}
+		// Calling Snapshot() should immediately wake the collector from idle.
+		c.Snapshot()
+		synctest.Wait()
+		wokenReads := gpuReads.Load()
+		if wokenReads <= idleReads {
+			t.Fatalf("expected Snapshot() to wake collector from idle: idleReads=%d, wokenReads=%d", idleReads, wokenReads)
+		}
+	})
 }
 
 func TestDarwinCollectorSampleSeqIncrementsOnUsableSampleAndPreservesOnRead(t *testing.T) {
@@ -343,42 +346,41 @@ func TestDarwinCollectorSampleSeqIncrementsOnUsableSampleAndPreservesOnRead(t *t
 }
 
 func TestDarwinCollectorAdaptiveSystemInterval(t *testing.T) {
-	var sysReads atomic.Uint64
-	readCPU := func() darwinCPUTimes {
-		n := float64(sysReads.Add(1))
-		return darwinCPUTimes{idle: n * 20, total: n * 100, valid: true}
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var sysReads atomic.Uint64
+		readCPU := func() darwinCPUTimes {
+			n := float64(sysReads.Add(1))
+			return darwinCPUTimes{idle: n * 20, total: n * 100, valid: true}
+		}
 
-	interval := 10 * time.Millisecond
-	c := newDarwinStatsCollector(
-		readCPU,
-		func() (uint64, bool) { return 8 << 30, true },
-		func(context.Context) (darwinGPUReading, error) { return darwinGPUReading{}, nil },
-		interval,
-	)
-	defer c.Stop()
+		interval := 10 * time.Millisecond
+		c := newDarwinStatsCollector(
+			readCPU,
+			func() (uint64, bool) { return 8 << 30, true },
+			func(context.Context) (darwinGPUReading, error) { return darwinGPUReading{}, nil },
+			interval,
+		)
+		defer c.Stop()
 
-	// Wait past initial lease TTL (3 * 10ms = 30ms) so policy falls back to idle (50ms).
-	time.Sleep(65 * time.Millisecond)
-	if c.policy.Mode(time.Now()) != ModeIdle {
-		t.Fatalf("expected ModeIdle after lease expiry, got %v", c.policy.Mode(time.Now()))
-	}
-	idleReads := sysReads.Load()
+		// Wait past initial lease TTL (3 * 10ms = 30ms) so policy falls back to idle (50ms).
+		time.Sleep(65 * time.Millisecond)
+		if c.policy.Mode(time.Now()) != ModeIdle {
+			t.Fatalf("expected ModeIdle after lease expiry, got %v", c.policy.Mode(time.Now()))
+		}
+		idleReads := sysReads.Load()
 
-	// PeekSnapshot must not wake runSystem from idle.
-	c.PeekSnapshot()
-	time.Sleep(5 * time.Millisecond)
-	if peekReads := sysReads.Load(); peekReads != idleReads {
-		t.Fatalf("PeekSnapshot() woke system collector: idleReads=%d, peekReads=%d", idleReads, peekReads)
-	}
+		// PeekSnapshot must not wake runSystem from idle.
+		c.PeekSnapshot()
+		synctest.Wait()
+		if peekReads := sysReads.Load(); peekReads != idleReads {
+			t.Fatalf("PeekSnapshot() woke system collector: idleReads=%d, peekReads=%d", idleReads, peekReads)
+		}
 
-	// Snapshot raises mode to interactive and wakes runSystem immediately (before 50ms idle interval).
-	c.Snapshot()
-	deadline := time.Now().Add(25 * time.Millisecond)
-	for sysReads.Load() <= idleReads && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if sysReads.Load() <= idleReads {
-		t.Fatalf("expected Snapshot() to wake system collector from idle: idleReads=%d, got=%d", idleReads, sysReads.Load())
-	}
+		// Snapshot raises mode to interactive and wakes runSystem immediately (before 50ms idle interval).
+		c.Snapshot()
+		synctest.Wait()
+		if sysReads.Load() <= idleReads {
+			t.Fatalf("expected Snapshot() to wake system collector from idle: idleReads=%d, got=%d", idleReads, sysReads.Load())
+		}
+	})
 }
