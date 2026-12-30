@@ -131,17 +131,17 @@ func (b *Broker) expireManualWorkloadLoss(peer string, loss *manualWorkloadLoss)
 func (b *Broker) emitManualWorkloadFailure(peer string, loss *manualWorkloadLoss, params json.RawMessage, seenAt time.Time) bool {
 	b.workloadEmitMu.Lock()
 	defer b.workloadEmitMu.Unlock()
-	const method = "workloads:upsert"
+	const upsert = "workloads:upsert"
 	// Commit only while this exact wait, decision inventory, and workload
 	// sighting are still current. Release both topology locks before fan-out.
 	b.manualMu.Lock()
 	b.store.mu.RLock()
 	applied := b.manualWorkloadLosses[peer] == loss && !b.isStopping() && !b.hasDecisionClaim(b.store.nodes[peer]) &&
-		b.applyWorkloadEvent(method, params, workloadInferred, seenAt)
+		b.applyWorkloadEvent(upsert, params, workloadInferred, seenAt)
 	b.store.mu.RUnlock()
 	b.manualMu.Unlock()
 	if applied {
-		b.emitAppliedWorkloadEvent(method, params)
+		b.emitAppliedWorkloadEvent(upsert, params)
 	}
 	return applied
 }
