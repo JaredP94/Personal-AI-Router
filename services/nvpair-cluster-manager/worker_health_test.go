@@ -42,9 +42,10 @@ func TestWorkerHealth(t *testing.T) {
 // TestWorkerHealthWriteError catches a failed response being silently discarded.
 // The terminal diagnostic must contain no request or response payloads.
 func TestWorkerHealthWriteError(t *testing.T) {
-	var diagnostics bytes.Buffer
+	// Background work left by earlier tests may still log into this sink.
+	diagnostics := &lockedLog{}
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&diagnostics, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(diagnostics, nil)))
 	defer slog.SetDefault(previous)
 
 	local, remote := net.Pipe()
