@@ -4,6 +4,7 @@
 package tests
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"nvpair-shared/clustertrust"
 	"nvpair-shared/jsonrpc"
 	"nvpair-shared/noderec"
 )
@@ -43,8 +45,7 @@ func TestAppUpdateBetweenPairedNodes(t *testing.T) {
 	}
 	clusterShim := writeShim("cluster-manager", `exec "$PAIR_AU_CLUSTER_MANAGER" --port "$PAIR_AU_CLUSTER_PORT" "$@"`)
 	engineShim := writeShim("engine-manager", `exec "$PAIR_AU_ENGINE_MANAGER" "$@" --control-port "$PAIR_AU_CONTROL_PORT" --http-port "$PAIR_AU_HTTP_PORT"`)
-	start := func(env []string, args ...string) *cmProc {
-		base := t.TempDir()
+	start := func(base string, env []string, args ...string) *cmProc {
 		in, messages, stderr, stop := startBrokerWithDirsAndEnv(t, base, filepath.Join(base, "cluster"), env, args...)
 		t.Cleanup(stop)
 		go func() {
@@ -55,12 +56,13 @@ func TestAppUpdateBetweenPairedNodes(t *testing.T) {
 		broker.waitNotify("app:ready")
 		return broker
 	}
-	asker := start([]string{
+	askerBase := t.TempDir()
+	asker := start(askerBase, []string{
 		"PAIR_AU_CLUSTER_MANAGER=" + clusterMgrBin, "PAIR_AU_CLUSTER_PORT=" + strconv.Itoa(freePort(t)),
 		"PAIR_AU_ENGINE_MANAGER=" + engineMgrBin, "PAIR_AU_CONTROL_PORT=" + strconv.Itoa(freePort(t)),
 		"PAIR_AU_HTTP_PORT=" + strconv.Itoa(freePort(t)),
 	}, "--cluster-manager-path", clusterShim, "--manual-nodes-path", manualNodesBin, "--engine-manager-path", engineShim)
-	target := start(nil, "--cluster-manager-path", clusterMgrBin, "--node-info-path", nodeInfoBin,
+	target := start(t.TempDir(), nil, "--cluster-manager-path", clusterMgrBin, "--node-info-path", nodeInfoBin,
 		"--engine-manager-path", engineMgrBin, "--settings-path", nodeSettingsBin)
 	targetID := decodeResult[cmNodeID](t, target.call("cluster:get-node-id", nil)).NodeUUID
 	pairNodes(t, asker, target, 14321, targetID)
@@ -110,19 +112,56 @@ func TestAppUpdateBetweenPairedNodes(t *testing.T) {
 	}
 
 	target.call("settings/set-remote-app-updates", map[string]bool{"value": true})
-	requestID := strings.Repeat("b", 32)
-	pending := ask(requestID)
-	var question appUpdateAsked
-	if err := json.Unmarshal(target.pump(asked, 20*time.Second).Params, &question); err != nil {
+	nextQuestion := func(requestID string) {
+		t.Helper()
+		var question appUpdateAsked
+		if err := json.Unmarshal(target.pump(asked, 20*time.Second).Params, &question); err != nil {
+			t.Fatal(err)
+		}
+		if question != (appUpdateAsked{RequestID: requestID, Version: "1.5.0"}) {
+			t.Fatalf("desktop was asked %+v", question)
+		}
+	}
+	accepted := noderec.NewAppUpdateAnswer(true, "")
+
+	// A lost reply: the asker's certificate posts, then drops the connection
+	// before the desktop answers. The off request above must not have reached
+	// the desktop app, so the first question it sees is this one.
+	config, ok := clustertrust.Open(filepath.Join(askerBase, "cluster")).ClientTLSConfig(targetID)
+	if !ok {
+		t.Fatal("the asker does not pin the target")
+	}
+	lostID := strings.Repeat("d", 32)
+	ctx, drop := context.WithCancel(context.Background())
+	defer drop()
+	post, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://127.0.0.1:14323/v1/app-update",
+		strings.NewReader(`{"requestId":"`+lostID+`","version":"1.5.0"}`))
+	if err != nil {
 		t.Fatal(err)
 	}
-	// The off request above must not have reached the desktop app, so the first
-	// question it sees is this one.
-	if question != (appUpdateAsked{RequestID: requestID, Version: "1.5.0"}) {
-		t.Fatalf("desktop was asked %+v", question)
+	dropped := make(chan error, 1)
+	go func() {
+		res, err := (&http.Client{Transport: &http.Transport{TLSClientConfig: config, DisableKeepAlives: true}}).Do(post)
+		if err == nil {
+			res.Body.Close()
+		}
+		dropped <- err
+	}()
+	nextQuestion(lostID)
+	drop()
+	if err := <-dropped; err == nil {
+		t.Fatal("the reply was not lost")
 	}
+	target.call("app:update-reply", map[string]any{"requestId": lostID, "accepted": true})
+	// The same ID gets the same answer, without a new question.
+	if got := decode(answerTo(ask(lostID))); got != accepted {
+		t.Fatalf("answer after the lost reply = %+v", got)
+	}
+
+	requestID := strings.Repeat("b", 32)
+	pending := ask(requestID)
+	nextQuestion(requestID)
 	target.call("app:update-reply", map[string]any{"requestId": requestID, "accepted": true})
-	accepted := noderec.NewAppUpdateAnswer(true, "")
 	if got := decode(answerTo(pending)); got != accepted {
 		t.Fatalf("answer = %+v", got)
 	}
@@ -136,7 +175,7 @@ func TestAppUpdateBetweenPairedNodes(t *testing.T) {
 	if allowed, busy := gate(); !allowed || busy {
 		t.Fatalf("gate after accepting: allowed=%v busy=%v", allowed, busy)
 	}
-	// A lost reply: the same request gets the same answer without a new question.
+	// A repeat of an answered request gets the same answer without a new question.
 	if got := decode(answerTo(ask(requestID))); got != accepted {
 		t.Fatalf("repeat answer = %+v", got)
 	}
