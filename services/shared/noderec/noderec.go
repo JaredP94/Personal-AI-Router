@@ -420,6 +420,27 @@ type PeerMetadataParams struct {
 	App      *AppInfo           `json:"app,omitempty"`
 }
 
+// UnmarshalJSON leaves core inventory fields strict while keeping malformed
+// display-only app metadata from invalidating the inventory.
+func (p *PeerMetadataParams) UnmarshalJSON(data []byte) error {
+	type plain PeerMetadataParams
+	wire := struct {
+		*plain
+		App json.RawMessage `json:"app"`
+	}{plain: (*plain)(p)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.App != nil {
+		var app *AppInfo
+		if err := json.Unmarshal(wire.App, &app); err != nil {
+			app = nil
+		}
+		p.App = ValidAppInfo(app)
+	}
+	return nil
+}
+
 // ClusterIdentityParams carries the cluster principal for MethodSetClusterIdentity.
 // An empty value announces a departure, so the field is always sent.
 type ClusterIdentityParams struct {
