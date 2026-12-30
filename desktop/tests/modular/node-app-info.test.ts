@@ -214,3 +214,20 @@ it('uses this app’s own record for self and ignores a local wire record or sig
     expect(self.app).toEqual(currentAppInfo())
     expect(self.appUnreported).toBeUndefined()
 })
+
+it('reprojects a parsed self alias and drops the wire record and signal while parsing', () => {
+    const alias = { ...peer, hostUuid: 'alias' }
+    snapshot({ ...alias, appUnreported: true })
+    expect(state.getNodesInitial().nodes.alias).toHaveProperty('appUnreported', true)
+    state.setSelfId('alias')
+    const reprojected = state.getNodesInitial().nodes.alias
+    expect(reprojected.app).toEqual(currentAppInfo())
+    expect(reprojected.appUnreported).toBeUndefined()
+
+    snapshot(alias)
+    vi.mocked(emitBridgePush).mockClear()
+    // A parsed record or signal would change the cached row and push it.
+    snapshot({ ...alias, appUnreported: true })
+    snapshot({ ...alias, app })
+    expect(emitBridgePush).not.toHaveBeenCalledWith('nodes:upsert', expect.anything())
+})
