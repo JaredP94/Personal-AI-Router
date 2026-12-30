@@ -220,6 +220,7 @@ type Broker struct {
 	appUpdates                appUpdates
 	settingsRelayMu           sync.Mutex
 	settingsCancels           map[string]context.CancelFunc
+	settingsUpdates           int // entries of settingsCancels that are update waits
 	// settingsChanges counts applies from entry until their deferred work ends.
 	settingsChanges          atomic.Int32
 	activeSettings           map[string]activeSettingsOperation

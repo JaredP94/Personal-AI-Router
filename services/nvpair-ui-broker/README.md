@@ -567,16 +567,19 @@ decision, so the desktop may call `app:get-update-gate` as soon as it has it. A
 reply to no open question is ignored, as is one that arrives after the deadline.
 
 The broker waits 20 s for the reply, then records `unavailable`; a relayed
-question is bounded at 25 s. Only one question is open at a time, and another
-request ID meanwhile is refused with `updating`. A repeat of the same request ID
-gets the same answer without asking again, for the last 8 decided requests and
-for the latest accepted one, however old. A repeat with a different version or
-caller is refused with `unavailable`. An acceptance for a paired node is refused
-with `disabled` if the node has stopped being paired or the permission has been
-turned off.
+question is bounded at 25 s, and at most 4 relayed questions wait at once,
+apart from the limit on ordinary settings requests. Only one question is open
+at a time, and another request ID meanwhile is refused with `updating`. A
+repeat of the same request ID gets the same answer without asking again, for
+the last 8 decided requests and for the latest accepted one, however old. A
+repeat with a different version or caller is refused with `unavailable`. Any
+answer for a paired node is `disabled` if the node has stopped being paired,
+and an acceptance also if the permission has been turned off.
 
-If the asking connection ends before the desktop replies, engine-manager gets an
-error rather than an answer. The question stays open.
+If the asking connection ends before the question is sent to the desktop, or
+sending it fails, the desktop is not asked, engine-manager gets an error and the
+same request ID can be asked again. If the connection ends after that,
+engine-manager still gets an error, and the question stays open.
 
 #### `app:get-update-gate`
 

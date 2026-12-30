@@ -19,6 +19,9 @@ import (
 // appUpdateMemory is how many decided requests a repeat can still be answered from.
 const appUpdateMemory = 8
 
+// maxPeerUpdateRequests bounds the update requests from peers that wait at once.
+const maxPeerUpdateRequests = 4
+
 // appUpdates holds the app update requests this node was asked to accept.
 type appUpdates struct {
 	mu        sync.Mutex
@@ -34,6 +37,7 @@ type appUpdateQuestion struct {
 	reply                      chan noderec.AppUpdateAnswer
 	done                       chan struct{}
 	answer                     noderec.AppUpdateAnswer // set before done closes
+	err                        error                   // the desktop was never asked; set before done closes
 	deadline                   time.Time               // desktop replies after this are ignored
 }
 
@@ -60,10 +64,15 @@ func (u *appUpdates) find(requestID string) *appUpdateQuestion {
 // needs no permission. An error means there is no answer yet, not a refusal.
 func (b *Broker) requestAppUpdate(ctx context.Context, requestID, version, caller string) (accepted bool, reason string, err error) {
 	answer, err := b.decideAppUpdate(ctx, requestID, version, caller)
-	// An acceptance leaves this node only while the caller still has permission.
-	if err == nil && answer.Accepted && caller != "" {
-		allowed := b.mayUpdateApp(ctx, caller)
-		if err = ctx.Err(); err == nil && !allowed {
+	// A peer learns a decision only while paired, and an acceptance only while permitted.
+	if err == nil && caller != "" {
+		var current bool
+		if answer.Accepted {
+			current = b.mayUpdateApp(ctx, caller)
+		} else {
+			current = b.stillPaired(caller)
+		}
+		if err = ctx.Err(); err == nil && !current {
 			answer = noderec.NewAppUpdateAnswer(false, noderec.AppUpdateDisabled)
 		}
 	}
@@ -105,6 +114,14 @@ func (b *Broker) decideAppUpdate(ctx context.Context, requestID, version, caller
 	u := &b.appUpdates
 	u.mu.Lock()
 	q := u.find(requestID)
+	name := ""
+	if q == nil && u.open == nil {
+		// The name lookup can block, so it comes before the question is opened.
+		u.mu.Unlock()
+		name = b.peerName(caller)
+		u.mu.Lock()
+		q = u.find(requestID)
+	}
 	switch {
 	case q != nil && (q.version != version || q.caller != caller):
 		u.mu.Unlock()
@@ -120,41 +137,52 @@ func (b *Broker) decideAppUpdate(ctx context.Context, requestID, version, caller
 		q = &appUpdateQuestion{requestID: requestID, version: version, caller: caller,
 			reply: make(chan noderec.AppUpdateAnswer, 1), done: make(chan struct{}), deadline: time.Now().Add(wait)}
 		u.open = q
-		// The decision outlives ctx: the desktop may act on it after the asking
-		// connection has gone.
-		go b.askDesktopToUpdate(q, wait)
+		go b.askDesktopToUpdate(ctx, q, name, wait)
 	}
 	u.mu.Unlock()
 
 	select {
 	case <-q.done:
-		return q.answer, nil
+		return q.answer, q.err
 	case <-ctx.Done():
 		return noderec.AppUpdateAnswer{}, ctx.Err()
 	}
 }
 
-func (b *Broker) askDesktopToUpdate(q *appUpdateQuestion, wait time.Duration) {
+// askDesktopToUpdate sends q to the desktop app unless the caller or ctx has
+// gone. After that the decision outlives ctx: the desktop may act on it once
+// the asking connection has closed.
+func (b *Broker) askDesktopToUpdate(ctx context.Context, q *appUpdateQuestion, name string, wait time.Duration) {
+	paired := q.caller == "" || b.stillPaired(q.caller)
+	if err := ctx.Err(); err != nil {
+		b.dropQuestion(q, noderec.AppUpdateAnswer{}, err)
+		return
+	}
+	if !paired {
+		b.dropQuestion(q, noderec.NewAppUpdateAnswer(false, noderec.AppUpdateDisabled), nil)
+		return
+	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	u := &b.appUpdates
+	if err := b.codec.Notify("app:update-requested", appUpdateRequested{
+		RequestID: q.requestID, Version: q.version, RequestedBy: name, Local: q.caller == "",
+	}); err != nil {
+		b.dropQuestion(q, noderec.AppUpdateAnswer{}, err)
+		return
+	}
 	answer := noderec.NewAppUpdateAnswer(false, noderec.AppUpdateUnavailable)
-	err := b.codec.Notify("app:update-requested", appUpdateRequested{
-		RequestID: q.requestID, Version: q.version, RequestedBy: b.peerName(q.caller), Local: q.caller == "",
-	})
-	if err == nil {
+	select {
+	case answer = <-q.reply:
+	case <-timer.C:
+		// A reply that beat the deadline may still be queued.
+		u.mu.Lock()
 		select {
 		case answer = <-q.reply:
-		case <-timer.C:
-			// A reply that beat the deadline may still be queued.
-			u.mu.Lock()
-			select {
-			case answer = <-q.reply:
-			default:
-				q.deadline = time.Time{}
-			}
-			u.mu.Unlock()
+		default:
+			q.deadline = time.Time{}
 		}
+		u.mu.Unlock()
 	}
 	if answer.Accepted && q.caller != "" && !b.mayUpdateApp(context.Background(), q.caller) {
 		answer = noderec.NewAppUpdateAnswer(false, noderec.AppUpdateDisabled)
@@ -171,6 +199,16 @@ func (b *Broker) askDesktopToUpdate(q *appUpdateQuestion, wait time.Duration) {
 	if len(u.recent) > appUpdateMemory {
 		u.recent = slices.Delete(u.recent, 0, 1)
 	}
+	close(q.done)
+}
+
+// dropQuestion closes a question the desktop never received, without
+// remembering it, so the same ID can be asked again.
+func (b *Broker) dropQuestion(q *appUpdateQuestion, answer noderec.AppUpdateAnswer, err error) {
+	b.appUpdates.mu.Lock()
+	defer b.appUpdates.mu.Unlock()
+	q.answer, q.err = answer, err
+	b.appUpdates.open = nil
 	close(q.done)
 }
 

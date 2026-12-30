@@ -47,17 +47,33 @@ func (b *Broker) handleEngineSettingsReadFrom(worker *rpcWorker, raw json.RawMes
 	if b.settingsCancels == nil {
 		b.settingsCancels = make(map[string]context.CancelFunc)
 	}
-	if len(b.settingsCancels) >= 128 {
+	// Update waits are bounded apart, so they never use up ordinary requests.
+	update := relay.Method == settings.UpdateAppMethod
+	waiting, limit := len(b.settingsCancels)-b.settingsUpdates, 128
+	if update {
+		waiting, limit = b.settingsUpdates, maxPeerUpdateRequests
+	}
+	if waiting >= limit {
 		b.settingsRelayMu.Unlock()
 		cancel()
 		_ = worker.Notify("engine:settings-reply", map[string]string{"id": relay.ID, "error": "too many settings requests"})
 		return
 	}
 	b.settingsCancels[relay.ID] = cancel
+	if update {
+		b.settingsUpdates++
+	}
 	b.settingsRelayMu.Unlock()
 	go func() {
 		defer cancel()
-		defer func() { b.settingsRelayMu.Lock(); delete(b.settingsCancels, relay.ID); b.settingsRelayMu.Unlock() }()
+		defer func() {
+			b.settingsRelayMu.Lock()
+			defer b.settingsRelayMu.Unlock()
+			delete(b.settingsCancels, relay.ID)
+			if update {
+				b.settingsUpdates--
+			}
+		}()
 		var result any
 		var err error
 		if relay.Method == "settings/get-engine-allow-lan-bind" {

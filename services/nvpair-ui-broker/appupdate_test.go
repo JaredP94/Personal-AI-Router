@@ -6,10 +6,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -218,6 +221,59 @@ func (f *updateFixture) gate(requestID string) (allowed, busy bool) {
 	return *result.Allowed, *result.Busy
 }
 
+// waitOpen returns once a question is open.
+func (f *updateFixture) waitOpen(open bool) {
+	f.t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		f.b.appUpdates.mu.Lock()
+		got := f.b.appUpdates.open != nil
+		f.b.appUpdates.mu.Unlock()
+		if got == open {
+			return
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("open question never became %v", open)
+		}
+	}
+}
+
+// waitNaming returns once a request is blocked looking up the caller's name.
+func (f *updateFixture) waitNaming() {
+	f.t.Helper()
+	stacks := make([]byte, 1<<20)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		for _, g := range strings.Split(string(stacks[:runtime.Stack(stacks, true)]), "\n\n") {
+			if strings.Contains(g, "(*Broker).peerName(") && strings.Contains(g, "(*RWMutex).RLock(") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatal("the caller's name was never looked up")
+		}
+	}
+}
+
+// joinWatcher reports when a request starts waiting on an open question.
+type joinWatcher struct {
+	context.Context
+	once   sync.Once
+	joined chan struct{}
+}
+
+func (w *joinWatcher) Done() <-chan struct{} {
+	var pc [1]uintptr
+	runtime.Callers(2, pc[:])
+	if frame, _ := runtime.CallersFrames(pc[:]).Next(); strings.HasSuffix(frame.Function, ".decideAppUpdate") {
+		w.once.Do(func() { close(w.joined) })
+	}
+	return w.Context.Done()
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Read([]byte) (int, error)  { return 0, io.EOF }
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("desktop gone") }
+
 type doneWatcher struct {
 	context.Context
 	once    sync.Once
@@ -341,24 +397,125 @@ func TestAppUpdatePermission(t *testing.T) {
 	})
 
 	t.Run("name only from a verified record", func(t *testing.T) {
-		for name, row := range map[string]EnrichedNode{
-			"unverified":   {PeerRecordID: "current"},
-			"other record": {PeerRecordID: "stale", IdentityVerification: "verified"},
-		} {
-			f := newUpdateFixture(t)
-			row.ID, row.HostUUID, row.ClusterUUID = "spoof", "peer", "peer"
-			if row.PeerRecordID == "current" {
-				f.b.mesh.Refresh()
-				row.PeerRecordID = f.b.mesh.PeerRecordID("peer")
-			}
-			f.b.store.Upsert(row, sourceScanner)
+		ask := func(f *updateFixture, want string) {
+			t.Helper()
 			done := f.ask(context.Background(), testUpdateID, "1.5.0", "peer")
-			if got := f.waitNotifications(1)[0]; !strings.Contains(got, `"requestedBy":""`) {
-				t.Errorf("%s row named the caller: %s", name, got)
+			if got := f.waitNotifications(1)[0]; !strings.Contains(got, `"requestedBy":"`+want+`"`) {
+				t.Errorf("requestedBy is not %q: %s", want, got)
 			}
 			f.desktopReplies(testUpdateID, false, "updating")
 			f.outcome(done, updateOutcome{accepted: false, reason: "updating"})
 		}
+
+		f := newUpdateFixture(t)
+		f.b.store.Upsert(EnrichedNode{ID: "spoof", HostUUID: "peer", ClusterUUID: "peer", PeerRecordID: "stale", IdentityVerification: "verified"}, sourceScanner)
+		ask(f, "")
+
+		f = newUpdateFixture(t)
+		f.b.mesh.Refresh()
+		f.b.store.Upsert(EnrichedNode{ID: "aaa-preview", HostUUID: "peer", PeerRecordID: noderec.PreviewRecordID("aaa-preview", "peer"), IdentityVerification: "unverified"}, sourceScanner)
+		f.b.store.Upsert(EnrichedNode{ID: "zzz-real", HostUUID: "peer", ClusterUUID: "peer", PeerRecordID: f.b.mesh.PeerRecordID("peer"), IdentityVerification: "verified"}, sourceScanner)
+		if rows := f.b.store.Snapshot(); len(rows) != 2 || rows[0].ID != "aaa-preview" || rows[0].HostUUID != "peer" || rows[1].ID != "zzz-real" {
+			t.Fatalf("snapshot %+v", rows)
+		}
+		ask(f, "zzz-real")
+	})
+
+	for name, tc := range map[string]struct {
+		change func(*updateFixture)
+		want   updateOutcome
+	}{
+		"unpaired":        {(*updateFixture).unpair, updateOutcome{reason: "disabled"}},
+		"membership gone": {(*updateFixture).revoke, updateOutcome{reason: "disabled"}},
+	} {
+		t.Run(name+" before the question is sent", func(t *testing.T) {
+			f := newUpdateFixture(t)
+			// The name lookup waits on the discovery store.
+			f.b.store.mu.Lock()
+			release := sync.OnceFunc(f.b.store.mu.Unlock)
+			defer release()
+			done := f.ask(context.Background(), testUpdateID, "1.5.0", "peer")
+			f.waitNaming()
+			tc.change(f)
+			release()
+			f.outcome(done, tc.want)
+			f.waitOpen(false)
+			if got := f.notifications(); len(got) != 0 {
+				t.Errorf("desktop was asked: %v", got)
+			}
+		})
+	}
+
+	t.Run("asking connection ends before the question is sent", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		f.b.store.mu.Lock()
+		release := sync.OnceFunc(f.b.store.mu.Unlock)
+		defer release()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := f.ask(ctx, testUpdateID, "1.5.0", "peer")
+		f.waitNaming()
+		cancel()
+		release()
+		f.outcome(done, updateOutcome{noAnswer: true})
+		f.waitOpen(false)
+		if got := f.notifications(); len(got) != 0 {
+			t.Errorf("desktop was asked: %v", got)
+		}
+		f.accept(testUpdateID, "peer")
+	})
+
+	t.Run("every waiter gets an error when the asking connection has ended", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		q := &appUpdateQuestion{requestID: testUpdateID, version: "1.5.0", caller: "peer",
+			reply: make(chan noderec.AppUpdateAnswer, 1), done: make(chan struct{}), deadline: time.Now().Add(time.Minute)}
+		f.b.appUpdates.open = q
+		joining := &joinWatcher{Context: context.Background(), joined: make(chan struct{})}
+		waiter := f.ask(joining, testUpdateID, "1.5.0", "peer")
+		select {
+		case <-joining.joined:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the second request is not waiting")
+		}
+		ended, cancel := context.WithCancel(context.Background())
+		cancel()
+		f.b.askDesktopToUpdate(ended, q, "", time.Minute)
+		f.outcome(waiter, updateOutcome{noAnswer: true})
+		if got := f.notifications(); len(got) != 0 {
+			t.Errorf("desktop was asked: %v", got)
+		}
+		f.accept(testUpdateID, "peer")
+	})
+
+	t.Run("this Mac's request ends before the question is sent", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", ""), updateOutcome{noAnswer: true})
+		f.waitOpen(false)
+		if got := f.notifications(); len(got) != 0 {
+			t.Errorf("desktop was asked: %v", got)
+		}
+		f.accept(testUpdateID, "")
+	})
+
+	t.Run("failed notification", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		working := f.b.codec
+		f.b.codec = NewCodec(failingWriter{})
+		f.outcome(f.ask(context.Background(), testUpdateID, "1.5.0", "peer"), updateOutcome{noAnswer: true})
+		f.waitOpen(false)
+		f.b.codec = working
+		f.accept(testUpdateID, "peer")
+	})
+
+	t.Run("membership gone while the desktop refuses", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		done := f.ask(context.Background(), testUpdateID, "1.5.0", "peer")
+		f.waitNotifications(1)
+		f.revoke()
+		f.desktopReplies(testUpdateID, false, "already-current")
+		f.outcome(done, updateOutcome{accepted: false, reason: "disabled"})
 	})
 
 	t.Run("desktop reply is exact", func(t *testing.T) {
@@ -593,6 +750,124 @@ func TestAppUpdateRepeatAndTimeout(t *testing.T) {
 			t.Errorf("desktop was asked again: %v", got)
 		}
 	})
+}
+
+// Update waits don't take any of the 128 slots of ordinary settings requests.
+func TestAppUpdateRelayCapacity(t *testing.T) {
+	f := newUpdateFixture(t)
+	replies := make(chan string, 256)
+	worker := &rpcWorker{peer: newTelemetryProxyPeer(t, func(_ *Codec, msg *Message) {
+		if msg.Method == "engine:settings-reply" {
+			replies <- string(msg.Params)
+		}
+	}).peer}
+	f.b.engineMgr = worker // the broker replies to relayed settings requests here
+	op := f.b.portOperation("ollama")
+	op.mu.Lock()
+	var running []string
+	relay := func(id, method, request string) {
+		f.b.handleEngineSettingsReadFrom(worker, json.RawMessage(`{"id":"`+id+`","method":"`+method+`","caller":"peer","version":"1.5.0","request":`+request+`}`))
+	}
+	next := func() string {
+		t.Helper()
+		select {
+		case got := <-replies:
+			return got
+		case <-time.After(5 * time.Second):
+			t.Fatal("no reply")
+			return ""
+		}
+	}
+	cancel := func(ids ...string) {
+		t.Helper()
+		f.b.settingsRelayMu.Lock()
+		for _, id := range ids {
+			if stop := f.b.settingsCancels[id]; stop != nil {
+				stop()
+			}
+		}
+		f.b.settingsRelayMu.Unlock()
+	}
+	defer func() {
+		cancel(running...)
+		deadline := time.Now().Add(10 * time.Second)
+		for n := 1; n > 0 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			f.b.settingsRelayMu.Lock()
+			n = len(f.b.settingsCancels)
+			f.b.settingsRelayMu.Unlock()
+		}
+		op.mu.Unlock()
+	}()
+	update := func(id string) {
+		running = append(running, id)
+		relay(id, settings.UpdateAppMethod, `{"requestId":"`+testUpdateID+`"}`)
+	}
+	ordinary := func(id string) {
+		running = append(running, id)
+		relay(id, "apply", `{"engine":"ollama","requestId":"`+id+`","expectedRevision":1}`)
+	}
+	refused := func(id string) {
+		t.Helper()
+		if got := next(); !strings.Contains(got, `"id":"`+id+`"`) || !strings.Contains(got, "too many") {
+			t.Errorf("%s was not refused: %s", id, got)
+		}
+	}
+	// A slot is freed just after its reply is sent.
+	waiting := func(want int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			f.b.settingsRelayMu.Lock()
+			n := len(f.b.settingsCancels)
+			f.b.settingsRelayMu.Unlock()
+			if n == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d requests waiting, want %d", n, want)
+			}
+		}
+	}
+	// The bind permission is read at once, so it shows whether a slot is free.
+	bind := func(id string, full bool) {
+		t.Helper()
+		relay(id, "settings/get-engine-allow-lan-bind", `{}`)
+		if got := next(); !strings.Contains(got, `"id":"`+id+`"`) || strings.Contains(got, "too many") != full {
+			t.Errorf("bind read %s with the limit full=%v: %s", id, full, got)
+		}
+	}
+
+	for i := range 4 {
+		update(fmt.Sprintf("update-%d", i))
+	}
+	f.waitNotifications(1)
+	update("update-over")
+	refused("update-over")
+	for i := range 127 {
+		ordinary(fmt.Sprintf("apply-%d", i))
+	}
+	bind("bind-free", false)
+	waiting(131)
+	ordinary("apply-127")
+	bind("bind-full", true)
+	ordinary("apply-over")
+	refused("apply-over")
+
+	cancel("update-0", "update-1", "update-2", "update-3")
+	for range 4 {
+		if got := next(); !strings.Contains(got, `"id":"update-`) || strings.Contains(got, "accepted") {
+			t.Errorf("canceled update: %s", got)
+		}
+	}
+	waiting(128)
+	ordinary("apply-after")
+	refused("apply-after")
+	bind("bind-after", true)
+	update("update-again")
+	cancel("update-again")
+	if got := next(); !strings.Contains(got, `"id":"update-again"`) || strings.Contains(got, "too many") {
+		t.Errorf("update after the slots were freed: %s", got)
+	}
+	f.desktopReplies(testUpdateID, false, "updating")
 }
 
 func TestUpdateGateProxyActivity(t *testing.T) {
