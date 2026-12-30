@@ -288,17 +288,20 @@ func mergeGPUInventory(static, recovered []GPUInfo) []GPUInfo {
 // admits only currently pinned cluster clients. A public copy of the same JSON
 // is never an identity proof: service consumers independently require pinned
 // mTLS, matching identities and current authorization after the read.
-func nodeInfoHandler(mesh *clustertrust.Mesh, body func(*http.Request) []byte) http.HandlerFunc {
+func nodeInfoHandler(mesh *clustertrust.Mesh, body func(r *http.Request, verified bool) []byte) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		mesh.Refresh()
+		verified := false
 		if r.TLS != nil && mesh.Clustered() {
 			if _, ok := mesh.VerifyClientPin(r); !ok {
 				http.Error(w, "forbidden: not a pinned cluster peer", http.StatusForbidden)
 				return
 			}
+			verified = true
 		}
+		// Verification belongs to this request, not a later membership read.
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(body(r))
+		_, _ = w.Write(body(r, verified))
 	}
 }
 
@@ -463,7 +466,7 @@ func main() {
 
 	metadata := &peerMetadata{}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/node-info", nodeInfoHandler(mesh, func(r *http.Request) []byte {
+	mux.HandleFunc("/v1/node-info", nodeInfoHandler(mesh, func(r *http.Request, verified bool) []byte {
 		var snap statsSnapshot
 		intent := effectivePollIntent(r, powerMonitor.OnBattery())
 		switch intent {
@@ -475,7 +478,7 @@ func main() {
 			snap = collector.Snapshot()
 		}
 		resp := buildResponseStructAt(gpus, cpu, memTotal, snap, hostUUID, clusterPrincipal(), time.Now())
-		metadata.decorateResponse(&resp, hostUUID, r.TLS != nil && mesh.Clustered())
+		metadata.decorateResponse(&resp, hostUUID, verified)
 		body, _ := json.Marshal(resp)
 		return body
 	}))

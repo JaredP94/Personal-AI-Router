@@ -23,6 +23,9 @@ func (b *Broker) pushPeerMetadataToNodeInfo() {
 	defer np.stdinMu.Unlock()
 	name, _ := os.Hostname()
 	meta := noderec.PeerMetadataParams{HostUUID: b.nodeID, Name: name, Services: make(map[noderec.ServiceKey]int)}
+	b.appInfoMu.Lock()
+	meta.App = b.appInfo
+	b.appInfoMu.Unlock()
 	for _, p := range b.regCache.Snapshot() {
 		meta.Services[p.Service] = p.Port
 	}

@@ -518,6 +518,19 @@ The change-only cluster signals `nvpair-node-settings` pushes when `cluster_id` 
 
 ### Requests (caller → broker)
 
+#### `app:set-info`
+
+Takes the local desktop's `{version, latestVersion?, updateStep?}` and returns
+`{"ok": true}`. Versions contain three dot-separated ASCII decimal parts without
+leading zeros and are at most 32 characters. `updateStep` is empty,
+`downloading`, `installing`, or `failed`. Invalid params return `-32602` without
+replacing the last accepted value.
+
+The broker caches the record in memory, pushes changes to node-info as
+`peerMetadata.app`, and replays the latest record when node-info starts or
+restarts. Repeating the same record is a no-op. Only verified cluster connections
+see it; it does not affect trust or routing.
+
 #### `broker:resync`
 
 Returns the current `{epoch, protocol}` so a client can invalidate stale caches

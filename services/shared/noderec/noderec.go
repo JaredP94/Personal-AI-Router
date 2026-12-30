@@ -410,19 +410,18 @@ type UnregisterParams struct {
 	Service ServiceKey `json:"service"`
 }
 
-// ClusterIdentityParams carries the cluster principal for
-// MethodSetClusterIdentity. Empty means this node belongs to no cluster, which is
-// a meaningful value rather than an absent one — it is how a departure is
-// announced — so the field is always sent.
 // PeerMetadataParams is broker-owned metadata authenticated with node-info.
-// Public HTTP copies are display-only and cannot authorize service decisions.
+// Public HTTP copies omit App and cannot authorize service decisions.
 type PeerMetadataParams struct {
 	HostUUID string             `json:"hostUuid"`
 	Name     string             `json:"name"`
 	IPs      []string           `json:"ips,omitempty"`
 	Services map[ServiceKey]int `json:"services"`
+	App      *AppInfo           `json:"app,omitempty"`
 }
 
+// ClusterIdentityParams carries the cluster principal for MethodSetClusterIdentity.
+// An empty value announces a departure, so the field is always sent.
 type ClusterIdentityParams struct {
 	ClusterUUID string `json:"clusterUuid"`
 }

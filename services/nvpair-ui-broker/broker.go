@@ -309,6 +309,11 @@ type Broker struct {
 	// the daemon (re)starts.
 	regCache *relay.RegistrationCache
 
+	// The desktop app's display-only record, retained across node-info spawns.
+	// Published records are immutable; writers replace the pointer.
+	appInfoMu sync.Mutex
+	appInfo   *noderec.AppInfo
+
 	// workersMu guards the supervised worker handles below. They are no
 	// longer assigned once in Serve and then treated as read-only: each
 	// worker's supervisor swaps its handle on a restart (on the monitor
@@ -3391,6 +3396,8 @@ func (b *Broker) handleMessage(msg *Message) {
 	}
 
 	switch msg.Method {
+	case "app:set-info":
+		b.handleSetAppInfo(msg)
 	case "workers:get-status":
 		_ = b.codec.Respond(msg.ID, b.workerSnapshot())
 	case "workers:restart":

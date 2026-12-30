@@ -11,6 +11,7 @@ import (
 )
 
 // peerMetadata is replaced atomically by our owning broker, never from the LAN.
+// Once published, a snapshot and its referenced fields are read-only.
 type peerMetadata struct {
 	mu    sync.RWMutex
 	value noderec.PeerMetadataParams
@@ -29,8 +30,14 @@ func (m *peerMetadata) decorateResponse(response *NodeInfoResponse, hostUUID str
 	if verified {
 		response.IdentityVerification = "verified"
 	}
+	response.PeerMetadata = nil
 	meta := m.get()
 	if meta.HostUUID == hostUUID {
+		// Redact on this response's struct copy; never mutate the published
+		// snapshot or the map, slice and app record it references.
+		if !verified {
+			meta.App = nil
+		}
 		response.PeerMetadata = &meta
 	}
 }
