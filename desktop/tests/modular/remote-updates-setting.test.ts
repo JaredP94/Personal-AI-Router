@@ -17,7 +17,7 @@ const SAVE_FAILED = "PAIR couldn't save this setting."
 type Stored = { allowed: boolean | null } | null
 
 async function render(
-    stored: Stored,
+    stored: Stored | (() => Promise<Stored>),
     save: (next: boolean) => Promise<boolean | null> = async next => next,
     platform = 'MacOS'
 ) {
@@ -28,7 +28,7 @@ async function render(
         update: {
             getStatus: async () => null,
             onStatusChanged: () => () => {},
-            getRemoteAllowed: async () => stored,
+            getRemoteAllowed: typeof stored === 'function' ? stored : async () => stored,
             setRemoteAllowed
         }
     })
@@ -104,4 +104,54 @@ it.each([
     expect(card.disabled()).toBe(disabled)
     expect(card.container.textContent).toContain(SAVE_FAILED)
     card.close()
+})
+
+const UNREADABLE = "PAIR can't read this setting right now."
+
+it.each([
+    { how: 'what is saved cannot be read', save: async () => null },
+    {
+        how: 'the call rejects',
+        save: async (): Promise<boolean> => {
+            throw new Error('no broker')
+        }
+    }
+])('keeps showing on when turning it off fails and $how', async ({ save }) => {
+    const card = await render({ allowed: true }, save)
+    await card.click()
+    expect(card.checked()).toBe(true)
+    expect(card.disabled()).toBe(true)
+    expect(card.container.textContent).toContain(SAVE_FAILED)
+    expect(card.container.textContent).toContain(UNREADABLE)
+    card.close()
+})
+
+it('says it cannot read the setting, and reads it again until it can', async () => {
+    vi.useFakeTimers()
+    const read = vi.fn(async (): Promise<Stored> => ({ allowed: null }))
+    const card = await render(read)
+    expect(card.disabled()).toBe(true)
+    expect(card.container.textContent).toContain(UNREADABLE)
+    read.mockResolvedValue({ allowed: true })
+    await act(() => vi.advanceTimersByTimeAsync(5_000))
+    expect(card.checked()).toBe(true)
+    expect(card.disabled()).toBe(false)
+    expect(card.container.textContent).not.toContain(UNREADABLE)
+    const reads = read.mock.calls.length
+    await act(() => vi.advanceTimersByTimeAsync(20_000))
+    expect(read).toHaveBeenCalledTimes(reads)
+    card.close()
+    vi.useRealTimers()
+})
+
+it('stops reading once closed', async () => {
+    vi.useFakeTimers()
+    const read = vi.fn(async (): Promise<Stored> => ({ allowed: null }))
+    const card = await render(read)
+    await act(() => vi.advanceTimersByTimeAsync(5_000))
+    expect(read).toHaveBeenCalledTimes(2)
+    card.close()
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(read).toHaveBeenCalledTimes(2)
+    vi.useRealTimers()
 })

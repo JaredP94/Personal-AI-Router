@@ -9,7 +9,7 @@ import {
     quitAndInstallUpdate
 } from '@/electron/updater'
 import { getModularSupervisor } from '@/electron/service-bridge/modular-supervisor'
-import { canAcceptRemoteUpdates } from '@/electron/updater/mac-update-files'
+import { macUpdateEnabled } from '@/electron/updater/mac-update-files'
 
 export function registerUpdateIpc(): void {
     safeHandle('update:get-status', async () => getUpdateStatus())
@@ -28,7 +28,7 @@ export function registerUpdateIpc(): void {
 
     // null: this computer can't take update requests, so there is no setting to show.
     safeHandle('update:get-remote-allowed', async () =>
-        canAcceptRemoteUpdates()
+        macUpdateEnabled() && process.arch === 'arm64'
             ? { allowed: await getModularSupervisor().remoteUpdatesSetting() }
             : null
     )
