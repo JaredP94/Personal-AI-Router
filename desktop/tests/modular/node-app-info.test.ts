@@ -204,18 +204,12 @@ it('clears the unreported signal at the end of a broker lifetime', () => {
     expect(node.appUnreported).toBeUndefined()
 })
 
-it('uses this app’s own record for self and ignores a local wire record or signal', () => {
+// One test: the singleton keeps its self ID, so only the last step may set it.
+it('uses this app’s own record for self and ignores a local or self wire record or signal', () => {
     snapshot({ ...peer, app, identityVerification: 'local', hostUuid: 'self' })
     expect(state.getSelfId()).toBeNull()
     expect(state.getNodesInitial().nodes.self.app).toEqual(currentAppInfo())
-    state.setSelfId('self')
-    snapshot({ ...peer, appUnreported: true, hostUuid: 'self' })
-    const self = state.getNodesInitial().nodes.self
-    expect(self.app).toEqual(currentAppInfo())
-    expect(self.appUnreported).toBeUndefined()
-})
 
-it('reprojects a parsed self alias and drops the wire record and signal while parsing', () => {
     const alias = { ...peer, hostUuid: 'alias' }
     snapshot({ ...alias, appUnreported: true })
     expect(state.getNodesInitial().nodes.alias).toHaveProperty('appUnreported', true)

@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -266,7 +267,11 @@ func TestAppInfoDesktopRetiringEqualSurvivor(t *testing.T) {
 		t.Fatalf("want the preview and one reprojection notification, got %d frames", len(frames))
 	}
 	for i, frame := range frames {
-		assertMissSignal(t, i, appInfoFrameNodes(t, frame, true), peer, i == 1)
+		nodes := appInfoFrameNodes(t, frame, true)
+		if !slices.ContainsFunc(nodes, func(n AvailableNode) bool { return n.HostUUID == peer }) {
+			t.Fatalf("frame %d: no peer row; nodes=%+v", i, nodes)
+		}
+		assertMissSignal(t, i, nodes, peer, i == 1)
 	}
 }
 
