@@ -134,6 +134,10 @@ func (b *Broker) hasDecisionInventory(hostUUID string) bool {
 	b.store.mu.RLock()
 	sn := b.store.nodes[hostUUID]
 	b.store.mu.RUnlock()
+	return b.hasDecisionClaim(sn)
+}
+
+func (b *Broker) hasDecisionClaim(sn storedNode) bool {
 	return (sn.scanner != nil && b.decisionInventory(*sn.scanner)) || (sn.manual != nil && b.decisionInventory(*sn.manual))
 }
 
@@ -160,9 +164,7 @@ func (b *Broker) onlyUnprovenWorkloadInventory(id string) bool {
 			return false
 		}
 	}
-	// A manual probe strips the stable UUID from the preview. Keep the
-	// formerly proven association for workload admission only, never routing.
-	return len(candidates) != 0 || b.hasUnprovenManualWorkloadPeer(id)
+	return len(candidates) != 0
 }
 
 func (b *Broker) authorizedTelemetry(source nodeSource, hostUUID, proof string) bool {
@@ -228,6 +230,7 @@ func (b *Broker) withdrawUnauthorizedInventory() {
 			b.failWorkloadsForNode(n.HostUUID, n.ID)
 		}
 	}
+	b.withdrawUnauthorizedManualWorkloadLosses()
 }
 
 func (s *discoveryStore) withdrawProof(source nodeSource, proof string, replacement EnrichedNode) bool {

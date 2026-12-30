@@ -6,6 +6,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -159,8 +161,8 @@ func TestManualWorkloadLossEventsDuringWait(t *testing.T) {
 		f.manual(t, "node/updated", f.miss)
 		time.Sleep(10 * time.Second)
 		f.remote(t, "unproven-active", "running")
-		if _, ok := f.b.workloads.Get("peer", "unproven-active"); ok {
-			t.Error("remote active claim against known unproven peer was accepted")
+		if _, ok := f.b.workloads.Get("peer", "unproven-active"); !ok {
+			t.Error("relayed origin report for a locally undiscovered participant was rejected")
 		}
 		f.local(t, "already-routed", "running", "workload:started")
 		if got, ok := f.b.workloads.Get("self", "already-routed"); !ok || got.State != "running" || got.ScheduledOn != "peer" {
@@ -229,6 +231,236 @@ func TestManualWorkloadLossScannerRecovery(t *testing.T) {
 
 func (f *manualLossFixture) scanner() *scannerProcess {
 	return &scannerProcess{store: f.b.store, relayDir: f.b.relayDir, authorize: f.b.authorizedDirectoryNode, onNodeProven: f.b.cancelManualWorkloadLosses}
+}
+
+func TestManualWorkloadLossReviewSourceHandoff(t *testing.T) {
+	for _, order := range []string{"scanner-first", "manual-first", "scanner-survives", "scanner-arrives"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupManualLoss(t)
+				sp := f.scanner()
+				sp.onNodeLost = f.b.onScannerNodeLost
+				node := verifiedDirectoryForTest(f.b)
+				node.IP = "192.0.2.3" // different addresses make source removal observable
+				params := mustManualLossJSON(t, noderec.NodeEvent{Node: node})
+				if order != "scanner-arrives" {
+					sp.handleNotify(noderec.NotifyNodeDiscovered, params)
+				}
+				removeScanner := func() { sp.handleNotify(noderec.NotifyNodeRemoved, params) }
+				switch order {
+				case "scanner-first":
+					f.b.beforeManualClaimRemoval = removeScanner
+				case "manual-first":
+					f.b.store.SetOnChange(func() {
+						f.b.store.mu.RLock()
+						sources := f.b.store.nodes["peer"]
+						f.b.store.mu.RUnlock()
+						if sources.manual == nil && sources.scanner != nil {
+							f.b.store.SetOnChange(nil)
+							removeScanner()
+						}
+					})
+				case "scanner-arrives":
+					f.b.beforeManualClaimRemoval = func() { sp.handleNotify(noderec.NotifyNodeDiscovered, params) }
+				}
+				f.manual(t, "node/updated", f.miss)
+				f.expect(t, "after manual miss", "running", "running")
+				if order == "scanner-arrives" || order == "scanner-survives" {
+					if !f.b.hasDecisionInventory("peer") {
+						t.Fatal("live scanner proof was lost")
+					}
+					removeScanner()
+					f.expect(t, "subsequent scanner eviction is immediate", "failed", "failed")
+					return
+				}
+				if f.b.hasDecisionInventory("peer") {
+					t.Fatal("both claims should be gone")
+				}
+				time.Sleep(manualWorkloadLossGrace)
+				synctest.Wait()
+				f.expect(t, "neither source survived the handoff", "failed", "failed")
+			})
+		})
+	}
+}
+
+func TestManualWorkloadLossReviewTrustWithdrawal(t *testing.T) {
+	for _, change := range []string{"pin-before-miss", "pin-during-miss", "remote-removal", "cluster-leave", "new-proof-survives"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupManualLoss(t)
+				if change == "pin-before-miss" {
+					clustertrusttest.WritePeerPin(t, f.b.clusterDir, "peer")
+					f.manual(t, "node/updated", f.miss)
+					f.expect(t, "already invalid before the miss", "failed", "failed")
+					return
+				}
+				f.manual(t, "node/updated", f.miss)
+				method, params := "cluster:trust-changed", json.RawMessage(`{}`)
+				switch change {
+				case "pin-during-miss", "new-proof-survives":
+					clustertrusttest.WritePeerPin(t, f.b.clusterDir, "peer")
+					f.manual(t, "node/updated", f.good) // report still carries the retired pin
+					if f.b.hasDecisionInventory("peer") {
+						t.Fatal("stale proof reentered decision inventory")
+					}
+					if change == "new-proof-survives" {
+						sp := f.scanner()
+						// Reconcile trust as if the proof callback has not yet run.
+						sp.onNodeProven = nil
+						sp.handleNotify(noderec.NotifyNodeDiscovered, mustManualLossJSON(t, noderec.NodeEvent{Node: verifiedDirectoryForTest(f.b)}))
+						if !f.b.hasDecisionInventory("peer") {
+							t.Fatal("replacement proof did not enter decision inventory")
+						}
+					}
+				case "remote-removal":
+					clustertrusttest.RemovePeerPin(t, f.b.clusterDir, "peer")
+				case "cluster-leave":
+					if err := os.WriteFile(filepath.Join(f.b.clusterDir, "admission.json"), []byte(`{"counter":2,"activated":2,"retired":true}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					method = "cluster:identity-changed"
+				}
+				f.b.forwardClusterManagerNotification(method, params)
+				if change == "new-proof-survives" {
+					f.expect(t, "current inventory survives the retired binding", "running", "running")
+					return
+				}
+				f.expect(t, "explicit trust withdrawal during grace", "failed", "failed")
+				f.remote(t, "relayed-after-revocation", "running")
+				if _, ok := f.b.workloads.Get("peer", "relayed-after-revocation"); !ok {
+					t.Error("former binding denied admission after the wait ended")
+				}
+			})
+		})
+	}
+}
+
+func TestManualWorkloadLossReviewWithdrawnRecovery(t *testing.T) {
+	for _, source := range []nodeSource{sourceManual, sourceScanner} {
+		t.Run(map[nodeSource]string{sourceManual: "manual", sourceScanner: "scanner"}[source], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupManualLoss(t)
+				f.manual(t, "node/updated", f.miss)
+				// Model an inventory withdrawal between publication and its recovery callback.
+				f.b.store.SetOnChange(func() {
+					if f.b.hasDecisionInventory("peer") {
+						f.b.store.SetOnChange(nil)
+						f.b.store.Remove("peer", source)
+					}
+				})
+				if source == sourceManual {
+					f.manual(t, "node/updated", f.good)
+				} else {
+					f.scanner().handleNotify(noderec.NotifyNodeDiscovered, mustManualLossJSON(t, noderec.NodeEvent{Node: verifiedDirectoryForTest(f.b)}))
+				}
+				if f.b.hasDecisionInventory("peer") {
+					t.Fatal("recovery proof survived withdrawal")
+				}
+				time.Sleep(manualWorkloadLossGrace)
+				synctest.Wait()
+				f.expect(t, "withdrawn proof cannot cancel grace", "failed", "failed")
+			})
+		})
+	}
+}
+
+func TestManualWorkloadLossReviewAddressReplacement(t *testing.T) {
+	for _, timing := range []string{"before-miss", "during-miss", "after-worker-restart", "same-hostname"} {
+		t.Run(timing, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupManualLoss(t)
+				if timing == "same-hostname" {
+					// The worker reports the configured hostname even when its dial resolves
+					// to a different IP; neither proof metadata nor a miss replaces it.
+					f.good.Address, f.miss.Address = "lab.example", "lab.example"
+					f.manual(t, "node/updated", f.good)
+					f.manual(t, "node/updated", f.miss)
+					f.expect(t, "same configured hostname", "running", "running")
+					return
+				}
+				if timing != "before-miss" {
+					f.manual(t, "node/updated", f.miss)
+					if timing == "after-worker-restart" {
+						f.b.clearManualNodesState()
+					}
+				}
+				replacement := f.miss
+				replacement.Address = "192.0.2.9"
+				f.manual(t, "node/updated", replacement)
+				f.expect(t, "configured endpoint replaced", "failed", "failed")
+				time.Sleep(manualWorkloadLossGrace)
+				synctest.Wait()
+				in := storeIncoming("third-party-job", "third-party", "ollama", "run", "running", "peer")
+				f.b.forwardWorkloadManagerNotification("workloads:upsert", mustManualLossJSON(t, map[string]json.RawMessage{"workloadInfo": in.Info}))
+				if _, ok := f.b.workloads.Get("third-party", "third-party-job"); !ok {
+					t.Error("replacement preview denied a third party's report about its executor")
+				}
+			})
+		})
+	}
+}
+
+// Run a transition while the first failure is emitting: the sweep has selected
+// both jobs but cannot apply its second inference until the first one returns.
+func TestManualWorkloadLossReviewExpiryGuardsEachJob(t *testing.T) {
+	for _, event := range []string{"proof", "proof-before-callback", "new-wait", "new-sighting"} {
+		t.Run(event, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupManualLoss(t)
+				reached, resume := make(chan struct{}), make(chan struct{})
+				f.b.codec = NewCodec(&manualLossWriter{beforeFirstWrite: func() {
+					close(reached)
+					<-resume
+				}})
+				f.manual(t, "node/updated", f.miss)
+				time.Sleep(manualWorkloadLossGrace)
+				synctest.Wait()
+				select {
+				case <-reached:
+				default:
+					close(resume)
+					t.Fatal("expiry never began emitting failures")
+				}
+				first, _ := f.b.workloads.Get("self", "local")
+				secondOrigin, secondID, executor := "self", "local", "peer"
+				if first.State == "failed" {
+					secondOrigin, secondID, executor = "peer", "remote", "self"
+				}
+				switch event {
+				case "proof":
+					f.manual(t, "node/updated", f.good)
+				case "proof-before-callback":
+					f.b.store.Upsert(directoryToEnriched(verifiedDirectoryForTest(f.b)), sourceScanner)
+				case "new-wait":
+					f.manual(t, "node/updated", f.good)
+					f.manual(t, "node/updated", f.miss)
+				case "new-sighting":
+					// Deliver a sighting while the first inference is still emitting.
+					in := storeIncoming(secondID, secondOrigin, "ollama", "run", "running", executor)
+					f.b.workloads.Apply(in) // identical reassertions also refresh LastSeen
+				}
+				close(resume)
+				synctest.Wait()
+				if job, ok := f.b.workloads.Get(secondOrigin, secondID); !ok || job.State != "running" {
+					t.Errorf("queued inference overwrote a live job after %s: %q", event, job.State)
+				}
+			})
+		})
+	}
+}
+
+type manualLossWriter struct {
+	bytes.Buffer
+	beforeFirstWrite func()
+}
+
+func (w *manualLossWriter) Write(p []byte) (int, error) {
+	if hook := w.beforeFirstWrite; hook != nil {
+		w.beforeFirstWrite = nil
+		hook()
+	}
+	return w.Buffer.Write(p)
 }
 
 func TestManualWorkloadLossRecoversAfterOneMiss(t *testing.T) {

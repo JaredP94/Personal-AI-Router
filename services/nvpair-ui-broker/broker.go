@@ -469,17 +469,18 @@ type Broker struct {
 	// alias is reprojected from manualNodeStatuses (its last-seen payload) so the
 	// removed alias's address/models don't linger (the survivor's own periodic
 	// probe emits no update while its status is unchanged).
-	manualMu                sync.Mutex
-	manualNodeKeys          map[string]string
-	manualNodeStatuses      map[string]manualNodeStatusEntry
-	manualWorkloadLosses    map[string]*manualWorkloadLoss // by alias; guarded by manualMu
-	manualLossStopped       bool                           // guarded by manualMu
-	manualLossWork          sync.WaitGroup
-	manualPersistMu         sync.Mutex
-	manualMutationMu        sync.Mutex
-	manualCleanupMu         sync.Mutex
-	manualPendingRemoval    *pendingManualRemoval
-	manualRemovedAdmissions map[string]uint64
+	manualMu                 sync.Mutex
+	manualNodeKeys           map[string]string
+	manualNodeStatuses       map[string]manualNodeStatusEntry
+	manualWorkloadLosses     map[string]*manualWorkloadLoss // by peer UUID; guarded by manualMu
+	beforeManualClaimRemoval func()                         // optional barrier at the scanner/manual handoff
+	manualLossStopped        bool                           // guarded by manualMu
+	manualLossWork           sync.WaitGroup
+	manualPersistMu          sync.Mutex
+	manualMutationMu         sync.Mutex
+	manualCleanupMu          sync.Mutex
+	manualPendingRemoval     *pendingManualRemoval
+	manualRemovedAdmissions  map[string]uint64
 	// manualMutationTail is closed when the most recently queued manual-node
 	// mutation finishes. Each node/add or node/remove waits for the one before
 	// it, so mutations apply in the order clients sent them without blocking
@@ -840,6 +841,15 @@ func (b *Broker) getClusterMgr() *clusterManagerProcess {
 	return b.clusterMgr
 }
 
+func (b *Broker) onScannerNodeLost(uuid, name string) {
+	b.manualMu.Lock()
+	gone := b.manualWorkloadLosses[uuid] == nil && !b.hasDecisionInventory(uuid)
+	b.manualMu.Unlock()
+	if gone {
+		b.failWorkloadsForNode(uuid, name)
+	}
+}
+
 // launchScannerProcess and launchManualNodesProcess are the launch seams the two
 // node-info pollers' spawn paths go through. Production points them at the real
 // launchers; tests substitute a fake handle to drive the whole spawn path —
@@ -853,11 +863,7 @@ var (
 			applog.LevelString(),
 			b.store,
 			b.relayDir,
-			func(uuid, name string) {
-				if !b.hasDecisionInventory(uuid) {
-					b.failWorkloadsForNode(uuid, name)
-				}
-			},
+			b.onScannerNodeLost,
 			b.cancelManualWorkloadLosses,
 			func(telemetry noderec.NodeTelemetry) { b.ingestTelemetry(sourceScanner, telemetry) },
 			func(hostUUID string) { b.removeTelemetry(sourceScanner, hostUUID) },
@@ -1741,12 +1747,12 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 	en := manualToEnriched(canonical.status)
 	b.annotateManualTrust(&en, canonical.status)
 	b.store.Upsert(en, sourceManual)
-	if incoming.Trusted {
-		b.cancelManualWorkloadLosses(key)
+	b.cancelManualWorkloadLosses(key)
+	replacement := ""
+	if incoming.ManualEngine || (incoming.Trusted && b.hasDecisionInventory(key)) {
+		replacement = key
 	}
-	if incoming.Trusted || incoming.ManualEngine {
-		b.finishManualWorkloadLoss(s.ID, key)
-	}
+	b.finishManualWorkloadLoss(s.ID, s.Address, replacement)
 	if b.relayDir != nil {
 		b.relayDir.ApplySource(relay.SourceManual, noderec.NotifyNodeDiscovered, b.manualToDirectoryNode(canonical.status, key))
 	}
@@ -1758,11 +1764,11 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 	if existed && oldKey != key {
 		// This alias moved off oldKey: refresh oldKey from a surviving alias, or
 		// release its store/proxy claim if this was its last owner.
-		missedAlias := ""
-		if missedProof && b.currentPeerProof(prior.ClusterUUID, prior.PeerRecordID) {
-			missedAlias = s.ID
+		var missed *manualNodeStatus
+		if missedProof && s.Address == prior.Address {
+			missed = &prior
 		}
-		b.reprojectOrRelease(oldKey, missedAlias)
+		b.reprojectOrRelease(oldKey, missed)
 	}
 }
 
@@ -1779,18 +1785,18 @@ func (b *Broker) removeManualNode(id string) {
 	delete(b.manualNodeStatuses, id)
 	b.manualMu.Unlock()
 	if ok {
-		b.reprojectOrRelease(key, "")
+		b.reprojectOrRelease(key, nil)
 	}
-	b.finishManualWorkloadLoss(id, "")
+	b.finishManualWorkloadLoss(id, "", "")
 }
 
 // reprojectOrRelease refreshes or drops a key's manual claim after an alias
 // stopped pointing at it. If another manual alias still resolves to key, that
 // survivor's payload is re-projected into the store's single manual slot and its
 // proxy candidate rebridged; otherwise the store and proxy manual claim is
-// released. A nonempty missedAlias denotes a probe miss rather than removal
-// or reassignment: withdraw the route now but allow time for re-proof.
-func (b *Broker) reprojectOrRelease(key, missedAlias string) {
+// released. A non-nil missed status is the prior proof of an alias whose
+// probe missed without a configuration change.
+func (b *Broker) reprojectOrRelease(key string, missed *manualNodeStatus) {
 	if key == "" {
 		return
 	}
@@ -1801,20 +1807,27 @@ func (b *Broker) reprojectOrRelease(key, missedAlias string) {
 		en := manualToEnriched(survivor.status)
 		b.annotateManualTrust(&en, survivor.status)
 		b.store.Upsert(en, sourceManual)
+		b.cancelManualWorkloadLosses(key)
 		if b.relayDir != nil {
 			b.relayDir.ApplySource(relay.SourceManual, noderec.NotifyNodeUpdated, b.manualToDirectoryNode(survivor.status, key))
 		}
 		b.bridgeManualNode(survivor.status, key)
 		return
 	}
-	if b.workloads != nil && missedAlias != "" {
-		b.deferManualWorkloadLoss(missedAlias, key)
+	var loss *manualWorkloadLoss
+	if b.workloads != nil && missed != nil {
+		loss = b.beginManualWorkloadLoss(key, missed)
+	}
+	if b.beforeManualClaimRemoval != nil {
+		b.beforeManualClaimRemoval()
 	}
 	b.store.Remove(key, sourceManual)
 	if b.relayDir != nil {
 		b.relayDir.ApplySource(relay.SourceManual, noderec.NotifyNodeRemoved, noderec.RecordSelector(key))
 	}
-	if b.workloads != nil && missedAlias == "" && !b.hasDecisionInventory(key) {
+	if loss != nil {
+		b.confirmManualWorkloadLoss(key, loss)
+	} else if b.workloads != nil && !b.hasDecisionInventory(key) {
 		b.failWorkloadsForNode(key, key)
 	}
 	b.removeManualNodeFromProxies(key)
@@ -2992,8 +3005,8 @@ func (b *Broker) emitWorkloadEventStale(method string, params json.RawMessage, s
 	b.emitWorkloadEventProvenance(method, params, workloadInferred, seenAt)
 }
 
-// noSightingGuard means "apply unconditionally" — every caller except the
-// staleness sweep. The zero time is safe as the sentinel because a stored record
+// noSightingGuard means "apply without a sighting check". The staleness and
+// manual deadline sweeps guard against new sightings. A stored record
 // always carries a real sighting.
 var noSightingGuard time.Time
 
@@ -3013,9 +3026,13 @@ func (b *Broker) emitWorkloadEventProvenance(method string, params json.RawMessa
 	b.workloadEmitMu.Lock()
 	defer b.workloadEmitMu.Unlock()
 
-	if !b.applyWorkloadEvent(method, params, source, unchangedSince) {
-		return
+	if b.applyWorkloadEvent(method, params, source, unchangedSince) {
+		b.emitAppliedWorkloadEvent(method, params)
 	}
+}
+
+// emitAppliedWorkloadEvent fans out a committed transition under workloadEmitMu.
+func (b *Broker) emitAppliedWorkloadEvent(method string, params json.RawMessage) {
 	b.recomputeDemand()
 	b.recomputeSchedulingDemand()
 
@@ -3137,8 +3154,8 @@ func (b *Broker) applyWorkloadEvent(method string, params json.RawMessage, sourc
 
 // failWorkloadsForNode marks every non-terminal workload pinned to a lost node
 // as failed. The caller supplies the departure signal: scanner liveness
-// eviction, explicit removal or retirement, or a manual probe loss that
-// outlasted its re-proof window. The broker synthesizes a workloads:upsert
+// eviction, explicit removal or retirement. Timed manual probe loss instead
+// uses a per-job guard. The broker synthesizes a workloads:upsert
 // transition to "failed" for each affected workload, clearing the stale
 // "in progress" line while keeping the entry in clients' history.
 //
