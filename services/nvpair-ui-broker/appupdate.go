@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"slices"
 	"sync"
@@ -149,6 +150,10 @@ func (b *Broker) decideAppUpdate(ctx context.Context, requestID, version, caller
 	}
 }
 
+// errDesktopNotification stands in for the writer's error, whose text may hold
+// message contents.
+var errDesktopNotification = errors.New("desktop notification failed")
+
 // askDesktopToUpdate sends q to the desktop app unless the caller or ctx has
 // gone. After that the decision outlives ctx: the desktop may act on it once
 // the asking connection has closed.
@@ -168,12 +173,20 @@ func (b *Broker) askDesktopToUpdate(ctx context.Context, q *appUpdateQuestion, n
 	if err := b.codec.Notify("app:update-requested", appUpdateRequested{
 		RequestID: q.requestID, Version: q.version, RequestedBy: name, Local: q.caller == "",
 	}); err != nil {
-		b.dropQuestion(q, noderec.AppUpdateAnswer{}, err)
+		b.dropQuestion(q, noderec.AppUpdateAnswer{}, errDesktopNotification)
 		return
 	}
 	answer := noderec.NewAppUpdateAnswer(false, noderec.AppUpdateUnavailable)
 	select {
 	case answer = <-q.reply:
+	case <-b.codec.Done():
+		// The queued notification was never written, unless a reply proves it was.
+		select {
+		case answer = <-q.reply:
+		default:
+			b.dropQuestion(q, noderec.AppUpdateAnswer{}, errDesktopNotification)
+			return
+		}
 	case <-timer.C:
 		// A reply that beat the deadline may still be queued.
 		u.mu.Lock()

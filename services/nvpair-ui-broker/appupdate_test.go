@@ -22,6 +22,7 @@ import (
 	"nvpair-shared/clustertrust"
 	"nvpair-shared/clustertrusttest"
 	settings "nvpair-shared/enginesettings"
+	"nvpair-shared/jsonrpc"
 	"nvpair-shared/noderec"
 	"nvpair-ui-broker/workloadstore"
 )
@@ -272,7 +273,24 @@ func (w *joinWatcher) Done() <-chan struct{} {
 type failingWriter struct{}
 
 func (failingWriter) Read([]byte) (int, error)  { return 0, io.EOF }
-func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("desktop gone") }
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New(writerMarker) }
+
+// writerMarker stands for transport error text, which must reach no log or reply.
+const writerMarker = "writer-error-marker"
+
+// heldWriter keeps a frame past the admission wait, then fails it.
+type heldWriter struct {
+	writing chan struct{}
+	fail    chan struct{}
+}
+
+func (heldWriter) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (w heldWriter) Write([]byte) (int, error) {
+	close(w.writing)
+	<-w.fail
+	return 0, errors.New(writerMarker)
+}
 
 type doneWatcher struct {
 	context.Context
@@ -499,12 +517,85 @@ func TestAppUpdatePermission(t *testing.T) {
 		f.accept(testUpdateID, "")
 	})
 
-	t.Run("failed notification", func(t *testing.T) {
+	for name, broken := range map[string]func() *Codec{
+		"failed notification": func() *Codec { return NewCodec(failingWriter{}) },
+		"notification on a closed connection": func() *Codec {
+			codec := NewCodec(writeOnlyReadWriter{&syncBuffer{}})
+			_ = codec.Close()
+			return codec
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs syncBuffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			defer slog.SetDefault(old)
+			f := newUpdateFixture(t)
+			working := f.b.codec
+			f.b.codec = broken()
+			_, _, err := f.b.requestAppUpdate(context.Background(), testUpdateID, "1.5.0", "peer")
+			if err == nil || err.Error() != "desktop notification failed" {
+				t.Errorf("error %v", err)
+			}
+			if out := strings.Join(logs.Frames(), "\n"); strings.Contains(out, writerMarker) {
+				t.Errorf("log %s", out)
+			}
+			f.waitOpen(false)
+			f.b.codec = working
+			f.accept(testUpdateID, "peer")
+		})
+	}
+
+	t.Run("queued notification write fails", func(t *testing.T) {
+		var logs syncBuffer
+		old := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		defer slog.SetDefault(old)
 		f := newUpdateFixture(t)
+		f.b.appUpdates.replyWait = time.Minute
 		working := f.b.codec
-		f.b.codec = NewCodec(failingWriter{})
-		f.outcome(f.ask(context.Background(), testUpdateID, "1.5.0", "peer"), updateOutcome{noAnswer: true})
-		f.waitOpen(false)
+		held := heldWriter{writing: make(chan struct{}), fail: make(chan struct{})}
+		f.b.codec = NewCodec(held)
+		release := sync.OnceFunc(func() { close(held.fail) })
+		defer release()
+		first := make(chan error, 1)
+		go func() {
+			_, _, err := f.b.requestAppUpdate(context.Background(), testUpdateID, "1.5.0", "peer")
+			first <- err
+		}()
+		select {
+		case <-held.writing:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the desktop was never asked")
+		}
+		joining := &joinWatcher{Context: context.Background(), joined: make(chan struct{})}
+		second := f.ask(joining, testUpdateID, "1.5.0", "peer")
+		select {
+		case <-joining.joined:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the second request is not waiting")
+		}
+		// Past the admission wait, Notify has reported the frame accepted.
+		time.Sleep(10 * jsonrpc.WriteAdmissionWait)
+		release()
+		select {
+		case err := <-first:
+			if err == nil || err.Error() != "desktop notification failed" {
+				t.Errorf("error %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no answer after the write failed")
+		}
+		f.outcome(second, updateOutcome{noAnswer: true})
+		f.b.appUpdates.mu.Lock()
+		open, recent := f.b.appUpdates.open, len(f.b.appUpdates.recent)
+		f.b.appUpdates.mu.Unlock()
+		if open != nil || recent != 0 {
+			t.Errorf("open %v, remembered %d", open, recent)
+		}
+		if out := strings.Join(logs.Frames(), "\n"); strings.Contains(out, writerMarker) {
+			t.Errorf("log %s", out)
+		}
 		f.b.codec = working
 		f.accept(testUpdateID, "peer")
 	})

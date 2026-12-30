@@ -577,7 +577,8 @@ answer for a paired node is `disabled` if the node has stopped being paired,
 and an acceptance also if the permission has been turned off.
 
 If the asking connection ends before the question is sent to the desktop, or
-sending it fails, the desktop is not asked, engine-manager gets an error and the
+sending it fails (also when the desktop connection closes while the queued
+notification waits for a reply), the desktop is not asked, engine-manager gets an error and the
 same request ID can be asked again. If the connection ends after that,
 engine-manager still gets an error, and the question stays open.
 
