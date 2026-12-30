@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"nvpair-shared/clustertrust"
@@ -42,6 +43,7 @@ type controlServer struct {
 	trustChanges *trustChangeHub
 	exec         *Executor
 	mesh         *clustertrust.Mesh
+	updates      atomic.Int32 // app update requests in flight
 }
 
 // requirePin gates a handler on cluster-peer mTLS, sharing the one gate the

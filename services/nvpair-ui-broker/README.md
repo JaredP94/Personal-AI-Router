@@ -364,8 +364,8 @@ Answer with `app:update-reply`.
 {"jsonrpc":"2.0","method":"app:update-requested","params":{"requestId":"0123456789abcdef0123456789abcdef","version":"1.5.0","requestedBy":"studio","local":false}}
 ```
 
-`requestedBy` is this node's discovery name for the asking node, or `""` if it
-has none. `local` is true when this computer asked itself, which needs no
+`requestedBy` is the name from this node's verified discovery record for the
+asking node, or `""` if it has none. `local` is true when this computer asked itself, which needs no
 permission.
 
 #### `discovery:nodes-changed`
@@ -555,29 +555,42 @@ binding receive it; the record does not affect trust or routing.
 
 #### `app:update-reply`
 
-Takes `{requestId, accepted, reason?}` and always returns `{"ok": true}` for a
-well-formed request ID; a reply to no open question is ignored. Malformed params
-return `-32602`. `reason` explains a refusal: `disabled`, `already-current`,
-`not-latest`, `undone-before`, `updating`, `unsupported`, `check-failed` or
-`unavailable`.
+Takes `{requestId, accepted, reason?}`. `accepted` must be `true` or `false`,
+each key must be spelled as shown and appear once, and no other key is allowed;
+anything else returns `-32602` and leaves the question open. `reason` explains a
+refusal: `disabled`, `already-current`, `not-latest`, `undone-before`,
+`updating`, `unsupported`, `check-failed` or `unavailable`. Any other string
+becomes `unavailable`.
 
-The broker waits 20 s for the reply, then answers `unavailable`; the whole
+The result is `{"ok": true}`. It arrives after the broker has recorded its
+decision, so the desktop may call `app:get-update-gate` as soon as it has it. A
+reply to no open question is ignored, as is one that arrives after the deadline.
+
+The broker waits 20 s for the reply, then records `unavailable`; a relayed
 question is bounded at 25 s. Only one question is open at a time, and another
 request ID meanwhile is refused with `updating`. A repeat of the same request ID
-gets the same answer without asking again, for the last 8 decided requests. A
-repeat with a different version or caller is refused. An acceptance is refused
-with `disabled` if the asking node was unpaired while the desktop was deciding.
+gets the same answer without asking again, for the last 8 decided requests and
+for the latest accepted one, however old. A repeat with a different version or
+caller is refused with `unavailable`. An acceptance for a paired node is refused
+with `disabled` if the node has stopped being paired or the permission has been
+turned off.
+
+If the asking connection ends before the desktop replies, engine-manager gets an
+error rather than an answer. The question stays open.
 
 #### `app:get-update-gate`
 
 Takes `{requestId}` and returns `{allowed, busy}`. The desktop calls it before
 it hands over to the installer.
 
-- `allowed` is true only for the most recently accepted request, while the asking
-  node is still paired and the permission is on. A setting that can't be read
-  counts as off. A broker restart forgets the request, so it is no longer allowed.
+- `allowed` is true only for the most recently accepted request. For a paired
+  node's request, that node must still be paired and the permission on; a setting
+  that can't be read counts as off. This computer's own request needs neither.
+  A broker restart forgets the request, so it is no longer allowed.
 - `busy` reports work a restart would interrupt: jobs this node runs or sent
-  elsewhere, engine setting changes, engine installs and model downloads. If
+  elsewhere; engine setting changes; load option changes; engine and tool
+  installs, engine uninstalls, model downloads and model deletes on this node;
+  and engine and tool installs and model downloads sent to a paired node. If
   engine-manager can't say, the node counts as busy.
 
 #### `broker:resync`

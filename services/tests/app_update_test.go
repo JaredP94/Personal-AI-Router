@@ -149,9 +149,11 @@ func TestAppUpdateBetweenPairedNodes(t *testing.T) {
 		strings.NewReader(`{"requestId":"`+strings.Repeat("c", 32)+`","version":"1.5.0"}`))
 	if err == nil {
 		res.Body.Close()
-		if res.StatusCode == http.StatusOK {
-			t.Fatal("unpaired client was answered")
-		}
+		t.Fatalf("unpaired client got HTTP %d, want the handshake refused", res.StatusCode)
+	}
+	// The alert can only come from the target's listener, not from a failed dial.
+	if !strings.Contains(err.Error(), "tls: certificate required") {
+		t.Fatalf("unpaired client failed for another reason: %v", err)
 	}
 
 	target.call("settings/set-remote-app-updates", map[string]bool{"value": false})

@@ -4,8 +4,10 @@
 package noderec
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 )
@@ -117,12 +119,52 @@ func NewAppUpdateAnswer(accepted bool, reason string) AppUpdateAnswer {
 	return AppUpdateAnswer{Reason: AppUpdateUnavailable}
 }
 
-// ParseAppUpdateAnswer reads an untrusted answer; anything malformed or over
-// MaxAppUpdateBytes is AppUpdateUnavailable.
-func ParseAppUpdateAnswer(raw []byte) AppUpdateAnswer {
-	var answer AppUpdateAnswer
-	if len(raw) > MaxAppUpdateBytes || json.Unmarshal(raw, &answer) != nil {
-		return NewAppUpdateAnswer(false, AppUpdateUnavailable)
+// ExactFields reads one JSON object of at most MaxAppUpdateBytes whose keys are
+// all in allowed, spelled exactly, and appear once.
+func ExactFields(raw []byte, allowed ...string) (map[string]json.RawMessage, bool) {
+	if len(raw) > MaxAppUpdateBytes || !json.Valid(raw) {
+		return nil, false
 	}
-	return NewAppUpdateAnswer(answer.Accepted, answer.Reason)
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if open, err := decoder.Token(); err != nil || open != json.Delim('{') {
+		return nil, false
+	}
+	fields := map[string]json.RawMessage{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		var value json.RawMessage
+		if err != nil || !ok || !slices.Contains(allowed, key) || fields[key] != nil || decoder.Decode(&value) != nil {
+			return nil, false
+		}
+		fields[key] = value
+	}
+	return fields, true
+}
+
+// AnswerFromFields reads an answer from the fields of an ExactFields object.
+// accepted must be true or false.
+func AnswerFromFields(fields map[string]json.RawMessage) (AppUpdateAnswer, bool) {
+	var reason string
+	switch string(fields["accepted"]) {
+	case "true":
+		return NewAppUpdateAnswer(true, ""), true
+	case "false":
+		if raw := fields["reason"]; raw != nil && json.Unmarshal(raw, &reason) != nil {
+			return AppUpdateAnswer{}, false
+		}
+		return NewAppUpdateAnswer(false, reason), true
+	}
+	return AppUpdateAnswer{}, false
+}
+
+// ParseAppUpdateAnswer reads an untrusted answer. An error means the node did
+// not answer, which is not a refusal.
+func ParseAppUpdateAnswer(raw []byte) (AppUpdateAnswer, error) {
+	if fields, ok := ExactFields(raw, "accepted", "reason"); ok {
+		if answer, ok := AnswerFromFields(fields); ok {
+			return answer, nil
+		}
+	}
+	return AppUpdateAnswer{}, errors.New("malformed app update answer")
 }

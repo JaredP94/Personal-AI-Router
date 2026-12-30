@@ -5,19 +5,19 @@ SPDX-License-Identifier: Apache-2.0
 
 # nvpair-node-settings
 
-> **Status: cluster/port scaffolding.** This subprocess persists four
+> **Status: cluster/port scaffolding.** This subprocess persists six
 > non-telemetry settings (`force_ports`, `cluster_auto_sync`, `cluster_id`,
-> `cluster_friendly_name`) plus revisioned telemetry configuration. It pushes
-> cluster identity / auto-sync and telemetry change notifications to its peer. The **names** of the settings
-> reflect a later reshape of the design (auto-join-invites and the
+> `cluster_friendly_name`, `engine_allow_lan_bind`, `remote_app_updates`) plus
+> revisioned telemetry configuration. It pushes cluster identity / auto-sync and
+> telemetry change notifications to its peer. The **names** of the first four
+> settings reflect a later reshape of the design (auto-join-invites and the
 > opaque cluster-secret were dropped; a stable cluster identifier and
 > a display label took their place). How — and whether — each
-> remaining setting gets used end-to-end depends on a node-joining +
-> clustering model that is still being defined. Some of these settings
-> may not survive that review. The exceptions are the two permissions
-> whose use is defined, `engine_allow_lan_bind` and `remote_app_updates`; see
-> their sections below. The shape below is in place so consumers
-> can be wired up now; semantics will follow.
+> of those four gets used end-to-end depends on a node-joining +
+> clustering model that is still being defined. Some of them
+> may not survive that review. The two permissions, `engine_allow_lan_bind` and
+> `remote_app_updates`, have a defined use; see their sections below. The shape
+> below is in place so consumers can be wired up now; semantics will follow.
 >
 > Concrete uncertainties as of writing:
 >

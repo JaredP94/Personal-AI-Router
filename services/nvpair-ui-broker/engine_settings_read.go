@@ -13,6 +13,15 @@ import (
 	"nvpair-shared/noderec"
 )
 
+func settingsRelayBudget(method string) time.Duration {
+	if method == "settings/get-engine-allow-lan-bind" {
+		return 2 * time.Second
+	} else if method == settings.UpdateAppMethod {
+		return settings.AppUpdateRelayBudget
+	}
+	return settings.RelayBudget
+}
+
 // handleEngineSettingsRead demultiplexes the live bind-permission read and
 // engine settings operations through one captured worker and reply path.
 func (b *Broker) handleEngineSettingsRead(raw json.RawMessage) {
@@ -33,13 +42,7 @@ func (b *Broker) handleEngineSettingsReadFrom(worker *rpcWorker, raw json.RawMes
 	if worker == nil {
 		return
 	}
-	budget := settings.RelayBudget
-	if relay.Method == "settings/get-engine-allow-lan-bind" {
-		budget = 2 * time.Second
-	} else if relay.Method == settings.UpdateAppMethod {
-		budget = settings.AppUpdateRelayBudget
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	ctx, cancel := context.WithTimeout(context.Background(), settingsRelayBudget(relay.Method))
 	b.settingsRelayMu.Lock()
 	if b.settingsCancels == nil {
 		b.settingsCancels = make(map[string]context.CancelFunc)
@@ -72,9 +75,14 @@ func (b *Broker) handleEngineSettingsReadFrom(worker *rpcWorker, raw json.RawMes
 			// Only a peer asks this way; an empty caller would mean this Mac.
 			answer := noderec.NewAppUpdateAnswer(false, noderec.AppUpdateDisabled)
 			if relay.Caller != "" {
-				answer = noderec.NewAppUpdateAnswer(b.requestAppUpdate(ctx, relay.Request.RequestID, relay.Version, relay.Caller))
+				var accepted bool
+				var reason string
+				accepted, reason, err = b.requestAppUpdate(ctx, relay.Request.RequestID, relay.Version, relay.Caller)
+				answer = noderec.NewAppUpdateAnswer(accepted, reason)
 			}
-			result = answer
+			if err == nil {
+				result = answer
+			}
 		} else if relay.Method == "prepare-start" {
 			result, err = b.prepareEngineStart(ctx, relay.Request.Engine, relay.Request.RequestID)
 		} else if relay.Method == "authorize-start" {

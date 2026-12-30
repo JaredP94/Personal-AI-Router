@@ -127,3 +127,27 @@ func TestCompareAppVersions(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAppUpdateAnswer(t *testing.T) {
+	for raw, want := range map[string]AppUpdateAnswer{
+		`{"accepted":true}`:                          {Accepted: true},
+		`{"accepted":true,"reason":"busy"}`:          {Accepted: true},
+		`{"accepted":false,"reason":"disabled"}`:     {Reason: AppUpdateDisabled},
+		`{"accepted":false}`:                         {Reason: AppUpdateUnavailable},
+		`{"accepted":false,"reason":"run this now"}`: {Reason: AppUpdateUnavailable},
+	} {
+		if got, err := ParseAppUpdateAnswer([]byte(raw)); err != nil || got != want {
+			t.Errorf("%s: %+v %v, want %+v", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{
+		``, `null`, `[]`, `{}`, `{"accepted":null}`, `{"accepted":"true"}`, `{"accepted":1}`,
+		`{"Accepted":true}`, `{"accepted":false,"accepted":true}`, `{"accepted":true,"extra":1}`,
+		`{"accepted":false,"reason":1}`, `{"accepted":true}{}`, `{"accepted":true`,
+		`{"accepted":true,"reason":"` + strings.Repeat("x", MaxAppUpdateBytes) + `"}`,
+	} {
+		if got, err := ParseAppUpdateAnswer([]byte(raw)); err == nil {
+			t.Errorf("%.60s: read as %+v", raw, got)
+		}
+	}
+}

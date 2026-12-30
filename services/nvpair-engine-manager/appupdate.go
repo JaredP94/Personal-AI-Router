@@ -7,7 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -17,6 +17,10 @@ import (
 )
 
 const appUpdatePath = "/v1/app-update"
+
+// maxPeerUpdateRequests keeps repeated requests from filling the relay, which
+// settings changes also use.
+const maxPeerUpdateRequests = 4
 
 // appUpdateRemoteBudget outlasts the peer's own wait and its response header limit.
 const appUpdateRemoteBudget = settings.AppUpdateRelayBudget + 10*time.Second
@@ -42,8 +46,8 @@ func parseAppUpdateRequest(body io.Reader) (appUpdateRequest, bool) {
 	if err != nil {
 		return p, false
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(data, &fields) != nil || len(fields) != 2 ||
+	fields, ok := noderec.ExactFields(data, "requestId", "version")
+	if !ok || len(fields) != 2 ||
 		json.Unmarshal(fields["requestId"], &p.RequestID) != nil ||
 		json.Unmarshal(fields["version"], &p.Version) != nil {
 		return p, false
@@ -67,6 +71,11 @@ func (s *controlServer) handleAppUpdate(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "invalid update request", http.StatusBadRequest)
 		return
 	}
+	defer s.updates.Add(-1)
+	if s.updates.Add(1) > maxPeerUpdateRequests {
+		http.Error(w, "too many update requests", http.StatusServiceUnavailable)
+		return
+	}
 	pinned, cancel := s.whilePinned(r)
 	defer cancel()
 	ctx, cancelWait := context.WithTimeout(pinned, settings.AppUpdateRelayBudget)
@@ -77,13 +86,18 @@ func (s *controlServer) handleAppUpdate(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "forbidden: not a pinned cluster peer", http.StatusForbidden)
 		return
 	}
-	answer := noderec.NewAppUpdateAnswer(false, noderec.AppUpdateUnavailable)
+	var answer noderec.AppUpdateAnswer
 	if err == nil {
-		answer = noderec.ParseAppUpdateAnswer(result)
+		answer, err = noderec.ParseAppUpdateAnswer(result)
+	}
+	if err != nil {
+		// No decision yet; a refusal would tell the caller to give up.
+		http.Error(w, "no answer yet", http.StatusServiceUnavailable)
+		return
 	}
 	data, err := json.Marshal(answer)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "could not encode the answer", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -110,25 +124,33 @@ func (m *Manager) remoteUpdateApp(ctx context.Context, msg *Message) {
 	m.codec.Respond(msg.ID, answer)
 }
 
+// The errors reach the UI, so they never carry addresses or peer-supplied text.
+var (
+	errUpdateUnavailable = errors.New("update unavailable: device is offline or not paired")
+	errUpdateNoAnswer    = errors.New("update request failed: no answer from the device")
+	errUpdateBusy        = errors.New("update request failed: the device is busy, try again")
+	errUpdateUnexpected  = errors.New("update request failed: unexpected response")
+)
+
 func (m *Manager) askPeerToUpdate(ctx context.Context, node string, request appUpdateRequest) (noderec.AppUpdateAnswer, error) {
 	var none noderec.AppUpdateAnswer
+	ctx, cancel := context.WithTimeout(ctx, appUpdateRemoteBudget)
+	defer cancel()
 	peer, ok := m.peers.lookup(node)
 	if !ok || !peer.verified || m.mesh == nil {
-		return none, fmt.Errorf("update unavailable: device is offline or not paired")
+		return none, errUpdateUnavailable
 	}
 	client, err := m.remoteClient(ctx, peer)
 	if err != nil {
-		return none, err
+		return none, errUpdateNoAnswer
 	}
 	body, err := json.Marshal(request)
 	if err != nil {
-		return none, err
+		return none, errUpdateUnexpected
 	}
-	ctx, cancel := context.WithTimeout(ctx, appUpdateRemoteBudget)
-	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.base+appUpdatePath, bytes.NewReader(body))
 	if err != nil {
-		return none, err
+		return none, errUpdateNoAnswer
 	}
 	req.Header.Set("Content-Type", "application/json")
 	httpClient := *client.http
@@ -136,19 +158,25 @@ func (m *Manager) askPeerToUpdate(ctx context.Context, node string, request appU
 	response, err := httpClient.Do(req)
 	if err != nil {
 		client.forgetAddress()
-		return none, err
+		return none, errUpdateNoAnswer
 	}
 	defer response.Body.Close()
 	switch response.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
 		return noderec.NewAppUpdateAnswer(false, noderec.AppUpdateUnsupported), nil
+	case http.StatusServiceUnavailable:
+		return none, errUpdateBusy
 	default:
-		return none, fmt.Errorf("remote update: HTTP %d", response.StatusCode)
+		return none, errUpdateUnexpected
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, noderec.MaxAppUpdateBytes+1))
 	if err != nil {
-		return none, err
+		return none, errUpdateNoAnswer
 	}
-	return noderec.ParseAppUpdateAnswer(data), nil
+	answer, err := noderec.ParseAppUpdateAnswer(data)
+	if err != nil {
+		return none, errUpdateUnexpected
+	}
+	return answer, nil
 }

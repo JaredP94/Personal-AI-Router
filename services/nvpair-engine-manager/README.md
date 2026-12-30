@@ -950,21 +950,32 @@ its own.
 
 `POST /v1/app-update` asks a paired node to update the app there. It takes
 exactly `requestId` (32 lowercase hex characters) and `version` (`X.Y.Z`), at
-most 4 KiB, and nothing that says where to download from. The caller is named
-only by its pinned certificate. A bad body is `400`, another method `405`, and a
-caller unpaired while the node decides gets `403`.
+most 4 KiB, each key once, and nothing that says where to download from. The
+caller is named only by its pinned certificate. A bad body is `400` and another
+method `405`. A caller that is no longer pinned when the node has decided gets
+`403`.
 
 engine-manager puts the question to its broker (`engine:settings-request` with
 method `update-app`) and waits at most 25 s; the broker waits 20 s for the app.
 The answer is `{ "accepted": true }` or `{ "accepted": false, "reason" }`, where
 `reason` is `disabled`, `already-current`, `not-latest`, `undone-before`,
-`updating`, `unsupported`, `check-failed` or `unavailable`.
+`updating`, `unsupported`, `check-failed` or `unavailable`. A node that has
+stopped being a member but still pins the caller answers `disabled`. `503` means
+there is no answer yet: the broker was lost or too slow, or 4 update requests
+are already waiting. Ask again with the same `requestId`.
 
 `engine:remote-update-app` sends that request to a verified pinned peer and opens
-no connection to any other. It follows no redirect, gives up after 35 s (30 s
-without response headers), reads at most 4 KiB and reports anything unreadable
-as `unavailable`. A peer without the route (`404`) is `unsupported`; other
-failures are JSON-RPC errors.
+no connection to any other. It follows no redirect, takes at most 35 s including
+finding the peer (30 s without response headers) and reads at most 4 KiB. A peer
+without the route (`404`) is `unsupported`. Other failures are JSON-RPC errors,
+not answers, with one of these messages: `update unavailable: device is offline
+or not paired`, or `update request failed:` followed by `no answer from the
+device`, `the device is busy, try again` or `unexpected response`.
+
+`engine:get-activity` reports `busy` while engine-manager installs or uninstalls
+an engine, installs a tool, downloads or deletes a model, or applies settings or
+load options, whether the work is its own, a peer's, or one it sent to a peer
+(installs, downloads and settings changes).
 
 ## Model download cancellation
 

@@ -202,6 +202,10 @@ func (m *Manager) remoteSettings(ctx context.Context, msg *Message) {
 	if !m.parse(msg, &p) {
 		return
 	}
+	method := strings.TrimSuffix(strings.TrimPrefix(msg.Method, "engine:remote-"), "-settings")
+	if method == "apply" || method == "apply-load-profile" {
+		defer m.exec.working()()
+	}
 	peer, ok := m.peers.lookup(p.NodeID)
 	if !ok || !peer.verified || m.mesh == nil {
 		m.respondOrErr(msg, nil, fmt.Errorf("settings unavailable: device is offline or does not support settings"))
@@ -212,7 +216,6 @@ func (m *Manager) remoteSettings(ctx context.Context, msg *Message) {
 		m.respondOrErr(msg, nil, err)
 		return
 	}
-	method := strings.TrimSuffix(strings.TrimPrefix(msg.Method, "engine:remote-"), "-settings")
 	p.NodeID = ""
 	// Bound the whole call by the peer's relay budget, which its own broker
 	// and relay already stay within.

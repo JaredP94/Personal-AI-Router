@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,11 +33,13 @@ type updateFixture struct {
 	mu       sync.Mutex
 	setting  string // node-settings result; "" rejects the read
 	activity string // engine-manager result; "" rejects the read
+	onRead   func(method string)
+	reads    map[string]int
 }
 
 func newUpdateFixture(t *testing.T) *updateFixture {
 	t.Helper()
-	f := &updateFixture{t: t, out: &syncBuffer{}, clusterDir: t.TempDir(), setting: `{"value":true}`, activity: `{"busy":false}`}
+	f := &updateFixture{t: t, out: &syncBuffer{}, clusterDir: t.TempDir(), setting: `{"value":true}`, activity: `{"busy":false}`, reads: map[string]int{}}
 	clustertrusttest.Join(t, f.clusterDir, "fixture-cluster", "local-node", "peer")
 	b := newManualTestBroker(t)
 	b.mesh = clustertrust.Open(f.clusterDir)
@@ -45,6 +48,13 @@ func newUpdateFixture(t *testing.T) *updateFixture {
 	b.appInfo = &noderec.AppInfo{Version: "1.4.0"}
 	answer := func(want string, result *string) *rpcWorker {
 		return &rpcWorker{peer: newTelemetryProxyPeer(t, func(c *Codec, msg *Message) {
+			f.mu.Lock()
+			f.reads[msg.Method]++
+			hook := f.onRead
+			f.mu.Unlock()
+			if hook != nil {
+				hook(msg.Method)
+			}
 			f.mu.Lock()
 			reply := *result
 			f.mu.Unlock()
@@ -65,6 +75,31 @@ func (f *updateFixture) set(target *string, value string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	*target = value
+}
+
+// hook runs once, during the next read of method and before its reply.
+func (f *updateFixture) hook(method string, run func()) {
+	var once sync.Once
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onRead = func(got string) {
+		if got == method {
+			once.Do(run)
+		}
+	}
+}
+
+func (f *updateFixture) readCount(method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reads[method]
+}
+
+// revoke drops this node's membership and keeps the peer's pin.
+func (f *updateFixture) revoke() {
+	if err := os.Remove(filepath.Join(f.clusterDir, "admission.json")); err != nil {
+		f.t.Error(err)
+	}
 }
 
 func (f *updateFixture) unpair() {
@@ -107,10 +142,10 @@ func (f *updateFixture) waitNotifications(n int) []string {
 func (f *updateFixture) call(method, params string) Message {
 	f.t.Helper()
 	id := json.RawMessage(`77`)
-	f.out.Reset()
+	before := len(f.out.Frames())
 	f.b.handleMessage(&Message{JSONRPC: "2.0", ID: &id, Method: method, Params: json.RawMessage(params)})
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		for _, frame := range f.out.Frames() {
+		for _, frame := range f.out.Frames()[before:] {
 			var msg Message
 			if json.Unmarshal([]byte(frame), &msg) == nil && msg.ID != nil && msg.Method == "" {
 				return msg
@@ -124,13 +159,14 @@ func (f *updateFixture) call(method, params string) Message {
 type updateOutcome struct {
 	accepted bool
 	reason   string
+	noAnswer bool // an error: the caller learned nothing about the decision
 }
 
 func (f *updateFixture) ask(ctx context.Context, requestID, version, caller string) <-chan updateOutcome {
 	done := make(chan updateOutcome, 1)
 	go func() {
-		accepted, reason := f.b.requestAppUpdate(ctx, requestID, version, caller)
-		done <- updateOutcome{accepted, reason}
+		accepted, reason, err := f.b.requestAppUpdate(ctx, requestID, version, caller)
+		done <- updateOutcome{accepted, reason, err != nil}
 	}()
 	return done
 }
@@ -165,7 +201,7 @@ func (f *updateFixture) accept(requestID, caller string) {
 	done := f.ask(context.Background(), requestID, "1.5.0", caller)
 	f.waitNotifications(before + 1)
 	f.desktopReplies(requestID, true, "")
-	f.outcome(done, updateOutcome{true, ""})
+	f.outcome(done, updateOutcome{accepted: true, reason: ""})
 }
 
 func (f *updateFixture) gate(requestID string) (allowed, busy bool) {
@@ -181,6 +217,17 @@ func (f *updateFixture) gate(requestID string) (allowed, busy bool) {
 	return *result.Allowed, *result.Busy
 }
 
+type doneWatcher struct {
+	context.Context
+	once    sync.Once
+	watched chan struct{}
+}
+
+func (w *doneWatcher) Done() <-chan struct{} {
+	w.once.Do(func() { close(w.watched) })
+	return w.Context.Done()
+}
+
 func TestAppUpdatePermission(t *testing.T) {
 	for name, tc := range map[string]struct {
 		change func(*updateFixture)
@@ -193,6 +240,7 @@ func TestAppUpdatePermission(t *testing.T) {
 		"settings worker missing": {change: func(f *updateFixture) { f.b.settings = nil }, want: "disabled"},
 		"caller not paired":       {caller: "stranger", want: "disabled"},
 		"caller unpaired":         {change: (*updateFixture).unpair, want: "disabled"},
+		"membership gone":         {change: (*updateFixture).revoke, want: "disabled"},
 		"no app record":           {change: func(f *updateFixture) { f.b.appInfo = nil }, want: "unsupported"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -203,12 +251,187 @@ func TestAppUpdatePermission(t *testing.T) {
 			if tc.caller == "" {
 				tc.caller = "peer"
 			}
-			f.outcome(f.ask(context.Background(), testUpdateID, "1.5.0", tc.caller), updateOutcome{false, tc.want})
+			f.outcome(f.ask(context.Background(), testUpdateID, "1.5.0", tc.caller), updateOutcome{accepted: false, reason: tc.want})
+			if got := f.notifications(); len(got) != 0 {
+				t.Errorf("desktop was asked: %v", got)
+			}
+			paired := tc.caller == "peer" && name != "caller unpaired" && name != "membership gone"
+			if n := f.readCount("settings/get-remote-app-updates"); !paired && n != 0 {
+				t.Errorf("permission read %d times for a caller that is not paired", n)
+			}
+		})
+	}
+
+	for name, change := range map[string]func(*updateFixture){
+		"unpaired":        (*updateFixture).unpair,
+		"membership gone": (*updateFixture).revoke,
+	} {
+		t.Run(name+" while the permission is read", func(t *testing.T) {
+			f := newUpdateFixture(t)
+			f.b.appUpdates.replyWait = 100 * time.Millisecond
+			f.hook("settings/get-remote-app-updates", func() { change(f) })
+			f.outcome(f.ask(context.Background(), testUpdateID, "1.5.0", "peer"), updateOutcome{accepted: false, reason: "disabled"})
 			if got := f.notifications(); len(got) != 0 {
 				t.Errorf("desktop was asked: %v", got)
 			}
 		})
 	}
+
+	t.Run("asking connection ends during the permission read", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		f.hook("settings/get-remote-app-updates", cancel)
+		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", "peer"), updateOutcome{noAnswer: true})
+		if got := f.notifications(); len(got) != 0 {
+			t.Errorf("desktop was asked: %v", got)
+		}
+	})
+
+	t.Run("lost relay", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		replies := make(chan json.RawMessage, 1)
+		worker := &rpcWorker{peer: newTelemetryProxyPeer(t, func(_ *Codec, msg *Message) {
+			if msg.Method == "engine:settings-reply" {
+				replies <- msg.Params
+			}
+		}).peer}
+		activity := f.b.engineMgr
+		f.b.engineMgr = worker
+		defer func() { f.b.engineMgr = activity }()
+		f.b.handleEngineSettingsReadFrom(worker, json.RawMessage(`{"id":"r1","method":"update-app","caller":"peer","version":"1.5.0","request":{"requestId":"`+testUpdateID+`"}}`))
+		f.waitNotifications(1)
+		f.b.settingsRelayMu.Lock()
+		f.b.settingsCancels["r1"]()
+		f.b.settingsRelayMu.Unlock()
+		select {
+		case got := <-replies:
+			if !strings.Contains(string(got), `"error":`) || strings.Contains(string(got), "accepted") {
+				t.Errorf("reply %s", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no reply")
+		}
+		f.desktopReplies(testUpdateID, false, "updating")
+	})
+
+	t.Run("relay budgets", func(t *testing.T) {
+		for method, want := range map[string]time.Duration{
+			settings.UpdateAppMethod:             25 * time.Second,
+			"settings/get-engine-allow-lan-bind": 2 * time.Second,
+			"prepare-start":                      settings.RelayBudget,
+		} {
+			if got := settingsRelayBudget(method); got != want {
+				t.Errorf("%s budget %s, want %s", method, got, want)
+			}
+		}
+	})
+
+	t.Run("setting turned off while the desktop decides", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		done := f.ask(context.Background(), testUpdateID, "1.5.0", "peer")
+		f.waitNotifications(1)
+		f.set(&f.setting, `{"value":false}`)
+		f.desktopReplies(testUpdateID, true, "")
+		f.outcome(done, updateOutcome{accepted: false, reason: "disabled"})
+		f.set(&f.setting, `{"value":true}`)
+		if allowed, _ := f.gate(testUpdateID); allowed {
+			t.Error("gate allows an acceptance made with the setting off")
+		}
+	})
+
+	t.Run("name only from a verified record", func(t *testing.T) {
+		for name, row := range map[string]EnrichedNode{
+			"unverified":   {PeerRecordID: "current"},
+			"other record": {PeerRecordID: "stale", IdentityVerification: "verified"},
+		} {
+			f := newUpdateFixture(t)
+			row.ID, row.HostUUID, row.ClusterUUID = "spoof", "peer", "peer"
+			if row.PeerRecordID == "current" {
+				f.b.mesh.Refresh()
+				row.PeerRecordID = f.b.mesh.PeerRecordID("peer")
+			}
+			f.b.store.Upsert(row, sourceScanner)
+			done := f.ask(context.Background(), testUpdateID, "1.5.0", "peer")
+			if got := f.waitNotifications(1)[0]; !strings.Contains(got, `"requestedBy":""`) {
+				t.Errorf("%s row named the caller: %s", name, got)
+			}
+			f.desktopReplies(testUpdateID, false, "updating")
+			f.outcome(done, updateOutcome{accepted: false, reason: "updating"})
+		}
+	})
+
+	t.Run("desktop reply is exact", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		done := f.ask(context.Background(), testUpdateID, "1.5.0", "peer")
+		f.waitNotifications(1)
+		id := `"requestId":"` + testUpdateID + `"`
+		for _, params := range []string{
+			`{` + id + `}`,
+			`{` + id + `,"accepted":null}`,
+			`{` + id + `,"accepted":"yes"}`,
+			`{` + id + `,"accepted":false,"accepted":true}`,
+			`{` + id + `,"Accepted":true}`,
+			`{` + id + `,"accepted":true,"extra":1}`,
+		} {
+			if msg := f.call("app:update-reply", params); msg.Error == nil {
+				t.Errorf("accepted the reply %s", params)
+			}
+		}
+		f.desktopReplies(testUpdateID, false, "updating")
+		f.outcome(done, updateOutcome{accepted: false, reason: "updating"})
+	})
+
+	t.Run("reply is acknowledged after the decision", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		done := f.ask(context.Background(), testUpdateID, "1.5.0", "peer")
+		f.waitNotifications(1)
+		reading, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		f.hook("settings/get-remote-app-updates", func() { close(reading); <-release })
+		before := len(f.out.Frames())
+		id := json.RawMessage(`78`)
+		f.b.handleMessage(&Message{JSONRPC: "2.0", ID: &id, Method: "app:update-reply",
+			Params: json.RawMessage(`{"requestId":"` + testUpdateID + `","accepted":true}`)})
+		select {
+		case <-reading:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the permission was not read again before accepting")
+		}
+		flushAppInfoTestCodec(t, f.b.codec)
+		for _, frame := range f.out.Frames()[before:] {
+			if strings.Contains(frame, `"id":78`) {
+				t.Errorf("acknowledged before the decision: %s", frame)
+			}
+		}
+		unblock()
+		f.outcome(done, updateOutcome{accepted: true, reason: ""})
+	})
+
+	t.Run("reply after the deadline", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		f.b.appUpdates.replyWait = 300 * time.Millisecond
+		done := f.ask(context.Background(), testUpdateID, "1.5.0", "")
+		f.waitNotifications(1)
+		f.b.appUpdates.mu.Lock()
+		f.b.appUpdates.open.deadline = time.Now().Add(-time.Second)
+		f.b.appUpdates.mu.Unlock()
+		f.desktopReplies(testUpdateID, true, "")
+		f.outcome(done, updateOutcome{accepted: false, reason: "unavailable"})
+	})
+
+	t.Run("log", func(t *testing.T) {
+		var logs syncBuffer
+		old := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		defer slog.SetDefault(old)
+		f := newUpdateFixture(t)
+		f.outcome(f.ask(context.Background(), "typed by a peer", "1.5.0", "peer"), updateOutcome{accepted: false, reason: "unavailable"})
+		out := strings.Join(logs.Frames(), "\n")
+		if strings.Contains(out, "typed by a peer") || strings.Contains(out, "accepted=") {
+			t.Errorf("log %s", out)
+		}
+	})
 
 	t.Run("relayed request without a caller", func(t *testing.T) {
 		f := newUpdateFixture(t)
@@ -235,7 +458,8 @@ func TestAppUpdatePermission(t *testing.T) {
 
 	t.Run("notification", func(t *testing.T) {
 		f := newUpdateFixture(t)
-		f.b.store.Upsert(EnrichedNode{ID: "studio", HostUUID: "peer", ClusterUUID: "peer", PeerRecordID: "record", IdentityVerification: "verified"}, sourceScanner)
+		f.b.mesh.Refresh()
+		f.b.store.Upsert(EnrichedNode{ID: "studio", HostUUID: "peer", ClusterUUID: "peer", PeerRecordID: f.b.mesh.PeerRecordID("peer"), IdentityVerification: "verified"}, sourceScanner)
 		f.accept(testUpdateID, "peer")
 		f.out.Reset()
 		done := f.ask(context.Background(), strings.Repeat("b", 32), "1.5.0", "")
@@ -245,7 +469,7 @@ func TestAppUpdatePermission(t *testing.T) {
 			t.Errorf("local notification %s, want %s", got[0], want)
 		}
 		f.desktopReplies(strings.Repeat("b", 32), false, "not-latest")
-		f.outcome(done, updateOutcome{false, "not-latest"})
+		f.outcome(done, updateOutcome{accepted: false, reason: "not-latest"})
 
 		f.out.Reset()
 		done = f.ask(context.Background(), strings.Repeat("c", 32), "1.5.0", "peer")
@@ -255,7 +479,7 @@ func TestAppUpdatePermission(t *testing.T) {
 			t.Errorf("peer notification %s, want %s", got[0], want)
 		}
 		f.desktopReplies(strings.Repeat("c", 32), false, "run this")
-		f.outcome(done, updateOutcome{false, "unavailable"})
+		f.outcome(done, updateOutcome{accepted: false, reason: "unavailable"})
 	})
 
 	t.Run("unpaired while the desktop decides", func(t *testing.T) {
@@ -264,7 +488,7 @@ func TestAppUpdatePermission(t *testing.T) {
 		f.waitNotifications(1)
 		f.unpair()
 		f.desktopReplies(testUpdateID, true, "")
-		f.outcome(done, updateOutcome{false, "disabled"})
+		f.outcome(done, updateOutcome{accepted: false, reason: "disabled"})
 		if allowed, _ := f.gate(testUpdateID); allowed {
 			t.Error("gate allows the unpaired caller")
 		}
@@ -281,30 +505,52 @@ func TestAppUpdateRepeatAndTimeout(t *testing.T) {
 		first := f.ask(asking, testUpdateID, "1.5.0", "peer")
 		f.waitNotifications(1)
 		second := f.ask(ctx, testUpdateID, "1.5.0", "peer")
-		f.outcome(f.ask(ctx, other, "1.5.0", "peer"), updateOutcome{false, "updating"})
-		f.outcome(f.ask(ctx, testUpdateID, "1.6.0", "peer"), updateOutcome{false, "unavailable"})
-		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", ""), updateOutcome{false, "unavailable"})
+		f.outcome(f.ask(ctx, other, "1.5.0", "peer"), updateOutcome{accepted: false, reason: "updating"})
+		f.outcome(f.ask(ctx, testUpdateID, "1.6.0", "peer"), updateOutcome{accepted: false, reason: "unavailable"})
+		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", ""), updateOutcome{accepted: false, reason: "unavailable"})
 		// The asking connection ends; the desktop's decision still counts.
 		cancel()
-		f.outcome(first, updateOutcome{false, "unavailable"})
-		notified := f.notifications()
+		f.outcome(first, updateOutcome{noAnswer: true})
 		f.desktopReplies(testUpdateID, true, "")
-		f.outcome(second, updateOutcome{true, ""})
-		f.out.Reset()
-		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", "peer"), updateOutcome{true, ""})
-		if len(notified) != 1 || len(f.notifications()) != 0 {
-			t.Errorf("desktop was asked again: %v %v", notified, f.notifications())
+		f.outcome(second, updateOutcome{accepted: true, reason: ""})
+		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", "peer"), updateOutcome{accepted: true, reason: ""})
+		if got := f.notifications(); len(got) != 1 {
+			t.Errorf("desktop was asked again: %v", got)
 		}
 		// A refused request does not replace the accepted one.
 		done := f.ask(ctx, other, "1.5.0", "peer")
-		f.waitNotifications(1)
+		f.waitNotifications(2)
 		f.desktopReplies(other, false, "updating")
-		f.outcome(done, updateOutcome{false, "updating"})
+		f.outcome(done, updateOutcome{accepted: false, reason: "updating"})
+		f.outcome(f.ask(ctx, other, "1.5.0", "peer"), updateOutcome{accepted: false, reason: "updating"})
+		if got := f.notifications(); len(got) != 2 {
+			t.Errorf("desktop was asked about a refused request again: %v", got)
+		}
 		if allowed, _ := f.gate(testUpdateID); !allowed {
 			t.Error("the accepted request lost the gate")
 		}
 		if allowed, _ := f.gate(other); allowed {
 			t.Error("a refused request passes the gate")
+		}
+	})
+
+	t.Run("second waiter on an open question", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		first := f.ask(ctx, testUpdateID, "1.5.0", "")
+		f.waitNotifications(1)
+		// A local request reads no permission, so only the wait asks for Done.
+		waiting := &doneWatcher{Context: ctx, watched: make(chan struct{})}
+		second := f.ask(waiting, testUpdateID, "1.5.0", "")
+		select {
+		case <-waiting.watched:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the second request is not waiting")
+		}
+		f.desktopReplies(testUpdateID, true, "")
+		f.outcome(first, updateOutcome{accepted: true, reason: ""})
+		f.outcome(second, updateOutcome{accepted: true, reason: ""})
+		if got := f.notifications(); len(got) != 1 {
+			t.Errorf("desktop was asked again: %v", got)
 		}
 	})
 
@@ -314,13 +560,13 @@ func TestAppUpdateRepeatAndTimeout(t *testing.T) {
 		}
 		f := newUpdateFixture(t)
 		f.b.appUpdates.replyWait = 100 * time.Millisecond
-		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", "peer"), updateOutcome{false, "unavailable"})
+		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", "peer"), updateOutcome{accepted: false, reason: "unavailable"})
 		f.desktopReplies(testUpdateID, true, "")
 		if allowed, _ := f.gate(testUpdateID); allowed {
 			t.Error("a late acceptance passes the gate")
 		}
 		f.out.Reset()
-		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", "peer"), updateOutcome{false, "unavailable"})
+		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", "peer"), updateOutcome{accepted: false, reason: "unavailable"})
 		if got := f.notifications(); len(got) != 0 {
 			t.Errorf("desktop was asked again: %v", got)
 		}
@@ -335,13 +581,13 @@ func TestAppUpdateRepeatAndTimeout(t *testing.T) {
 			done := f.ask(ctx, id, "1.5.0", "peer")
 			f.waitNotifications(1)
 			f.desktopReplies(id, false, "check-failed")
-			f.outcome(done, updateOutcome{false, "check-failed"})
+			f.outcome(done, updateOutcome{accepted: false, reason: "check-failed"})
 		}
 		if len(f.b.appUpdates.recent) > appUpdateMemory {
 			t.Errorf("%d answers kept", len(f.b.appUpdates.recent))
 		}
 		f.out.Reset()
-		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", "peer"), updateOutcome{true, ""})
+		f.outcome(f.ask(ctx, testUpdateID, "1.5.0", "peer"), updateOutcome{accepted: true, reason: ""})
 		if got := f.notifications(); len(got) != 0 {
 			t.Errorf("desktop was asked again: %v", got)
 		}
@@ -378,6 +624,83 @@ func TestUpdateGate(t *testing.T) {
 		}
 		if msg := f.call("app:get-update-gate", `{"requestId":"x"}`); msg.Error == nil {
 			t.Errorf("bad ID accepted: %s", msg.Result)
+		}
+	})
+
+	for name, change := range map[string]struct {
+		during string
+		change func(*updateFixture)
+	}{
+		"unpaired during the activity read":    {"engine:get-activity", (*updateFixture).unpair},
+		"setting off during the activity read": {"engine:get-activity", func(f *updateFixture) { f.set(&f.setting, `{"value":false}`) }},
+		"unpaired during the permission read":  {"settings/get-remote-app-updates", (*updateFixture).unpair},
+		"replaced during the permission read": {"settings/get-remote-app-updates", func(f *updateFixture) {
+			f.b.appUpdates.mu.Lock()
+			f.b.appUpdates.accepted = &appUpdateQuestion{requestID: strings.Repeat("e", 32)}
+			f.b.appUpdates.mu.Unlock()
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateFixture(t)
+			f.accept(testUpdateID, "peer")
+			f.hook(change.during, func() { change.change(f) })
+			if allowed, _ := f.gate(testUpdateID); allowed {
+				t.Error("allowed")
+			}
+		})
+	}
+
+	t.Run("a later acceptance replaces the first", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		later := strings.Repeat("f", 32)
+		f.accept(testUpdateID, "peer")
+		f.accept(later, "peer")
+		if allowed, _ := f.gate(testUpdateID); allowed {
+			t.Error("the replaced request passes")
+		}
+		if allowed, _ := f.gate(later); !allowed {
+			t.Error("the latest request does not pass")
+		}
+	})
+
+	t.Run("job starting during the activity read", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		f.hook("engine:get-activity", func() {
+			f.b.workloads.Apply(workloadstore.Incoming{Origin: "peer", Engine: "ollama", RunID: "run", ID: "late", State: "running", CreatedAt: 1, ScheduledOn: "local-node"})
+		})
+		if _, busy := f.gate(testUpdateID); !busy {
+			t.Error("not busy with a job that started during the check")
+		}
+	})
+
+	t.Run("setting change waiting to start", func(t *testing.T) {
+		f := newUpdateFixture(t)
+		op := f.b.portOperation("ollama")
+		op.mu.Lock()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := f.b.applyEngineSettings(ctx, settings.Request{Engine: "ollama", RequestID: "r", ExpectedRevision: 1}, "")
+			done <- err
+		}()
+		defer func() {
+			cancel()
+			if err := <-done; err == nil {
+				t.Error("the blocked change succeeded")
+			}
+			op.mu.Unlock()
+			if _, busy := f.gate(testUpdateID); busy {
+				t.Error("still busy after the change ended")
+			}
+		}()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			if _, busy := f.gate(testUpdateID); busy {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Error("not busy during a setting change")
+				return
+			}
 		}
 	})
 

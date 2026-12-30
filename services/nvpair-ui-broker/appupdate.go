@@ -4,6 +4,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -33,6 +34,7 @@ type appUpdateQuestion struct {
 	reply                      chan noderec.AppUpdateAnswer
 	done                       chan struct{}
 	answer                     noderec.AppUpdateAnswer // set before done closes
+	deadline                   time.Time               // desktop replies after this are ignored
 }
 
 // appUpdateRequested is the app:update-requested payload.
@@ -55,20 +57,43 @@ func (u *appUpdates) find(requestID string) *appUpdateQuestion {
 
 // requestAppUpdate asks this node's desktop app to update to version. caller is
 // the paired node asking, from its certificate; empty means this Mac, which
-// needs no permission.
-func (b *Broker) requestAppUpdate(ctx context.Context, requestID, version, caller string) (accepted bool, reason string) {
-	answer := b.decideAppUpdate(ctx, requestID, version, caller)
-	slog.Info("app update request", "requestId", requestID, "accepted", answer.Accepted, "reason", answer.Reason)
-	return answer.Accepted, answer.Reason
+// needs no permission. An error means there is no answer yet, not a refusal.
+func (b *Broker) requestAppUpdate(ctx context.Context, requestID, version, caller string) (accepted bool, reason string, err error) {
+	answer, err := b.decideAppUpdate(ctx, requestID, version, caller)
+	// An acceptance leaves this node only while the caller still has permission.
+	if err == nil && answer.Accepted && caller != "" {
+		allowed := b.mayUpdateApp(ctx, caller)
+		if err = ctx.Err(); err == nil && !allowed {
+			answer = noderec.NewAppUpdateAnswer(false, noderec.AppUpdateDisabled)
+		}
+	}
+	logID := requestID
+	if !noderec.ValidRequestID(logID) {
+		logID = "invalid"
+	}
+	if err != nil {
+		slog.Info("app update request unanswered", "requestId", logID, "err", err)
+		return false, "", err
+	}
+	slog.Info("app update request", "requestId", logID, "outcome", cmp.Or(answer.Reason, "accepted"))
+	return answer.Accepted, answer.Reason, nil
 }
 
-func (b *Broker) decideAppUpdate(ctx context.Context, requestID, version, caller string) noderec.AppUpdateAnswer {
-	refuse := func(reason string) noderec.AppUpdateAnswer { return noderec.NewAppUpdateAnswer(false, reason) }
+func (b *Broker) decideAppUpdate(ctx context.Context, requestID, version, caller string) (noderec.AppUpdateAnswer, error) {
+	refuse := func(reason string) (noderec.AppUpdateAnswer, error) {
+		return noderec.NewAppUpdateAnswer(false, reason), nil
+	}
 	if !noderec.ValidRequestID(requestID) || !noderec.ValidAppVersion(version) {
 		return refuse(noderec.AppUpdateUnavailable)
 	}
-	if caller != "" && !b.mayUpdateApp(ctx, caller) {
-		return refuse(noderec.AppUpdateDisabled)
+	if caller != "" {
+		allowed := b.mayUpdateApp(ctx, caller)
+		if err := ctx.Err(); err != nil {
+			return noderec.AppUpdateAnswer{}, err
+		}
+		if !allowed {
+			return refuse(noderec.AppUpdateDisabled)
+		}
 	}
 	b.appInfoMu.Lock()
 	supported := b.appInfo != nil
@@ -88,13 +113,13 @@ func (b *Broker) decideAppUpdate(ctx context.Context, requestID, version, caller
 		u.mu.Unlock()
 		return refuse(noderec.AppUpdateUpdating)
 	case q == nil:
-		q = &appUpdateQuestion{requestID: requestID, version: version, caller: caller,
-			reply: make(chan noderec.AppUpdateAnswer, 1), done: make(chan struct{})}
-		u.open = q
 		wait := u.replyWait
 		if wait <= 0 {
 			wait = settings.AppUpdateReplyBudget
 		}
+		q = &appUpdateQuestion{requestID: requestID, version: version, caller: caller,
+			reply: make(chan noderec.AppUpdateAnswer, 1), done: make(chan struct{}), deadline: time.Now().Add(wait)}
+		u.open = q
 		// The decision outlives ctx: the desktop may act on it after the asking
 		// connection has gone.
 		go b.askDesktopToUpdate(q, wait)
@@ -103,15 +128,16 @@ func (b *Broker) decideAppUpdate(ctx context.Context, requestID, version, caller
 
 	select {
 	case <-q.done:
-		return q.answer
+		return q.answer, nil
 	case <-ctx.Done():
-		return refuse(noderec.AppUpdateUnavailable)
+		return noderec.AppUpdateAnswer{}, ctx.Err()
 	}
 }
 
 func (b *Broker) askDesktopToUpdate(q *appUpdateQuestion, wait time.Duration) {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	u := &b.appUpdates
 	answer := noderec.NewAppUpdateAnswer(false, noderec.AppUpdateUnavailable)
 	err := b.codec.Notify("app:update-requested", appUpdateRequested{
 		RequestID: q.requestID, Version: q.version, RequestedBy: b.peerName(q.caller), Local: q.caller == "",
@@ -120,13 +146,20 @@ func (b *Broker) askDesktopToUpdate(q *appUpdateQuestion, wait time.Duration) {
 		select {
 		case answer = <-q.reply:
 		case <-timer.C:
+			// A reply that beat the deadline may still be queued.
+			u.mu.Lock()
+			select {
+			case answer = <-q.reply:
+			default:
+				q.deadline = time.Time{}
+			}
+			u.mu.Unlock()
 		}
 	}
-	if answer.Accepted && q.caller != "" && !b.stillPaired(q.caller) {
+	if answer.Accepted && q.caller != "" && !b.mayUpdateApp(context.Background(), q.caller) {
 		answer = noderec.NewAppUpdateAnswer(false, noderec.AppUpdateDisabled)
 	}
 
-	u := &b.appUpdates
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	q.answer = answer
@@ -160,7 +193,9 @@ func (b *Broker) mayUpdateApp(ctx context.Context, caller string) bool {
 	var result struct {
 		Value bool `json:"value"`
 	}
-	return err == nil && rpcErr == nil && json.Unmarshal(raw, &result) == nil && result.Value
+	allowed := err == nil && rpcErr == nil && json.Unmarshal(raw, &result) == nil && result.Value
+	// The caller may have been removed while the setting was read.
+	return allowed && b.stillPaired(caller)
 }
 
 // peerName is the name this node's own discovery gives caller, or "".
@@ -169,32 +204,46 @@ func (b *Broker) peerName(caller string) string {
 		return ""
 	}
 	for _, node := range b.store.Snapshot() {
-		if node.HostUUID == caller {
+		if node.HostUUID == caller && node.IdentityVerification == "verified" && b.currentPeerProof(caller, node.PeerRecordID) {
 			return node.Name
 		}
 	}
 	return ""
 }
 
+// handleAppUpdateReply answers only once the decision is recorded, so the
+// desktop may ask for the gate as soon as it hears back.
 func (b *Broker) handleAppUpdateReply(msg *Message) {
-	var p struct {
-		RequestID string `json:"requestId"`
-		noderec.AppUpdateAnswer
+	fields, ok := noderec.ExactFields(msg.Params, "requestId", "accepted", "reason")
+	var requestID string
+	var answer noderec.AppUpdateAnswer
+	if ok {
+		answer, ok = noderec.AnswerFromFields(fields)
 	}
-	if json.Unmarshal(msg.Params, &p) != nil || !noderec.ValidRequestID(p.RequestID) {
+	if !ok || json.Unmarshal(fields["requestId"], &requestID) != nil || !noderec.ValidRequestID(requestID) {
 		_ = b.codec.RespondError(msg.ID, -32602, "invalid app update reply")
 		return
 	}
 	u := &b.appUpdates
 	u.mu.Lock()
-	if u.open != nil && u.open.requestID == p.RequestID {
-		select {
-		case u.open.reply <- noderec.NewAppUpdateAnswer(p.Accepted, p.Reason):
-		default:
+	var pending chan struct{}
+	if q := u.open; q != nil && q.requestID == requestID {
+		pending = q.done
+		if time.Now().Before(q.deadline) {
+			select {
+			case q.reply <- answer:
+			default:
+			}
 		}
 	}
 	u.mu.Unlock()
-	_ = b.codec.Respond(msg.ID, map[string]bool{"ok": true})
+	id := msg.ID
+	acknowledge := func() { _ = b.codec.Respond(id, map[string]bool{"ok": true}) }
+	if pending == nil {
+		acknowledge()
+		return
+	}
+	go func() { <-pending; acknowledge() }()
 }
 
 // handleGetUpdateGate tells the desktop app whether an accepted update may still
@@ -207,26 +256,23 @@ func (b *Broker) handleGetUpdateGate(msg *Message) {
 		_ = b.codec.RespondError(msg.ID, -32602, "invalid app update gate request")
 		return
 	}
-	b.appUpdates.mu.Lock()
-	accepted := b.appUpdates.accepted
-	b.appUpdates.mu.Unlock()
+	current := func() *appUpdateQuestion {
+		b.appUpdates.mu.Lock()
+		defer b.appUpdates.mu.Unlock()
+		return b.appUpdates.accepted
+	}
+	accepted := current()
+	// Permission is checked after the slower activity read, so it is current.
+	busy := b.busyForUpdate(context.Background())
 	allowed := accepted != nil && accepted.requestID == p.RequestID &&
-		(accepted.caller == "" || b.mayUpdateApp(context.Background(), accepted.caller))
-	_ = b.codec.Respond(msg.ID, map[string]bool{"allowed": allowed, "busy": b.busyForUpdate(context.Background())})
+		(accepted.caller == "" || b.mayUpdateApp(context.Background(), accepted.caller)) &&
+		current() == accepted
+	_ = b.codec.Respond(msg.ID, map[string]bool{"allowed": allowed, "busy": busy})
 }
 
 // busyForUpdate reports work a restart would interrupt: jobs this node runs or
 // sent elsewhere, setting changes, and engine installs or model downloads.
 func (b *Broker) busyForUpdate(ctx context.Context) bool {
-	if b.workloads != nil && len(b.workloads.ActiveForNode(b.nodeID)) > 0 {
-		return true
-	}
-	b.settingsRelayMu.Lock()
-	changing := len(b.activeSettings) > 0
-	b.settingsRelayMu.Unlock()
-	if changing {
-		return true
-	}
 	engines := b.getEngineMgr()
 	if engines == nil {
 		return true
@@ -235,5 +281,13 @@ func (b *Broker) busyForUpdate(ctx context.Context) bool {
 	var result struct {
 		Busy *bool `json:"busy"`
 	}
-	return err != nil || rpcErr != nil || json.Unmarshal(raw, &result) != nil || result.Busy == nil || *result.Busy
+	if err != nil || rpcErr != nil || json.Unmarshal(raw, &result) != nil || result.Busy == nil || *result.Busy {
+		return true
+	}
+	if b.workloads != nil && len(b.workloads.ActiveForNode(b.nodeID)) > 0 {
+		return true
+	}
+	b.settingsRelayMu.Lock()
+	defer b.settingsRelayMu.Unlock()
+	return b.settingsChanges.Load() > 0 || len(b.activeSettings) > 0
 }

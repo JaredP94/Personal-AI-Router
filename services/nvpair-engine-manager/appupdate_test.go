@@ -86,7 +86,8 @@ func TestAppUpdateNeedsPinnedPeer(t *testing.T) {
 	wait := func(context.Context) {}
 	ex := &Executor{}
 	ex.appUpdateParent = func(ctx context.Context, requestID, version, caller string) (json.RawMessage, error) {
-		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > settings.AppUpdateRelayBudget {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > settings.AppUpdateRelayBudget ||
+			time.Until(deadline) < settings.AppUpdateRelayBudget-2*time.Second {
 			t.Errorf("broker wait is not bounded by %s", settings.AppUpdateRelayBudget)
 		}
 		mu.Lock()
@@ -149,6 +150,7 @@ func TestAppUpdateNeedsPinnedPeer(t *testing.T) {
 		"bad id":        `{"requestId":"ABC","version":"1.5.0"}`,
 		"not an object": `[]`,
 		"over 4 KiB":    updateBody() + strings.Repeat(" ", 4096),
+		"duplicate key": `{"requestId":"` + updateID + `","version":"1.4.0","version":"1.5.0"}`,
 	} {
 		code, body := send(peer, http.MethodPost, url, bad)
 		if code != http.StatusBadRequest {
@@ -170,7 +172,6 @@ func TestAppUpdateNeedsPinnedPeer(t *testing.T) {
 		`{"accepted":false,"reason":"not-latest"}`: `{"accepted":false,"reason":"not-latest"}`,
 		`{"accepted":false,"reason":"run this"}`:   `{"accepted":false,"reason":"unavailable"}`,
 		`{"accepted":false}`:                       `{"accepted":false,"reason":"unavailable"}`,
-		`nonsense`:                                 `{"accepted":false,"reason":"unavailable"}`,
 	} {
 		mu.Lock()
 		answer = func() (json.RawMessage, error) { return json.RawMessage(reply), nil }
@@ -182,11 +183,68 @@ func TestAppUpdateNeedsPinnedPeer(t *testing.T) {
 	if asked[0] != "b "+updateID+" 1.5.0" {
 		t.Fatalf("broker was asked %q, want the peer's own ID", asked[0])
 	}
+	for name, reply := range map[string]func() (json.RawMessage, error){
+		"broker failure": func() (json.RawMessage, error) { return nil, errors.New("broker gone") },
+		"nonsense":       func() (json.RawMessage, error) { return json.RawMessage(`nonsense`), nil },
+		"no answer":      func() (json.RawMessage, error) { return json.RawMessage(`{}`), nil },
+	} {
+		mu.Lock()
+		answer = reply
+		mu.Unlock()
+		if code, got := send(peer, http.MethodPost, url, updateBody()); code != http.StatusServiceUnavailable || strings.Contains(got, "accepted") || strings.Contains(got, "broker gone") {
+			t.Errorf("%s: HTTP %d %s, want 503", name, code, got)
+		}
+	}
+
+	// Repeats of an open question hold only a few relay slots.
+	release := make(chan struct{})
 	mu.Lock()
-	answer = func() (json.RawMessage, error) { return nil, errors.New("broker gone") }
+	answer = func() (json.RawMessage, error) { return json.RawMessage(`{"accepted":true}`), nil }
+	wait = func(context.Context) { <-release }
+	held := len(asked)
 	mu.Unlock()
-	if code, got := send(peer, http.MethodPost, url, updateBody()); code != http.StatusOK || got != `{"accepted":false,"reason":"unavailable"}` {
-		t.Errorf("broker failure: HTTP %d %s", code, got)
+	codes := make(chan int, maxPeerUpdateRequests)
+	for range maxPeerUpdateRequests {
+		go func() {
+			code, _ := send(peer, http.MethodPost, url, updateBody())
+			codes <- code
+		}()
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		mu.Lock()
+		n := len(asked) - held
+		mu.Unlock()
+		if n == maxPeerUpdateRequests {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests reached the broker", n)
+		}
+	}
+	overflow := make(chan int, 1)
+	go func() {
+		code, _ := send(peer, http.MethodPost, url, updateBody())
+		overflow <- code
+	}()
+	select {
+	case code := <-overflow:
+		if code != http.StatusServiceUnavailable {
+			t.Errorf("one request too many: HTTP %d, want 503", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("one request too many waited for the broker")
+	}
+	close(release)
+	for range maxPeerUpdateRequests {
+		if code := <-codes; code != http.StatusOK {
+			t.Errorf("held request: HTTP %d", code)
+		}
+	}
+	mu.Lock()
+	wait = func(context.Context) {}
+	mu.Unlock()
+	if code, _ := send(peer, http.MethodPost, url, updateBody()); code != http.StatusOK {
+		t.Errorf("after the held requests ended: HTTP %d", code)
 	}
 
 	// A peer removed while the question is open gets no answer.
@@ -288,27 +346,35 @@ func TestRemoteUpdateAppNeedsVerifiedPeer(t *testing.T) {
 	}
 	mu.Unlock()
 
+	const (
+		busy       = "update request failed: the device is busy, try again"
+		unexpected = "update request failed: unexpected response"
+	)
 	for _, tc := range []struct {
-		status      int
-		reply, want string
+		status             int
+		reply, want, error string
 	}{
-		{200, `{"accepted":true}`, `{"accepted":true}`},
-		{200, `{"accepted":false,"reason":"updating"}`, `{"accepted":false,"reason":"updating"}`},
-		{200, `{"accepted":true,"reason":"updating"}`, `{"accepted":true}`},
-		{200, `{"accepted":false,"reason":"<b>"}`, `{"accepted":false,"reason":"unavailable"}`},
-		{200, `{"accepted":true,"pad":"` + strings.Repeat("x", 4096) + `"}`, `{"accepted":false,"reason":"unavailable"}`},
-		{200, `[]`, `{"accepted":false,"reason":"unavailable"}`},
-		{404, `404 page not found`, `{"accepted":false,"reason":"unsupported"}`},
-		{500, `{"accepted":true}`, ""},
-		{307, ``, ""},
+		{200, `{"accepted":true}`, `{"accepted":true}`, ""},
+		{200, `{"accepted":false,"reason":"updating"}`, `{"accepted":false,"reason":"updating"}`, ""},
+		{200, `{"accepted":true,"reason":"updating"}`, `{"accepted":true}`, ""},
+		{200, `{"accepted":false,"reason":"<b>"}`, `{"accepted":false,"reason":"unavailable"}`, ""},
+		{200, `{"accepted":true,"pad":"` + strings.Repeat("x", 4096) + `"}`, "", unexpected},
+		{200, `{"accepted":false,"accepted":true}`, "", unexpected},
+		{200, `{"accepted":null}`, "", unexpected},
+		{200, `{}`, "", unexpected},
+		{200, `[]`, "", unexpected},
+		{404, `404 page not found`, `{"accepted":false,"reason":"unsupported"}`, ""},
+		{503, `secret detail`, "", busy},
+		{500, `{"accepted":true}`, "", unexpected},
+		{307, ``, "", unexpected},
 	} {
 		mu.Lock()
 		status, reply, received = tc.status, tc.reply, nil
 		mu.Unlock()
 		msg := ask(params)
 		if tc.want == "" {
-			if msg.Error == nil {
-				t.Errorf("HTTP %d: result %s, want an error", tc.status, msg.Result)
+			if msg.Error == nil || msg.Error.Message != tc.error {
+				t.Errorf("HTTP %d %.40s: result %s error %+v, want error %q", tc.status, tc.reply, msg.Result, msg.Error, tc.error)
 			}
 		} else if string(msg.Result) != tc.want {
 			t.Errorf("HTTP %d %.40s: result %s error %+v, want %s", tc.status, tc.reply, msg.Result, msg.Error, tc.want)
@@ -318,6 +384,105 @@ func TestRemoteUpdateAppNeedsVerifiedPeer(t *testing.T) {
 			t.Errorf("HTTP %d: peer received %q", tc.status, received)
 		}
 		mu.Unlock()
+	}
+
+	// Nothing listens: the error names no address.
+	srv.Close()
+	msg := ask(params)
+	if msg.Error == nil || msg.Error.Message != "update request failed: no answer from the device" {
+		t.Errorf("unreachable peer: result %s error %+v", msg.Result, msg.Error)
+	}
+}
+
+func TestActivityCountsOutboundWork(t *testing.T) {
+	serverCert, serverKey := mintLeaf(t, "uuid-server")
+	callerCert, callerKey := mintLeaf(t, "uuid-caller")
+	serverMesh := clustertrust.Open(clusterDirFor(t, serverCert, serverKey, map[string][]byte{"uuid-caller": callerCert}))
+	callerMesh := clustertrust.Open(clusterDirFor(t, callerCert, callerKey, map[string][]byte{"uuid-server": serverCert}))
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{}, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	srv.TLS = serverMesh.ServerTLSConfig()
+	srv.StartTLS()
+	defer srv.Close()
+
+	var out lockedBuffer
+	ex := NewExecutor(NewRegistry(), NewReporter(nil), func(string, any) {}, privateDir(t))
+	m := NewManager(NewCodec(&out), ex, callerMesh)
+	defer m.remoteHTTP.CloseIdle()
+	m.peers.set([]noderec.DirectoryNode{{HostUUID: "target", ClusterUUID: "uuid-server", IP: "127.0.0.1", Trusted: true,
+		PeerRecordID: "record", IdentityVerification: "verified",
+		Services: map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceEngineControl: {Port: listenerPort(t, srv)}}}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	next := 0
+	for method, tc := range map[string]struct {
+		params string
+		counts bool
+	}{
+		"engine:remote-install":            {`{"node":"target","engine":"ollama"}`, true},
+		"engine:remote-install-tool":       {`{"node":"target","tool":"macmon"}`, true},
+		"engine:remote-pull-model":         {`{"node":"target","engine":"ollama","model":"m"}`, true},
+		"engine:remote-apply-settings":     {`{"nodeId":"target","engine":"ollama","requestId":"a"}`, true},
+		"engine:remote-apply-load-profile": {`{"nodeId":"target","engine":"lmstudio","requestId":"b"}`, true},
+		"engine:remote-get-settings":       {`{"nodeId":"target","engine":"ollama"}`, false},
+		"engine:remote-update-app":         {`{"node":"target","requestId":"` + updateID + `","version":"1.5.0"}`, false},
+	} {
+		next++
+		id := fmt.Sprint(next)
+		m.handleMessage(ctx, request(id, method, tc.params))
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s never reached the peer: %s", method, out.String())
+		}
+		if got := ex.activity.Load() > 0; got != tc.counts {
+			t.Errorf("%s: busy %v, want %v", method, got, tc.counts)
+		}
+		release <- struct{}{}
+		out.reply(t, id)
+		for deadline := time.Now().Add(5 * time.Second); ex.activity.Load() != 0; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: still busy after the reply", method)
+			}
+		}
+	}
+}
+
+func TestActivityCountsLoadProfileApply(t *testing.T) {
+	ex := &Executor{baseDir: filepath.Join(t.TempDir(), "private")}
+	if err := ex.lockLoadProfiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	unlock := sync.OnceFunc(ex.loadProfilesMu.Unlock)
+	defer unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := ex.ApplyLoadProfile(context.Background(), settings.Request{Engine: "lmstudio", Model: "owner/model", RequestID: "one", LoadText: "--gpu max"})
+		done <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ex.activity.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Error("not busy while the load options wait to be saved")
+			break
+		}
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if ex.activity.Load() != 0 {
+		t.Error("still busy after the save")
 	}
 }
 
@@ -360,12 +525,13 @@ func TestActivityCountsPeerWork(t *testing.T) {
 	}
 	dir := t.TempDir()
 	release := filepath.Join(dir, "release")
+	started := filepath.Join(dir, "started")
 	// The command runs until the test releases it, then succeeds or fails as asked.
 	wait := func(code string) []string {
-		return []string{"/bin/sh", "-c", `while [ ! -f "` + release + `" ]; do sleep 0.01; done; exit ` + code}
+		return []string{"/bin/sh", "-c", `: > "` + started + `"; while [ ! -f "` + release + `" ]; do sleep 0.01; done; exit ` + code}
 	}
 	brew := filepath.Join(dir, "brew")
-	writeToolFile(t, brew, "#!/bin/sh\nwhile [ ! -f \""+release+"\" ]; do sleep 0.01; done\nexit 1\n", 0o755)
+	writeToolFile(t, brew, "#!/bin/sh\n: > \""+started+"\"\nwhile [ ! -f \""+release+"\" ]; do sleep 0.01; done\nexit 1\n", 0o755)
 
 	manifest := testEngineManifest(fakeEngineForTest(t))
 	manifest.Engine = "omlx"
@@ -414,25 +580,55 @@ func TestActivityCountsPeerWork(t *testing.T) {
 			}
 		}
 	}
-	local := func(method, params string) func(context.Context) <-chan struct{} {
-		return func(ctx context.Context) <-chan struct{} {
-			m.handleMessage(ctx, request("5", method, params))
-			return nil
+	// Each starter returns a channel carrying the work's final outcome, "" for success.
+	nextID := 0
+	local := func(method, params string) func(context.Context) <-chan string {
+		return func(ctx context.Context) <-chan string {
+			nextID++
+			id := fmt.Sprint(nextID)
+			m.handleMessage(ctx, request(id, method, params))
+			done := make(chan string, 1)
+			go func() {
+				for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
+					for _, line := range strings.Split(out.String(), "\n") {
+						var msg Message
+						if json.Unmarshal([]byte(line), &msg) == nil && msg.ID != nil && string(*msg.ID) == id && msg.Method == "" {
+							if msg.Error != nil {
+								done <- msg.Error.Message
+							} else {
+								done <- ""
+							}
+							return
+						}
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+			return done
 		}
 	}
-	peer := func(path, body string) func(context.Context) <-chan struct{} {
-		return func(ctx context.Context) <-chan struct{} {
-			done := make(chan struct{})
+	peer := func(path, body string) func(context.Context) <-chan string {
+		return func(ctx context.Context) <-chan string {
+			done := make(chan string, 1)
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+path, strings.NewReader(body))
 			if err != nil {
 				t.Fatal(err)
 			}
 			go func() {
-				defer close(done)
 				res, err := client.Do(req)
-				if err == nil {
-					_, _ = io.Copy(io.Discard, res.Body)
-					_ = res.Body.Close()
+				if err != nil {
+					done <- err.Error()
+					return
+				}
+				defer res.Body.Close()
+				data, err := io.ReadAll(res.Body)
+				switch {
+				case err != nil:
+					done <- err.Error()
+				case res.StatusCode != http.StatusOK || strings.Contains(string(data), `"error"`):
+					done <- fmt.Sprintf("HTTP %d %s", res.StatusCode, data)
+				default:
+					done <- ""
 				}
 			}()
 			return done
@@ -445,46 +641,67 @@ func TestActivityCountsPeerWork(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name  string
-		start func(context.Context) <-chan struct{}
+		start func(context.Context) <-chan string
 		// locked holds the engine so that admitted work waits.
 		locked, cancel bool
+		fails          bool
 	}{
 		{name: "install here", start: local("engine:install", `{"engine":"ollama"}`), locked: true},
 		{name: "install for a peer", start: peer(controlInstallPath, `{"opId":"a","engine":"ollama"}`), locked: true},
 		{name: "uninstall here", start: local("engine:uninstall", `{"engine":"ollama"}`), locked: true},
-		{name: "tool here, failing", start: local("engine:install-tool", `{"tool":"macmon"}`)},
-		{name: "tool for a peer, failing", start: peer(controlToolInstallPath, `{"opId":"b","tool":"macmon"}`)},
+		{name: "tool here, failing", start: local("engine:install-tool", `{"tool":"macmon"}`), fails: true},
+		{name: "tool for a peer, failing", start: peer(controlToolInstallPath, `{"opId":"b","tool":"macmon"}`), fails: true},
 		{name: "download here", start: local("engine:action", `{"engine":"omlx","action":"pull_model","params":{"model":"m"}}`)},
 		{name: "download for a peer", start: peer(controlPullPath, `{"opId":"c","engine":"omlx","model":"m"}`)},
-		{name: "failed download", start: local("engine:action", `{"engine":"ollama","action":"pull_model","params":{"model":"m"}}`)},
-		{name: "canceled download", start: local("engine:action", `{"engine":"ollama","action":"pull_model","params":{"model":"m"}}`), cancel: true},
-		{name: "canceled peer download", start: peer(controlPullPath, `{"opId":"d","engine":"ollama","model":"m"}`), cancel: true},
+		{name: "failed download", start: local("engine:action", `{"engine":"ollama","action":"pull_model","params":{"model":"m"}}`), fails: true},
+		{name: "canceled download", start: local("engine:action", `{"engine":"ollama","action":"pull_model","params":{"model":"m"}}`), cancel: true, fails: true},
+		{name: "canceled peer download", start: peer(controlPullPath, `{"opId":"d","engine":"ollama","model":"m"}`), cancel: true, fails: true},
 		{name: "delete here", start: local("engine:action", `{"engine":"omlx","action":"delete_model","params":{"model":"m"}}`)},
 		{name: "delete for a peer", start: peer(controlDeletePath, `{"engine":"omlx","model":"m"}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_ = os.Remove(release)
+			_ = os.Remove(started)
 			if busy() {
 				t.Fatal("busy before the work")
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			unlock := func() {}
 			if tc.locked {
 				state.lockOperation()
+				unlock = sync.OnceFunc(state.unlockOperation)
 			}
+			defer unlock()
 			done := tc.start(ctx)
 			until(true)
+			if !tc.locked {
+				for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(2 * time.Millisecond) {
+					if _, err := os.Stat(started); err == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("the command never started")
+					}
+				}
+				if !busy() {
+					t.Error("not busy while the command runs")
+				}
+			}
 			if tc.cancel {
 				cancel()
 			} else {
 				writeToolFile(t, release, "", 0o600)
 			}
-			if tc.locked {
-				state.unlockOperation()
-			}
+			unlock()
 			until(false)
-			if done != nil {
-				<-done
+			select {
+			case outcome := <-done:
+				if !tc.fails && !tc.locked && outcome != "" {
+					t.Errorf("work failed: %s", outcome)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("no final result")
 			}
 		})
 	}

@@ -330,12 +330,23 @@ func TestRemoteAppUpdatesDefaultsOff(t *testing.T) {
 		read(t, damaged, damagedRW, false)
 	}
 
-	// Saving another setting must keep the permission.
-	_ = callAndDecode[map[string]bool](t, m, rw, 2, "settings/set-force-ports", map[string]bool{"value": true})
-	config := callAndDecode[TelemetryConfig](t, m, rw, 2, "settings/get-telemetry-config", nil)
-	_ = callAndDecode[json.RawMessage](t, m, rw, 2, "settings/set-telemetry-config", config)
+	// Saving another setting must keep the permission. Each value has to change:
+	// an equal telemetry config is not written at all.
+	_ = callAndDecode[map[string]bool](t, m, rw, 2, "settings/set-force-ports", map[string]bool{"value": false})
 	reloaded, reloadedRW = reload(t, path)
 	read(t, reloaded, reloadedRW, true)
+	if got := callAndDecode[map[string]bool](t, reloaded, reloadedRW, 2, "settings/get-force-ports", nil); got["value"] {
+		t.Fatal("force-ports was not saved")
+	}
+	config := callAndDecode[TelemetryConfig](t, m, rw, 2, "settings/get-telemetry-config", nil)
+	config.CollectorPort = config.CollectorPort%65535 + 1
+	saved := callAndDecode[TelemetryConfig](t, m, rw, 2, "settings/set-telemetry-config", config)
+	reloaded, reloadedRW = reload(t, path)
+	read(t, reloaded, reloadedRW, true)
+	if got := callAndDecode[TelemetryConfig](t, reloaded, reloadedRW, 2, "settings/get-telemetry-config", nil); got != saved ||
+		got.CollectorPort != config.CollectorPort || got.Revision <= config.Revision {
+		t.Fatalf("telemetry after reload %+v, saved %+v", got, saved)
+	}
 
 	for _, raw := range []string{`{}`, `{"value":null}`, `{"value":"false"}`, `{"value":0}`, `false`} {
 		callExpectError(t, m, rw, 3, set, json.RawMessage(raw), -32602)

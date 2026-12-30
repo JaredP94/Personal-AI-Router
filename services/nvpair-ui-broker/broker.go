@@ -220,19 +220,21 @@ type Broker struct {
 	appUpdates                appUpdates
 	settingsRelayMu           sync.Mutex
 	settingsCancels           map[string]context.CancelFunc
-	activeSettings            map[string]activeSettingsOperation
-	settingsStartGrants       map[string]string // guarded by settingsRelayMu
-	ollamaExplicitSettings    atomic.Bool
-	lmstudioExplicitSettings  atomic.Bool
-	omlxExplicitSettings      atomic.Bool
-	llamacppExplicitSettings  atomic.Bool
-	workerStatusMu            sync.Mutex
-	workerEntries             []*workerEntry
-	workerHealthInterval      time.Duration
-	codec                     *Codec
-	closeTransport            func() error
-	cancel                    context.CancelFunc
-	startedAt                 time.Time
+	// settingsChanges counts applies from entry until their deferred work ends.
+	settingsChanges          atomic.Int32
+	activeSettings           map[string]activeSettingsOperation
+	settingsStartGrants      map[string]string // guarded by settingsRelayMu
+	ollamaExplicitSettings   atomic.Bool
+	lmstudioExplicitSettings atomic.Bool
+	omlxExplicitSettings     atomic.Bool
+	llamacppExplicitSettings atomic.Bool
+	workerStatusMu           sync.Mutex
+	workerEntries            []*workerEntry
+	workerHealthInterval     time.Duration
+	codec                    *Codec
+	closeTransport           func() error
+	cancel                   context.CancelFunc
+	startedAt                time.Time
 	// heartbeatInterval is the period runHeartbeat ticks at. Injected so tests
 	// can drive the stream without waiting out jsonrpc.HeartbeatInterval;
 	// NewBroker defaults it, and heartbeatEvery() falls back again if unset.
