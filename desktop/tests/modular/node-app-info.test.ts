@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+import { beforeEach, expect, it, vi } from 'vitest'
+import { emitBridgePush } from '@/electron/service-bridge/broadcaster'
+import type { JsonObject, JsonValue } from '@/electron/service-bridge/json-rpc-subprocess'
+import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
+import { currentAppInfo } from '@/electron/updater/app-info'
+
+vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }))
+vi.mock('@/electron/window', () => ({ createOverviewWindow: vi.fn() }))
+vi.mock('@/electron/service-bridge/broadcaster', () => ({ emitBridgePush: vi.fn() }))
+
+const state = getModularBridgeState()
+const peer = {
+    hostUuid: 'peer',
+    identityVerification: 'verified',
+    trusted: true,
+    name: 'peer-computer',
+    ipAddress: '192.0.2.1',
+    port: 14318,
+    lastSeen: 1798646400
+}
+const app = { version: '1.4.0', latestVersion: '1.5.0', updateStep: 'downloading' }
+
+function snapshot(...nodes: JsonObject[]): void {
+    state.handleNotification({
+        source: 'broker',
+        method: 'discovery:nodes-changed',
+        params: { nodes }
+    })
+}
+
+function proxy(): void {
+    state.handleNotification({
+        source: 'proxy',
+        method: 'node/updated',
+        params: {
+            id: 'peer',
+            host: 'peer-computer',
+            ip: '192.0.2.1',
+            port: 11434
+        }
+    })
+}
+
+beforeEach(() => {
+    snapshot()
+    vi.clearAllMocks()
+})
+
+it('projects a verified report to NodeItem and preserves it through a proxy overlay', () => {
+    snapshot({ ...peer, app })
+    expect(state.getNodesInitial().nodes.peer.app).toEqual(app)
+    proxy()
+    expect(state.getNodesInitial().nodes.peer.app).toEqual(app)
+})
+
+it.each<JsonValue>([
+    null,
+    [],
+    false,
+    {},
+    { version: 123 },
+    { version: '1.04.0' },
+    { version: '1.4.0\n' },
+    { version: '12345678901234567890123456789.4.0' },
+    { version: '1.4.0', latestVersion: '2.0.0-preview' },
+    { version: '1.4.0', latestVersion: false },
+    { version: '1.4.0', updateStep: null },
+    { version: '1.4.0', updateStep: 'checking' }
+])('drops malformed report %j without dropping the node', invalid => {
+    snapshot({ ...peer, app: invalid })
+    expect(state.getNodesInitial().nodes.peer).toMatchObject({ name: 'peer-computer' })
+    expect(state.getNodesInitial().nodes.peer.app).toBeUndefined()
+})
+
+it('normalizes empty optional fields like the Go record', () => {
+    snapshot({ ...peer, app: { version: '0.4.0', latestVersion: '', updateStep: '' } })
+    expect(state.getNodesInitial().nodes.peer.app).toEqual({ version: '0.4.0' })
+})
+
+it('ignores reports on unverified and manual rows', () => {
+    snapshot(
+        { ...peer, app, identityVerification: 'unverified', peerRecordId: 'preview:peer' },
+        { ...peer, app, identityVerification: 'manual', peerRecordId: 'manual:peer' }
+    )
+    expect(state.getNodesInitial().nodes['preview:peer'].app).toBeUndefined()
+    expect(state.getNodesInitial().nodes['manual:peer'].app).toBeUndefined()
+})
+
+it('pushes an app-only change but not duplicate values', () => {
+    snapshot({ ...peer, app })
+    vi.mocked(emitBridgePush).mockClear()
+    snapshot({ ...peer, app: { ...app } })
+    expect(emitBridgePush).not.toHaveBeenCalled()
+    const next = { ...app, latestVersion: '1.6.0' }
+    snapshot({ ...peer, app: next })
+    expect(emitBridgePush).toHaveBeenCalledWith(
+        'nodes:upsert',
+        expect.objectContaining({ app: next })
+    )
+})
+
+it('clears a report on an app-less broker row even with a proxy overlay', () => {
+    snapshot({ ...peer, app })
+    proxy()
+    snapshot(peer)
+    expect(state.getNodesInitial().nodes.peer.app).toBeUndefined()
+    proxy()
+    expect(state.getNodesInitial().nodes.peer.app).toBeUndefined()
+})
+
+it('does not let proxy events retain or resurrect a withdrawn broker report', () => {
+    snapshot({ ...peer, app })
+    proxy()
+    snapshot()
+    proxy()
+    expect(state.getNodesInitial().nodes.peer).toBeUndefined()
+    snapshot(peer)
+    expect(state.getNodesInitial().nodes.peer.app).toBeUndefined()
+})
+
+it('uses this app’s own record for self and ignores a local wire record', () => {
+    snapshot({ ...peer, app, identityVerification: 'local', hostUuid: 'self' })
+    expect(state.getNodesInitial().nodes.self.app).toBeUndefined()
+    state.setSelfId('self')
+    expect(state.getNodesInitial().nodes.self.app).toEqual(currentAppInfo())
+})

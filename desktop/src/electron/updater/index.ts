@@ -26,6 +26,8 @@ import {
     writePendingUpdateVersion
 } from '@/electron/updater/pending-update-store'
 import { installMacUpdate } from '@/electron/updater/mac-install'
+import { reportMacUpdateEnd, reportUpdaterStatus } from '@/electron/updater/app-info'
+import { macUpdateEnabled, readUpdateRecord } from '@/electron/updater/mac-update-files'
 import {
     type MacRelease,
     MacUpdateError,
@@ -188,15 +190,16 @@ function failUpdate<T>(
     activeUpdateOperation = null
     setStatus(
         { phase, error: message, ...(phase === 'available' ? { downloadPercent: null } : {}) },
-        false
+        operation
     )
 }
 
-function setStatus(patch: Partial<UpdateStatus>, notify = true): void {
+function setStatus(patch: Partial<UpdateStatus>, failure?: UpdateOperation): void {
     const prev = status
     status = { ...status, ...patch }
+    reportUpdaterStatus(status, failure)
     if (
-        notify &&
+        !failure &&
         status.phase === 'available' &&
         status.latestVersion &&
         status.latestVersion !== pendingDownloadedVersion &&
@@ -259,6 +262,15 @@ function loadPendingDownloadedVersion(): void {
 }
 
 export function initializeUpdater(): void {
+    // Read a prior outcome before connector startup can publish our first record.
+    if (macUpdateEnabled()) {
+        try {
+            const record = readUpdateRecord(app.getPath('userData'))
+            if (record) reportMacUpdateEnd(record)
+        } catch {
+            // Display only: an unreadable record must not affect recovery or startup.
+        }
+    }
     if (devMockUpdaterEnabled()) {
         // The mock writes no disk image, so on macOS there is nothing to resume.
         if (process.platform !== 'darwin') loadPendingDownloadedVersion()
@@ -413,6 +425,7 @@ export async function quitAndInstallUpdate(): Promise<void> {
     }
     activeUpdateOperation = 'install'
     try {
+        setStatus({ phase: 'installing', error: null })
         await destroyConnector({ force: true })
         autoUpdater.quitAndInstall()
         activeUpdateOperation = null

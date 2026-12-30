@@ -54,6 +54,9 @@ import type { ClusterNode } from '@/shared/types/cluster'
 import type { EngineType } from '@/shared/types/engines'
 import type { MacmonInstallOutcome } from '@/shared/types/metrics'
 import { APP_DISPLAY_NAME } from '@/shared/constants/app'
+import { currentAppInfo, onAppInfoChanged } from '@/electron/updater/app-info'
+import type { NodeAppInfo } from '@/shared/types/app-info'
+import { isAppVersion, sameAppInfo } from '@/shared/utils/app-version-state'
 
 const log = createStructuredLogger('service-bridge')
 const ENGINE_PREPARE_SHUTDOWN_METHOD = 'engine:prepare-shutdown'
@@ -73,6 +76,14 @@ interface EpochResyncPass {
     lifecycle: number
     failed: boolean
     workloadSnapshot: Set<string> | null
+}
+
+interface AppInfoPublisher {
+    broker: JsonRpcSubprocess
+    sending: boolean
+    revision: number
+    uncertain: boolean
+    unsubscribe: () => void
 }
 
 /** One child a start attempt constructed, with the name it is tracked under. */
@@ -395,6 +406,9 @@ class ModularSupervisor {
     // This default only applies if start() runs before the connector seeds.
     private logLevel: ModularLogLevel = MODULAR_DEFAULT_LOG_LEVEL
     private brokerReady = false
+    private appInfoPublisher: AppInfoPublisher | null = null
+    private lastAcceptedAppInfo: NodeAppInfo | undefined
+    private warnedInvalidAppVersion = false
     private isReady = false
     // True only while stop() is intentionally tearing down the subprocess tree.
     // Used to tell a deliberate broker shutdown (SIGKILL / stdin close) apart
@@ -629,6 +643,7 @@ class ModularSupervisor {
 
         this.shuttingDown = false
         this.brokerReady = false
+        this.lastAcceptedAppInfo = undefined
         this.brokerHydrationDone = false
         this.readinessReported = false
         this.unsubscribePowerEvents?.()
@@ -729,6 +744,7 @@ class ModularSupervisor {
      */
     private abandonPartialStart(spawned: SpawnedChild[]): void {
         this.shuttingDown = true
+        this.stopAppInfoPublisher()
         this.unsubscribePowerEvents?.()
         this.unsubscribePowerEvents = null
         stopNodeInfoPoller()
@@ -765,6 +781,7 @@ class ModularSupervisor {
         // Mark teardown first so the broker's exit during stop() is treated as a
         // deliberate shutdown, not a crash.
         this.shuttingDown = true
+        this.stopAppInfoPublisher()
         this.unsubscribePowerEvents?.()
         this.unsubscribePowerEvents = null
         stopNodeInfoPoller()
@@ -1079,6 +1096,7 @@ class ModularSupervisor {
             if (!isCurrent()) return
             this.processes.delete(child.name as ModularProcessName)
             if (child.name === 'broker') {
+                this.stopAppInfoPublisher()
                 this.brokerReady = false
                 this.brokerHydrationDone = false
                 this.isReady = false
@@ -1164,7 +1182,71 @@ class ModularSupervisor {
         return [...args, ...this.logLevelArgs()]
     }
 
+    private startAppInfoPublisher(): void {
+        const broker = this.processes.get('broker')
+        if (!broker || this.shuttingDown || this.appInfoPublisher) return
+        const publisher: AppInfoPublisher = {
+            broker,
+            sending: false,
+            revision: 0,
+            uncertain: false,
+            unsubscribe: onAppInfoChanged(() => {
+                getModularBridgeState().refreshLocalAppInfo()
+                publisher.revision++
+                void this.publishAppInfo(publisher)
+            })
+        }
+        this.appInfoPublisher = publisher
+        void this.publishAppInfo(publisher)
+    }
+
+    private stopAppInfoPublisher(): void {
+        this.appInfoPublisher?.unsubscribe()
+        this.appInfoPublisher = null
+    }
+
+    private async publishAppInfo(publisher: AppInfoPublisher): Promise<void> {
+        if (publisher.sending) return
+        publisher.sending = true
+        try {
+            while (this.appInfoPublisher === publisher && this.brokerReady && !this.shuttingDown) {
+                const info = currentAppInfo()
+                if (!isAppVersion(info.version)) {
+                    if (!this.warnedInvalidAppVersion) {
+                        this.warnedInvalidAppVersion = true
+                        log.warn({
+                            sublevel: 'broker',
+                            message: 'Not reporting app info: invalid running version'
+                        })
+                    }
+                    return
+                }
+                if (!publisher.uncertain && sameAppInfo(info, this.lastAcceptedAppInfo)) return
+                const revision = publisher.revision
+                let accepted = false
+                try {
+                    const result = await publisher.broker.call('app:set-info', { ...info })
+                    accepted = objectValue(result)?.ok === true
+                } catch {
+                    // Do not log RPC details: even a refusal can echo the record.
+                }
+                if (this.appInfoPublisher !== publisher) return
+                publisher.uncertain = !accepted
+                if (accepted) {
+                    this.lastAcceptedAppInfo = info
+                } else {
+                    log.warn({ sublevel: 'broker', message: 'Unable to report app info' })
+                }
+                // Drain newer state, but never retry a failed send without a change.
+                if (publisher.revision === revision) return
+            }
+        } finally {
+            publisher.sending = false
+        }
+    }
+
     private async onBrokerReady(): Promise<void> {
+        this.startAppInfoPublisher()
         const subscribe = async (method: string, label: string): Promise<void> => {
             try {
                 await this.callProcess('broker', method)
@@ -1776,10 +1858,10 @@ class ModularSupervisor {
         }
         if (event.source === 'broker' && event.method === 'app:ready') {
             this.brokerReady = true
-            for (const engine of PROXY_ENGINES) void this.reconcileLocalNodeBridge(engine)
             void this.onBrokerReady().then(() => {
                 emitBridgePush('state:request-refresh', undefined)
             })
+            for (const engine of PROXY_ENGINES) void this.reconcileLocalNodeBridge(engine)
         }
         this.updateReadiness()
     }

@@ -35,6 +35,9 @@ import type {
 } from '@/shared/types/metrics'
 import type { GpuMemoryKind } from '@/shared/types/hardware'
 import type { NodeItem } from '@/shared/types/nodes'
+import type { NodeAppInfo } from '@/shared/types/app-info'
+import { isAppVersion, sameAppInfo } from '@/shared/utils/app-version-state'
+import { currentAppInfo } from '@/electron/updater/app-info'
 import { isPairPeer, nodeRecordKey, type NodeRecordIdentity } from '@/shared/utils/node-record-key'
 import type { ServiceError, ServiceErrorAction, ServiceErrorSeverity } from '@/shared/types/errors'
 import type {
@@ -222,6 +225,7 @@ interface ModularNode extends NodeRecordIdentity {
     // PAIR's own numbers and never merged into them. Absent when the engine
     // publishes no native view.
     engineNative?: EngineNativeView
+    app?: NodeAppInfo
     lastSeen: number
 }
 
@@ -1284,7 +1288,8 @@ function toNodeItem(node: ModularNode, selfId: string | null): NodeItem {
         // one. It is the engine's own account of its work — including the
         // traffic PAIR did not route — so the card shows it as a separate,
         // labelled view and never mixes it into PAIR's own numbers.
-        engineNative: node.engineNative
+        engineNative: node.engineNative,
+        app: node.id === selfId ? currentAppInfo() : node.app
     }
 }
 
@@ -1437,6 +1442,32 @@ function parseDownloadedByEngine(value: JsonValue | undefined): ModularNode['dow
     return result
 }
 
+function parseAppInfo(value: JsonValue | undefined): NodeAppInfo | undefined {
+    const obj = objectValue(value)
+    if (!obj) return undefined
+    const { version, latestVersion, updateStep } = obj
+    if (typeof version !== 'string' || !isAppVersion(version)) return undefined
+    if (
+        latestVersion !== undefined &&
+        (typeof latestVersion !== 'string' ||
+            (latestVersion !== '' && !isAppVersion(latestVersion)))
+    )
+        return undefined
+    if (
+        updateStep !== undefined &&
+        updateStep !== '' &&
+        updateStep !== 'downloading' &&
+        updateStep !== 'installing' &&
+        updateStep !== 'failed'
+    )
+        return undefined
+    return {
+        version,
+        ...(latestVersion ? { latestVersion } : {}),
+        ...(updateStep ? { updateStep } : {})
+    }
+}
+
 function parseBrokerNode(params: JsonValue | undefined): ModularNode | null {
     const obj = objectValue(params)
     if (!obj) return null
@@ -1509,6 +1540,7 @@ function parseBrokerNode(params: JsonValue | undefined): ModularNode | null {
         // `omitempty` on the wire — absent for a node whose engine publishes no
         // native view, which is a normal state and never a zero.
         engineNative: parseEngineNativeView(obj.engineNative),
+        app: identity.identityVerification === 'verified' ? parseAppInfo(obj.app) : undefined,
         engines: emptyEngines(),
         lastSeen: normalizeLastSeen(numberValue(obj.lastSeen) || numberValue(obj.last_seen))
     }
@@ -1570,6 +1602,7 @@ function sameNode(left: ModularNode, right: ModularNode): boolean {
         // fresher reading is not the same as the one it replaces, because the
         // stamp is what tells the card how old the reading is.
         sameEngineNativeView(left.engineNative, right.engineNative) &&
+        sameAppInfo(left.app, right.app) &&
         left.lastSeen === right.lastSeen
     )
 }
@@ -1770,6 +1803,11 @@ class ModularBridgeState {
             nodes,
             fetchedNodes: true
         }
+    }
+
+    refreshLocalAppInfo(): void {
+        const node = this.selfId ? this.nodes.get(this.selfId) : undefined
+        if (node) emitBridgePush('nodes:upsert', toNodeItem(node, this.selfId))
     }
 
     getSelfId(): string | null {
@@ -3489,6 +3527,7 @@ class ModularBridgeState {
             // A proxy event carries no engine-native view; keep the
             // broker-enriched one we already merged.
             engineNative: existing.engineNative,
+            app: existing.app,
             engines: setEngine(existing.engines, engine, next.engines[engine]),
             lastSeen: Math.max(existing.lastSeen, next.lastSeen)
         }
