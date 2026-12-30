@@ -155,3 +155,27 @@ it('stops reading once closed', async () => {
     expect(read).toHaveBeenCalledTimes(2)
     vi.useRealTimers()
 })
+
+it.each([
+    { answer: { allowed: true }, offered: true },
+    { answer: null, offered: false }
+])(
+    'reads again after a failed first read, until a call answers $answer',
+    async ({ answer, offered }) => {
+        vi.useFakeTimers()
+        const read = vi.fn(async (): Promise<Stored> => {
+            throw new Error('no broker')
+        })
+        const card = await render(read)
+        expect(card.offered()).toBe(false)
+        await act(() => vi.advanceTimersByTimeAsync(5_000))
+        expect(read).toHaveBeenCalledTimes(2)
+        read.mockResolvedValue(answer)
+        await act(() => vi.advanceTimersByTimeAsync(5_000))
+        expect(card.offered()).toBe(offered)
+        await act(() => vi.advanceTimersByTimeAsync(20_000))
+        expect(read).toHaveBeenCalledTimes(3)
+        card.close()
+        vi.useRealTimers()
+    }
+)

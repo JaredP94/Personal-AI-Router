@@ -20,6 +20,8 @@ export default function RemoteUpdatesSetting() {
     // The value of a save that did not take.
     const [wanted, setWanted] = useState<boolean | null>(null)
     const [saving, setSaving] = useState(false)
+    // True while the last read got no answer at all.
+    const [unanswered, setUnanswered] = useState(false)
 
     const apply = useCallback((value: boolean | null) => {
         setSaved(value)
@@ -29,11 +31,12 @@ export default function RemoteUpdatesSetting() {
     const read = useCallback(async () => {
         try {
             const result = await window.windowApi.update.getRemoteAllowed()
+            setUnanswered(false)
             if (!result) return
             setOffered(true)
             apply(result.allowed)
         } catch {
-            // Read again while unreadable.
+            setUnanswered(true)
         }
     }, [apply])
 
@@ -43,11 +46,13 @@ export default function RemoteUpdatesSetting() {
 
     const unreadable = offered && saved === null && !saving
 
+    const readAgain = unreadable || (!offered && unanswered)
+
     useEffect(() => {
-        if (!unreadable) return
+        if (!readAgain) return
         const timer = setInterval(() => void read(), READ_AGAIN_MS)
         return () => clearInterval(timer)
-    }, [unreadable, read])
+    }, [readAgain, read])
 
     const save = useCallback(
         async (next: boolean) => {

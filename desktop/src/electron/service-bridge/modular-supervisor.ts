@@ -1198,25 +1198,30 @@ class ModularSupervisor {
     private startAppInfoPublisher(): void {
         const broker = this.processes.get('broker')
         if (!broker || this.shuttingDown || this.appInfoPublisher) return
+        const refreshRow = () => {
+            try {
+                getModularBridgeState().refreshLocalAppInfo()
+            } catch {
+                log.warn({
+                    sublevel: 'broker',
+                    message: 'Could not refresh a local app info row'
+                })
+            }
+        }
         const publisher: AppInfoPublisher = {
             broker,
             sending: false,
             revision: 0,
             uncertain: false,
             unsubscribe: onAppInfoChanged(() => {
-                try {
-                    getModularBridgeState().refreshLocalAppInfo()
-                } catch {
-                    log.warn({
-                        sublevel: 'broker',
-                        message: 'Could not refresh a local app info row'
-                    })
-                }
+                refreshRow()
                 publisher.revision++
                 void this.publishAppInfo(publisher)
             })
         }
         this.appInfoPublisher = publisher
+        // Changes made before this subscription have not reached the row.
+        refreshRow()
         void this.publishAppInfo(publisher)
     }
 

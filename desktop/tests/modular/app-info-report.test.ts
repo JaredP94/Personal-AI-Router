@@ -1030,6 +1030,48 @@ it('publishes the app record only once the saved setting has been read', async (
     expect(JSON.stringify(sent[0]?.[1])).toContain('"remoteUpdates":true')
 })
 
+it('pushes the broker-local row for an app change made during the setting read', async () => {
+    setInstalledMac()
+    const read = deferred()
+    brokerSettings(() => read.promise)
+    emitVersionSnapshot(ready())
+    await drain()
+    available()
+    vi.mocked(emitBridgePush).mockClear()
+    read.resolve({ value: true })
+    await drain()
+    expect(emitBridgePush).toHaveBeenCalledWith(
+        'nodes:upsert',
+        expect.objectContaining({
+            id: localNode.hostUuid,
+            app: expect.objectContaining({ latestVersion: NEXT })
+        })
+    )
+})
+
+it('leaves publishing to the next broker when one exits during the setting read', async () => {
+    setInstalledMac()
+    const first = deferred()
+    let reads = 0
+    brokerSettings(async rpc => {
+        if (rpc !== 'settings/get-remote-app-updates') return null
+        // Saved off changes nothing, so only the second start can publish.
+        return ++reads === 1 ? first.promise : { value: false }
+    })
+    const exited = ready()
+    await drain()
+    exited.emit('exit', { source: 'broker', code: 1 })
+    supervisor.start()
+    const next = brokers.at(-1)
+    if (!next || next === exited) throw new Error('Missing second broker')
+    first.resolve({ value: true })
+    await drain()
+    expect(calls).not.toContain('app:set-info')
+    announceReady(next)
+    await drain()
+    expect(calls.filter(rpc => rpc === 'app:set-info')).toHaveLength(1)
+})
+
 it('publishes the app record when the saved setting cannot be read', async () => {
     setInstalledMac()
     brokerSettings(async () => {
