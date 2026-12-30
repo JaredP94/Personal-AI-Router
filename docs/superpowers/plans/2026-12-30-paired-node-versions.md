@@ -5,6 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Paired Node Versions Implementation Plan
 
+> **Note, 30 December 2026:** the "Unknown version, update manually" text needs
+> the broker's `appUnreported` signal, set only on a currently verified remote
+> peer with no record. Without a record and without the signal, the line is
+> blank. See [Paired Node Versions](../../architecture.mdx#paired-node-versions).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Every online paired node's row shows which PAIR version it runs and whether that version is current.

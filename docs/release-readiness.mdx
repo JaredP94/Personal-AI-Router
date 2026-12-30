@@ -13,6 +13,26 @@ firewall setup, updates and rollback are in scope; Developer ID signing,
 notarization and new platforms are not. Evidence below applies only to the
 stated build and scenario.
 
+## Unreleased: Paired node versions
+
+Each online paired computer's row shows its PAIR version and, where known,
+whether that version is current. See
+[Paired Node Versions](architecture.mdx#paired-node-versions). This is not in any
+published release.
+
+Tested:
+
+- Go tests in the Linux and macOS guests.
+- A cross-process test with two real brokers.
+- The packaged app in a macOS VM with **simulated** paired computers. Row texts and
+  layout were checked at window widths from 420 to 1100.
+
+Not tested:
+
+- Two real Macs.
+- A real 1.3.1 computer beside this build.
+- Two real app copies paired with each other: _to be completed by the controller_.
+
 ## Unreleased: Safe App Install on macOS
 
 The installer was tested in an Apple Silicon VM running macOS 27.3.1, with ad

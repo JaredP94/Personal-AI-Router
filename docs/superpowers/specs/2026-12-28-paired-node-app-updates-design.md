@@ -5,6 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Updating PAIR on paired nodes
 
+> **Note, 30 December 2026:** the "Unknown version, update manually" text needs
+> the broker's `appUnreported` signal, set only on a currently verified remote
+> peer with no record. Without a record and without the signal, the line is
+> blank. See [Paired Node Versions](../../architecture.mdx#paired-node-versions).
+
 **Status:** approved by the owner on 2026-12-28. Nothing is built yet.
 
 ## What it does
