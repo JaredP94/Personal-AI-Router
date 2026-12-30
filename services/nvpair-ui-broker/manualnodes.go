@@ -566,7 +566,9 @@ func (b *Broker) annotateManualTrust(en *EnrichedNode, s manualNodeStatus) {
 	if en.Trusted {
 		en.Clustered = true
 		en.IdentityVerification = "verified"
-		en.App = noderec.ValidAppInfo(s.PeerMetadata.App)
+		if s.HostUUID != b.nodeID {
+			en.App = noderec.ValidAppInfo(s.PeerMetadata.App)
+		}
 	}
 }
 
@@ -576,13 +578,17 @@ func (b *Broker) manualToDirectoryNode(s manualNodeStatus, key string) noderec.D
 		for service, port := range s.PeerMetadata.Services {
 			services[service] = noderec.ServiceStatus{Port: port}
 		}
+		var app *noderec.AppInfo
+		if s.HostUUID != b.nodeID {
+			app = noderec.ValidAppInfo(s.PeerMetadata.App)
+		}
 		return noderec.DirectoryNode{
 			HostUUID: s.HostUUID, Name: s.PeerMetadata.Name, IP: s.Address, IPs: []string{s.Address},
 			ClusterUUID: s.ClusterUUID, Trusted: true, IdentityVerification: "verified", PeerRecordID: s.PeerRecordID,
 			Services: services, GPUs: s.GPUs, CPU: s.CPU, Memory: s.Memory,
 			Models: s.Models, ModelsByEngine: s.ModelsByEngine, LoadedByEngine: s.LoadedByEngine,
 			DownloadedByEngine: s.DownloadedByEngine, DownloadErrorsByEngine: s.DownloadErrorsByEngine,
-			EngineNative: s.EngineNative, App: noderec.ValidAppInfo(s.PeerMetadata.App), LastSeen: time.Now().Unix(),
+			EngineNative: s.EngineNative, App: app, LastSeen: time.Now().Unix(),
 		}
 	}
 	hostUUID := s.HostUUID

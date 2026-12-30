@@ -237,6 +237,17 @@ func TestAppInfoDoesNotAffectRouting(t *testing.T) {
 			if relayUpdates != 1 || len(scheduler.Frames()) != 1 {
 				t.Fatalf("initial inventory must wake relay and scheduler; got %d and %d updates", relayUpdates, len(scheduler.Frames()))
 			}
+			var baseline Message
+			if err := json.Unmarshal([]byte(scheduler.Frames()[0]), &baseline); err != nil {
+				t.Fatal(err)
+			}
+			var eligible []AvailableNode
+			if err := json.Unmarshal(baseline.Params, &eligible); err != nil || len(eligible) != 1 || eligible[0].HostUUID != peer || baseline.Method != "discovery:nodes-changed" {
+				t.Fatalf("invalid scheduler baseline: %s (%v)", baseline.Params, err)
+			}
+			if eligible[0].App != nil {
+				t.Errorf("scheduler payload contains app: %+v", eligible[0].App)
+			}
 			if source == "manual" {
 				select {
 				case <-proxyCalls:
@@ -257,8 +268,11 @@ func TestAppInfoDoesNotAffectRouting(t *testing.T) {
 			updated.UpdateStep = "installing"
 			apply(&updated)
 			flushAppInfoTestCodec(t, codec)
-			if relayUpdates != 0 || len(scheduler.Frames()) != 0 || len(proxyCalls) != 0 || peerChanges != 0 || telemetryResets != 0 {
-				t.Fatalf("app-only update signalled relay=%d scheduler=%d proxy=%d peer=%d telemetry=%d", relayUpdates, len(scheduler.Frames()), len(proxyCalls), peerChanges, telemetryResets)
+			if relayUpdates != 0 || len(scheduler.Frames()) != 0 || len(proxyCalls) != 0 || telemetryResets != 0 {
+				t.Fatalf("app-only update signalled relay=%d scheduler=%d proxy=%d telemetry=%d", relayUpdates, len(scheduler.Frames()), len(proxyCalls), telemetryResets)
+			}
+			if source == "scanner" && peerChanges != 1 {
+				t.Errorf("app-only scanner update called onNodeProven %d times, want 1", peerChanges)
 			}
 			if samples := b.telemetry.Snapshot(now); len(samples) != 1 || samples[0].HostUUID != peer || samples[0].SampleSeq != 1 {
 				t.Fatalf("app-only update disturbed scheduling telemetry: %+v", samples)

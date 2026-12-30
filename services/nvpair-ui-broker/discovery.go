@@ -182,29 +182,34 @@ type storedNode struct {
 // are merged into the scanner node's address list as fallback candidates behind
 // the scanner's own ranked candidates.
 func (sn storedNode) projected() EnrichedNode {
-	if sn.scanner != nil {
-		if sn.manual == nil || len(sn.manual.Addresses) == 0 {
-			return *sn.scanner
-		}
-		res := *sn.scanner
-		seen := make(map[string]bool, len(res.Addresses)+len(sn.manual.Addresses))
-		for _, a := range res.Addresses {
-			seen[a] = true
-		}
-		merged := append([]string(nil), res.Addresses...)
-		for _, a := range sn.manual.Addresses {
-			if !seen[a] && a != "" {
-				seen[a] = true
-				merged = append(merged, a)
-			}
-		}
-		res.Addresses = merged
+	chosen := sn.chosen()
+	if chosen == nil {
+		return EnrichedNode{}
+	}
+	res := *chosen
+	if sn.scanner == nil || sn.manual == nil || len(sn.manual.Addresses) == 0 {
 		return res
 	}
-	if sn.manual != nil {
-		return *sn.manual
+	seen := make(map[string]bool, len(res.Addresses)+len(sn.manual.Addresses))
+	for _, a := range res.Addresses {
+		seen[a] = true
 	}
-	return EnrichedNode{}
+	merged := append([]string(nil), res.Addresses...)
+	for _, a := range sn.manual.Addresses {
+		if !seen[a] && a != "" {
+			seen[a] = true
+			merged = append(merged, a)
+		}
+	}
+	res.Addresses = merged
+	return res
+}
+
+func (sn storedNode) chosen() *EnrichedNode {
+	if sn.scanner != nil {
+		return sn.scanner
+	}
+	return sn.manual
 }
 
 // claimed reports whether any source still owns this record.
@@ -290,6 +295,21 @@ func (s *discoveryStore) Upsert(n EnrichedNode, source nodeSource) {
 	s.mu.Unlock()
 	if cb != nil && changed {
 		cb()
+	}
+}
+
+// clearManualApp retires an alias's display data before the new key is
+// published. Leave both claims and lastSeen intact; the preview upsert and
+// subsequent release or reprojection own the change notifications.
+func (s *discoveryStore) clearManualApp(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sn := s.nodes[key]
+	if sn.manual != nil && sn.manual.App != nil {
+		manual := *sn.manual
+		manual.App = nil
+		sn.manual = &manual
+		s.nodes[key] = sn
 	}
 }
 
@@ -381,28 +401,40 @@ func enrichedNodeEqual(a, b EnrichedNode) bool {
 	return reflect.DeepEqual(a.App, b.App)
 }
 
-func enrichedAppOnlyChange(a, b EnrichedNode) bool {
-	if reflect.DeepEqual(a.App, b.App) {
-		return false
-	}
-	a.App, b.App = nil, nil
-	return enrichedNodeEqual(a, b)
+// Snapshot returns the narrow stored view, sorted by ID. Use desktopNodes
+// instead when sending rows to a client, so App is rechecked against trust.
+func (s *discoveryStore) Snapshot() []AvailableNode {
+	return s.snapshotAvailable(nil)
 }
 
-// Snapshot returns the narrow wire-format view used by
-// discovery:get-nodes and discovery:nodes-changed, sorted by id for
-// stable rendering. The rich EnrichedNode payload stays in the store
-// for future RPCs; only the fields the external schema requires are
-// projected out here.
-func (s *discoveryStore) Snapshot() []AvailableNode {
+func (s *discoveryStore) snapshotAvailable(allowApp func(*EnrichedNode) bool) []AvailableNode {
 	s.mu.RLock()
-	out := make([]AvailableNode, 0, len(s.nodes))
+	records := make([]storedNode, 0, len(s.nodes))
 	for _, sn := range s.nodes {
-		out = append(out, sn.toAvailable())
+		records = append(records, sn)
 	}
 	s.mu.RUnlock()
+
+	out := make([]AvailableNode, 0, len(records))
+	for _, sn := range records {
+		node := sn.toAvailable()
+		if node.App != nil && allowApp != nil && !allowApp(sn.chosen()) {
+			node.App = nil
+		}
+		out = append(out, node)
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// desktopNodes is the shared get/notify projection. A cached verified label is
+// not proof that the chosen source is still authorized. Check after taking
+// the store snapshot and never borrow App from the other source.
+func (b *Broker) desktopNodes() []AvailableNode {
+	return b.store.snapshotAvailable(func(n *EnrichedNode) bool {
+		return n.HostUUID != "" && n.HostUUID != b.nodeID && n.IdentityVerification == "verified" &&
+			!n.ManualEngine && b.decisionInventory(*n)
+	})
 }
 
 // toAvailable projects a storedNode onto the wire format. Name currently mirrors
@@ -779,16 +811,12 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 			node.App = noderec.ValidAppInfo(node.App)
 		}
 		enriched := directoryToEnriched(node)
-		var appOnly bool
 		if s.store != nil && method != noderec.NotifyNodeRemoved && node.ServicePeer() {
 			s.store.mu.RLock()
 			prior := s.store.nodes[node.HostUUID].scanner
 			s.store.mu.RUnlock()
-			if prior != nil {
-				appOnly = enrichedAppOnlyChange(*prior, enriched)
-				if prior.PeerRecordID != node.PeerRecordID && s.onTelemetryRemoved != nil {
-					s.onTelemetryRemoved(node.HostUUID)
-				}
+			if prior != nil && prior.PeerRecordID != node.PeerRecordID && s.onTelemetryRemoved != nil {
+				s.onTelemetryRemoved(node.HostUUID)
 			}
 		}
 		// Fold into the relay directory (internal subscribers: proxies, mesh
@@ -817,7 +845,7 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 				}
 			} else {
 				s.store.Upsert(enriched, sourceScanner)
-				if !appOnly && s.onNodeProven != nil && s.authorize != nil && node.ServicePeer() {
+				if s.onNodeProven != nil && s.authorize != nil && node.ServicePeer() {
 					s.onNodeProven(node.HostUUID)
 				}
 			}

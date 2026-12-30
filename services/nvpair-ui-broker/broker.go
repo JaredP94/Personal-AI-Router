@@ -1746,7 +1746,7 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 		canonical = manualNodeStatusEntry{generation: b.manualInventoryGeneration.Load(), status: s, receivedAt: receivedAt}
 	}
 
-	if incoming.Trusted && !appOnly {
+	if incoming.Trusted {
 		b.rememberManualPeer(s)
 	}
 	if !appOnly && existed && oldKey == key && prior.PeerRecordID != canonical.status.PeerRecordID {
@@ -1754,15 +1754,16 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 	}
 	en := manualToEnriched(canonical.status)
 	b.annotateManualTrust(&en, canonical.status)
-	b.store.Upsert(en, sourceManual)
-	if !appOnly {
-		b.cancelManualWorkloadLosses(key)
-		replacement := ""
-		if incoming.ManualEngine || (incoming.Trusted && b.hasDecisionInventory(key)) {
-			replacement = key
-		}
-		b.finishManualWorkloadLoss(s.ID, s.Address, replacement)
+	if existed && oldKey != key {
+		b.store.clearManualApp(oldKey)
 	}
+	b.store.Upsert(en, sourceManual)
+	b.cancelManualWorkloadLosses(key)
+	replacement := ""
+	if incoming.ManualEngine || (incoming.Trusted && b.hasDecisionInventory(key)) {
+		replacement = key
+	}
+	b.finishManualWorkloadLoss(s.ID, s.Address, replacement)
 	if b.relayDir != nil {
 		b.relayDir.ApplySource(relay.SourceManual, noderec.NotifyNodeDiscovered, b.manualToDirectoryNode(canonical.status, key))
 	}
@@ -2430,7 +2431,7 @@ func (b *Broker) fanDiscoveryToScheduler() {
 // path via emitNodesChanged; the subscribe path because it has just set
 // the flag true and wants an immediate baseline regardless of races).
 func (b *Broker) pushNodesChanged() {
-	if err := b.codec.Notify("discovery:nodes-changed", b.store.Snapshot()); err != nil {
+	if err := b.codec.Notify("discovery:nodes-changed", b.desktopNodes()); err != nil {
 		slog.Warn("emit discovery:nodes-changed failed", "err", err)
 	}
 }
@@ -3431,7 +3432,7 @@ func (b *Broker) handleMessage(msg *Message) {
 		}
 
 	case "discovery:get-nodes":
-		if err := b.codec.Respond(msg.ID, GetNodesResult{Nodes: b.store.Snapshot()}); err != nil {
+		if err := b.codec.Respond(msg.ID, GetNodesResult{Nodes: b.desktopNodes()}); err != nil {
 			log.Printf("failed to respond to discovery:get-nodes: %v", err)
 		}
 
