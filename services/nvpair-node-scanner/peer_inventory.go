@@ -132,6 +132,7 @@ func (d *daemon) expireVerified(node noderec.DirectoryNode) {
 		return
 	}
 	d.forget(node.HostUUID)
+	node.App = nil
 	d.emit(noderec.NotifyNodeRemoved, node)
 }
 

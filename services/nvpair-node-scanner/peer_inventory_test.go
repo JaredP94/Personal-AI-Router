@@ -13,12 +13,19 @@ import (
 
 func TestVerifiedPeerCarriesAppInfo(t *testing.T) {
 	const peer = "uuid-peer"
-	d, _, _ := secureInventoryFixture(t, peer)
-	capture := &notifyCapture{}
-	d.codec = NewCodec(capture)
-	info := NodeInfoResponse{PeerRecordID: d.mesh.PeerRecordID(peer), PeerMetadata: &noderec.PeerMetadataParams{
-		HostUUID: peer, Name: "paired-peer", Services: map[noderec.ServiceKey]int{noderec.ServiceNodeInfo: 14318, noderec.ServiceOllama: 11434},
-	}}
+	newFixture := func(t *testing.T) (*daemon, *notifyCapture, NodeInfoResponse) {
+		t.Helper()
+		d, _, _ := secureInventoryFixture(t, peer)
+		capture := &notifyCapture{}
+		d.codec = NewCodec(capture)
+		info := NodeInfoResponse{PeerRecordID: d.mesh.PeerRecordID(peer), PeerMetadata: &noderec.PeerMetadataParams{
+			HostUUID: peer, Name: "paired-peer", Services: map[noderec.ServiceKey]int{noderec.ServiceNodeInfo: 14318, noderec.ServiceOllama: 11434},
+		}}
+		if info.PeerRecordID == "" {
+			t.Fatal("fixture lacks current peer proof")
+		}
+		return d, capture, info
+	}
 	assertNode := func(t *testing.T, node noderec.DirectoryNode, want *noderec.AppInfo) {
 		t.Helper()
 		if !node.ServicePeer() || node.Services[noderec.ServiceOllama].Port != 11434 {
@@ -31,23 +38,33 @@ func TestVerifiedPeerCarriesAppInfo(t *testing.T) {
 	changed.UpdateStep = "installing"
 	same := changed
 	invalid := noderec.AppInfo{Version: "<b>1.4.0</b>"}
-	if info.PeerRecordID == "" {
-		t.Fatal("fixture lacks current peer proof")
-	}
 	for _, tc := range []struct {
-		name        string
-		input, want *noderec.AppInfo
-		updates     int
+		name               string
+		seed               bool
+		prior, input, want *noderec.AppInfo
+		updates            int
 	}{
-		{"first", &first, &first, 1},
-		{"changed", &changed, &changed, 1},
-		{"same value", &same, &same, 0},
-		{"omitted", nil, nil, 1},
-		{"resumed", &first, &first, 1},
-		{"invalid", &invalid, nil, 1},
-		{"restored", &first, &first, 1},
+		{"first", false, nil, &first, &first, 1},
+		{"changed", true, &first, &changed, &changed, 1},
+		{"same value", true, &changed, &same, &same, 0},
+		{"omitted", true, &changed, nil, nil, 1},
+		{"resumed", true, nil, &first, &first, 1},
+		{"invalid", true, &first, &invalid, nil, 1},
+		{"restored", true, &invalid, &first, &first, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			d, capture, info := newFixture(t)
+			if tc.seed {
+				prior := noderec.DirectoryNode{HostUUID: peer, ClusterUUID: peer}
+				info.PeerMetadata.App = tc.prior
+				applyAuthenticatedInfo(&prior, info, "127.0.0.1")
+				d.publishVerified(prior, "")
+				stored, ok := d.dir.get(peer)
+				if !ok {
+					t.Fatal("missing seed observation")
+				}
+				assertNode(t, stored, noderec.ValidAppInfo(tc.prior))
+			}
 			before := len(capture.nodes(t))
 			// Rebuild the authenticated snapshot as the browse path does.
 			node := noderec.DirectoryNode{HostUUID: peer, ClusterUUID: peer}
@@ -71,6 +88,7 @@ func TestVerifiedPeerCarriesAppInfo(t *testing.T) {
 	}
 	// Give withdrawal its own positive control even under a subtest filter.
 	t.Run("withdrawn", func(t *testing.T) {
+		_, _, info := newFixture(t)
 		node := noderec.DirectoryNode{HostUUID: peer, ClusterUUID: peer}
 		info.PeerMetadata.App = &first
 		applyAuthenticatedInfo(&node, info, "127.0.0.1")
