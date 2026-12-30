@@ -14,7 +14,9 @@ SPDX-License-Identifier: Apache-2.0
 > a display label took their place). How — and whether — each
 > remaining setting gets used end-to-end depends on a node-joining +
 > clustering model that is still being defined. Some of these settings
-> may not survive that review. The shape below is in place so consumers
+> may not survive that review. The exceptions are the two permissions
+> whose use is defined, `engine_allow_lan_bind` and `remote_app_updates`; see
+> their sections below. The shape below is in place so consumers
 > can be wired up now; semantics will follow.
 >
 > Concrete uncertainties as of writing:

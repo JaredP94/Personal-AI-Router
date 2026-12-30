@@ -122,8 +122,10 @@ func TestAppInfoSurvivesNodeInfoRestart(t *testing.T) {
 
 func TestAppInfoReachesDesktopNode(t *testing.T) {
 	const peer = "peer"
-	first := &noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "downloading"}
-	changed := &noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "installing"}
+	first := &noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "downloading",
+		RemoteUpdates: true, RequestID: strings.Repeat("a", 32)}
+	changed := &noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "failed",
+		RemoteUpdates: true, RequestID: strings.Repeat("b", 32), StepReason: "busy"}
 	for _, source := range []string{"scanner", "manual"} {
 		t.Run(source, func(t *testing.T) {
 			b := newManualTestBroker(t, peer)
@@ -153,6 +155,10 @@ func TestAppInfoReachesDesktopNode(t *testing.T) {
 			same := *changed
 			apply(&same)
 			assertAppDiscovery(t, b, &client, changed, true, false)
+			switchedOff := *changed
+			switchedOff.RemoteUpdates = false
+			apply(&switchedOff)
+			assertAppDiscovery(t, b, &client, &switchedOff, true, true)
 			apply(&noderec.AppInfo{Version: "1.4.0", UpdateStep: "invalid"})
 			assertAppDiscovery(t, b, &client, nil, true, true)
 			routable := b.relayDir.Snapshot("")

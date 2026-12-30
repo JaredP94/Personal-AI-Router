@@ -317,6 +317,26 @@ func TestRemoteAppUpdatesDefaultsOff(t *testing.T) {
 		t.Fatalf("saved file lacks remote_app_updates: %s", data)
 	}
 
+	for _, content := range []string{
+		`{"schema_version":2,"remote_app_updates":null}`,
+		`{"schema_version":2,"remote_app_updates":"true"}`,
+		`{"schema_version":2,"remote_app_updates":true`,
+	} {
+		file := filepath.Join(t.TempDir(), "settings.json")
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		damaged, damagedRW := reload(t, file)
+		read(t, damaged, damagedRW, false)
+	}
+
+	// Saving another setting must keep the permission.
+	_ = callAndDecode[map[string]bool](t, m, rw, 2, "settings/set-force-ports", map[string]bool{"value": true})
+	config := callAndDecode[TelemetryConfig](t, m, rw, 2, "settings/get-telemetry-config", nil)
+	_ = callAndDecode[json.RawMessage](t, m, rw, 2, "settings/set-telemetry-config", config)
+	reloaded, reloadedRW = reload(t, path)
+	read(t, reloaded, reloadedRW, true)
+
 	for _, raw := range []string{`{}`, `{"value":null}`, `{"value":"false"}`, `{"value":0}`, `false`} {
 		callExpectError(t, m, rw, 3, set, json.RawMessage(raw), -32602)
 	}
@@ -328,6 +348,8 @@ func TestRemoteAppUpdatesDefaultsOff(t *testing.T) {
 	}
 	callExpectError(t, m, rw, 4, set, json.RawMessage(`{"value":false}`), -32603)
 	read(t, m, rw, true)
+	reloaded, reloadedRW = reload(t, path)
+	read(t, reloaded, reloadedRW, true)
 	if err := os.Remove(path + ".tmp"); err != nil {
 		t.Fatal(err)
 	}

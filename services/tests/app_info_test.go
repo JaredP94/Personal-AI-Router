@@ -150,7 +150,8 @@ func TestAppInfoBetweenPairedNodes(t *testing.T) {
 	}
 	assertAppLessWorkloadRelay(t, receiver, sender, receiverID)
 
-	app := noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "installing"}
+	app := noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "failed",
+		RemoteUpdates: true, RequestID: strings.Repeat("a", 32), StepReason: "busy"}
 	sender.call("app:set-info", app)
 	notify := func(m jsonrpc.Message) bool {
 		if m.Method != "discovery:nodes-changed" {
@@ -179,25 +180,34 @@ func TestAppInfoBetweenPairedNodes(t *testing.T) {
 	if public.Verification != "unverified" || (public.PeerMetadata != nil && public.PeerMetadata.App != nil) {
 		t.Fatal("unpaired client saw verified app data")
 	}
-	deadline := time.Now().Add(25 * time.Second) // covers the idle probe cadence
-	for {
-		for _, msg := range receiver.buf {
-			if notify(msg) {
-				n, ok := find(readRows())
-				if !ok || n.App == nil || *n.App != app {
-					t.Fatal("discovery snapshot did not match the app change event")
+	awaitChange := func() {
+		t.Helper()
+		deadline := time.Now().Add(25 * time.Second) // covers the idle probe cadence
+		for {
+			for _, msg := range receiver.buf {
+				if notify(msg) {
+					n, ok := find(readRows())
+					if !ok || n.App == nil || *n.App != app {
+						t.Fatal("discovery snapshot did not match the app change event")
+					}
+					return
 				}
-				return
 			}
+			if time.Now().After(deadline) {
+				t.Fatal("verified app missing from receiver's discovery:nodes-changed")
+			}
+			if _, ok := find(readRows()); !ok {
+				t.Fatalf("peer %s stopped being verified after app update", peer)
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("verified app missing from receiver's discovery:nodes-changed")
-		}
-		if _, ok := find(readRows()); !ok {
-			t.Fatalf("peer %s stopped being verified after app update", peer)
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
+	awaitChange()
+
+	// A change of the permission alone must reach the other computer too.
+	app.RemoteUpdates = false
+	sender.call("app:set-info", app)
+	awaitChange()
 }
 
 // Prove that the receiver's broker passed the App-less route to its real

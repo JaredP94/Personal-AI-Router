@@ -906,7 +906,7 @@ and failed reads deny the non-loopback override.
 
 Any `settings/*` request is forwarded to `nvpair-node-settings` and its response relayed back: `settings/get-force-ports`, `settings/set-force-ports`, `settings/get-cluster-id`, `settings/set-cluster-id`, `settings/get-cluster-auto-sync`, `settings/set-cluster-auto-sync`, `settings/get-cluster-friendly-name`, `settings/set-cluster-friendly-name`, `settings/get-telemetry-config`, `settings/set-telemetry-config`, `settings/get-remote-app-updates`, `settings/set-remote-app-updates`. Error `-32000 "node-settings not available"` when no settings worker is supervised.
 
-The remote-app-updates pair takes and returns `{"value": bool}` (the setter answers `{"ok": true}`). It is the permission for paired nodes to update PAIR on this computer, off by default. Only this computer's broker client can change it; no network endpoint forwards it. A setting that can't be read, including this request failing, counts as off.
+The remote-app-updates pair takes and returns `{"value": bool}` (the setter answers `{"ok": true}`). It is the permission for paired nodes to update PAIR on this computer, off by default. Only this computer's broker client can change it; no network endpoint forwards it. A setting that can't be read, including this request failing, counts as off. When the set fails, only `-32603` means the old value was kept; after any other failure (the relay gives up after 5 s with `-32000`, but the save may still finish) read the value again.
 
 #### `telemetry/get-status`
 

@@ -21,7 +21,7 @@ type AppInfo struct {
 
 // ValidAppInfo returns a copy of a valid record, or nil if absent or invalid.
 func ValidAppInfo(a *AppInfo) *AppInfo {
-	if a == nil || !validAppVersion(a.Version) || (a.LatestVersion != "" && !validAppVersion(a.LatestVersion)) {
+	if a == nil || !ValidAppVersion(a.Version) || (a.LatestVersion != "" && !ValidAppVersion(a.LatestVersion)) {
 		return nil
 	}
 	if a.RequestID != "" && !ValidRequestID(a.RequestID) {
@@ -51,6 +51,7 @@ func ValidRequestID(id string) bool {
 }
 
 // CompareAppVersions orders two canonical app versions, returning -1, 0 or 1.
+// Check input from elsewhere with ValidAppVersion first.
 // Parts are compared as digit strings, so long numbers keep their precision.
 func CompareAppVersions(a, b string) int {
 	return slices.CompareFunc(strings.Split(a, "."), strings.Split(b, "."), func(x, y string) int {
@@ -58,7 +59,8 @@ func CompareAppVersions(a, b string) int {
 	})
 }
 
-func validAppVersion(version string) bool {
+// ValidAppVersion reports whether version is a canonical "X.Y.Z" of at most 32 bytes.
+func ValidAppVersion(version string) bool {
 	if len(version) > 32 {
 		return false
 	}
