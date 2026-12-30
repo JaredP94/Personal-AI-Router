@@ -421,10 +421,10 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
         const message = frame.message
         const pendingMethod =
             typeof message.id === 'number' ? this.pending.get(message.id)?.method : undefined
-        const method = message.method ?? pendingMethod
-        // Do not log opaque or retired replies: without their request context
-        // they may be late inspection responses. Keep the wire delivery intact.
-        if (method && !isInspectionMethod(method)) {
+        const rpc = message.method ?? pendingMethod
+        // Opaque or retired replies may belong to a suppressed RPC. App info
+        // replies can echo the supplied record, so omit the entire frame.
+        if (rpc && rpc !== 'app:set-info' && !isInspectionMethod(rpc)) {
             this.emit('log', {
                 source: this.name,
                 stream: 'stdout',
