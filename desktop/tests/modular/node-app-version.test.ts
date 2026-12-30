@@ -220,6 +220,36 @@ it('does not fall back to a different broker-local key once selfId is known', as
     expectLine(row.id, '1.4.0')
 })
 
+it('counts this computer’s newer version although its own feed has no answer', async () => {
+    const row = { ...peer, app: { version: '1.4.0', latestVersion: '1.4.0' } }
+    const self = { ...local, app: { version: '1.5.0' } }
+    setNodes(row, self)
+    await renderCards(row, self)
+    expectLine(row.id, '1.4.0 · Update available')
+    expectLine(self.id, '1.5.0')
+})
+
+it('reacts to this computer’s version changing while the row is mounted', async () => {
+    const row = { ...peer, app: { version: '1.4.0' } }
+    setNodes(row, { ...local, app: { version: '1.4.0' } })
+    await renderCards(row)
+    expectLine(row.id, '1.4.0')
+
+    await act(async () => setNodes(row, { ...local, app: { version: '1.5.0' } }))
+    expectLine(row.id, '1.4.0 · Update available')
+
+    await act(async () => setNodes(row, { ...local, app: { version: '1.3.0' } }))
+    expectLine(row.id, '1.4.0')
+})
+
+it('counts the broker-local row’s own version before selfId is known', async () => {
+    useConnectionStore.setState({ selfId: null })
+    const row = { ...peer, app: { version: '1.4.0' } }
+    setNodes(row, { ...local, app: { version: '1.5.0' } })
+    await renderCards(row)
+    expectLine(row.id, '1.4.0 · Update available')
+})
+
 it('hides the local placeholder version line until discovery supplies the local record', async () => {
     setNodes()
     await act(async () => root.render(createElement(NodeList)))

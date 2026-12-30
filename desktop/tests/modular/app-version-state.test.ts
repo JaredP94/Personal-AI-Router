@@ -9,6 +9,7 @@ interface VersionCase {
     scenario: string
     app?: NodeAppInfo
     knownLatest: string | null
+    localVersion?: string
     expected: AppVersionState
 }
 
@@ -79,7 +80,42 @@ it.each<VersionCase>([
         app: { version: '1.5.0', latestVersion: '1.4.0' },
         knownLatest: '1.3.0',
         expected: 'current'
+    },
+    {
+        scenario: 'this computer runs a newer version than a stale feed on both sides',
+        app: { version: '1.4.0', latestVersion: '1.4.0' },
+        knownLatest: null,
+        localVersion: '1.5.0',
+        expected: 'available'
+    },
+    {
+        scenario: 'this computer is newer and neither side has checked',
+        app: { version: '1.4.0' },
+        knownLatest: null,
+        localVersion: '1.5.0',
+        expected: 'available'
+    },
+    {
+        scenario: 'this computer runs the same version and neither side has checked',
+        app: { version: '1.4.0' },
+        knownLatest: null,
+        localVersion: '1.4.0',
+        expected: 'unchecked'
+    },
+    {
+        scenario: 'this computer is older and neither side has checked',
+        app: { version: '1.4.0' },
+        knownLatest: null,
+        localVersion: '1.3.0',
+        expected: 'unchecked'
+    },
+    {
+        scenario: 'a failed peer is older than this computer',
+        app: { version: '1.4.0', updateStep: 'failed' },
+        knownLatest: null,
+        localVersion: '1.5.0',
+        expected: 'failed'
     }
-])('reports $expected when $scenario', ({ app, knownLatest, expected }) => {
-    expect(appVersionState(app, knownLatest)).toBe(expected)
+])('reports $expected when $scenario', ({ app, knownLatest, localVersion, expected }) => {
+    expect(appVersionState(app, knownLatest, localVersion ?? null)).toBe(expected)
 })

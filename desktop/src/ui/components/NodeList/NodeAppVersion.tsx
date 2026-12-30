@@ -4,6 +4,7 @@
 import { Text } from '@nvidia/foundations-react-core'
 import { memo } from 'react'
 import type { NodeAppInfo } from '@/shared/types/app-info'
+import type { NodeItem } from '@/shared/types/nodes'
 import { appVersionState, type AppVersionState } from '@/shared/utils/app-version-state'
 import { useConnectionStore } from '@/ui/stores/connection.store'
 import { useNodesStore } from '@/ui/stores/nodes.store'
@@ -17,6 +18,15 @@ const VERSION_STATE_TEXT: Record<AppVersionState, string> = {
     current: 'Up to date'
 }
 
+function localApp(nodes: Map<string, NodeItem>, selfId: string | null): NodeAppInfo | undefined {
+    if (selfId !== null) return nodes.get(selfId)?.app
+    // Broker provenance is available even before the connection store knows selfId.
+    for (const node of nodes.values()) {
+        if (node.identityVerification === 'local') return node.app
+    }
+    return undefined
+}
+
 function NodeAppVersion({
     app,
     appUnreported
@@ -25,16 +35,10 @@ function NodeAppVersion({
     appUnreported: boolean | undefined
 }) {
     const selfId = useConnectionStore(state => state.selfId)
-    const knownLatest = useNodesStore(state => {
-        if (selfId !== null) return state.nodes.get(selfId)?.app?.latestVersion ?? null
-        // Broker provenance is available even before the connection store knows selfId.
-        for (const node of state.nodes.values()) {
-            if (node.identityVerification === 'local') return node.app?.latestVersion ?? null
-        }
-        return null
-    })
+    const knownLatest = useNodesStore(state => localApp(state.nodes, selfId)?.latestVersion ?? null)
+    const localVersion = useNodesStore(state => localApp(state.nodes, selfId)?.version ?? null)
     if (!app && !appUnreported) return null
-    const text = VERSION_STATE_TEXT[appVersionState(app, knownLatest)]
+    const text = VERSION_STATE_TEXT[appVersionState(app, knownLatest, localVersion)]
 
     return (
         <Text

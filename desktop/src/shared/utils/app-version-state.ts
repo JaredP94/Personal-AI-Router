@@ -33,7 +33,8 @@ export type AppVersionState =
 
 export function appVersionState(
     app: NodeAppInfo | undefined,
-    knownLatest: string | null
+    knownLatest: string | null,
+    localVersion: string | null
 ): AppVersionState {
     if (!app) return 'unknown'
     if (app.updateStep === 'downloading' || app.updateStep === 'installing') return 'updating'
@@ -41,7 +42,9 @@ export function appVersionState(
     const peerLatest = app.latestVersion
     const newerExists =
         (knownLatest !== null && compareAppVersions(knownLatest, app.version) > 0) ||
-        (peerLatest !== undefined && compareAppVersions(peerLatest, app.version) > 0)
+        (peerLatest !== undefined && compareAppVersions(peerLatest, app.version) > 0) ||
+        // Running a newer version is evidence of one, but not an update check.
+        (localVersion !== null && compareAppVersions(localVersion, app.version) > 0)
 
     if (app.updateStep === 'failed' && newerExists) return 'failed'
     if (newerExists) return 'available'

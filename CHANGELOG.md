@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Each online paired computer's row now shows the PAIR version it runs, followed by **Up to date**, **Update available**, **Updating** or **Update failed**. If neither computer has checked for updates, the row shows only the version. PAIR shows this information; you still update each computer from that computer.
+- Each online paired computer's row now shows the PAIR version it runs, followed by **Up to date**, **Update available**, **Updating** or **Update failed**. If neither computer has checked for updates and this computer does not run a newer version, the row shows only the version. PAIR shows this information; you still update each computer from that computer.
 
 - A paired computer on PAIR 1.3.1 or older shows **Unknown version, update manually** until you update it by hand. Offline and unverified computers show no version.
 
