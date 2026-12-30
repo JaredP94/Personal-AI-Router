@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
     download: vi.fn<(release: MacRelease, signal: AbortSignal) => Promise<boolean>>(),
     install: vi.fn<(release: MacRelease, remote: RemoteInstall) => Promise<InstallResult>>(),
     hold: vi.fn<(hold: RemoteHold | null) => void>(),
+    lost: vi.fn<(release: MacRelease) => boolean>(),
     call: vi.fn<(method: string, params: JsonValue, timeoutMs: number) => Promise<JsonValue>>(),
     message: vi.fn<(message: { body: string }) => void>(),
     setHandler: vi.fn()
@@ -54,7 +55,8 @@ vi.mock('@/electron/updater', () => ({
     updaterBusy: mocks.busy,
     downloadRemoteRelease: mocks.download,
     installRemoteRelease: mocks.install,
-    holdRemoteRequest: mocks.hold
+    holdRemoteRequest: mocks.hold,
+    downloadLost: mocks.lost
 }))
 vi.mock('@/electron/updater/mac-update-files', async importOriginal => ({
     ...(await importOriginal<typeof import('@/electron/updater/mac-update-files')>()),
@@ -93,10 +95,12 @@ const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms)
 
 function deferred<T>() {
     let resolve: (value: T) => void = () => {}
-    const promise = new Promise<T>(done => {
+    let reject: (error: Error) => void = () => {}
+    const promise = new Promise<T>((done, fail) => {
         resolve = done
+        reject = fail
     })
-    return { promise, resolve }
+    return { promise, resolve, reject }
 }
 
 /** Hands over unless the last gate question says no. */
@@ -117,6 +121,7 @@ beforeEach(() => {
     mocks.release.mockReturnValue(release)
     mocks.busy.mockReturnValue(false)
     mocks.download.mockResolvedValue(true)
+    mocks.lost.mockReturnValue(false)
     mocks.install.mockImplementation(handOver)
     mocks.call.mockImplementation((method, _params, timeoutMs): Promise<JsonValue> => {
         if (method !== 'app:get-update-gate') return Promise.resolve({ ok: true })
@@ -467,5 +472,109 @@ describe('an accepted request', () => {
         await handleRemoteUpdateRequest(request({ local: true, requestedBy: 'studio' }))
         expect(mocks.message).not.toHaveBeenCalled()
         expect(mocks.hold.mock.calls[0][0]?.requestedBy).toBe('')
+    })
+})
+
+describe('the idle period before the handoff', () => {
+    async function stageSlowly() {
+        const staged = deferred<void>()
+        const results: InstallResult[] = []
+        mocks.install.mockImplementation(async (r, remote) => {
+            await staged.promise
+            const result = await handOver(r, remote)
+            results.push(result)
+            return result
+        })
+        await handleRemoteUpdateRequest(request())
+        await advance(10_000)
+        expect(mocks.install).toHaveBeenCalledTimes(1)
+        return { staged, results }
+    }
+
+    it('starts again after a job that ran while the update was staged', async () => {
+        const { staged, results } = await stageSlowly()
+        gate.busy = true
+        await advance(4_000)
+        gate.busy = false
+        await advance(2_500)
+        staged.resolve()
+        await advance(0)
+        expect(results).toEqual(['declined'])
+        expect(currentAppInfo().updateStep).toBe('waiting')
+        await advance(9_500)
+        expect(mocks.install).toHaveBeenCalledTimes(2)
+        expect(results).toEqual(['declined', 'handed-off'])
+    })
+
+    it('hands over at once when this Mac stayed idle through staging', async () => {
+        const { staged, results } = await stageSlowly()
+        await advance(6_000)
+        staged.resolve()
+        await advance(0)
+        expect(results).toEqual(['handed-off'])
+        expect(mocks.install).toHaveBeenCalledTimes(1)
+    })
+})
+
+it('fails without a reason when the download is lost while waiting', async () => {
+    gate.busy = true
+    await handleRemoteUpdateRequest(request())
+    await advance(4_000)
+    mocks.lost.mockReturnValue(true)
+    await advance(2_000)
+    expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', requestId: REQUEST_ID })
+    expect(currentAppInfo().stepReason).toBeUndefined()
+})
+
+describe('while the reply is on its way', () => {
+    function replyLater() {
+        const reply = deferred<JsonValue>()
+        const answer = mocks.call.getMockImplementation()
+        mocks.call.mockImplementation((method, params, timeoutMs) =>
+            method === 'app:update-reply'
+                ? reply.promise
+                : (answer?.(method, params, timeoutMs) ?? Promise.resolve(null))
+        )
+        return reply
+    }
+
+    it('lets a local Restart & install take over', async () => {
+        const reply = replyLater()
+        const handled = handleRemoteUpdateRequest(request())
+        await advance(0)
+        const hold = mocks.hold.mock.calls[0]?.[0]
+        expect(hold).toMatchObject({ requestId: REQUEST_ID, requestedBy: 'studio' })
+        hold?.onLocalInstall(new Promise(() => {}))
+        reply.resolve({ ok: true })
+        await handled
+        await advance(60_000)
+        expect(mocks.download).not.toHaveBeenCalled()
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing' })
+    })
+
+    it('keeps following that install when the reply cannot be delivered', async () => {
+        const reply = replyLater()
+        const handled = handleRemoteUpdateRequest(request())
+        await advance(0)
+        const installed = deferred<InstallResult>()
+        mocks.hold.mock.calls[0]?.[0]?.onLocalInstall(installed.promise)
+        reply.reject(new Error('gone'))
+        await handled
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing' })
+        installed.resolve('failed')
+        await advance(0)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', requestId: REQUEST_ID })
+    })
+
+    it('gives the hold back when the reply cannot be delivered', async () => {
+        const reply = replyLater()
+        const handled = handleRemoteUpdateRequest(request())
+        await advance(0)
+        reply.reject(new Error('gone'))
+        await handled
+        await advance(60_000)
+        expect(mocks.hold.mock.calls.length).toBeGreaterThan(1)
+        expect(mocks.hold.mock.calls.at(-1)?.[0]).toBeNull()
+        expect(mocks.download).not.toHaveBeenCalled()
     })
 })

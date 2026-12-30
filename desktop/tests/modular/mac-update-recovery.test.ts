@@ -11,6 +11,11 @@ import {
     confirmUpdateWhenHealthy,
     reportUpdateOutcome
 } from '@/electron/updater/mac-recovery'
+import {
+    currentAppInfo,
+    reportInstallAttempt,
+    reportRemoteAttempt
+} from '@/electron/updater/app-info'
 import { readUpdateRecord } from '@/electron/updater/mac-update-files'
 import { requiredWorkers, workersReady } from '@/electron/updater/mac-install'
 import type { WorkerStatus } from '@/shared/types/workers'
@@ -863,5 +868,71 @@ describe.skipIf(platformDescriptor?.value === 'win32')('update outcome', () => {
             expect.any(Function)
         )
         expect(read('acknowledged.json')).toEqual({ id })
+    })
+})
+
+describe.skipIf(platformDescriptor?.value === 'win32')('an update given up on', () => {
+    const requestId = 'f'.repeat(32)
+    const later = 'e'.repeat(32)
+    const asked = (updateId: string): void =>
+        fs.writeFileSync(
+            journal('request.json'),
+            JSON.stringify({ id: updateId, requestId, requestedBy: 'studio' }),
+            { mode: 0o600 }
+        )
+    const spentHandoff = (updateId: string): void => {
+        save('undo-restoring', '', updateId)
+        fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id: updateId }))
+        expect(handle()).toBe('continue')
+    }
+
+    beforeEach(() => {
+        reportRemoteAttempt(null)
+        reportInstallAttempt()
+    })
+
+    it('reports a spent handoff as failed, until the record ends', async () => {
+        const updateId = '2123456789abcdef'
+        asked(updateId)
+        spentHandoff(updateId)
+        reportUpdateOutcome()
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', requestId })
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', requestId })
+        save('confirmed', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+    })
+
+    it('does not bring back a failure that a later action cleared', async () => {
+        const updateId = '5123456789abcdef'
+        asked(updateId)
+        spentHandoff(updateId)
+        reportUpdateOutcome()
+        reportInstallAttempt()
+        await vi.advanceTimersByTimeAsync(2_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+    })
+
+    it('reports failed at the five-minute limit, and lets a later request show', async () => {
+        const updateId = '3123456789abcdef'
+        asked(updateId)
+        save('confirming', '', updateId)
+        mocks.spawn.mockReturnValueOnce(Object.assign(new EventEmitter(), { unref: vi.fn() }))
+        handle()
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(299_999)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing', requestId })
+        await vi.advanceTimersByTimeAsync(1)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', requestId })
+        reportRemoteAttempt({ requestId: later, step: 'waiting' })
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'waiting', requestId: later })
+    })
+
+    it('names no request when none asked for it', () => {
+        spentHandoff('4123456789abcdef')
+        reportUpdateOutcome()
+        expect(currentAppInfo().updateStep).toBe('failed')
+        expect(currentAppInfo().requestId).toBeUndefined()
     })
 })

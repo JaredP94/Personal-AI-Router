@@ -89,10 +89,14 @@ const ignoreCheckEvent = (): boolean =>
 /** A cache check's result counts only if no event, download or install followed. */
 let macGeneration = 0
 let macCacheCheck: Promise<void> = Promise.resolve()
+let cacheChecks = 0
+/** The last download started by either a local click or a remote request. */
+let macDownload: Promise<void> = Promise.resolve()
 /** Counts accepted feed answers, so that a caller can tell a fresh one. */
 let feedCount = 0
 let feedVersion: string | null = null
-let runningCheck: { done: Promise<void>; feedCountBefore: number } | null = null
+let runningCheck: { done: Promise<void>; feedCountBefore: number; forRequest: boolean } | null =
+    null
 /** The remote request a local Restart & install takes over. */
 let remoteHold: RemoteHold | null = null
 
@@ -150,9 +154,13 @@ function onMacUpdateAvailable(info: UpdateInfo): void {
         // One at a time, so that a download can wait for all of them.
         const next = macRelease
         const generation = macGeneration
+        cacheChecks++
         macCacheCheck = macCacheCheck
             .then(() => offerCachedMacDownload(next, generation))
             .catch(err => log.warn(`[updater] Cache check failed: ${systemErrorCode(err)}`))
+            .finally(() => {
+                cacheChecks--
+            })
     }
 }
 
@@ -247,10 +255,12 @@ async function runInstall(release: MacRelease, remote?: RemoteInstall): Promise<
 export async function freshLatestVersion(timeoutMs: number): Promise<string | null> {
     const joined = runningCheck
     const before = joined ? joined.feedCountBefore : feedCount
+    const done = joined ? joined.done : checkForUpdates()
+    if (runningCheck) runningCheck.forRequest = true
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
         await Promise.race([
-            joined ? joined.done : checkForUpdates(),
+            done,
             new Promise<void>(resolve => {
                 timer = setTimeout(resolve, timeoutMs)
             })
@@ -278,6 +288,16 @@ export function updaterBusy(): boolean {
 const sameRelease = (left: MacRelease | null, right: MacRelease): boolean =>
     left?.version === right.version && left.url === right.url && left.sha512 === right.sha512
 
+/** True when `release`, once downloaded, is no longer on its way to being ready. */
+export function downloadLost(release: MacRelease): boolean {
+    return (
+        cacheChecks === 0 &&
+        !macDownloading &&
+        !macInstalling &&
+        !sameRelease(readyRelease, release)
+    )
+}
+
 /** Downloads `release` unless it is already on disk. True once it is ready to install. */
 export async function downloadRemoteRelease(
     release: MacRelease,
@@ -285,10 +305,13 @@ export async function downloadRemoteRelease(
 ): Promise<boolean> {
     // A cache check still running could offer, or delete, the file.
     await macCacheCheck
+    await macDownload
     if (sameRelease(readyRelease, release)) return true
     if (macDownloading || macInstalling || !sameRelease(macRelease, release)) return false
     const cached = await verifiedCachedDmg(release, getMacUpdatesDir(app.getPath('userData')))
-    if (signal.aborted || macDownloading || macInstalling) return false
+    // The feed can move on while the file is verified.
+    if (signal.aborted || macDownloading || macInstalling || !sameRelease(macRelease, release))
+        return false
     if (cached) {
         macGeneration++
         markDownloaded(release)
@@ -296,7 +319,8 @@ export async function downloadRemoteRelease(
     }
     activeUpdateOperation = 'download'
     setStatus({ phase: 'downloading', downloadPercent: null, error: null })
-    await downloadMac(signal)
+    macDownload = downloadMac(signal)
+    await macDownload
     return sameRelease(readyRelease, release)
 }
 
@@ -311,6 +335,12 @@ export async function installRemoteRelease(
 
 export function holdRemoteRequest(hold: RemoteHold | null): void {
     remoteHold = hold
+}
+
+/** A check made for a remote request leaves a ready download ready. */
+function failCheck<T>(err: T): void {
+    if (runningCheck?.forRequest && readyRelease) failUpdate(err, 'check', 'downloaded')
+    else failUpdate(err, 'check')
 }
 
 function failUpdate<T>(
@@ -513,7 +543,8 @@ export function initializeUpdater(): void {
         if (ignoreCheckEvent()) return
         macGeneration++
         const operation = activeUpdateOperation ?? 'check'
-        failUpdate(err, operation)
+        if (operation === 'check') failCheck(err)
+        else failUpdate(err, operation)
     })
 
     scheduleStartupUpdateCheck()
@@ -532,14 +563,15 @@ export async function checkForUpdates(): Promise<void> {
         done: new Promise<void>(resolve => {
             finished = resolve
         }),
-        feedCountBefore: feedCount
+        feedCountBefore: feedCount,
+        forRequest: false
     }
     activeUpdateOperation = 'check'
     try {
         await autoUpdater.checkForUpdates()
         if (!ignoreCheckEvent()) activeUpdateOperation = null
     } catch (err) {
-        if (!ignoreCheckEvent()) failUpdate(err, 'check')
+        if (!ignoreCheckEvent()) failCheck(err)
     } finally {
         macCheck = null
         runningCheck = null
@@ -561,7 +593,8 @@ export async function downloadUpdate(): Promise<void> {
     // feedback before electron-updater's first download-progress event.
     setStatus({ phase: 'downloading', downloadPercent: null, error: null })
     if (process.platform === 'darwin') {
-        await downloadMac()
+        macDownload = downloadMac()
+        await macDownload
         return
     }
     try {

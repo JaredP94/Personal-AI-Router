@@ -13,6 +13,7 @@ import { getModularSupervisor } from '@/electron/service-bridge/modular-supervis
 import {
     checkForUpdates,
     currentRelease,
+    downloadLost,
     downloadRemoteRelease,
     downloadUpdate,
     freshLatestVersion,
@@ -50,7 +51,8 @@ const mocks = vi.hoisted(() => ({
     markerMatches: vi.fn(() => false),
     warn: vi.fn(),
     updaterWarn: vi.fn(),
-    showOverviewMessage: vi.fn()
+    showOverviewMessage: vi.fn(),
+    verified: vi.fn<() => Promise<string | null>>()
 }))
 const updaterEvents = mocks.createEmitter()
 
@@ -106,7 +108,7 @@ vi.mock('@/electron/updater/mac-download', () => ({
     downloadMacRelease: mocks.download,
     getMacUpdatesDir: vi.fn(),
     macReleaseFrom: (info: { version: string }) => info,
-    verifiedCachedDmg: vi.fn()
+    verifiedCachedDmg: mocks.verified
 }))
 vi.mock('@/electron/updater/pending-update-store', () => ({
     readPendingUpdateVersion: () => null,
@@ -259,6 +261,7 @@ beforeEach(async () => {
     mocks.install.mockReset().mockResolvedValue(undefined)
     mocks.readRecord.mockReset().mockReturnValue(null)
     mocks.markerMatches.mockReset().mockReturnValue(false)
+    mocks.verified.mockReset().mockResolvedValue(null)
     sendInfo = () => Promise.resolve({ ok: true })
     prepareShutdown = () => Promise.resolve(null)
     state.handleNotification({ source: 'broker', method: 'discovery:nodes-changed', params: [] })
@@ -406,12 +409,12 @@ it.each(['undone', 'aborted', 'needs-attention'])(
         mocks.readRecord.mockReturnValue(usableRecord(step))
         initializeUpdater()
         ready()
+        await drain()
         expect(appCalls[0]?.params).toEqual({
             version: VERSION,
             latestVersion: VERSION,
             updateStep: 'failed'
         })
-        await drain()
     }
 )
 
@@ -454,12 +457,11 @@ it('publishes a later terminal outcome even when its notice is acknowledged', as
     })
 })
 
-it('sends before discovery startup, and sends exactly once for 100 progress events', async () => {
+it('sends once connected, and sends exactly once for 100 progress events', async () => {
     const broker = ready()
     await drain()
     expect(calls).toContain('discovery:subscribe')
     expect(calls).toContain('app:set-info')
-    expect(calls.indexOf('app:set-info')).toBeLessThan(calls.indexOf('discovery:subscribe'))
     available()
     await drain()
     appCalls.length = 0
@@ -485,6 +487,7 @@ it('coalesces in-flight changes and sends the newest record after the reply', as
     const pending = deferred()
     sendInfo = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({ ok: true })
     const broker = ready()
+    await drain()
     available()
     available(LATER)
     await drain()
@@ -500,6 +503,7 @@ it('does not resend equal values when an in-flight change is superseded', async 
     const pending = deferred()
     sendInfo = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({ ok: true })
     ready()
+    await drain()
     available()
     emit('update-not-available', { version: VERSION })
     pending.resolve({ ok: true })
@@ -515,6 +519,7 @@ it('resends the last accepted value if a different in-flight write has an uncert
         .mockReturnValueOnce(pending.promise)
         .mockResolvedValue({ ok: true })
     const broker = ready()
+    await drain()
     await drain()
     available()
     emit('update-not-available', { version: VERSION })
@@ -704,7 +709,7 @@ it('retires the subscriber and peer record when startup fails after the broker c
     expect(state.getNodesInitial().nodes[peerNode.hostUuid].app).toBeUndefined()
     available()
     await drain()
-    expect(appCalls).toHaveLength(1)
+    expect(appCalls).toHaveLength(0)
     expect(JsonRpcSubprocess.prototype.stop).toHaveBeenCalledTimes(1)
     const second = ready()
     await drain()
@@ -868,7 +873,8 @@ it.each([
     { step: 'prepared', target: NEXT, expected: 'installing' },
     { step: 'undone', target: NEXT, expected: 'failed' },
     { step: 'undone', target: VERSION, expected: 'failed' },
-    { step: 'confirmed', target: VERSION, expected: undefined }
+    { step: 'confirmed', target: VERSION, expected: undefined },
+    { step: 'undone', target: '0.0.0', expected: undefined }
 ])(
     'after a restart reports a requested $step update to $target as $expected',
     ({ step, target, expected }) => {
@@ -1004,4 +1010,131 @@ it('has no value, and takes no requests, while the setting cannot be read', asyn
     readable = true
     await expect(supervisor.remoteUpdatesSetting()).resolves.toBe(true)
     expect(appInfo.currentAppInfo().remoteUpdates).toBe(true)
+})
+
+it('publishes the app record only once the saved setting has been read', async () => {
+    setInstalledMac()
+    const read = deferred()
+    brokerSettings(() => read.promise)
+    ready()
+    await drain()
+    expect(calls).toContain('discovery:subscribe')
+    expect(calls).not.toContain('app:set-info')
+    read.resolve({ value: true })
+    await drain()
+    const sent = vi
+        .mocked(JsonRpcSubprocess.prototype.call)
+        .mock.calls.filter(call => call[0] === 'app:set-info')
+    expect(sent).toHaveLength(1)
+    expect(JSON.stringify(sent[0]?.[1])).toContain('"remoteUpdates":true')
+})
+
+it('publishes the app record when the saved setting cannot be read', async () => {
+    setInstalledMac()
+    brokerSettings(async () => {
+        throw new Error('no settings worker')
+    })
+    ready()
+    await drain()
+    expect(calls.filter(rpc => rpc === 'app:set-info')).toHaveLength(1)
+})
+
+it('keeps the latest save when an earlier one fails after it', async () => {
+    setInstalledMac()
+    const first = deferred()
+    let saves = 0
+    brokerSettings(async rpc => {
+        if (rpc !== 'settings/set-remote-app-updates') throw new Error('no settings worker')
+        return ++saves === 1 ? first.promise : { ok: true }
+    })
+    ready()
+    await drain()
+    const older = supervisor.setRemoteUpdatesSetting(false)
+    await expect(supervisor.setRemoteUpdatesSetting(true)).resolves.toBe(true)
+    first.reject(new Error('timed out'))
+    await expect(older).resolves.toBe(true)
+    expect(appInfo.currentAppInfo().remoteUpdates).toBe(true)
+})
+
+function macReleaseOnOffer(version: string) {
+    setPlatform('darwin')
+    available(version)
+    const release = currentRelease()
+    if (!release) throw new Error('Missing release fixture')
+    return release
+}
+
+const anySignal = () => new AbortController().signal
+
+it.each([
+    { found: null, lost: true },
+    { found: '/cached.dmg', lost: false }
+])(
+    'calls a download lost only once the cache check has finished without it',
+    async ({ found, lost }) => {
+        const release = macReleaseOnOffer(NEXT)
+        await downloadRemoteRelease(release, anySignal())
+        const verify = deferred<string | null>()
+        mocks.verified.mockReturnValueOnce(verify.promise)
+        available(NEXT)
+        await drain()
+        expect(downloadLost(release)).toBe(false)
+        verify.resolve(found)
+        await drain()
+        expect(downloadLost(release)).toBe(lost)
+    }
+)
+
+it('waits for a download this computer started before answering', async () => {
+    const release = macReleaseOnOffer(LATER)
+    const held = deferred<void>()
+    mocks.download.mockReturnValueOnce(held.promise)
+    const local = downloadUpdate()
+    await drain()
+    const remote = downloadRemoteRelease(release, anySignal())
+    let answered = false
+    void remote.then(() => (answered = true))
+    await drain()
+    expect(answered).toBe(false)
+    held.resolve()
+    await local
+    await expect(remote).resolves.toBe(true)
+})
+
+it.each([
+    { event: 'a newer release', overtake: () => available(LATER) },
+    { event: 'no release', overtake: () => emit('update-not-available', { version: VERSION }) }
+])(
+    'downloads nothing when $event arrives while the cached file is verified',
+    async ({ overtake }) => {
+        const release = macReleaseOnOffer(NEXT)
+        const verify = deferred<string | null>()
+        mocks.verified.mockReturnValueOnce(verify.promise)
+        const result = downloadRemoteRelease(release, anySignal())
+        await drain()
+        overtake()
+        verify.resolve(null)
+        await expect(result).resolves.toBe(false)
+        expect(mocks.download).not.toHaveBeenCalled()
+        expect(getUpdateStatus().phase).not.toBe('downloading')
+    }
+)
+
+it('keeps a download ready when the check for a request fails', async () => {
+    const release = macReleaseOnOffer(NEXT)
+    await downloadRemoteRelease(release, anySignal())
+    const offline = async () => {
+        emit('checking-for-update')
+        emit('error', new Error('offline'))
+        throw new Error('offline')
+    }
+    mocks.check.mockImplementationOnce(offline)
+    await expect(freshLatestVersion(1000)).resolves.toBeNull()
+    expect(getUpdateStatus().phase).toBe('downloaded')
+    mocks.install.mockRejectedValueOnce(new MacInstallDeclined())
+    await quitAndInstallUpdate()
+    expect(mocks.install).toHaveBeenCalledTimes(1)
+    mocks.check.mockImplementationOnce(offline)
+    await checkForUpdates()
+    expect(getUpdateStatus().phase).toBe('error')
 })

@@ -11,7 +11,7 @@ export function isAppVersion(version: string): boolean {
 }
 
 export function isRequestId(id: string): boolean {
-    return /^[0-9a-f]{32}$(?!\s)/.test(id)
+    return /^[0-9a-f]{32}$/.test(id)
 }
 
 /** Compare canonical versions without losing precision on long components. */

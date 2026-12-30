@@ -5,6 +5,7 @@ import { expect, it } from 'vitest'
 import type { NodeAppInfo } from '@/shared/types/app-info'
 import {
     appVersionState,
+    isRequestId,
     sameAppInfo,
     type AppVersionState
 } from '@/shared/utils/app-version-state'
@@ -138,4 +139,11 @@ it.each<{ field: string; change: Partial<NodeAppInfo> }>([
     const record: NodeAppInfo = { version: '1.4.0', updateStep: 'failed' }
     expect(sameAppInfo(record, { ...record })).toBe(true)
     expect(sameAppInfo(record, { ...record, ...change })).toBe(false)
+})
+
+it('accepts only a 32-digit lowercase hex request id', () => {
+    const id = '0123456789abcdef'.repeat(2)
+    expect(isRequestId(id)).toBe(true)
+    for (const bad of [`${id}\n`, `\n${id}`, id.toUpperCase(), id.slice(1), `${id}0`])
+        expect(isRequestId(bad)).toBe(false)
 })

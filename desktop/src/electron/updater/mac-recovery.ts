@@ -8,7 +8,7 @@ import { app } from 'electron'
 import log from 'electron-log'
 import { overviewHasMounted, showOverviewMessage } from '@/electron/window'
 import { workersReady } from '@/electron/updater/mac-install'
-import { reportMacUpdateEnd } from '@/electron/updater/app-info'
+import { reportMacUpdateEnd, reportMacUpdateGaveUp } from '@/electron/updater/app-info'
 import {
     type MacUpdateRecord,
     INSTALLED_APP,
@@ -259,7 +259,10 @@ export function reportUpdateOutcome(): void {
                 false
             )
         } else {
-            if (record && (attention.has(key) || remaining <= 0)) notify(NEEDS_ATTENTION, true)
+            if (attention.has(key) || remaining <= 0) {
+                reportMacUpdateGaveUp(id, request?.requestId)
+                if (record) notify(NEEDS_ATTENTION, true)
+            }
             if (remaining > 0) {
                 setTimeout(() => follow(readRecord(dir)), Math.min(1_000, remaining)).unref()
             } else {

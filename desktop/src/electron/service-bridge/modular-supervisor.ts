@@ -1264,8 +1264,11 @@ class ModularSupervisor {
             if (revision === this.remoteUpdatesRevision) this.applyRemoteUpdates(value)
         } catch {
             log.warn({ sublevel: 'broker', message: 'Could not save the remote updates setting' })
-            this.applyRemoteUpdates(null)
-            await this.readRemoteUpdatesSetting()
+            // A newer save has the last word.
+            if (revision === this.remoteUpdatesRevision) {
+                this.applyRemoteUpdates(null)
+                await this.readRemoteUpdatesSetting()
+            }
         }
         return this.remoteUpdatesValue
     }
@@ -1362,8 +1365,12 @@ class ModularSupervisor {
     }
 
     private async onBrokerReady(): Promise<void> {
-        void this.readRemoteUpdatesSetting()
-        this.startAppInfoPublisher()
+        // The first app record must already say whether this Mac takes requests.
+        const broker = this.processes.get('broker')
+        void this.readRemoteUpdatesSetting().then(() => {
+            if (this.processes.get('broker') === broker && this.brokerReady)
+                this.startAppInfoPublisher()
+        })
         const subscribe = async (method: string, label: string): Promise<void> => {
             try {
                 await this.callProcess('broker', method)

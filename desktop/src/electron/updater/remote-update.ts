@@ -8,6 +8,7 @@ import { getModularSupervisor } from '@/electron/service-bridge/modular-supervis
 import {
     type InstallResult,
     currentRelease,
+    downloadLost,
     downloadRemoteRelease,
     freshLatestVersion,
     holdRemoteRequest,
@@ -110,6 +111,8 @@ export async function handleRemoteUpdateRequest(request: RemoteUpdateRequest): P
     log.info(
         `[updater] Remote update ${request.requestId} to ${isAppVersion(request.version) ? request.version : '?'}: ${refusal ?? 'accepted'}`
     )
+    // Held before the reply, which can take seconds: a local install must see it.
+    if (!refusal && attempt === mine) hold(mine)
     try {
         await getModularSupervisor().replyToUpdateRequest({
             requestId: request.requestId,
@@ -118,10 +121,10 @@ export async function handleRemoteUpdateRequest(request: RemoteUpdateRequest): P
         })
     } catch {
         log.warn(`[updater] Could not answer remote update ${request.requestId}`)
-        if (attempt === mine) attempt = null
+        if (attempt === mine && !mine.committed) close(mine)
         return
     }
-    if (!refusal && attempt === mine) void run(mine)
+    if (!refusal && attempt === mine && !mine.committed) void run(mine)
 }
 
 /** Claims `attempt` for `mine` when nothing else stands in the way. */
@@ -158,11 +161,6 @@ async function run(mine: Attempt): Promise<void> {
     const { release, requestId, requestedBy } = mine
     if (!release) return
     try {
-        holdRemoteRequest({
-            requestId,
-            requestedBy,
-            onLocalInstall: result => takeOver(mine, result)
-        })
         report(mine, 'downloading')
         if (requestedBy) {
             showOverviewMessage({
@@ -184,6 +182,14 @@ async function run(mine: Attempt): Promise<void> {
     } catch {
         fail(mine)
     }
+}
+
+function hold(mine: Attempt): void {
+    holdRemoteRequest({
+        requestId: mine.requestId,
+        requestedBy: mine.requestedBy,
+        onLocalInstall: result => takeOver(mine, result)
+    })
 }
 
 /** Asks the gate every two seconds, from the acceptance to the handoff. */
@@ -216,6 +222,10 @@ function evaluate(mine: Attempt): void {
         return
     }
     if (readyAt === null) return
+    if (downloadLost(release)) {
+        fail(mine)
+        return
+    }
     const now = performance.now()
     if (idleSince !== null && now - idleSince >= IDLE_MS) void install(mine, release)
     else if (now - readyAt >= WAIT_MS) fail(mine, 'busy')
@@ -238,7 +248,6 @@ async function install(mine: Attempt, release: MacRelease): Promise<void> {
     if (mine.ended) return
     if (result === 'failed') fail(mine)
     else if (result === 'declined' && !mine.committed) {
-        mine.idleSince = null
         report(mine, 'waiting')
     }
 }
@@ -255,6 +264,8 @@ async function mayContinue(mine: Attempt): Promise<boolean> {
         mine.idleSince = null
         return false
     }
+    // Staging takes a while: a job since then restarted the idle period.
+    if (mine.idleSince === null || performance.now() - mine.idleSince < IDLE_MS) return false
     commit(mine)
     return true
 }
