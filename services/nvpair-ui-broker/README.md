@@ -353,6 +353,21 @@ Emitted once on startup, after the scanner (and, when available, node-info and o
 {"jsonrpc":"2.0","method":"app:ready","params":{"version":"0.5.0"}}
 ```
 
+#### `app:update-requested`
+
+Asks the desktop app whether it can update itself now. It follows a request from
+a paired node (engine-manager's `/v1/app-update`), and only when the
+remote-app-updates permission is on and the desktop has sent `app:set-info`.
+Answer with `app:update-reply`.
+
+```json
+{"jsonrpc":"2.0","method":"app:update-requested","params":{"requestId":"0123456789abcdef0123456789abcdef","version":"1.5.0","requestedBy":"studio","local":false}}
+```
+
+`requestedBy` is this node's discovery name for the asking node, or `""` if it
+has none. `local` is true when this computer asked itself, which needs no
+permission.
+
 #### `discovery:nodes-changed`
 
 **Opt-in.** Only delivered to a peer that has called `discovery:subscribe`; until then (and after `discovery:unsubscribe`) the stream is silent. Once subscribed, it's fired every time the discovery store mutates — that is, whenever the daemon reports a `discovery:node-discovered`, `discovery:node-updated`, or `discovery:node-removed` (or a manual node changes). The payload is the full current snapshot as a **bare array** of `AvailableNode` objects (same shape as the array element in `discovery:get-nodes`), sorted by `id`.
@@ -537,6 +552,33 @@ changes to a running node-info as `peerMetadata.app` and replays the current
 record when node-info starts. Repeating the same record sends nothing. Only
 requests with a matching client pin and an unchanged active peer admission
 binding receive it; the record does not affect trust or routing.
+
+#### `app:update-reply`
+
+Takes `{requestId, accepted, reason?}` and always returns `{"ok": true}` for a
+well-formed request ID; a reply to no open question is ignored. Malformed params
+return `-32602`. `reason` explains a refusal: `disabled`, `already-current`,
+`not-latest`, `undone-before`, `updating`, `unsupported`, `check-failed` or
+`unavailable`.
+
+The broker waits 20 s for the reply, then answers `unavailable`; the whole
+question is bounded at 25 s. Only one question is open at a time, and another
+request ID meanwhile is refused with `updating`. A repeat of the same request ID
+gets the same answer without asking again, for the last 8 decided requests. A
+repeat with a different version or caller is refused. An acceptance is refused
+with `disabled` if the asking node was unpaired while the desktop was deciding.
+
+#### `app:get-update-gate`
+
+Takes `{requestId}` and returns `{allowed, busy}`. The desktop calls it before
+it hands over to the installer.
+
+- `allowed` is true only for the most recently accepted request, while the asking
+  node is still paired and the permission is on. A setting that can't be read
+  counts as off. A broker restart forgets the request, so it is no longer allowed.
+- `busy` reports work a restart would interrupt: jobs this node runs or sent
+  elsewhere, engine setting changes, engine installs and model downloads. If
+  engine-manager can't say, the node counts as busy.
 
 #### `broker:resync`
 

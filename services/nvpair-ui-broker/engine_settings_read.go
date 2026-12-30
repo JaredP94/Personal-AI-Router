@@ -10,6 +10,7 @@ import (
 	"time"
 
 	settings "nvpair-shared/enginesettings"
+	"nvpair-shared/noderec"
 )
 
 // handleEngineSettingsRead demultiplexes the live bind-permission read and
@@ -35,6 +36,8 @@ func (b *Broker) handleEngineSettingsReadFrom(worker *rpcWorker, raw json.RawMes
 	budget := settings.RelayBudget
 	if relay.Method == "settings/get-engine-allow-lan-bind" {
 		budget = 2 * time.Second
+	} else if relay.Method == settings.UpdateAppMethod {
+		budget = settings.AppUpdateRelayBudget
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	b.settingsRelayMu.Lock()
@@ -65,6 +68,13 @@ func (b *Broker) handleEngineSettingsReadFrom(worker *rpcWorker, raw json.RawMes
 					err = fmt.Errorf("node-settings read rejected")
 				}
 			}
+		} else if relay.Method == settings.UpdateAppMethod {
+			// Only a peer asks this way; an empty caller would mean this Mac.
+			answer := noderec.NewAppUpdateAnswer(false, noderec.AppUpdateDisabled)
+			if relay.Caller != "" {
+				answer = noderec.NewAppUpdateAnswer(b.requestAppUpdate(ctx, relay.Request.RequestID, relay.Version, relay.Caller))
+			}
+			result = answer
 		} else if relay.Method == "prepare-start" {
 			result, err = b.prepareEngineStart(ctx, relay.Request.Engine, relay.Request.RequestID)
 		} else if relay.Method == "authorize-start" {

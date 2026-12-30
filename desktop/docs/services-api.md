@@ -13,7 +13,7 @@
 ## Drift summary
 
 ### Notifications emitted but NOT consumed by the bridge
-- none ✅
+- ❌ nvpair-ui-broker → app:update-requested
 
 ### Requests the backend handles but the bridge never calls (unused capability)
 - ⚠️ llamacpp-proxy → node/selected
@@ -28,6 +28,7 @@
 - ⚠️ nvpair-engine-manager → engine:configured-ports
 - ⚠️ nvpair-engine-manager → engine:describe
 - ⚠️ nvpair-engine-manager → engine:errors
+- ⚠️ nvpair-engine-manager → engine:get-activity
 - ⚠️ nvpair-engine-manager → engine:get-launch
 - ⚠️ nvpair-engine-manager → engine:logs
 - ⚠️ nvpair-engine-manager → engine:preview-launch
@@ -37,6 +38,7 @@
 - ⚠️ nvpair-engine-manager → engine:remote-get-settings
 - ⚠️ nvpair-engine-manager → engine:remote-preview-load-profile
 - ⚠️ nvpair-engine-manager → engine:remote-preview-settings
+- ⚠️ nvpair-engine-manager → engine:remote-update-app
 - ⚠️ nvpair-engine-manager → engine:restart
 - ⚠️ nvpair-engine-manager → engine:saved-port
 - ⚠️ nvpair-engine-manager → internal:cancel-set-port
@@ -57,6 +59,8 @@
 - ⚠️ nvpair-node-settings → settings/set-engine-allow-lan-bind
 - ⚠️ nvpair-node-settings → settings/set-force-ports
 - ⚠️ nvpair-node-settings → settings/set-remote-app-updates
+- ⚠️ nvpair-ui-broker → app:get-update-gate
+- ⚠️ nvpair-ui-broker → app:update-reply
 - ⚠️ nvpair-ui-broker → discovery:unsubscribe
 - ⚠️ nvpair-ui-broker → engine:unsubscribe
 - ⚠️ nvpair-ui-broker → metrics:unsubscribe
@@ -182,6 +186,7 @@ _No JSON-RPC methods detected (HTTP-only binary, or source not present)._
 | `engine:configured-ports` | request (we call) | ⚠️ not called |
 | `engine:describe` | request (we call) | ⚠️ not called |
 | `engine:errors` | request (we call) | ⚠️ not called |
+| `engine:get-activity` | request (we call) | ⚠️ not called |
 | `engine:get-installed` | request (we call) | ✅ yes |
 | `engine:get-launch` | request (we call) | ⚠️ not called |
 | `engine:get-load-profile` | request (we call) | ✅ yes |
@@ -211,6 +216,7 @@ _No JSON-RPC methods detected (HTTP-only binary, or source not present)._
 | `engine:remote-start` | request (we call) | ✅ yes |
 | `engine:remote-stop` | request (we call) | ✅ yes |
 | `engine:remote-unload-model` | request (we call) | ✅ yes |
+| `engine:remote-update-app` | request (we call) | ⚠️ not called |
 | `engine:repair` | request (we call) | ✅ yes |
 | `engine:reset-intent` | request (we call) | ✅ yes |
 | `engine:restart` | request (we call) | ⚠️ not called |
@@ -397,6 +403,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | Method | Direction | In bridge? |
 |---|---|---|
 | `app:ready` | notification (we consume) | ✅ yes |
+| `app:update-requested` | notification (we consume) | ❌ **MISSING** |
 | `broker:engine-updates-changed` | notification (we consume) | ✅ yes |
 | `broker:engine-updates-source` | notification (we consume) | ✅ yes |
 | `broker:epoch` | notification (we consume) | ✅ yes |
@@ -415,7 +422,9 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `workers:update` | notification (we consume) | ✅ yes |
 | `workloads:progress` | notification (we consume) | ✅ yes |
 | `workloads:upsert` | notification (we consume) | ✅ yes |
+| `app:get-update-gate` | request (we call) | ⚠️ not called |
 | `app:set-info` | request (we call) | ✅ yes |
+| `app:update-reply` | request (we call) | ⚠️ not called |
 | `broker:inspect-engine-updates` | request (we call) | ✅ yes |
 | `broker:resync` | request (we call) | ✅ yes |
 | `connection/cluster-auto-sync` | request (we call) | ➖ ignored |

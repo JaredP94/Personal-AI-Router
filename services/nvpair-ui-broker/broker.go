@@ -217,6 +217,7 @@ type Broker struct {
 	testBeforeBackendPush     func(healthy bool) // test barrier between a push decision and the push
 	testBeforeManagedHandoff  func(string)       // test barrier before acquiring the port operation
 	settingsJournalHook       atomic.Pointer[settingsJournalHook]
+	appUpdates                appUpdates
 	settingsRelayMu           sync.Mutex
 	settingsCancels           map[string]context.CancelFunc
 	activeSettings            map[string]activeSettingsOperation
@@ -3410,6 +3411,10 @@ func (b *Broker) handleMessage(msg *Message) {
 	switch msg.Method {
 	case "app:set-info":
 		b.handleSetAppInfo(msg)
+	case "app:update-reply":
+		b.handleAppUpdateReply(msg)
+	case "app:get-update-gate":
+		go b.handleGetUpdateGate(msg)
 	case "workers:get-status":
 		_ = b.codec.Respond(msg.ID, b.workerSnapshot())
 	case "workers:restart":
