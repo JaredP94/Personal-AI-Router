@@ -407,7 +407,7 @@ func (s *discoveryStore) Snapshot() []AvailableNode {
 	return s.snapshotAvailable(nil)
 }
 
-func (s *discoveryStore) snapshotAvailable(allowApp func(*EnrichedNode) bool) []AvailableNode {
+func (s *discoveryStore) snapshotAvailable(currentAppSource func(*EnrichedNode) bool) []AvailableNode {
 	s.mu.RLock()
 	records := make([]storedNode, 0, len(s.nodes))
 	for _, sn := range s.nodes {
@@ -418,8 +418,12 @@ func (s *discoveryStore) snapshotAvailable(allowApp func(*EnrichedNode) bool) []
 	out := make([]AvailableNode, 0, len(records))
 	for _, sn := range records {
 		node := sn.toAvailable()
-		if node.App != nil && allowApp != nil && !allowApp(sn.chosen()) {
-			node.App = nil
+		if currentAppSource != nil {
+			if currentAppSource(sn.chosen()) {
+				node.AppUnreported = node.App == nil
+			} else {
+				node.App = nil
+			}
 		}
 		out = append(out, node)
 	}
@@ -429,7 +433,8 @@ func (s *discoveryStore) snapshotAvailable(allowApp func(*EnrichedNode) bool) []
 
 // desktopNodes is the shared get/notify projection. A cached verified label is
 // not proof that the chosen source is still authorized. Check after taking
-// the store snapshot and never borrow App from the other source.
+// the store snapshot and never borrow App from the other source. Only a
+// currently authorized remote source can report that its App record is missing.
 func (b *Broker) desktopNodes() []AvailableNode {
 	return b.store.snapshotAvailable(func(n *EnrichedNode) bool {
 		return n.HostUUID != "" && n.HostUUID != b.nodeID && n.IdentityVerification == "verified" &&

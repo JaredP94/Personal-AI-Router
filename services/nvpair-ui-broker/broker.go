@@ -145,6 +145,8 @@ type AvailableNode struct {
 	EngineNative *enginenative.Stats `json:"engineNative,omitempty"`
 	// App reports the verified peer's desktop version and update state. It is display only.
 	App *noderec.AppInfo `json:"app,omitempty"`
+	// AppUnreported is set only for a currently authorized remote peer without App.
+	AppUnreported bool `json:"appUnreported,omitempty"`
 }
 
 // GetNodesResult is the response to "discovery:get-nodes". Wrapped in an
