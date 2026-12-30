@@ -707,6 +707,51 @@ func TestProbeNodeNoUpdateWhenStable(t *testing.T) {
 	assertNoCaptureMethod(t, rw, "node/updated")
 }
 
+func TestProbeCarriesAppInfo(t *testing.T) {
+	m, rw, rt := newTestManager(t)
+	peer := newInventoryPeer(t, m, rt, "node.local", "node-uuid")
+	entry := peer.track(m, "lab")
+	probe := func(app *noderec.AppInfo) {
+		info := sampleInfo()
+		info.PeerMetadata = &noderec.PeerMetadataParams{HostUUID: peer.principal, Name: "lab", App: app,
+			Services: map[noderec.ServiceKey]int{noderec.ServiceNodeInfo: entry.TLSPort, noderec.ServiceEngineManager: entry.TLSPort, noderec.ServiceOllama: 11434}}
+		configureHealthyNode(rt, "node.local", []string{"m"}, info)
+		m.probeNode(entry)
+	}
+	check := func(want *noderec.AppInfo) {
+		t.Helper()
+		status := decodeParams[ManualNodeStatus](t, readCaptureUntil(t, rw, methodIs("node/updated")))
+		if !status.NodeInfoUp || status.IdentityVerification != "verified" || status.PeerMetadata == nil || !status.OllamaUp {
+			t.Fatalf("expected verified inventory and engine, got %+v", status)
+		}
+		got := status.PeerMetadata.App
+		if (got == nil) != (want == nil) || (want != nil && *got != *want) {
+			t.Fatalf("app = %+v, want %+v", got, want)
+		}
+	}
+	app := noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "downloading"}
+	probe(&app)
+	check(&app)
+	app.UpdateStep = "installing"
+	probe(&app)
+	check(&app)
+	probe(&app)
+	assertNoCaptureMethod(t, rw, "node/updated")
+	probe(nil)
+	check(nil)
+	probe(&app)
+	check(&app)
+
+	rt.set(http.MethodGet, "node.local:14318", "/v1/node-info", func(*http.Request) (*http.Response, error) {
+		return httpJSON(http.StatusServiceUnavailable, "{}")
+	})
+	m.probeNode(entry)
+	status := decodeParams[ManualNodeStatus](t, readCaptureUntil(t, rw, methodIs("node/updated")))
+	if status.NodeInfoUp || status.PeerMetadata != nil || status.IdentityVerification != "unverified" {
+		t.Fatalf("failed probe retained verified metadata: %+v", status)
+	}
+}
+
 func TestProbePublishesVerifiedPortChanges(t *testing.T) {
 	m, rw, rt := newTestManager(t)
 	peer := newInventoryPeer(t, m, rt, "node.local", "node-uuid")

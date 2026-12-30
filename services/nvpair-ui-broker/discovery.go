@@ -91,6 +91,7 @@ type EnrichedNode struct {
 	// never merged into them. Absent means the engine reported no view: it
 	// publishes no admin API, or it could not be reached.
 	EngineNative *enginenative.Stats `json:"engineNative,omitempty"`
+	App          *noderec.AppInfo    `json:"app,omitempty"`
 }
 
 // directoryToEnriched projects the promoted daemon's DirectoryNode onto the
@@ -129,6 +130,7 @@ func directoryToEnriched(n noderec.DirectoryNode) EnrichedNode {
 		IdentityVerification:   n.IdentityVerification,
 		ClusterUUID:            n.ClusterUUID,
 		Clustered:              n.Clustered(),
+		App:                    n.App,
 		Models:                 n.Models,
 		ModelsByEngine:         n.ModelsByEngine,
 		LoadedByEngine:         n.LoadedByEngine,
@@ -376,7 +378,15 @@ func enrichedNodeEqual(a, b EnrichedNode) bool {
 	if !enginenative.SameView(a.EngineNative, b.EngineNative) {
 		return false
 	}
-	return true
+	return reflect.DeepEqual(a.App, b.App)
+}
+
+func enrichedAppOnlyChange(a, b EnrichedNode) bool {
+	if reflect.DeepEqual(a.App, b.App) {
+		return false
+	}
+	a.App, b.App = nil, nil
+	return enrichedNodeEqual(a, b)
 }
 
 // Snapshot returns the narrow wire-format view used by
@@ -432,6 +442,7 @@ func (sn storedNode) toAvailable() AvailableNode {
 		LastSeen:               sn.lastSeen.Unix(),
 		Trusted:                n.Trusted,
 		Clustered:              n.Clustered,
+		App:                    n.App,
 		Models:                 n.Models,
 		ModelsByEngine:         n.ModelsByEngine,
 		LoadedByEngine:         n.LoadedByEngine,
@@ -701,6 +712,28 @@ func (s *scannerProcess) pushUnregister(svc noderec.ServiceKey) {
 	}
 }
 
+// decodeScannerNode keeps an ill-typed display field from invalidating the
+// worker's core inventory. Authorization and value validation follow decoding.
+func decodeScannerNode(params json.RawMessage) (noderec.DirectoryNode, error) {
+	var wire struct {
+		Node struct {
+			noderec.DirectoryNode
+			App json.RawMessage `json:"app"`
+		} `json:"node"`
+	}
+	if err := json.Unmarshal(params, &wire); err != nil {
+		return noderec.DirectoryNode{}, err
+	}
+	node := wire.Node.DirectoryNode
+	if len(wire.Node.App) > 0 {
+		var app noderec.AppInfo
+		if json.Unmarshal(wire.Node.App, &app) == nil {
+			node.App = &app
+		}
+	}
+	return node, nil
+}
+
 // handleNotify routes the scanner's notifications, running on the peer's
 // read-pump goroutine. Post-cutover the scanner speaks only the promoted
 // daemon's discovery:node-* stream (the legacy node/* stream is gone); those
@@ -715,46 +748,57 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 	}
 	switch method {
 	case noderec.NotifyNodeDiscovered, noderec.NotifyNodeUpdated, noderec.NotifyNodeRemoved:
-		var ev noderec.NodeEvent
-		if err := json.Unmarshal(params, &ev); err != nil {
+		node, err := decodeScannerNode(params)
+		if err != nil {
 			slog.Warn("daemon emitted invalid node event", "method", method, "err", err)
 			return
 		}
-		if s.authorize != nil && !s.authorize(ev.Node) {
+		authorized := s.authorize != nil && s.authorize(node)
+		if s.authorize != nil && !authorized {
 			if s.store != nil {
 				s.store.mu.RLock()
-				prior := s.store.nodes[ev.Node.RecordKey()].scanner
+				prior := s.store.nodes[node.RecordKey()].scanner
 				s.store.mu.RUnlock()
 				if prior != nil && s.authorize(noderec.DirectoryNode{HostUUID: prior.HostUUID, ClusterUUID: prior.ClusterUUID, Trusted: prior.Trusted, PeerRecordID: prior.PeerRecordID, IdentityVerification: prior.IdentityVerification}) {
 					return
 				}
 			}
-			ev.Node.Trusted = false
+			node.Trusted = false
 			if method != noderec.NotifyNodeRemoved {
-				ev.Node.PeerRecordID = noderec.PreviewRecordID(ev.Node.Name, ev.Node.HostUUID)
-				ev.Node.IdentityVerification = "unverified"
+				node.PeerRecordID = noderec.PreviewRecordID(node.Name, node.HostUUID)
+				node.IdentityVerification = "unverified"
 			}
-			ev.Node.Models, ev.Node.ModelsByEngine, ev.Node.LoadedByEngine = nil, nil, nil
-			ev.Node.DownloadedByEngine = nil
-			ev.Node.DownloadErrorsByEngine = nil
-			ev.Node.EngineNative = nil
+			node.Models, node.ModelsByEngine, node.LoadedByEngine = nil, nil, nil
+			node.DownloadedByEngine = nil
+			node.DownloadErrorsByEngine = nil
+			node.EngineNative = nil
 		}
-		if s.store != nil && method != noderec.NotifyNodeRemoved && ev.Node.ServicePeer() {
+		if !authorized || node.IdentityVerification != "verified" {
+			node.App = nil
+		} else {
+			node.App = noderec.ValidAppInfo(node.App)
+		}
+		enriched := directoryToEnriched(node)
+		var appOnly bool
+		if s.store != nil && method != noderec.NotifyNodeRemoved && node.ServicePeer() {
 			s.store.mu.RLock()
-			prior := s.store.nodes[ev.Node.HostUUID].scanner
+			prior := s.store.nodes[node.HostUUID].scanner
 			s.store.mu.RUnlock()
-			if prior != nil && prior.PeerRecordID != ev.Node.PeerRecordID && s.onTelemetryRemoved != nil {
-				s.onTelemetryRemoved(ev.Node.HostUUID)
+			if prior != nil {
+				appOnly = enrichedAppOnlyChange(*prior, enriched)
+				if prior.PeerRecordID != node.PeerRecordID && s.onTelemetryRemoved != nil {
+					s.onTelemetryRemoved(node.HostUUID)
+				}
 			}
 		}
 		// Fold into the relay directory (internal subscribers: proxies, mesh
 		// services) and the client-facing store (discovery:get-nodes /
 		// nodes-changed, merging manual nodes), carrying the trusted annotation.
 		if s.relayDir != nil {
-			s.relayDir.ApplySource(relay.SourceScanner, method, ev.Node)
+			s.relayDir.ApplySource(relay.SourceScanner, method, node)
 		}
-		if method == noderec.NotifyNodeRemoved && ev.Node.IdentityVerification != "unverified" && ev.Node.IdentityVerification != "manual" && s.onTelemetryRemoved != nil {
-			s.onTelemetryRemoved(ev.Node.HostUUID)
+		if method == noderec.NotifyNodeRemoved && node.IdentityVerification != "unverified" && node.IdentityVerification != "manual" && s.onTelemetryRemoved != nil {
+			s.onTelemetryRemoved(node.HostUUID)
 		}
 		if s.store != nil {
 			if method == noderec.NotifyNodeRemoved {
@@ -767,14 +811,14 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 				// present, so we must not fail its jobs. Identify the departed
 				// node by HostUUID, the value workloads are stamped/keyed with,
 				// not the display hostname.
-				gone := s.store.Remove(directoryToEnriched(ev.Node).storeKey(), sourceScanner)
-				if (gone || (ev.Node.ServicePeer() && s.authorize != nil)) && s.onNodeLost != nil {
-					s.onNodeLost(ev.Node.HostUUID, ev.Node.Name)
+				gone := s.store.Remove(enriched.storeKey(), sourceScanner)
+				if (gone || (node.ServicePeer() && s.authorize != nil)) && s.onNodeLost != nil {
+					s.onNodeLost(node.HostUUID, node.Name)
 				}
 			} else {
-				s.store.Upsert(directoryToEnriched(ev.Node), sourceScanner)
-				if s.onNodeProven != nil && s.authorize != nil && ev.Node.ServicePeer() {
-					s.onNodeProven(ev.Node.HostUUID)
+				s.store.Upsert(enriched, sourceScanner)
+				if !appOnly && s.onNodeProven != nil && s.authorize != nil && node.ServicePeer() {
+					s.onNodeProven(node.HostUUID)
 				}
 			}
 		}

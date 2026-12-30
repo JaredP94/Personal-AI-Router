@@ -36,6 +36,7 @@ func (b *Broker) pushPeerMetadataToNodeInfo() {
 
 func (b *Broker) normalizeManualStatus(s manualNodeStatus) manualNodeStatus {
 	if s.Kind == "engine" && s.PeerRecordID == "" && s.HostUUID == "" && s.ClusterUUID == "" && s.IdentityVerification == "manual" {
+		s.PeerMetadata = nil
 		return s
 	}
 	if s.Kind != "engine" && s.PeerRecordID != "" && s.HostUUID == s.ClusterUUID && s.PeerMetadata != nil && s.PeerMetadata.HostUUID == s.HostUUID && b.currentPeerProof(s.ClusterUUID, s.PeerRecordID) {
@@ -123,7 +124,9 @@ func (b *Broker) schedulerNodes() []AvailableNode {
 			sn.manual = nil
 		}
 		if sn.claimed() {
-			out = append(out, sn.toAvailable())
+			node := sn.toAvailable()
+			node.App = nil // Scheduler inventory has no display-only metadata.
+			out = append(out, node)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].HostUUID < out[j].HostUUID })

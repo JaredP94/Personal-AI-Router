@@ -206,6 +206,16 @@ Emitted as the directory changes. Each carries the affected `DirectoryNode`, inc
 
 A one-shot `ready` notification is sent on startup carrying the daemon version. The broker replays its service registrations on every scanner spawn, so a restarted daemon is repopulated without needing to compare an epoch.
 
+### Peer app version
+
+A currently verified PAIR peer can include `{version, latestVersion?, updateStep?}`
+as `peerMetadata.app` in its authenticated node-info response. The scanner checks
+it and sends it as `app` on the directory node. A change of value emits
+`discovery:node-updated`; an equal observation does not. The field is omitted
+when invalid, missing, or withdrawn, and never appears on local or preview rows.
+Unlike engine-native readings it is not carried forward to a new peer snapshot.
+It is display data, not a service or trust claim.
+
 ### The engine-native field
 
 The directory entry carries the engine's own report of itself as

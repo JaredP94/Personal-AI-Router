@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -116,6 +117,250 @@ func TestAppInfoSurvivesNodeInfoRestart(t *testing.T) {
 			assertAppMetadata(t, strings.Split(strings.TrimSpace(string(data)), "\n"), noderec.AppInfo{Version: "1.4.0"}, name,
 				map[noderec.ServiceKey]int{noderec.ServiceNodeInfo: nodeInfoHTTPPort})
 		})
+	}
+}
+
+func TestAppInfoReachesDesktopNode(t *testing.T) {
+	const peer = "peer"
+	first := &noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "downloading"}
+	changed := &noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "installing"}
+	for _, source := range []string{"scanner", "manual"} {
+		t.Run(source, func(t *testing.T) {
+			b := newManualTestBroker(t, peer)
+			var client syncBuffer
+			b.codec = NewCodec(writeOnlyReadWriter{&client})
+			b.subscribed = true
+			b.store.SetOnChange(b.emitNodesChanged)
+			scanner := &scannerProcess{store: b.store, relayDir: b.relayDir, authorize: b.authorizedDirectoryNode}
+			status := manualStatus(t, b, "peer-manual", "127.0.0.1", peer)
+			status.PeerMetadata.Services[noderec.ServiceOllama] = 11434
+			apply := func(app *noderec.AppInfo) {
+				if source == "scanner" {
+					feedScannerApp(t, scanner, scannerAppFixture(b, peer), app)
+				} else {
+					meta := *status.PeerMetadata
+					meta.App = app
+					status.PeerMetadata = &meta
+					// Exercise validation even on the typed path that does not
+					// go through PeerMetadataParams.UnmarshalJSON.
+					b.upsertManualNode(status)
+				}
+			}
+			apply(first)
+			assertAppDiscovery(t, b, &client, first, true, true)
+			apply(changed)
+			assertAppDiscovery(t, b, &client, changed, true, true)
+			same := *changed
+			apply(&same)
+			assertAppDiscovery(t, b, &client, changed, true, false)
+			apply(&noderec.AppInfo{Version: "1.4.0", UpdateStep: "invalid"})
+			assertAppDiscovery(t, b, &client, nil, true, true)
+			routable := b.relayDir.Snapshot("")
+			if len(routable) != 1 || !routable[0].ServicePeer() || routable[0].Services[noderec.ServiceOllama].Port != 11434 || wireApp(t, routable[0]) != nil {
+				t.Fatalf("invalid display data changed trusted relay inventory: %+v", routable)
+			}
+			apply(first)
+			assertAppDiscovery(t, b, &client, first, true, true)
+			if source == "scanner" {
+				feedScannerApp(t, scanner, scannerAppFixture(b, peer), json.RawMessage(`{"version":["1.4.0"]}`))
+				assertAppDiscovery(t, b, &client, nil, true, true)
+				apply(first)
+				assertAppDiscovery(t, b, &client, first, true, true)
+			}
+
+			// Withdraw the old source, then deliver a stale worker update.
+			// The pinned certificate still exists but the proof no longer holds.
+			b.mesh = nil
+			b.withdrawUnauthorizedInventory()
+			flushAppInfoTestCodec(t, b.codec)
+			client.Reset()
+			apply(first)
+			assertAppDiscovery(t, b, &client, nil, false, true)
+		})
+	}
+	t.Run("scanner source does not borrow from manual", func(t *testing.T) {
+		b := newManualTestBroker(t, peer)
+		scanner := &scannerProcess{store: b.store, relayDir: b.relayDir, authorize: b.authorizedDirectoryNode}
+		manual := manualStatus(t, b, "peer-manual", "127.0.0.1", peer)
+		manual.PeerMetadata.App = first
+		b.upsertManualNode(manual)
+		feedScannerApp(t, scanner, scannerAppFixture(b, peer), nil)
+		nodes := b.store.Snapshot()
+		if len(nodes) != 1 || nodes[0].ID != "scanner-peer" || wireApp(t, nodes[0]) != nil {
+			t.Fatalf("scanner projection borrowed the manual record: %+v", nodes)
+		}
+	})
+	t.Run("local does not publish app", func(t *testing.T) {
+		b := newManualTestBroker(t)
+		scanner := &scannerProcess{store: b.store, relayDir: b.relayDir, authorize: b.authorizedDirectoryNode}
+		feedScannerApp(t, scanner, noderec.DirectoryNode{HostUUID: b.nodeID, Name: "local", IdentityVerification: "local", Trusted: true}, first)
+		nodes := b.store.Snapshot()
+		if len(nodes) != 1 || nodes[0].IdentityVerification != "local" || wireApp(t, nodes[0]) != nil {
+			t.Fatalf("local projection contains peer app data: %+v", nodes)
+		}
+	})
+}
+
+func TestAppInfoDoesNotAffectRouting(t *testing.T) {
+	const peer = "peer"
+	for _, source := range []string{"scanner", "manual"} {
+		t.Run(source, func(t *testing.T) {
+			b := newManualTestBroker(t, peer)
+			var scheduler syncBuffer
+			codec := NewCodec(writeOnlyReadWriter{&scheduler})
+			b.setScheduler(&rpcWorker{peer: NewPeer(codec)})
+			b.store.SetOnChange(b.emitNodesChanged)
+			var relayUpdates, peerChanges, telemetryResets int
+			b.relayDir.Subscribe(&relay.Subscriber{Send: func([]noderec.DirectoryNode) { relayUpdates++ }})
+			proxyCalls := make(chan string, 8)
+			b.setProxy(newTelemetryProxyPeer(t, func(c *Codec, msg *Message) {
+				proxyCalls <- msg.Method
+				_ = c.Respond(msg.ID, struct{}{})
+			}))
+			scanner := &scannerProcess{store: b.store, relayDir: b.relayDir, authorize: b.authorizedDirectoryNode,
+				onTelemetryRemoved: func(string) { telemetryResets++ }, onNodeProven: func(string) { peerChanges++ }}
+			status := manualStatus(t, b, "peer-manual", "127.0.0.1", peer)
+			status.PeerMetadata.Services[noderec.ServiceOllama] = 11434
+			apply := func(app *noderec.AppInfo) {
+				if source == "scanner" {
+					feedScannerApp(t, scanner, scannerAppFixture(b, peer), app)
+				} else {
+					meta := *status.PeerMetadata
+					meta.App = app
+					status.PeerMetadata = &meta
+					b.upsertManualNode(status)
+				}
+			}
+			app := noderec.AppInfo{Version: "1.4.0", LatestVersion: "1.5.0", UpdateStep: "downloading"}
+			apply(&app)
+			flushAppInfoTestCodec(t, codec)
+			if relayUpdates != 1 || len(scheduler.Frames()) != 1 {
+				t.Fatalf("initial inventory must wake relay and scheduler; got %d and %d updates", relayUpdates, len(scheduler.Frames()))
+			}
+			if source == "manual" {
+				select {
+				case <-proxyCalls:
+				default:
+					t.Fatal("initial manual inventory did not reach the proxy")
+				}
+			}
+			telemetrySource := sourceScanner
+			if source == "manual" {
+				telemetrySource = sourceManual
+			}
+			now := time.Now()
+			b.telemetry.Upsert(telemetrySource, noderec.NodeTelemetry{HostUUID: peer, TelemetryValid: true, SampleSeq: 1}, now)
+			peerChanges = 0
+			scheduler.Reset()
+			relayUpdates = 0
+			updated := app
+			updated.UpdateStep = "installing"
+			apply(&updated)
+			flushAppInfoTestCodec(t, codec)
+			if relayUpdates != 0 || len(scheduler.Frames()) != 0 || len(proxyCalls) != 0 || peerChanges != 0 || telemetryResets != 0 {
+				t.Fatalf("app-only update signalled relay=%d scheduler=%d proxy=%d peer=%d telemetry=%d", relayUpdates, len(scheduler.Frames()), len(proxyCalls), peerChanges, telemetryResets)
+			}
+			if samples := b.telemetry.Snapshot(now); len(samples) != 1 || samples[0].HostUUID != peer || samples[0].SampleSeq != 1 {
+				t.Fatalf("app-only update disturbed scheduling telemetry: %+v", samples)
+			}
+			nodes := b.store.Snapshot()
+			if len(nodes) != 1 || !reflect.DeepEqual(wireApp(t, nodes[0]), &updated) {
+				t.Fatalf("app-only update did not reach desktop projection: %+v", nodes)
+			}
+		})
+	}
+}
+
+func scannerAppFixture(b *Broker, peer string) noderec.DirectoryNode {
+	proof := "stale-proof"
+	if b.mesh != nil {
+		proof = b.mesh.PeerRecordID(peer)
+	}
+	return noderec.DirectoryNode{HostUUID: peer, ClusterUUID: peer, IdentityVerification: "verified", PeerRecordID: proof,
+		Trusted: true, Name: "scanner-peer", IP: "127.0.0.1", IPs: []string{"127.0.0.1"},
+		Services: map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceNodeInfo: {Port: 14318}, noderec.ServiceOllama: {Port: 11434}}}
+}
+
+func feedScannerApp(t *testing.T, scanner *scannerProcess, node noderec.DirectoryNode, app any) {
+	t.Helper()
+	wire, err := json.Marshal(map[string]any{"node": struct {
+		noderec.DirectoryNode
+		App any `json:"app,omitempty"`
+	}{node, app}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanner.handleNotify(noderec.NotifyNodeUpdated, wire)
+}
+
+func wireApp(t *testing.T, node any) *noderec.AppInfo {
+	t.Helper()
+	data, err := json.Marshal(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		App *noderec.AppInfo `json:"app"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	return wire.App
+}
+
+func assertAppDiscovery(t *testing.T, b *Broker, client *syncBuffer, app *noderec.AppInfo, verified, event bool) {
+	t.Helper()
+	id := json.RawMessage(`1`)
+	b.handleMessage(&Message{Method: "discovery:get-nodes", ID: &id})
+	flushAppInfoTestCodec(t, b.codec)
+	frames := client.Frames()
+	client.Reset()
+	want := 1
+	if event {
+		want++
+	}
+	if len(frames) != want {
+		t.Fatalf("got %d desktop frames, want %d", len(frames), want)
+	}
+	for i, frame := range frames {
+		var msg Message
+		if err := json.Unmarshal([]byte(frame), &msg); err != nil {
+			t.Fatal(err)
+		}
+		var nodes []json.RawMessage
+		if event && i == 0 {
+			if msg.Method != "discovery:nodes-changed" {
+				t.Fatalf("method = %q, want discovery:nodes-changed", msg.Method)
+			}
+			if err := json.Unmarshal(msg.Params, &nodes); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			var result struct {
+				Nodes []json.RawMessage `json:"nodes"`
+			}
+			if msg.ID == nil || string(*msg.ID) != "1" || msg.Error != nil {
+				t.Fatalf("expected response to discovery:get-nodes, got %+v", msg)
+			}
+			if err := json.Unmarshal(msg.Result, &result); err != nil {
+				t.Fatal(err)
+			}
+			nodes = result.Nodes
+		}
+		if len(nodes) != 1 {
+			t.Fatalf("got %d desktop nodes, want 1", len(nodes))
+		}
+		var node struct {
+			Trusted              bool             `json:"trusted"`
+			IdentityVerification string           `json:"identityVerification"`
+			App                  *noderec.AppInfo `json:"app"`
+		}
+		if err := json.Unmarshal(nodes[0], &node); err != nil {
+			t.Fatal(err)
+		}
+		if node.Trusted != verified || (node.IdentityVerification == "verified") != verified || !reflect.DeepEqual(node.App, app) {
+			t.Fatalf("desktop node verification=%q, trusted=%v, app=%+v; want verified=%v, app=%+v", node.IdentityVerification, node.Trusted, node.App, verified, app)
+		}
 	}
 }
 

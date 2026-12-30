@@ -143,6 +143,8 @@ type AvailableNode struct {
 	// observedAt is when the reading was taken, and it advances on every
 	// sweep: a consumer computes staleness as now - observedAt.
 	EngineNative *enginenative.Stats `json:"engineNative,omitempty"`
+	// App reports the verified peer's desktop version and update state. It is display only.
+	App *noderec.AppInfo `json:"app,omitempty"`
 }
 
 // GetNodesResult is the response to "discovery:get-nodes". Wrapped in an
@@ -1729,15 +1731,13 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 	s = b.normalizeManualStatus(s)
 	incoming := manualToEnriched(s)
 	b.annotateManualTrust(&incoming, s)
-	if incoming.Trusted {
-		b.rememberManualPeer(s)
-	}
 	key := incoming.storeKey()
 	receivedAt := time.Now()
 
 	b.manualMu.Lock()
 	oldKey, existed := b.manualNodeKeys[s.ID]
 	prior := b.manualNodeStatuses[s.ID].status
+	appOnly := existed && oldKey == key && manualAppOnlyChange(prior, s)
 	b.manualNodeKeys[s.ID] = key
 	b.manualNodeStatuses[s.ID] = manualNodeStatusEntry{generation: b.manualInventoryGeneration.Load(), status: s, receivedAt: receivedAt}
 	canonical, ok := b.survivingAliasLocked(key)
@@ -1746,20 +1746,29 @@ func (b *Broker) upsertManualNode(s manualNodeStatus) {
 		canonical = manualNodeStatusEntry{generation: b.manualInventoryGeneration.Load(), status: s, receivedAt: receivedAt}
 	}
 
-	if existed && oldKey == key && prior.PeerRecordID != canonical.status.PeerRecordID {
+	if incoming.Trusted && !appOnly {
+		b.rememberManualPeer(s)
+	}
+	if !appOnly && existed && oldKey == key && prior.PeerRecordID != canonical.status.PeerRecordID {
 		b.removeTelemetry(sourceManual, key)
 	}
 	en := manualToEnriched(canonical.status)
 	b.annotateManualTrust(&en, canonical.status)
 	b.store.Upsert(en, sourceManual)
-	b.cancelManualWorkloadLosses(key)
-	replacement := ""
-	if incoming.ManualEngine || (incoming.Trusted && b.hasDecisionInventory(key)) {
-		replacement = key
+	if !appOnly {
+		b.cancelManualWorkloadLosses(key)
+		replacement := ""
+		if incoming.ManualEngine || (incoming.Trusted && b.hasDecisionInventory(key)) {
+			replacement = key
+		}
+		b.finishManualWorkloadLoss(s.ID, s.Address, replacement)
 	}
-	b.finishManualWorkloadLoss(s.ID, s.Address, replacement)
 	if b.relayDir != nil {
 		b.relayDir.ApplySource(relay.SourceManual, noderec.NotifyNodeDiscovered, b.manualToDirectoryNode(canonical.status, key))
+	}
+	if appOnly {
+		// The winning alias and service routes did not change.
+		return
 	}
 	// Bridge a reachable manual node into each engine's proxy (ollama-proxy /
 	// lmstudio-proxy) so inference can route to it; an unreachable engine is

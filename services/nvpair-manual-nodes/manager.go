@@ -977,6 +977,8 @@ func (m *Manager) probeNode(entry ManualEntry) {
 		tn.engineNative = newStatus.EngineNative
 	}
 	newStatus.EngineNative = tn.engineNative
+	// PeerMetadata (including app) is the current probe's snapshot, not
+	// last-good data. Never restore it from the prior status.
 
 	tn.status = newStatus
 	if reachable {

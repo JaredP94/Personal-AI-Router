@@ -649,7 +649,9 @@ type DirectoryNode struct {
 	// did not route, so a consumer must present it beside PAIR's own numbers
 	// and never merged into them.
 	EngineNative *enginenative.Stats `json:"engineNative,omitempty"`
-	LastSeen     int64               `json:"lastSeen"` // Unix seconds
+	// App is a display-only report from this node's current verified peer inventory.
+	App      *AppInfo `json:"app,omitempty"`
+	LastSeen int64    `json:"lastSeen"` // Unix seconds
 }
 
 // PreviewRecordID namespaces unauthenticated claims independently of host IDs.
