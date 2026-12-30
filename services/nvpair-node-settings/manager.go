@@ -77,6 +77,10 @@ type Settings struct {
 	// Engine-manager reads it live; absent or unreadable settings deny access.
 	EngineAllowLANBind bool `json:"engine_allow_lan_bind"`
 
+	// RemoteAppUpdates lets paired nodes update PAIR on this computer. Only
+	// local callers can change it; absent means off.
+	RemoteAppUpdates bool `json:"remote_app_updates"`
+
 	// TelemetryEnabled controls whether proxies emit OpenTelemetry spans.
 	TelemetryEnabled bool `json:"telemetry_enabled"`
 
@@ -282,6 +286,7 @@ func (m *Manager) load() error {
 		"cluster_auto_sync", s.ClusterAutoSync,
 		"has_cluster_id", s.ClusterID != "",
 		"has_cluster_friendly_name", s.ClusterFriendlyName != "",
+		"remote_app_updates", s.RemoteAppUpdates,
 		"telemetry_enabled", s.TelemetryEnabled,
 		"telemetry_collector_port", s.TelemetryCollectorPort,
 		"telemetry_record_payloads", s.TelemetryRecordPayloads)
@@ -614,6 +619,32 @@ func (m *Manager) handleMessage(msg *Message) {
 		newSettings.EngineAllowLANBind = *p.Value
 		if err := m.saveSettings(newSettings); err != nil {
 			slog.Error("failed to persist engine-allow-lan-bind", "err", err)
+			m.codec.RespondError(msg.ID, -32603, "failed to persist setting: "+err.Error())
+			return
+		}
+		m.mu.Lock()
+		m.settings = newSettings
+		m.mu.Unlock()
+		m.codec.Respond(msg.ID, map[string]bool{"ok": true})
+
+	case "settings/get-remote-app-updates":
+		m.mu.RLock()
+		v := m.settings.RemoteAppUpdates
+		m.mu.RUnlock()
+		m.codec.Respond(msg.ID, map[string]bool{"value": v})
+
+	case "settings/set-remote-app-updates":
+		var p boolValueParams
+		if err := json.Unmarshal(msg.Params, &p); err != nil || p.Value == nil {
+			m.codec.RespondError(msg.ID, -32602, `invalid params: expected {"value": <bool>}`)
+			return
+		}
+		m.mu.RLock()
+		newSettings := m.settings
+		m.mu.RUnlock()
+		newSettings.RemoteAppUpdates = *p.Value
+		if err := m.saveSettings(newSettings); err != nil {
+			slog.Error("failed to persist remote-app-updates", "err", err)
 			m.codec.RespondError(msg.ID, -32603, "failed to persist setting: "+err.Error())
 			return
 		}

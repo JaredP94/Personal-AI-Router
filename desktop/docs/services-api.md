@@ -51,10 +51,12 @@
 - ⚠️ nvpair-node-settings → settings/get-cluster-auto-sync
 - ⚠️ nvpair-node-settings → settings/get-engine-allow-lan-bind
 - ⚠️ nvpair-node-settings → settings/get-force-ports
+- ⚠️ nvpair-node-settings → settings/get-remote-app-updates
 - ⚠️ nvpair-node-settings → settings/get-telemetry-config
 - ⚠️ nvpair-node-settings → settings/set-cluster-auto-sync
 - ⚠️ nvpair-node-settings → settings/set-engine-allow-lan-bind
 - ⚠️ nvpair-node-settings → settings/set-force-ports
+- ⚠️ nvpair-node-settings → settings/set-remote-app-updates
 - ⚠️ nvpair-ui-broker → discovery:unsubscribe
 - ⚠️ nvpair-ui-broker → engine:unsubscribe
 - ⚠️ nvpair-ui-broker → metrics:unsubscribe
@@ -294,12 +296,14 @@ _No JSON-RPC methods detected (HTTP-only binary, or source not present)._
 | `settings/get-cluster-id` | request (we call) | ✅ yes |
 | `settings/get-engine-allow-lan-bind` | request (we call) | ⚠️ not called |
 | `settings/get-force-ports` | request (we call) | ⚠️ not called |
+| `settings/get-remote-app-updates` | request (we call) | ⚠️ not called |
 | `settings/get-telemetry-config` | request (we call) | ⚠️ not called |
 | `settings/set-cluster-auto-sync` | request (we call) | ⚠️ not called |
 | `settings/set-cluster-friendly-name` | request (we call) | ✅ yes |
 | `settings/set-cluster-id` | request (we call) | ✅ yes |
 | `settings/set-engine-allow-lan-bind` | request (we call) | ⚠️ not called |
 | `settings/set-force-ports` | request (we call) | ⚠️ not called |
+| `settings/set-remote-app-updates` | request (we call) | ⚠️ not called |
 | `settings/set-telemetry-config` | request (we call) | ✅ yes |
 
 ## nvpair-tui

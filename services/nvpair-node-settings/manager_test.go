@@ -276,6 +276,67 @@ func TestEngineAllowLANBindRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRemoteAppUpdatesDefaultsOff(t *testing.T) {
+	const get, set = "settings/get-remote-app-updates", "settings/set-remote-app-updates"
+	read := func(t *testing.T, m *Manager, rw *captureRW, want bool) {
+		t.Helper()
+		got := callAndDecode[map[string]bool](t, m, rw, 1, get, nil)
+		if value, ok := got["value"]; !ok || value != want {
+			t.Fatalf("%s = %v, want value %v", get, got, want)
+		}
+	}
+	reload := func(t *testing.T, path string) (*Manager, *captureRW) {
+		t.Helper()
+		rw := newCaptureRW()
+		m, err := NewManager(NewCodec(rw), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m, rw
+	}
+
+	m, rw, path := newTestManager(t)
+	read(t, m, rw, false)
+
+	older := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(older, []byte(`{"schema_version":2,"force_ports":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	olderManager, olderRW := reload(t, older)
+	read(t, olderManager, olderRW, false)
+
+	_ = callAndDecode[map[string]bool](t, m, rw, 2, set, map[string]bool{"value": true})
+	read(t, m, rw, true)
+	reloaded, reloadedRW := reload(t, path)
+	read(t, reloaded, reloadedRW, true)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"remote_app_updates": true`) {
+		t.Fatalf("saved file lacks remote_app_updates: %s", data)
+	}
+
+	for _, raw := range []string{`{}`, `{"value":null}`, `{"value":"false"}`, `{"value":0}`, `false`} {
+		callExpectError(t, m, rw, 3, set, json.RawMessage(raw), -32602)
+	}
+	callExpectError(t, m, rw, 3, set, nil, -32602)
+	read(t, m, rw, true)
+
+	if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	callExpectError(t, m, rw, 4, set, json.RawMessage(`{"value":false}`), -32603)
+	read(t, m, rw, true)
+	if err := os.Remove(path + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	_ = callAndDecode[map[string]bool](t, m, rw, 5, set, map[string]bool{"value": false})
+	read(t, m, rw, false)
+	reloaded, reloadedRW = reload(t, path)
+	read(t, reloaded, reloadedRW, false)
+}
+
 // TestClusterIDRoundTrip locks down the basic get/set contract for
 // the cluster identifier. Empty is the default; the round-trip is
 // byte-for-byte (no normalization, no trimming) so a future

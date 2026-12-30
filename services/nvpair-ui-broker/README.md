@@ -520,11 +520,15 @@ The change-only cluster signals `nvpair-node-settings` pushes when `cluster_id` 
 
 #### `app:set-info`
 
-Takes the local desktop's `{version, latestVersion?, updateStep?}` and returns
+Takes the local desktop's `{version, latestVersion?, updateStep?, remoteUpdates?,
+requestId?, stepReason?}` and returns
 `{"ok": true}`. Versions contain three dot-separated ASCII decimal parts without
 leading zeros and are at most 32 characters. An omitted, null, or empty
 `latestVersion` is treated as not known. An omitted or null `updateStep` is
-empty; nonempty steps are `downloading`, `installing`, or `failed`. Params that
+empty; nonempty steps are `downloading`, `waiting`, `installing`, or `failed`.
+`remoteUpdates` is true when remote updates are supported here and turned on.
+`requestId`, the remote request the step belongs to, is 32 lowercase hex
+characters. `stepReason` is `busy` or `stopped` and needs the `failed` step. Params that
 cannot decode into the record or fail value validation return `-32602` without
 replacing the last accepted value.
 
@@ -592,7 +596,7 @@ Field-by-field:
 | `models` | string[] | the node's available model names, enriched by the daemon from the node's engine-manager `em` endpoint (`GET /v1/models`). Omitted when the node advertises no engine-manager or no engine is running. |
 | `modelsByEngine` | object | the same models attributed to the engine that serves each (keyed by engine name, e.g. `ollama` / `lmstudio`). Additive alongside the flat `models` union. A present engine key with `[]` means its inventory was successfully queried and is empty; a missing key means it was not running/queryable. Omitted when no engine inventory was successfully reported. |
 | `loadedByEngine` | object | the models currently **loaded in memory** for each engine (normally a subset of `modelsByEngine`), keyed by engine name. Enriched from the peer's `loadedByEngine`. An engine key with an empty list means "running, nothing loaded"; a missing key means loaded state wasn't reported. Omitted when no engine reports loaded state. |
-| `app` | object (optional) | Display-only `{ version, latestVersion?, updateStep? }` from the current verified source for this row (scanner or manual probe). An invalid, missing, or withdrawn record is omitted. The broker rechecks the selected source's proof for every get and notification; it never substitutes the other source's record. Preview rows and this broker's own UUID omit it. App-only changes reach subscribed clients without updating worker routes, scheduler inventory or telemetry. The usual proof recovery checks still run. |
+| `app` | object (optional) | Display-only `{ version, latestVersion?, updateStep?, remoteUpdates?, requestId?, stepReason? }` from the current verified source for this row (scanner or manual probe). An invalid, missing, or withdrawn record is omitted. The broker rechecks the selected source's proof for every get and notification; it never substitutes the other source's record. Preview rows and this broker's own UUID omit it. App-only changes reach subscribed clients without updating worker routes, scheduler inventory or telemetry. The usual proof recovery checks still run. |
 | `appUnreported` | boolean (optional) | Display-only; `true` when the selected source is a currently authorized, verified remote peer with no usable `app` record. Omitted on all other rows, including when proof is no longer current and while a manual source whose entry has moved to another row is being retired. Only the desktop-facing get and notification project it; it is never sent to the relay, scheduler, or proxies. |
 | `engineNative` | object | the engine's **own** report of itself, enriched by the daemon from the node's engine-manager (`GET /v1/engine-stats`): `{ engine, supported, totals, rates, models, error?, observedAt? }`. `totals` holds the engine's cumulative counters and `rates` its **speeds** (average prefill and generation throughput) — there are no phase durations, because the engine's stats endpoint reports none. These are the engine's counters, which include traffic PAIR did not route, so a client must show them separately from PAIR's own numbers and never add the two together. `observedAt` is when the reading was taken (milliseconds since the epoch), and it advances on every sweep: a client computes staleness as `now - observedAt`, which is what tells a live but idle engine apart from one that stopped answering. Omitted when the node never produced a view: its engine publishes no admin API, or it could not be reached. A node whose fetch fails keeps the view it had. |
 
@@ -900,7 +904,9 @@ and failed reads deny the non-loopback override.
 
 #### `settings/<method>` (generic relay)
 
-Any `settings/*` request is forwarded to `nvpair-node-settings` and its response relayed back: `settings/get-force-ports`, `settings/set-force-ports`, `settings/get-cluster-id`, `settings/set-cluster-id`, `settings/get-cluster-auto-sync`, `settings/set-cluster-auto-sync`, `settings/get-cluster-friendly-name`, `settings/set-cluster-friendly-name`, `settings/get-telemetry-config`, `settings/set-telemetry-config`. Error `-32000 "node-settings not available"` when no settings worker is supervised.
+Any `settings/*` request is forwarded to `nvpair-node-settings` and its response relayed back: `settings/get-force-ports`, `settings/set-force-ports`, `settings/get-cluster-id`, `settings/set-cluster-id`, `settings/get-cluster-auto-sync`, `settings/set-cluster-auto-sync`, `settings/get-cluster-friendly-name`, `settings/set-cluster-friendly-name`, `settings/get-telemetry-config`, `settings/set-telemetry-config`, `settings/get-remote-app-updates`, `settings/set-remote-app-updates`. Error `-32000 "node-settings not available"` when no settings worker is supervised.
+
+The remote-app-updates pair takes and returns `{"value": bool}` (the setter answers `{"ok": true}`). It is the permission for paired nodes to update PAIR on this computer, off by default. Only this computer's broker client can change it; no network endpoint forwards it. A setting that can't be read, including this request failing, counts as off.
 
 #### `telemetry/get-status`
 

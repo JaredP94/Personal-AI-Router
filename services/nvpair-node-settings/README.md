@@ -83,6 +83,7 @@ Bidirectional newline-delimited JSON-RPC 2.0. Stdio by default; `--ipc <path>` s
   "cluster_auto_sync":                 false,
   "cluster_id":                        "",
   "cluster_friendly_name":             "",
+  "remote_app_updates":                false,
   "telemetry_revision":                1,
   "telemetry_enabled":                 false,
   "telemetry_collector_port":          4317,
@@ -97,6 +98,7 @@ The stored fields:
 - `cluster_auto_sync` (bool) — when true, this node accepts automatic syncs of cluster-managed state from peers.
 - `cluster_id` (string) — opaque, stable identifier for the cluster this node belongs to. Empty means "not in a cluster". The wire format is byte-for-byte (no normalization, no trimming) so a future migration of the id format doesn't have to coordinate with the datastore.
 - `cluster_friendly_name` (string) — human-presentable label for the cluster (e.g. "Lab 3 desks"). Display only — anything operational keys off `cluster_id`.
+- `remote_app_updates` (bool) — lets paired nodes update PAIR on this computer. Defaults to false, including for files without the field. See [Remote PAIR updates](#remote-pair-updates).
 - `schema_version` (int) — current on-disk schema version, 2.
 - `telemetry_revision` (uint64) — starts at 1 and increases once per changed telemetry configuration.
 - `telemetry_enabled` (bool) — enables local OpenTelemetry tracing when applied by the broker. Defaults to false.
@@ -219,6 +221,19 @@ string — the same shape the other non-telemetry getters use
 non-empty is the verbatim id. Live cluster-membership changes
 come from `connection/cluster-identity` push notifications, not
 from polling this getter.
+
+### Remote PAIR updates
+
+`settings/get-remote-app-updates` returns `{"value": false}` by default.
+`settings/set-remote-app-updates {"value": true|false}` persists
+`remote_app_updates` and returns `{"ok": true}` only after a successful save; a
+failed save returns `-32603` and keeps the previous value. It emits no
+notification. Only the local broker client can reach these methods; no network
+endpoint forwards them.
+
+A missing or corrupt settings file reads as `false`. A file that exists but
+cannot be read stops the service from starting, so the get fails. Callers must
+treat that failure as off.
 
 ### Removed methods
 
