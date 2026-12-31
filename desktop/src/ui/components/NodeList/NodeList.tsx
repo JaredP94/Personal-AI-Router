@@ -12,6 +12,7 @@ import { useOverviewNodes } from '@/ui/hooks/useOverviewNodes'
 import NodeCardDetails from './NodeCardDetails'
 import { CONNECTIONS_WIDTH } from '@/ui/constants/app'
 import OfflineNode from './OfflineNode'
+import UpdateAllBar from './UpdateAllBar'
 
 const SCROLLBAR_OPTIONS = {
     scrollbars: { autoHide: 'leave', autoHideDelay: 800 }
@@ -39,6 +40,7 @@ function NodeList() {
 
     return (
         <Stack className="grow min-w-0 h-full max-w-300">
+            <UpdateAllBar />
             <OverlayScrollbarsComponent
                 className="node-list-scroll-container"
                 style={{

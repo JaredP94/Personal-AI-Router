@@ -263,6 +263,10 @@ function createWindowHarness(options?: {
             getStatus: vi.fn(async () => []),
             onUpdate: () => noopUnsub
         },
+        updates: {
+            getRun: vi.fn(async () => ({ supported: false, run: null })),
+            onRun: () => noopUnsub
+        },
         metrics: {
             getRouting: vi.fn(async () => []),
             onRoutingUpdate: () => noopUnsub,

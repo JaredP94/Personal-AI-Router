@@ -7,6 +7,7 @@ import { useConnectionStore } from '@/ui/stores/connection.store'
 import { useNodesStore } from '@/ui/stores/nodes.store'
 import { useErrorsStore } from '@/ui/stores/errors.store'
 import { useWorkersStore } from '@/ui/stores/workers.store'
+import { useUpdateRunStore } from '@/ui/stores/update-run.store'
 import { useMetricsStore } from '@/ui/stores/metrics.store'
 import { useWorkloadsStore } from '@/ui/stores/workloads.store'
 import { useEngineStatusStore } from '@/ui/stores/engine-status.store'
@@ -76,6 +77,7 @@ async function initializeAllStores(): Promise<void> {
     if (isOverview) {
         await useErrorsStore.getState().initialize()
         await useWorkersStore.getState().initialize()
+        await useUpdateRunStore.getState().initialize()
     }
     await useNodesStore.getState().initialize()
     if (isOverview) {
@@ -126,6 +128,7 @@ function cleanupAllStores(): void {
     useConnectionStore.getState().cleanup()
     useErrorsStore.getState().cleanup()
     useWorkersStore.getState().cleanup()
+    useUpdateRunStore.getState().cleanup()
     useNodesStore.getState().cleanup()
     useDiscoveredNodesStore.getState().cleanup()
     useClusterInvitationsStore.getState().cleanup()
@@ -158,6 +161,7 @@ async function resyncAllStores(): Promise<void> {
     if (isOverview) {
         useErrorsStore.getState().refresh()
         await useWorkersStore.getState().refresh()
+        await useUpdateRunStore.getState().refresh()
     }
     useMetricsStore.getState().clearAll()
 

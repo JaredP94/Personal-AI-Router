@@ -16,6 +16,7 @@ import { getGpuColor, getVramColor } from '@/ui/utils/colors'
 import GpuRadialChartSvg from '@/ui/components/GpuRadialChartSvg'
 import NodeLabel from './NodeLabel'
 import NodeAppVersion from './NodeAppVersion'
+import NodeUpdateButton from './NodeUpdateButton'
 import NodeActive from '@/ui/components/NodeActive/NodeActive'
 import { hasFirstMetrics } from '@/ui/utils/has-first-metrics'
 import type { CpuFallbackInfo, GpuInfo } from '@/ui/types/node-hardware'
@@ -317,6 +318,7 @@ function PeerNodeCardDetails({ node }: NodeCardDetailsProps) {
                                 isLocal={isLocal}
                             />
                             <NodeAppVersion app={node.app} appUnreported={node.appUnreported} />
+                            <NodeUpdateButton node={node} />
                         </div>
                         <Flex
                             align="center"
