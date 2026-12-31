@@ -15,6 +15,7 @@ import type { NodeItemMetrics } from '@/shared/types/metrics'
 import type { ClusterNode, Invite } from '@/shared/types/cluster'
 import type { AppInitialSnapshot, ClusterInitialSnapshot } from '@/shared/types/bootstrap'
 import type { WsPushChannel, WsPushPayload } from '@/shared/types/ws-channels'
+import type { UpdateRun, UpdateRunView } from '@/shared/types/update-run'
 
 type PushMessageUnion = {
     [C in WsPushChannel]: { channel: C; payload: WsPushPayload<C> }
@@ -48,6 +49,7 @@ import { useEngineStatusStore } from '@/ui/stores/engine-status.store'
 import { useEngineSettingsStore, watchEngineSettings } from '@/ui/stores/engine-settings.store'
 import { useMetricsStore } from '@/ui/stores/metrics.store'
 import { useServiceStatusStore } from '@/ui/stores/service-status.store'
+import { useUpdateRunStore } from '@/ui/stores/update-run.store'
 
 function pendingInviteFixture(inviteId = 'inv-1'): Invite {
     return {
@@ -126,6 +128,7 @@ function createWindowHarness(options?: {
     const errorsListeners = new Set<(errors: ServiceError[]) => void>()
     const metricsListeners = new Set<(metrics: NodeItemMetrics) => void>()
     const stateRefreshListeners = new Set<() => void>()
+    const updateListeners = new Set<(view: UpdateRunView) => void>()
 
     const register = <T>(set: Set<(value: T) => void>, cb: (value: T) => void): (() => void) => {
         set.add(cb)
@@ -165,6 +168,9 @@ function createWindowHarness(options?: {
                 break
             case 'metrics:update':
                 for (const cb of metricsListeners) cb(message.payload)
+                break
+            case 'app:update-run':
+                for (const cb of updateListeners) cb(message.payload)
                 break
             case 'state:request-refresh':
                 for (const cb of stateRefreshListeners) cb()
@@ -264,8 +270,8 @@ function createWindowHarness(options?: {
             onUpdate: () => noopUnsub
         },
         updates: {
-            getRun: vi.fn(async () => ({ supported: false, run: null })),
-            onRun: () => noopUnsub
+            getRun: vi.fn(async (): Promise<UpdateRunView> => ({ supported: false, run: null })),
+            onRun: (cb: (view: UpdateRunView) => void) => register(updateListeners, cb)
         },
         metrics: {
             getRouting: vi.fn(async () => []),
@@ -320,6 +326,7 @@ describe('hidden/minimized renderer store convergence and bootstrap invite order
     afterEach(() => {
         stopSettingsWatch?.()
         useServiceStatusStore.getState().cleanup()
+        useUpdateRunStore.getState().reset()
         useClusterInvitationsStore.getState().cleanup()
         usePendingActionsStore.getState().cleanup()
         useEngineStatusStore.getState().cleanup()
@@ -480,6 +487,34 @@ describe('hidden/minimized renderer store convergence and bootstrap invite order
         const history = useMetricsStore.getState().nodeMetrics.get('node-1')?.cpuUtilization ?? []
         expect(history).toEqual([{ timestamp: 1000, value: 15 }])
         expect(controlSent.some(m => m.channel === 'metrics:update')).toBe(true)
+    })
+
+    it('initializes and refreshes the overview update run and removes the listener when it is cleaned up', async () => {
+        const harness = createWindowHarness()
+        vi.stubGlobal('window', { pairApi: harness.pairApi, windowApi: harness.windowApi })
+        mocks.windows = [harness.createBrowserWindow({ visible: true, minimized: false }).win]
+        const run: UpdateRun = {
+            id: 'a'.repeat(32),
+            version: '1.5.0',
+            finished: false,
+            nodes: [{ nodeId: 'studio', name: 'Studio Mac', state: 'updating', reason: '' }]
+        }
+        harness.pairApi.updates.getRun.mockResolvedValue({ supported: true, run })
+        await connectAndInitialize('overview')
+        expect(harness.pairApi.updates.getRun).toHaveBeenCalledOnce()
+        expect(useUpdateRunStore.getState().run).toEqual(run)
+
+        emitBridgePush('app:update-run', { supported: true, run: null })
+        expect(useUpdateRunStore.getState().run).toBeNull()
+        emitBridgePush('state:request-refresh', undefined)
+        await vi.waitFor(() => expect(useUpdateRunStore.getState().run).toEqual(run))
+        expect(harness.pairApi.updates.getRun).toHaveBeenCalledTimes(2)
+
+        // Switching to the tray lifecycle in this fixture runs cleanup without resubscribing.
+        await connectAndInitialize('tray')
+        emitBridgePush('app:update-run', { supported: true, run: null })
+        expect(useUpdateRunStore.getState().run).toEqual(run)
+        expect(harness.pairApi.updates.getRun).toHaveBeenCalledTimes(2)
     })
 
     it('preserves an inbound invite that arrives between cluster snapshot fetch and store initialization', async () => {

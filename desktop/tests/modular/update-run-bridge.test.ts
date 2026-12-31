@@ -3,7 +3,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { JsonValue } from '@/shared/types/json'
-import type { JsonRpcNotification } from '@/electron/service-bridge/json-rpc-subprocess'
+import {
+    JsonRpcSubprocess,
+    type JsonRpcNotification
+} from '@/electron/service-bridge/json-rpc-subprocess'
 
 const host = vi.hoisted(() => ({ supported: true }))
 
@@ -43,8 +46,8 @@ const done = { ...good, nodes: [{ ...node, state: 'updated' }], finished: true }
 let calls: [string, JsonValue | undefined][]
 let responses: Record<string, () => Promise<JsonValue | undefined>>
 
-function notify(method: string, params: JsonValue, epoch = 'A') {
-    const notification: JsonRpcNotification = { source: 'broker', method, params, epoch }
+function notify(method: string, params: JsonValue, epoch = 'A', source = 'broker') {
+    const notification: JsonRpcNotification = { source, method, params, epoch }
     getModularSupervisor()['handleNotification'](notification)
 }
 
@@ -79,6 +82,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+    vi.restoreAllMocks()
     await getModularSupervisor().stop()
 })
 
@@ -117,9 +121,22 @@ describe('update run in the main process', () => {
         expect(emitBridgePush).not.toHaveBeenCalled()
     })
 
-    it('asks for the run when the broker is ready', async () => {
+    it.each([
+        ['an auxiliary source', 'scanner', 'A'],
+        ['a broker notification without an epoch', 'broker', '']
+    ])('ignores %s', async (_description, source, epoch) => {
+        notify('app:update-run', good)
+        vi.mocked(emitBridgePush).mockClear()
+        notify('app:update-run', done, epoch, source)
+        expect(await current()).toEqual(good)
+        expect(emitBridgePush).not.toHaveBeenCalled()
+    })
+
+    it('asks for the run when the broker announces ready in the current epoch', async () => {
         responses['app:get-update-run'] = () => Promise.resolve({ run: good })
-        await getModularSupervisor()['readUpdateRun']()
+        notify('app:ready', {})
+        await flush()
+        expect(sent('app:get-update-run')).toHaveLength(1)
         expect(await current()).toEqual(good)
     })
 
@@ -133,24 +150,47 @@ describe('update run in the main process', () => {
         expect(await current()).toEqual(done)
     })
 
-    it('clears the run on a new epoch and asks again', async () => {
+    it('clears the run on a new epoch before the new read has answered', async () => {
+        const reply = Promise.withResolvers<JsonValue>()
+        responses['app:get-update-run'] = () => reply.promise
         notify('app:update-run', good)
         notify('heartbeat', {}, 'B')
-        await flush()
-        expect(sent('app:get-update-run')).toHaveLength(1)
         expect(await current()).toBeNull()
         expect(emitBridgePush).toHaveBeenCalledWith('app:update-run', {
             supported: true,
             run: null
         })
+        await flush()
+        expect(sent('app:get-update-run')).toHaveLength(1)
+        reply.resolve({ run: done })
+        await flush()
+        expect(await current()).toEqual(done)
     })
 
-    it.each(['retireBrokerAppInfo', 'invalidateEpochRecovery'] as const)(
-        'clears the run when the broker goes away (%s)',
-        async () => {
+    it('clears the run on explicit stop', async () => {
+        notify('app:update-run', good)
+        await getModularSupervisor().stop()
+        expect(await current()).toBeNull()
+    })
+
+    it.each(['exit', 'unresponsive'])(
+        'clears the run on a broker %s event before cleanup',
+        async event => {
+            const supervisor = getModularSupervisor()
+            const child = new JsonRpcSubprocess('broker', '/fixture-never-started')
+            const launch = vi.spyOn(supervisor, 'start').mockImplementation(() => {
+                throw new Error('Test must never launch a process')
+            })
+            vi.spyOn(supervisor, 'stop').mockResolvedValue(undefined)
+            supervisor['silenceRetryAvailable'] = false
+            supervisor['processes'].set('broker', child)
+            supervisor['attachChildHandlers'](child)
             notify('app:update-run', good)
-            await getModularSupervisor().stop()
+            if (event === 'exit') child.emit('exit', { source: 'broker', code: 1 })
+            else child.emit('unresponsive', { source: 'broker' })
             expect(await current()).toBeNull()
+            await flush()
+            expect(launch).not.toHaveBeenCalled()
         }
     )
 
@@ -188,6 +228,23 @@ describe('update run in the main process', () => {
         expect(await start(nodes, version)).toBe(false)
         expect(calls).toEqual([])
     })
+
+    it.each([
+        ['no payload', undefined],
+        ['nodes not an array', { nodes: 'studio', version: '1.5.0' }],
+        ['a non-string version', { nodes: ['studio'], version: 15 }]
+    ])(
+        'rejects a malformed IPC payload with %s before asking the supervisor',
+        async (_why, payload) => {
+            const begin = vi.spyOn(getModularSupervisor(), 'startUpdateRun')
+            // IPC delivers runtime values regardless of the TypeScript contract.
+            await expect(
+                Reflect.apply(handleServiceBridgeInvoke, null, ['app:update-nodes', payload])
+            ).resolves.toBe(false)
+            expect(begin).not.toHaveBeenCalled()
+            expect(calls).toEqual([])
+        }
+    )
 
     it('refuses a start where unsupported and says so to the window', async () => {
         host.supported = false
