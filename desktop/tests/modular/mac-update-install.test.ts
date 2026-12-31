@@ -223,6 +223,39 @@ describe.skipIf(platformDescriptor?.value === 'win32')('install handoff', () => 
         expect(readRequest()).toEqual(earlier)
     })
 
+    it.each([true, false])(
+        'aborts before overwriting an unreadable request (record exists: %s)',
+        async hasRecord => {
+            if (hasRecord) seed('confirmed')
+            else fs.mkdirSync(journal(), { mode: 0o700 })
+            seedRequest()
+            const open = fs.openSync
+            vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+                if (file === request())
+                    throw Object.assign(new Error('read failed'), { code: 'EIO' })
+                return open(file, flags, mode)
+            })
+            const mayContinue = vi.fn(async () => false)
+            await expect(
+                installMacUpdate(release, { ...remote, mayContinue })
+            ).rejects.toMatchObject({
+                reason: 'helper-failed'
+            })
+            expect(mayContinue).not.toHaveBeenCalled()
+            expect(readRequest()).toEqual(earlier)
+            expect(mocks.spawn).not.toHaveBeenCalled()
+            expect(mocks.run).toHaveBeenCalledWith('/bin/rm', expect.arrayContaining(['-rf']))
+        }
+    )
+
+    it('still treats malformed request content as absent on a decline', async () => {
+        seed('confirmed')
+        fs.writeFileSync(request(), 'not JSON', { mode: 0o600 })
+        const install = installMacUpdate(release, { ...remote, mayContinue: async () => false })
+        await expect(install).rejects.toBeInstanceOf(MacInstallDeclined)
+        expect(fs.existsSync(request())).toBe(false)
+    })
+
     it('puts back the earlier record and request when the handoff fails', async () => {
         seed('confirmed')
         seedRequest()

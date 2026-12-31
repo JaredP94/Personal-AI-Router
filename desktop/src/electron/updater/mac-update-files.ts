@@ -361,26 +361,30 @@ export function cleanRequesterName(name: string): string {
 export function writeUpdateRequest(dataDir: string, request: UpdateRequest): void {
     putFile(dataDir, 'request.json', JSON.stringify(request), 0o600)
 }
-
-/** The request behind update record `id`; anything else in the file is ignored. */
+/** The request behind update record `id`; missing, malformed and unreadable are ignored in recovery. */
 export function readUpdateRequest(dataDir: string, id: string): UpdateRequest | null {
     try {
-        const value = readJson(dataDir, 'request.json')?.value
-        if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-        const { requestId, requestedBy } = value
-        if (
-            Object.keys(value).length !== 3 ||
-            value.id !== id ||
-            typeof requestId !== 'string' ||
-            !isRequestId(requestId) ||
-            typeof requestedBy !== 'string' ||
-            cleanRequesterName(requestedBy) !== requestedBy
-        )
-            return null
-        return { id, requestId, requestedBy }
+        return snapshotUpdateRequest(dataDir, id)
     } catch {
         return null
     }
+}
+
+/** Before overwriting the request, distinguish an unreadable file from absent provenance. */
+export function snapshotUpdateRequest(dataDir: string, id?: string): UpdateRequest | null {
+    const value = readJson(dataDir, 'request.json')?.value
+    if (!id || !value || typeof value !== 'object' || Array.isArray(value)) return null
+    const { requestId, requestedBy } = value
+    if (
+        Object.keys(value).length !== 3 ||
+        value.id !== id ||
+        typeof requestId !== 'string' ||
+        !isRequestId(requestId) ||
+        typeof requestedBy !== 'string' ||
+        cleanRequesterName(requestedBy) !== requestedBy
+    )
+        return null
+    return { id, requestId, requestedBy }
 }
 
 export function removeUpdateRequest(dataDir: string): void {

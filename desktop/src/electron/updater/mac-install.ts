@@ -22,7 +22,7 @@ import {
     type MacUpdateRecord,
     type UpdateRequest,
     readUpdateRecord,
-    readUpdateRequest,
+    snapshotUpdateRequest,
     removeUpdateRequest,
     spawnUpdateHelper,
     updateDir,
@@ -194,7 +194,7 @@ export async function installMacUpdate(release: MacRelease, remote?: RemoteInsta
             const { requestId, requestedBy } = remote
             writtenRequest = {
                 dataDir,
-                replaced: previous ? readUpdateRequest(dataDir, previous.id) : null
+                replaced: snapshotUpdateRequest(dataDir, previous?.id)
             }
             writeUpdateRequest(dataDir, { id, requestId, requestedBy })
             if (!(await remote.mayContinue())) throw new MacInstallDeclined()
