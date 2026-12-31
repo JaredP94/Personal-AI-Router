@@ -15,12 +15,49 @@ import { useUpdateBusy, useUpdateTarget } from '@/ui/hooks/useUpdateControls'
 import { useUpdateRunStore } from '@/ui/stores/update-run.store'
 import { shortNodeName } from '@/ui/utils/short-node-name'
 
-const SKIP_WORDS: Record<UpdateSkipReason, string> = {
+type SkipReason = UpdateSkipReason | 'unpaired' | 'dropped'
+
+const SKIP_WORDS: Record<SkipReason, string> = {
     offline: 'it is offline',
     unverified: "it isn't verified",
     'unknown-version': 'its version is unknown',
     updating: 'it is already updating',
-    'not-allowed': "it doesn't allow updates from paired computers"
+    'not-allowed': "it doesn't allow updates from paired computers",
+    unpaired: 'it is no longer paired',
+    dropped: 'it became ineligible after this confirmation opened'
+}
+
+type Plan = ReturnType<typeof updatePlan>
+
+interface Selection {
+    version: string
+    selfId: string
+    plan: Plan
+    dropped: ReadonlySet<string>
+}
+
+function selectionPlan(selection: Selection, live: Plan, nodes: NodeItem[]) {
+    const original = new Map(selection.plan.update.map(node => [node.id, node]))
+    const eligible = new Set(live.update.map(node => node.id))
+    const originallySkipped = new Set(selection.plan.skip.map(({ node }) => node.id))
+    const skip: { node: NodeItem; reason: SkipReason }[] = live.skip.filter(
+        ({ node }) => original.has(node.id) || originallySkipped.has(node.id)
+    )
+    // A node absent from both live lists is current if still listed, unpaired if gone.
+    const visible = new Set(nodes.map(node => node.id))
+    const droppedNow: string[] = []
+    for (const node of original.values()) {
+        if (eligible.has(node.id)) {
+            if (selection.dropped.has(node.id)) skip.push({ node, reason: 'dropped' })
+        } else {
+            if (!selection.dropped.has(node.id)) droppedNow.push(node.id)
+            if (!visible.has(node.id)) skip.push({ node, reason: 'unpaired' })
+        }
+    }
+    const update = live.update.filter(
+        node => original.has(node.id) && !selection.dropped.has(node.id)
+    )
+    return { update, skip, droppedNow }
 }
 
 // A Map, so a reason like "constructor" from another computer finds nothing.
@@ -42,6 +79,7 @@ const FAILURE_WORDS = new Map([
 
 function isOnVersion(node: NodeItem, run: UpdateRun): boolean {
     if (run.nodes.some(n => n.nodeId === node.id && n.state === 'updated')) return true
+    if (node.status === 'offline') return false
     const app = node.app
     return (
         app !== undefined &&
@@ -88,27 +126,47 @@ export default function UpdateAllBar() {
     const nodes = useOverviewNodes()
     const target = useUpdateTarget()
     const busy = useUpdateBusy()
-    const [confirming, setConfirming] = useState(false)
+    const [selection, setSelection] = useState<Selection | null>(null)
     const plan = target ? updatePlan(nodes, target.selfId, target.version) : null
     const others = plan?.update.some(n => n.id !== target?.selfId) ?? false
+    const proposed =
+        selection &&
+        plan &&
+        selection.version === target?.version &&
+        selection.selfId === target.selfId
+            ? selectionPlan(selection, plan, nodes)
+            : null
+    const open = !busy && (proposed?.update.some(n => n.id !== selection?.selfId) ?? false)
 
     useEffect(() => {
-        if (!others || busy) setConfirming(false)
-    }, [others, busy])
+        if (!selection) return
+        if (!open) setSelection(null)
+        else if (proposed?.droppedNow.length) {
+            setSelection({
+                ...selection,
+                dropped: new Set([...selection.dropped, ...proposed.droppedNow])
+            })
+        }
+    }, [open, proposed, selection])
 
     if (!supported) return null
     const sentence = run && !dismissed ? runSentence(run, nodes) : ''
-    const includesSelf = plan?.update.some(n => n.id === target?.selfId) ?? false
+    const includesSelf = proposed?.update.some(n => n.id === selection?.selfId) ?? false
+    const hasContent = others || startFailed || Boolean(sentence)
+    // The scroll column ends at 100% + 45px - 30px margin - 30px padding.
 
     return (
-        <Stack gap="2" className={others || startFailed || sentence ? 'min-w-0 pb-2' : 'min-w-0'}>
+        <Stack gap="2" className={hasContent ? 'min-w-0 pt-2 pb-2 pr-[15px]' : 'min-w-0'}>
             {others && (
                 <Flex justify="end">
                     <Button
                         size="small"
                         kind="secondary"
                         disabled={busy}
-                        onClick={() => setConfirming(true)}
+                        onClick={() => {
+                            if (target && plan)
+                                setSelection({ ...target, plan, dropped: new Set() })
+                        }}
                     >
                         Update all
                     </Button>
@@ -121,7 +179,7 @@ export default function UpdateAllBar() {
                 />
             )}
             <Flex gap="2" align="center" className="min-w-0">
-                <div aria-live="polite" className="min-w-0">
+                <div aria-live="polite" className="min-w-0 grow">
                     {sentence && (
                         <Text kind="body/regular/sm" className="wrap-break-word">
                             {sentence}
@@ -138,36 +196,42 @@ export default function UpdateAllBar() {
                     </Button>
                 )}
             </Flex>
-            {confirming && !busy && others && plan && target && (
-                <ConfirmModal
-                    open
-                    onOpenChange={setConfirming}
-                    title={`Update all computers to PAIR ${target.version}?`}
-                    confirmLabel="Update"
-                    onConfirm={() =>
+            <ConfirmModal
+                open={open}
+                onOpenChange={next => {
+                    if (!next) setSelection(null)
+                }}
+                title={selection ? `Update all computers to PAIR ${selection.version}?` : ''}
+                confirmLabel="Update"
+                onConfirm={() => {
+                    if (open && proposed && selection) {
                         void useUpdateRunStore.getState().start(
-                            plan.update.map(n => n.id),
-                            target.version
+                            proposed.update.map(n => n.id),
+                            selection.version
                         )
                     }
-                    message={
+                }}
+                message={
+                    proposed && (
                         <Stack gap="2" className="min-w-0 wrap-break-word">
                             <div>These computers are updated one at a time:</div>
                             <ul>
-                                {plan.update.map(n => (
+                                {proposed.update.map(n => (
                                     <li key={n.id}>
                                         {shortNodeName(n.name)}
-                                        {n.id === target.selfId ? ' (this Mac)' : ''}
+                                        {n.id === selection?.selfId ? ' (this Mac)' : ''}
                                     </li>
                                 ))}
                             </ul>
-                            {plan.skip.length > 0 && (
+                            {proposed.skip.length > 0 && (
                                 <>
                                     <div>Skipped:</div>
                                     <ul>
-                                        {plan.skip.map(({ node, reason }) => (
+                                        {proposed.skip.map(({ node, reason }) => (
                                             <li key={node.id}>
-                                                {`${shortNodeName(node.name)}: ${SKIP_WORDS[reason]}`}
+                                                {shortNodeName(node.name)}
+                                                {node.id === selection?.selfId ? ' (this Mac)' : ''}
+                                                {`: ${SKIP_WORDS[reason]}`}
                                             </li>
                                         ))}
                                     </ul>
@@ -181,9 +245,9 @@ export default function UpdateAllBar() {
                                 <div>This Mac goes last, and PAIR will restart here.</div>
                             )}
                         </Stack>
-                    }
-                />
-            )}
+                    )
+                }
+            />
         </Stack>
     )
 }

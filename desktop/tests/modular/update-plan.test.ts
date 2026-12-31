@@ -29,8 +29,12 @@ const reasons = (...nodes: NodeItem[]) => plan(...nodes).skip.map(s => [s.node.i
 
 describe('updatePlan', () => {
     it('lists peers that allow it by name, with this Mac last and without permission', () => {
-        const result = plan(node('self', { version: '1.4.0' }), node('b', old), node('a', old))
-        expect(result.update.map(n => n.id)).toEqual(['a', 'b', 'self'])
+        const result = plan(
+            node('self', { version: '1.4.0' }, { name: 'AAA' }),
+            node('a', old, { name: 'alpha' }),
+            node('b', old, { name: 'Zeta' })
+        )
+        expect(result.update.map(n => n.id)).toEqual(['b', 'a', 'self'])
         expect(result.skip).toEqual([])
     })
 

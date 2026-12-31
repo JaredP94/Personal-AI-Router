@@ -35,6 +35,13 @@ const self = node('self', 'This Mac', { version: '1.4.0', latestVersion: '1.5.0'
 const studio = node('studio', 'Studio Mac', old)
 const mini = node('mini', 'Mac mini', old)
 const STOPS = 'PAIR and its engines stop'
+const START_ERROR = "PAIR couldn't start the update."
+const currentSelf = node('self', 'This Mac', { version: '1.5.0' })
+const newerSelf = node('self', 'This Mac', {
+    ...self.app,
+    version: '1.4.0',
+    latestVersion: '1.6.0'
+})
 
 function run(states: [NodeItem, UpdateRunState, string?][], finished = false): UpdateRun {
     return {
@@ -107,6 +114,12 @@ const dialog = () => document.querySelector('[role="dialog"], dialog[open]')
 const status = () => container.querySelector('[aria-live="polite"]')?.textContent ?? ''
 
 beforeEach(() => {
+    const values = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+        getItem: vi.fn((key: string) => values.get(key) ?? null),
+        setItem: vi.fn((key: string, value: string) => values.set(key, value)),
+        removeItem: vi.fn((key: string) => values.delete(key))
+    })
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     vi.stubGlobal('windowApi', { platform: 'MacOS' })
     vi.stubGlobal(
@@ -150,10 +163,35 @@ afterEach(async () => {
     useUpdateRunStore.getState().reset()
     setNodes()
     useConnectionStore.setState({ selfId: null })
+    vi.restoreAllMocks()
     vi.unstubAllGlobals()
 })
 
 describe('row button', () => {
+    it('uses the cleaned, trimmed and shortened name in the button label and title', async () => {
+        const name = ` \u202E\u0007${'n'.repeat(33)} `
+        const short = `${'n'.repeat(31)}…`
+        setNodes(self, { ...studio, name })
+        await mount()
+        await click(`Update ${short}`)
+        expect(dialog()?.textContent).toContain(`Update ${short} to PAIR 1.5.0?`)
+    })
+
+    it('uses a fallback for a name containing only whitespace and stripped characters', async () => {
+        setNodes(self, { ...studio, name: ' \u202E\u0007 ' })
+        await mount()
+        await click('Update Another computer')
+        expect(dialog()?.textContent).toContain('Update Another computer to PAIR 1.5.0?')
+    })
+
+    it('only sends the original row when another peer and this Mac become eligible', async () => {
+        setNodes(currentSelf, studio)
+        await mount()
+        await click('Update Studio Mac')
+        await act(async () => setNodes(self, studio, mini))
+        await click('Update')
+        expect(start).toHaveBeenCalledExactlyOnceWith(['studio'], '1.5.0')
+    })
     it('is on each older peer that allows updates, never on this Mac', async () => {
         await mount()
         expect(buttons('Update Studio Mac')).toHaveLength(1)
@@ -250,7 +288,129 @@ describe('row button', () => {
     })
 })
 
+describe('both update controls', () => {
+    it.each(['Update all', 'Update Studio Mac'])('closes %s if the target changes', async label => {
+        await mount()
+        await click(label)
+        expect(dialog()?.textContent).toContain('1.5.0')
+        await act(async () => setNodes(newerSelf, studio, mini))
+        expect(dialog()).toBeNull()
+        await act(async () => setNodes(self, studio, mini))
+        expect(dialog()).toBeNull()
+        expect(start).not.toHaveBeenCalled()
+    })
+
+    it.each(['Update all', 'Update Studio Mac'])(
+        'closes %s through the same dialog on Cancel',
+        async label => {
+            await mount()
+            await click(label)
+            const opened = dialog()
+            expect(opened).toBeInstanceOf(HTMLDialogElement)
+            await click('Cancel')
+            expect(dialog()).toBeNull()
+            expect(opened?.isConnected).toBe(true)
+            await click(label)
+            expect(dialog()).toBe(opened)
+        }
+    )
+
+    it.each(['Update all', 'Update Studio Mac'])('closes %s when a run starts', async label => {
+        await mount()
+        await click(label)
+        await send(run([[mini, 'updating']]))
+        expect(dialog()).toBeNull()
+        expect(button('Update all').disabled).toBe(true)
+        await send(run([[mini, 'updated']], true))
+        expect(dialog()).toBeNull()
+        expect(button('Update all').disabled).toBe(false)
+        expect(start).not.toHaveBeenCalled()
+    })
+})
+
 describe('Update all', () => {
+    it('does not add a newly eligible peer or this Mac, and still skips an original peer that drops out', async () => {
+        const den = node('den', 'Den Mac', old)
+        setNodes(currentSelf, studio, mini, { ...den, status: 'offline' })
+        await mount()
+        await click('Update all')
+        const newcomer = node('new', 'New Mac', old)
+        await act(async () => setNodes(self, studio, { ...mini, status: 'offline' }, den, newcomer))
+        expect(dialog()?.querySelector('ul')?.textContent).toBe('Studio Mac')
+        expect(dialog()?.textContent).toContain('Mac mini: it is offline')
+        expect(dialog()?.textContent).not.toContain('PAIR will restart here')
+        await click('Update')
+        expect(start).toHaveBeenCalledExactlyOnceWith(['studio'], '1.5.0')
+    })
+
+    it('does not re-add a dropped computer in the same confirmation', async () => {
+        await mount()
+        await click('Update all')
+        await act(async () => setNodes(self, studio, { ...mini, status: 'offline' }))
+        expect(dialog()?.textContent).toContain('Mac mini: it is offline')
+        await act(async () => setNodes(self, studio, mini))
+        expect(dialog()?.querySelector('ul')?.textContent).toBe('Studio MacThis Mac (this Mac)')
+        expect(dialog()?.textContent).toContain(
+            'Mac mini: it became ineligible after this confirmation opened'
+        )
+        await click('Update')
+        expect(start).toHaveBeenCalledExactlyOnceWith(['studio', 'self'], '1.5.0')
+    })
+
+    it('closes when its only original remote target drops out, even if other targets are now eligible', async () => {
+        setNodes(currentSelf, studio)
+        await mount()
+        await click('Update all')
+        await act(async () => setNodes(self, { ...studio, status: 'offline' }, mini))
+        expect(dialog()).toBeNull()
+        expect(start).not.toHaveBeenCalled()
+    })
+
+    it('omits original targets already on the version and explains a peer removed from the list', async () => {
+        const den = node('den', 'Den Mac', old)
+        setNodes(self, studio, mini, den)
+        await mount()
+        await click('Update all')
+        await act(async () => setNodes(self, studio, { ...mini, app: { version: '1.5.0' } }))
+        expect(dialog()?.textContent).not.toContain('Mac mini')
+        expect(dialog()?.textContent).toContain('Den Mac: it is no longer paired')
+        await click('Update')
+        expect(start).toHaveBeenCalledExactlyOnceWith(['studio', 'self'], '1.5.0')
+    })
+
+    it('marks this Mac even when its update is skipped', async () => {
+        setNodes(
+            { ...self, app: { version: '1.4.0', latestVersion: '1.5.0', updateStep: 'waiting' } },
+            studio
+        )
+        await mount()
+        await click('Update all')
+        expect(dialog()?.textContent).toContain('This Mac (this Mac): it is already updating')
+        expect(dialog()?.textContent).not.toContain('PAIR will restart here')
+    })
+
+    it('explains and shortens skipped computers and labels this Mac in the update list', async () => {
+        const preview = {
+            ...node('preview:1', ' Preview ', old),
+            identityVerification: 'unverified',
+            peerRecordId: 'preview:1'
+        }
+        setNodes(
+            self,
+            studio,
+            preview,
+            node('unknown', 'Unknown'),
+            node('waiting', 'w'.repeat(33), { ...old, updateStep: 'waiting' })
+        )
+        await mount()
+        await click('Update all')
+        const text = dialog()?.textContent
+        expect(text).toContain('This Mac (this Mac)')
+        expect(text).toContain("Preview: it isn't verified")
+        expect(text).toContain('Unknown: its version is unknown')
+        expect(text).toContain(`${'w'.repeat(31)}…: it is already updating`)
+        expect(text).toContain('waits for its running jobs')
+    })
     it('lists who is updated and who is skipped, and Cancel sends nothing', async () => {
         const nas = node('nas', 'Den Mac', { version: '1.4.0' })
         setNodes(self, studio, mini, nas)
@@ -307,6 +467,147 @@ describe('Update all', () => {
 })
 
 describe('progress and end', () => {
+    it('has an empty live region before any run and never shows Dismiss during a run', async () => {
+        await mount()
+        const region = container.querySelector('[aria-live="polite"]')
+        expect(region?.textContent).toBe('')
+        await send(
+            run([
+                [mini, 'updated'],
+                [studio, 'pending'],
+                [self, 'pending']
+            ])
+        )
+        expect(container.querySelector('[aria-live="polite"]')).toBe(region)
+        expect(status()).toBe('Updating 2 of 3: Studio Mac')
+        expect(buttons('Dismiss')).toHaveLength(0)
+    })
+
+    it.each([false, true])(
+        'does not show a late start error beside an unfinished run (reject=%s)',
+        async reject => {
+            const response = Promise.withResolvers<boolean>()
+            start.mockReturnValue(response.promise)
+            await mount()
+            await click('Update Studio Mac')
+            await click('Update')
+            await send(run([[mini, 'updating']]))
+            await act(async () => {
+                if (reject) response.reject(new Error('late answer'))
+                else response.resolve(false)
+            })
+            expect(status()).toBe('Updating 1 of 1: Mac mini')
+            expect(container.textContent).not.toContain(START_ERROR)
+        }
+    )
+
+    it('can close a start error and clears it automatically when a new run arrives', async () => {
+        start.mockResolvedValue(false)
+        await mount()
+        await click('Update Studio Mac')
+        await click('Update')
+        expect(container.textContent).toContain(START_ERROR)
+        await click('Close')
+        expect(container.textContent).not.toContain(START_ERROR)
+        await click('Update Studio Mac')
+        await click('Update')
+        expect(container.textContent).toContain(START_ERROR)
+        await send(run([[mini, 'updating']]))
+        expect(container.textContent).not.toContain(START_ERROR)
+    })
+
+    it.each([
+        [
+            'offline without a record',
+            { ...node('extra', 'Den Mac'), status: 'offline' } satisfies NodeItem
+        ],
+        [
+            'offline with a retained current version',
+            {
+                ...node('extra', 'Den Mac', { version: '1.5.0' }),
+                status: 'offline'
+            } satisfies NodeItem
+        ],
+        ['installing', node('extra', 'Den Mac', { version: '1.5.0', updateStep: 'installing' })],
+        ['unknown', node('extra', 'Den Mac')]
+    ])(
+        'does not count an extra paired computer that is %s, but ignores previews and engine-only rows',
+        async (_reason, extra) => {
+            const other = (key: string, manual: boolean): NodeItem => ({
+                ...node(key, key),
+                peerRecordId: key,
+                identityVerification: manual ? 'manual' : 'unverified'
+            })
+            const preview = other('preview:1', false)
+            const manual = other('manual:1', true)
+            setNodes(currentSelf, studio, mini, preview, manual, extra)
+            await mount()
+            await send(
+                run(
+                    [
+                        [mini, 'updated'],
+                        [studio, 'updated']
+                    ],
+                    true
+                )
+            )
+            expect(status()).toBe('Updated 2 computers to PAIR 1.5.0.')
+            await act(async () => setNodes(currentSelf, studio, mini, preview, manual))
+            expect(status()).toBe('All computers are on PAIR 1.5.0.')
+        }
+    )
+
+    it('still counts a computer this run updated if it later goes offline', async () => {
+        setNodes(currentSelf, studio, mini)
+        await mount()
+        await send(
+            run(
+                [
+                    [mini, 'updated'],
+                    [studio, 'updated']
+                ],
+                true
+            )
+        )
+        expect(status()).toBe('All computers are on PAIR 1.5.0.')
+        await act(async () =>
+            setNodes(currentSelf, studio, { ...mini, app: undefined, status: 'offline' })
+        )
+        expect(status()).toBe('All computers are on PAIR 1.5.0.')
+    })
+
+    it('restores a dismissal on reopen, but only for that run ID', async () => {
+        const done = run([[studio, 'updated']], true)
+        await mount({ supported: true, run: done })
+        await click('Dismiss')
+        await act(async () => root.unmount())
+        useUpdateRunStore.getState().reset()
+        root = createRoot(container)
+        await mount({ supported: true, run: done })
+        expect(status()).toBe('')
+        await send({ ...done, id: 'f'.repeat(32) })
+        expect(status()).toBe('Studio Mac is on PAIR 1.5.0.')
+    })
+
+    it.each([false, true])('works without usable storage (throws=%s)', async throws => {
+        if (throws) {
+            for (const method of ['getItem', 'setItem'] satisfies (keyof Storage)[]) {
+                vi.mocked(window.localStorage[method]).mockImplementation(() => {
+                    throw new Error('storage disabled')
+                })
+            }
+        } else {
+            vi.stubGlobal('localStorage', undefined)
+        }
+        await mount({ supported: true, run: run([[studio, 'updated']], true) })
+        await click('Dismiss')
+        expect(status()).toBe('')
+        if (throws) {
+            expect(window.localStorage.getItem).toHaveBeenCalledOnce()
+            expect(window.localStorage.setItem).toHaveBeenCalledOnce()
+        }
+    })
+
     it('counts the computer being updated', async () => {
         await mount()
         await send(

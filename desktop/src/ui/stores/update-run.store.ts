@@ -20,6 +20,8 @@ interface UpdateRunStore {
     reset: () => void
 }
 
+const DISMISSED_RUN_KEY = 'pair.dismissedUpdateRunId'
+
 const EMPTY = {
     supported: false,
     run: null,
@@ -45,6 +47,12 @@ export const useUpdateRunStore = create<UpdateRunStore>((set, get) => {
         initialize: async () => {
             get().cleanup()
             if (!window.pairApi) return
+            try {
+                const dismissedRunId = window.localStorage?.getItem(DISMISSED_RUN_KEY)
+                if (dismissedRunId) set({ dismissedRunId })
+            } catch {
+                // Storage may be disabled. Dismissal still works in this window.
+            }
             // Subscribe first: a push during the read is newer than its answer.
             unsubscribe = window.pairApi.updates.onRun(apply)
             await get().refresh()
@@ -64,17 +72,27 @@ export const useUpdateRunStore = create<UpdateRunStore>((set, get) => {
             const { sending, run } = get()
             if (sending || (run && !run.finished)) return
             set({ sending: true, startFailed: false })
+            let accepted = false
             try {
-                const accepted = await window.pairApi.updates.start(nodes, version)
-                set({ startFailed: !accepted })
+                accepted = await window.pairApi.updates.start(nodes, version)
             } catch {
-                set({ startFailed: true })
+                // Report a failed request like a refusal, unless a run is already underway.
             } finally {
-                set({ sending: false })
+                const current = get().run
+                set({ sending: false, startFailed: !accepted && (!current || current.finished) })
             }
         },
 
-        dismiss: () => set({ dismissedRunId: get().run?.id ?? null }),
+        dismiss: () => {
+            const run = get().run
+            if (!run?.finished) return
+            set({ dismissedRunId: run.id })
+            try {
+                window.localStorage?.setItem(DISMISSED_RUN_KEY, run.id)
+            } catch {
+                // Keep the in-memory dismissal even if storage is unavailable.
+            }
+        },
 
         clearStartError: () => set({ startFailed: false }),
 

@@ -13,42 +13,53 @@ import { shortNodeName } from '@/ui/utils/short-node-name'
 export default function NodeUpdateButton({ node }: { node: NodeItem }) {
     const target = useUpdateTarget()
     const busy = useUpdateBusy()
-    const [confirming, setConfirming] = useState(false)
+    const [selection, setSelection] = useState<{ id: string; version: string } | null>(null)
     const eligible =
         target !== null &&
         node.id !== target.selfId &&
         updatePlan([node], target.selfId, target.version).update.length === 1
 
-    useEffect(() => {
-        if (!eligible || busy) setConfirming(false)
-    }, [eligible, busy])
+    const open =
+        selection !== null &&
+        selection.id === node.id &&
+        selection.version === target?.version &&
+        eligible &&
+        !busy
 
-    if (!target || !eligible) return null
+    useEffect(() => {
+        if (!open) setSelection(null)
+    }, [open])
     const name = shortNodeName(node.name)
 
     return (
-        <div className="mt-1">
-            <Button
-                size="tiny"
-                kind="secondary"
-                aria-label={`Update ${node.name}`}
-                disabled={busy}
-                onClick={() => setConfirming(true)}
-            >
-                Update
-            </Button>
-            {confirming && !busy && (
-                <ConfirmModal
-                    open
-                    onOpenChange={setConfirming}
-                    title={`Update ${name} to PAIR ${target.version}?`}
-                    message="PAIR and its engines stop on that computer during its restart. It waits for its running jobs first."
-                    confirmLabel="Update"
-                    onConfirm={() =>
-                        void useUpdateRunStore.getState().start([node.id], target.version)
-                    }
-                />
+        <>
+            {eligible && target && (
+                <div className="mt-1">
+                    <Button
+                        size="tiny"
+                        kind="secondary"
+                        aria-label={`Update ${name}`}
+                        disabled={busy}
+                        onClick={() => setSelection({ id: node.id, version: target.version })}
+                    >
+                        Update
+                    </Button>
+                </div>
             )}
-        </div>
+            <ConfirmModal
+                open={open}
+                onOpenChange={next => {
+                    if (!next) setSelection(null)
+                }}
+                title={selection ? `Update ${name} to PAIR ${selection.version}?` : ''}
+                message="PAIR and its engines stop on that computer during its restart. It waits for its running jobs first."
+                confirmLabel="Update"
+                onConfirm={() => {
+                    if (open && selection) {
+                        void useUpdateRunStore.getState().start([selection.id], selection.version)
+                    }
+                }}
+            />
+        </>
     )
 }

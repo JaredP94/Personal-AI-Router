@@ -41,6 +41,10 @@ function classify(
     return null
 }
 
+function compareStrings(a: string, b: string): number {
+    return a < b ? -1 : a > b ? 1 : 0
+}
+
 /** Who a run to `version` would update, in order, and who it would leave out. */
 export function updatePlan(nodes: NodeItem[], selfId: string, version: string): UpdatePlan {
     const plan: UpdatePlan = { update: [], skip: [] }
@@ -52,7 +56,10 @@ export function updatePlan(nodes: NodeItem[], selfId: string, version: string): 
     }
     // This computer restarts PAIR, so it goes last.
     plan.update.sort(
-        (a, b) => Number(a.id === selfId) - Number(b.id === selfId) || a.name.localeCompare(b.name)
+        (a, b) =>
+            Number(a.id === selfId) - Number(b.id === selfId) ||
+            compareStrings(a.name, b.name) ||
+            compareStrings(a.id, b.id)
     )
     return plan
 }
