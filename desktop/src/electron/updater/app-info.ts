@@ -21,6 +21,8 @@ let observedFailureId: string | undefined
 let remoteUpdates = false
 /** After a restart, the update whose record is not confirmed yet. */
 let unconfirmed: { id: string; requestId?: string } | undefined
+/** The request whose update is confirmed for this version. It stays for later records. */
+let confirmedRequest: string | undefined
 /** An update this run stopped following without seeing it end. */
 let gaveUp: { id: string; requestId?: string; showing: boolean } | undefined
 /** The latest remote request's step; `failed` stays until another step starts. */
@@ -55,8 +57,10 @@ export function reportMacUpdateGaveUp(id: string, requestId?: string): void {
 /** A record that exists but can't be read may still be an update under way. */
 export function reportMacUpdateUnreadable(unreadable: boolean): void {
     if (process.arch !== 'arm64') return
-    if (unreadable) unconfirmed = { id: '' }
-    else if (unconfirmed?.id === '') unconfirmed = undefined
+    if (unreadable) {
+        confirmedRequest = undefined
+        unconfirmed = { id: '' }
+    } else if (unconfirmed?.id === '') unconfirmed = undefined
     publish()
 }
 
@@ -78,7 +82,8 @@ function currentStep(): Pick<NodeAppInfo, 'updateStep' | 'requestId' | 'stepReas
         const { requestId } = gaveUp
         return { updateStep: 'failed', ...(requestId ? { requestId } : {}) }
     }
-    return failed ? { updateStep: 'failed' } : {}
+    if (failed) return { updateStep: 'failed' }
+    return confirmedRequest ? { requestId: confirmedRequest } : {}
 }
 
 export function currentAppInfo(): NodeAppInfo {
@@ -152,6 +157,10 @@ export function reportInstallAttempt(): void {
  * have restored the previous application.
  */
 export function reportMacUpdateEnd(record: MacUpdateRecord, requestId?: string): void {
+    confirmedRequest =
+        process.arch === 'arm64' && record.step === 'confirmed' && record.toVersion === pkg.version
+            ? requestId
+            : undefined
     if (!updateEnded(record)) {
         if (process.arch !== 'arm64' || record.id === gaveUp?.id) return
         unconfirmed = { id: record.id, requestId }
@@ -169,7 +178,7 @@ export function reportMacUpdateEnd(record: MacUpdateRecord, requestId?: string):
         record.step !== 'confirmed' &&
         record.id !== observedFailureId &&
         (newer ||
-            (order === 0 && record.step === 'needs-attention') ||
+            (process.arch === 'arm64' && order === 0 && record.step === 'needs-attention') ||
             (requestId !== undefined && order !== undefined && order >= 0))
     ) {
         observedFailureId = record.id

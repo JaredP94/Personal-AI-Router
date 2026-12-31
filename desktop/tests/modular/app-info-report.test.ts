@@ -924,7 +924,8 @@ it.each([
         setPlatform('darwin')
         appInfo.reportMacUpdateEnd(usableRecord(step, target), REQUEST)
         expect(appInfo.currentAppInfo().updateStep).toBe(expected)
-        expect(appInfo.currentAppInfo().requestId).toBe(expected ? REQUEST : undefined)
+        const confirmed = step === 'confirmed' && target === VERSION
+        expect(appInfo.currentAppInfo().requestId).toBe(expected || confirmed ? REQUEST : undefined)
     }
 )
 
@@ -992,6 +993,97 @@ it('keeps installing through the startup check while the record is unconfirmed',
         updateStep: 'installing',
         requestId: REQUEST
     })
+})
+
+const downloading = { phase: 'downloading', currentVersion: VERSION, error: null } as const
+
+it('keeps the confirmed request in every later record that has no step', () => {
+    setPlatform('darwin')
+    appInfo.reportMacUpdateEnd(usableRecord('confirmed', VERSION), REQUEST)
+    expect(appInfo.currentAppInfo().requestId).toBe(REQUEST)
+    expect(appInfo.currentAppInfo()).not.toHaveProperty('updateStep')
+
+    appInfo.reportUpdaterStatus({ ...downloading, latestVersion: NEXT, downloadPercent: 0 })
+    expect(appInfo.currentAppInfo().updateStep).toBe('downloading')
+    expect(appInfo.currentAppInfo()).not.toHaveProperty('requestId')
+    appInfo.reportUpdaterStatus({
+        ...downloading,
+        phase: 'downloaded',
+        latestVersion: NEXT,
+        downloadPercent: null
+    })
+    expect(appInfo.currentAppInfo().requestId).toBe(REQUEST)
+})
+
+it('publishes the confirmed request before the first send', async () => {
+    setPlatform('darwin')
+    const record = usableRecord('confirmed', VERSION)
+    mocks.readRecord.mockReturnValue(record)
+    const directory = path.join(mocks.directory, 'app-update')
+    fs.mkdirSync(directory, { mode: 0o700 })
+    fs.writeFileSync(
+        path.join(directory, 'request.json'),
+        JSON.stringify({ id: record.id, requestId: REQUEST, requestedBy: 'studio' }),
+        { mode: 0o600 }
+    )
+    initializeUpdater()
+    ready()
+    await drain()
+    expect(appCalls[0]?.params).toMatchObject({ version: VERSION, requestId: REQUEST })
+    expect(appCalls[0]?.params).not.toHaveProperty('updateStep')
+})
+
+it.each([
+    { step: 'confirmed', target: NEXT },
+    { step: 'undone', target: VERSION },
+    { step: 'aborted', target: VERSION },
+    { step: 'needs-attention', target: VERSION },
+    { step: 'confirming', target: VERSION }
+])(
+    'never publishes a $step request for $target without a step, whatever runs later',
+    ({ step, target }) => {
+        setPlatform('darwin')
+        const later = 'd'.repeat(32)
+        const clean: string[] = []
+        const stop = appInfo.onAppInfoChanged(info => {
+            if (!info.updateStep && info.requestId) clean.push(info.requestId)
+        })
+        appInfo.reportMacUpdateEnd(usableRecord(step, target), REQUEST)
+        appInfo.reportUpdaterStatus({ ...downloading, latestVersion: NEXT, downloadPercent: 0 })
+        appInfo.reportUpdaterStatus({
+            ...downloading,
+            phase: 'downloaded',
+            latestVersion: NEXT,
+            downloadPercent: null
+        })
+        appInfo.reportRemoteAttempt({ requestId: later, step: 'waiting' })
+        appInfo.reportRemoteAttempt(null)
+        appInfo.reportInstallAttempt()
+        stop()
+        expect(clean).toEqual([])
+    }
+)
+
+it('adds no request while a record is unreadable', () => {
+    setPlatform('darwin')
+    appInfo.reportMacUpdateEnd(usableRecord('confirmed', VERSION), REQUEST)
+    appInfo.reportMacUpdateUnreadable(true)
+    appInfo.reportMacUpdateUnreadable(false)
+    expect(appInfo.currentAppInfo()).not.toHaveProperty('requestId')
+})
+
+it('leaves an Intel Mac clean for a needs-attention record of the running version', () => {
+    vi.stubGlobal(
+        'process',
+        Object.create(process, {
+            platform: { value: 'darwin' },
+            arch: { value: 'x64' },
+            resourcesPath: { get: () => mocks.directory }
+        })
+    )
+    mocks.readRecord.mockReturnValue(usableRecord('needs-attention', VERSION))
+    initializeUpdater()
+    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
 })
 
 function brokerSettings(handle: (rpc: string) => Promise<JsonValue>): void {

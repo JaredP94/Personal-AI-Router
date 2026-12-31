@@ -946,6 +946,84 @@ describe.skipIf(platformDescriptor?.value === 'win32')('an unreadable record', (
     })
 })
 
+describe.skipIf(platformDescriptor?.value === 'win32')('a record read late or in part', () => {
+    const requestId = 'c'.repeat(32)
+    const corrupt = (): void => fs.writeFileSync(journal('record.json'), '{')
+    const asked = (updateId: string): void =>
+        fs.writeFileSync(
+            journal('request.json'),
+            JSON.stringify({ id: updateId, requestId, requestedBy: 'studio' }),
+            { mode: 0o600 }
+        )
+    const version = currentAppInfo().version
+
+    beforeEach(() => {
+        reportRemoteAttempt(null)
+        reportInstallAttempt()
+    })
+
+    it('gives the outcome and the confirmation one limit', async () => {
+        const updateId = '8123456789abcdef'
+        corrupt()
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(5_000)
+        const check = vi.fn(async () => healthy())
+        let settled = false
+        void confirmUpdateWhenHealthy(check).then(() => (settled = true))
+        await vi.advanceTimersByTimeAsync(295_000)
+        expect(settled).toBe(true)
+        save('confirming', '', updateId)
+        await vi.advanceTimersByTimeAsync(5_000)
+        expect(check).not.toHaveBeenCalled()
+        expect(fs.existsSync(journal('confirmed.json'))).toBe(false)
+        expect(mocks.spawn).not.toHaveBeenCalled()
+    })
+
+    it('follows a record that reads late for the whole window', async () => {
+        const updateId = '9123456789abcdef'
+        asked(updateId)
+        corrupt()
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(298_000)
+        save('confirming', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        await vi.advanceTimersByTimeAsync(100_000)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing', requestId })
+        fs.writeFileSync(
+            journal('record.json'),
+            JSON.stringify({ ...record('confirmed', '', updateId), toVersion: version })
+        )
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+        expect(currentAppInfo().requestId).toBe(requestId)
+        expect(mocks.overview).toHaveBeenCalledOnce()
+    })
+
+    it('resumes the helper when only the first read at startup failed', async () => {
+        const updateId = 'a123456789abcdef'
+        corrupt()
+        expect(handle()).toBe('continue')
+        save('confirming', '', updateId)
+        const confirming = confirmUpdateWhenHealthy(async () => healthy())
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(1_000)
+        await confirming
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+    })
+
+    it('never hands a late record to the helper', async () => {
+        const updateId = 'b123456789abcdef'
+        corrupt()
+        reportUpdateOutcome()
+        save('undo-restoring', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(mocks.pgrep).not.toHaveBeenCalled()
+        expect(mocks.spawn).not.toHaveBeenCalled()
+        expect(fs.existsSync(journal('handoff.json'))).toBe(false)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing' })
+    })
+})
+
 describe.skipIf(platformDescriptor?.value === 'win32')('an update given up on', () => {
     const requestId = 'f'.repeat(32)
     const later = 'e'.repeat(32)

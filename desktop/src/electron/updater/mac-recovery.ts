@@ -42,6 +42,8 @@ const resumed = new Set<string>()
 const attention = new Set<string>()
 const queued = new Set<string>()
 const following = new Set<string>()
+/** Unreadable records being reread, so every caller shares one limit. */
+const rereads = new Map<string, Promise<MacUpdateRecord | null | undefined>>()
 const keyFor = (dir: string, id: string): string => path.join(dir, id)
 const recoveryEnabled = (): boolean => macUpdateEnabled() && process.arch === 'arm64'
 
@@ -109,6 +111,14 @@ function resume(dataDir: string): boolean {
     }
 }
 
+/** Gives a record that awaits confirmation its one helper resume. */
+function resumeConfirmable(dataDir: string, record: MacUpdateRecord): void {
+    const key = keyFor(dataDir, record.id)
+    if (!updateConfirmable(record) || resumed.has(key)) return
+    resumed.add(key)
+    resume(dataDir)
+}
+
 /** Called by the single-instance lock owner before initializing or migrating settings. */
 export function handleUnfinishedUpdate(dataDir: string, _runningVersion: string): StartupAction {
     if (!recoveryEnabled()) return 'continue'
@@ -116,10 +126,7 @@ export function handleUnfinishedUpdate(dataDir: string, _runningVersion: string)
     if (!record || updateEnded(record)) return 'continue'
     const key = keyFor(dataDir, record.id)
     if (updateConfirmable(record)) {
-        if (!resumed.has(key)) {
-            resumed.add(key)
-            resume(dataDir)
-        }
+        resumeConfirmable(dataDir, record)
         return 'continue'
     }
     const firstProbe = liveHelper(dataDir)
@@ -150,10 +157,7 @@ export function handleUnfinishedUpdate(dataDir: string, _runningVersion: string)
 
 const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
-/**
- * Rereads an unreadable record once a second. Undefined means it never read.
- * A record that reads late gets the helper resume that startup would have given it.
- */
+/** Rereads an unreadable record once a second. Undefined means it never read. */
 async function rereadRecord(
     dataDir: string,
     deadline: number
@@ -164,11 +168,31 @@ async function rereadRecord(
         await pause(Math.min(1_000, remaining))
         try {
             const record = readUpdateRecord(dataDir)
-            if (record && updateConfirmable(record)) handleUnfinishedUpdate(dataDir, '')
+            if (record) resumeConfirmable(dataDir, record)
             return record
         } catch {
             // Still unreadable.
         }
+    }
+}
+
+/**
+ * A promise means the record was unreadable. A record that reads here or later
+ * gets the helper resume that startup would have given it.
+ */
+function firstRead(
+    dataDir: string
+): MacUpdateRecord | null | Promise<MacUpdateRecord | null | undefined> {
+    let reread = rereads.get(dataDir)
+    if (reread) return reread
+    try {
+        const record = readUpdateRecord(dataDir)
+        if (record) resumeConfirmable(dataDir, record)
+        return record
+    } catch {
+        reread = rereadRecord(dataDir, performance.now() + OUTCOME_WAIT_MS)
+        rereads.set(dataDir, reread)
+        return reread
     }
 }
 
@@ -183,12 +207,7 @@ export async function confirmUpdateWhenHealthy(
         return
     const dataDir = app.getPath('userData')
     const version = app.getVersion()
-    let initial: MacUpdateRecord | null | undefined
-    try {
-        initial = readUpdateRecord(dataDir)
-    } catch {
-        initial = await rereadRecord(dataDir, performance.now() + OUTCOME_WAIT_MS)
-    }
+    const initial = await firstRead(dataDir)
     if (!initial || !updateConfirmable(initial) || initial.toVersion !== version) return
     const { id } = initial
     if (markerMatches(dataDir, 'confirmed.json', id, version)) return
@@ -245,22 +264,18 @@ function outcome(record: MacUpdateRecord): string {
 export function reportUpdateOutcome(): void {
     if (!recoveryEnabled()) return
     const dir = app.getPath('userData')
-    const deadline = performance.now() + OUTCOME_WAIT_MS
-    let initial: MacUpdateRecord | null
-    try {
-        initial = readUpdateRecord(dir)
-    } catch {
-        // Publish before the connector sends this computer's first record.
-        reportMacUpdateUnreadable(true)
-        void rereadRecord(dir, deadline).then(record => {
-            if (record === undefined) return reportMacUpdateGaveUp('')
-            if (record) followUpdate(dir, record, deadline)
-            else reportMacUpdateUnreadable(false)
-        })
-        return
+    const follow = (record: MacUpdateRecord | null): void => {
+        if (record) followUpdate(dir, record, performance.now() + OUTCOME_WAIT_MS)
+        else reportMacUpdateUnreadable(false)
     }
-    if (initial) followUpdate(dir, initial, deadline)
-    else reportMacUpdateUnreadable(false)
+    const first = firstRead(dir)
+    if (!(first instanceof Promise)) return follow(first)
+    // Publish before the connector sends this computer's first record.
+    reportMacUpdateUnreadable(true)
+    void first.then(record => {
+        if (record === undefined) reportMacUpdateGaveUp('')
+        else follow(record)
+    })
 }
 
 function followUpdate(dir: string, initial: MacUpdateRecord, deadline: number): void {

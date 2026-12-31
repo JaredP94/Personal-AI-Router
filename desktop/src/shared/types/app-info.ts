@@ -13,7 +13,7 @@ export interface NodeAppInfo {
     updateStep?: AppUpdateStep
     /** Set only where a paired node's request could be accepted. */
     remoteUpdates?: boolean
-    /** The remote request this step belongs to. */
+    /** The remote request this step belongs to; with no step, its update was confirmed. */
     requestId?: string
     stepReason?: AppUpdateStepReason
 }
