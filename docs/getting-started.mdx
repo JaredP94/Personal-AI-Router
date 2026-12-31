@@ -762,10 +762,13 @@ The Mac asking for an update can run the packaged app from elsewhere.
    why a computer won't be asked; Macs already on the version don't need an
    update. If a skipped Mac becomes available while the dialog is open, close
    it and try again to include that Mac. Your own Mac, if listed, goes last
-   and does not need the switch on. It does need to run from **Applications**
-   to install its own update.
+   and does not need the switch on. If the packaged app is running outside
+   **Applications**, this Mac is skipped, but can still ask other Macs to update.
 3. The Mac being updated shows who asked. It downloads the update, then waits
-   up to 30 minutes for running jobs and needs 10 seconds idle. Model downloads,
+   for running jobs. It needs 10 continuous seconds idle within 30 minutes of
+   the download finishing. If it qualifies in time and stays idle, staging can
+   finish after the 30 minutes. A new job during staging may delay or stop the
+   update. Model downloads,
    engine installs and engine setting changes also count as work. PAIR and its
    engines stop during the restart. Check the [known limits](known-issues.mdx#paired-mac-update-limits)
    before leaving the Macs unattended.
@@ -774,7 +777,10 @@ The Mac asking for an update can run the packaged app from elsewhere.
 its install has passed. When the run finishes, PAIR names the Mac that updated
 or reports how many updated. **All computers are on PAIR …** is shown only
 when PAIR can account for every listed paired computer at the target version
-or newer. **Dismiss** hides the result, not the update.
+or newer. A computer that updated during the run still counts if it later goes
+offline. If an online computer reports a lower version or an install or failure,
+PAIR summarizes what the run updated instead. **Dismiss** hides the result, not
+the update.
 
 **Stopped at …** tells you which Mac stopped the run and why. **Not updated**
 lists Macs the run did not get to. A start error means PAIR couldn't start the

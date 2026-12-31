@@ -390,17 +390,6 @@ Requests (caller → service):
 | `shutdown` | — | `null` |
 | `log/set-level` | `{ level }` | `{ level }` |
 
-### App update requests
-
-`engine:remote-update-app` resolves a verified peer and sends
-`POST /v1/app-update` on its paired control connection. The HTTP body accepts exactly
-`requestId` and `version`. The receiving engine-manager derives the caller from
-its certificate, relays the question to its broker, and rechecks the pin and
-active admission before releasing the answer. No endpoint installs an app in
-engine-manager. An unanswered question is a relay error; a refusal by the
-receiver is a normal response with `accepted: false`. See the
-[broker update protocol](../nvpair-ui-broker/README.md#appupdate-requested).
-
 ### Per-model LM Studio load options
 
 The [load-profile protocol](../nvpair-ui-broker/ENGINE_SETTINGS.md#per-model-lm-studio-load-options)
@@ -968,6 +957,8 @@ method `405`. A caller that is no longer pinned when the node has decided gets
 
 engine-manager puts the question to its broker (`engine:settings-request` with
 method `update-app`) and waits at most 25 s; the broker waits 20 s for the app.
+No endpoint installs an app in engine-manager. See the
+[broker update protocol](../nvpair-ui-broker/README.md#appupdate-requested).
 The answer is `{ "accepted": true }` or `{ "accepted": false, "reason" }`, where
 `reason` is `disabled`, `already-current`, `not-latest`, `undone-before`,
 `updating`, `unsupported`, `check-failed` or `unavailable`. A node that has no
@@ -979,7 +970,8 @@ settings requests.
 
 `engine:remote-update-app` sends that request to a verified pinned peer and opens
 no connection to any other. It follows no redirect, takes at most 35 s including
-finding the peer (30 s without response headers) and reads at most 4 KiB. A peer
+finding the peer (30 s without response headers) and accepts responses of at
+most 4 KiB, reading one extra byte to detect overflow. A peer
 without the route (`404`) is `unsupported`. Other failures are JSON-RPC errors,
 not answers, with one of these messages: `update unavailable: device is offline
 or not paired`, or `update request failed:` followed by `no answer from the

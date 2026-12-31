@@ -350,7 +350,7 @@ and the usual epoch/seq envelope. It does not carry a state snapshot.
 Emitted once on startup, after the scanner (and, when available, node-info and ollama-proxy) have been spawned and the transport is connected. Seeing `app:ready` means the broker is accepting requests **and** discovery events are flowing into its store (even if no nodes are known yet — mDNS browsing takes a moment). It does not imply node-info came up — that worker is optional and a failure to spawn it is logged but does not block `app:ready`. Nor does it imply the proxy is serving yet: the proxy reports its bound port asynchronously, so `proxy:get-status` may briefly show `ready:false` right after `app:ready`.
 
 ```json
-{"jsonrpc":"2.0","method":"app:ready","params":{"version":"0.5.0"}}
+{"jsonrpc":"2.0","method":"app:ready","params":{"version":"0.5.0"},"epoch":"27b5b4b2-15c3-4ccc-8938-51c985159020","seq":1}
 ```
 
 #### `app:update-requested`
@@ -362,7 +362,7 @@ from a peer needs the remote-app-updates permission. Answer with
 `app:update-reply`.
 
 ```json
-{"jsonrpc":"2.0","method":"app:update-requested","params":{"requestId":"0123456789abcdef0123456789abcdef","version":"1.5.0","requestedBy":"studio","local":false}}
+{"jsonrpc":"2.0","method":"app:update-requested","params":{"requestId":"0123456789abcdef0123456789abcdef","version":"1.5.0","requestedBy":"studio","local":false},"epoch":"27b5b4b2-15c3-4ccc-8938-51c985159020","seq":2}
 ```
 
 `requestedBy` is the name from this node's verified discovery record for the
@@ -641,8 +641,9 @@ A `failed` node's `reason` is one of:
 - `unpaired`: it is no longer paired;
 - `undone`: this request was reported as failed at the target version, or after
   its record had shown that version;
-- `timed-out`: 10 minutes after its install began, 10 minutes unreachable before
-  that, or 75 minutes in all.
+- `timed-out`: 10 minutes after the first observed `installing` step, 10 minutes
+  unreachable before that, or 75 minutes in all. The desktop reports `waiting`
+  through staging, so staging does not start the install clock.
 
 An unanswered request is sent again with the same request ID, three times in
 all, 5 seconds apart. A record that carries that request ID shows it was
