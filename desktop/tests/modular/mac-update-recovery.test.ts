@@ -14,6 +14,7 @@ import {
 import {
     currentAppInfo,
     reportInstallAttempt,
+    reportMacUpdateGaveUp,
     reportRemoteAttempt
 } from '@/electron/updater/app-info'
 import { readUpdateRecord } from '@/electron/updater/mac-update-files'
@@ -959,6 +960,8 @@ describe.skipIf(platformDescriptor?.value === 'win32')('a record read late or in
 
     beforeEach(() => {
         reportRemoteAttempt(null)
+        // A failure is reported once per id in a process, and tests here share one.
+        reportMacUpdateGaveUp('earlier-test')
         reportInstallAttempt()
     })
 
@@ -971,6 +974,7 @@ describe.skipIf(platformDescriptor?.value === 'win32')('a record read late or in
         let settled = false
         void confirmUpdateWhenHealthy(check).then(() => (settled = true))
         await vi.advanceTimersByTimeAsync(295_000)
+        expect(currentAppInfo().updateStep).toBe('failed')
         expect(settled).toBe(true)
         save('confirming', '', updateId)
         await vi.advanceTimersByTimeAsync(5_000)
