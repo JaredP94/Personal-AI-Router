@@ -88,6 +88,8 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
     readonly binaryPath: string
 
     private child: ChildProcessWithoutNullStreams | null = null
+    private stdinError: Error | null = null
+    private stopping: Promise<void> | null = null
     private pending = new Map<number, PendingCall>()
     private nextId = 0
     private writeTail: Promise<void> = Promise.resolve()
@@ -131,6 +133,10 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
             detached: false
         })
         this.child = child
+        this.stdinError = null
+        this.stopping = null
+        // Keep consuming stream errors even after this child has been retired.
+        child.stdin.on('error', err => this.failStdin(child, err))
         this.epoch = randomUUID()
         this.notificationSeq = 0n
         this.protocolMismatch = false
@@ -141,7 +147,8 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
         this.armSilenceDeadline(child)
 
         readline.createInterface({ input: child.stdout }).on('line', line => {
-            if (this.child === child && !this.silenceExpired) this.handleStdout(line)
+            if (this.child === child && !this.silenceExpired && !this.stdinError)
+                this.handleStdout(line)
         })
 
         // Emitting is all this owes the line. The owner listening on 'log'
@@ -157,18 +164,11 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
         })
 
         child.on('exit', code => {
-            if (this.child !== child) return
-            this.cancelSilenceDeadline()
-            this.child = null
-            this.failPending(new Error(`${this.name} exited before replying`))
-            this.emit('exit', { source: this.name, code })
+            this.finishChild(child, code, new Error(`${this.name} exited before replying`))
         })
 
         child.on('error', err => {
             if (this.child !== child) return
-            this.cancelSilenceDeadline()
-            this.child = null
-            this.failPending(err)
             log.error({
                 sublevel: this.name,
                 message: `Failed to start ${this.name}: ${getErrorString(err)}`
@@ -176,8 +176,27 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
             // A spawn failure never fires 'exit', so emit it here too: callers
             // (e.g. the supervisor's broker-crash handler) treat a failure to
             // launch the same as an unexpected exit.
-            this.emit('exit', { source: this.name, code: null })
+            this.finishChild(child, null, err)
         })
+    }
+
+    private finishChild(
+        child: ChildProcessWithoutNullStreams,
+        code: number | null,
+        err: Error
+    ): void {
+        if (this.child !== child) return
+        this.cancelSilenceDeadline()
+        this.child = null
+        if (!this.stdinError) this.failPending(err)
+        this.emit('exit', { source: this.name, code })
+    }
+
+    private failStdin(child: ChildProcessWithoutNullStreams, err: Error): void {
+        if (this.child !== child || this.stdinError) return
+        this.stdinError = err
+        this.failPending(err)
+        void this.stop()
     }
 
     call(
@@ -197,6 +216,7 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
     ): Promise<JsonValue | undefined> {
         const child = this.child
         if (!child) throw new Error(`${this.name} is not running`)
+        if (this.stdinError) throw this.stdinError
 
         const id = ++this.nextId
         const message = { jsonrpc: '2.0', id, method, params }
@@ -211,8 +231,8 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
                       }, timeoutMs)
             this.pending.set(id, { method, resolve, reject, timeout })
             this.write(JSON.stringify(message)).catch(err => {
+                if (!this.pending.delete(id)) return
                 if (timeout) clearTimeout(timeout)
-                this.pending.delete(id)
                 reject(err)
             })
         })
@@ -283,11 +303,17 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
         this.cancelSilenceDeadline()
         const child = this.child
         if (!child) return
+        this.stopping ??= this.stopChild(child, graceMs)
+        return this.stopping
+    }
 
-        try {
-            await this.call('shutdown', null, 2_000)
-        } catch {
-            /* some helpers only shut down when stdin closes */
+    private async stopChild(child: ChildProcessWithoutNullStreams, graceMs: number): Promise<void> {
+        if (!this.stdinError) {
+            try {
+                await this.call('shutdown', null, 2_000)
+            } catch {
+                /* some helpers only shut down when stdin closes */
+            }
         }
 
         const startedAt = Date.now()
@@ -312,7 +338,9 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
                 message: `${this.name} exited in ${waitedMs}ms`
             })
         }
-        this.child = null
+        if (this.child !== child) return
+        if (this.stdinError) this.finishChild(child, child.exitCode, this.stdinError)
+        else this.child = null
     }
 
     /**
@@ -361,6 +389,7 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
             )
         const child = this.child
         if (!child) throw new Error(`${this.name} is not running`)
+        if (this.stdinError) throw this.stdinError
 
         this.writeTail = this.writeTail.then(
             () =>
@@ -375,8 +404,13 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
                         )
                         return
                     }
+                    if (this.stdinError) {
+                        reject(this.stdinError)
+                        return
+                    }
                     child.stdin.write(`${payload}\n`, err => {
                         if (err) {
+                            this.failStdin(child, err)
                             reject(err)
                             return
                         }
