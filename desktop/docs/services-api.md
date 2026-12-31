@@ -13,7 +13,7 @@
 ## Drift summary
 
 ### Notifications emitted but NOT consumed by the bridge
-- ❌ nvpair-ui-broker → app:update-run
+- none ✅
 
 ### Requests the backend handles but the bridge never calls (unused capability)
 - ⚠️ llamacpp-proxy → node/selected
@@ -59,8 +59,6 @@
 - ⚠️ nvpair-node-settings → settings/set-cluster-auto-sync
 - ⚠️ nvpair-node-settings → settings/set-engine-allow-lan-bind
 - ⚠️ nvpair-node-settings → settings/set-force-ports
-- ⚠️ nvpair-ui-broker → app:get-update-run
-- ⚠️ nvpair-ui-broker → app:update-nodes
 - ⚠️ nvpair-ui-broker → discovery:unsubscribe
 - ⚠️ nvpair-ui-broker → engine:unsubscribe
 - ⚠️ nvpair-ui-broker → metrics:unsubscribe
@@ -408,7 +406,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 |---|---|---|
 | `app:ready` | notification (we consume) | ✅ yes |
 | `app:update-requested` | notification (we consume) | ✅ yes |
-| `app:update-run` | notification (we consume) | ❌ **MISSING** |
+| `app:update-run` | notification (we consume) | ✅ yes |
 | `broker:engine-updates-changed` | notification (we consume) | ✅ yes |
 | `broker:engine-updates-source` | notification (we consume) | ✅ yes |
 | `broker:epoch` | notification (we consume) | ✅ yes |
@@ -428,9 +426,9 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `workloads:progress` | notification (we consume) | ✅ yes |
 | `workloads:upsert` | notification (we consume) | ✅ yes |
 | `app:get-update-gate` | request (we call) | ✅ yes |
-| `app:get-update-run` | request (we call) | ⚠️ not called |
+| `app:get-update-run` | request (we call) | ✅ yes |
 | `app:set-info` | request (we call) | ✅ yes |
-| `app:update-nodes` | request (we call) | ⚠️ not called |
+| `app:update-nodes` | request (we call) | ✅ yes |
 | `app:update-reply` | request (we call) | ✅ yes |
 | `broker:inspect-engine-updates` | request (we call) | ✅ yes |
 | `broker:resync` | request (we call) | ✅ yes |

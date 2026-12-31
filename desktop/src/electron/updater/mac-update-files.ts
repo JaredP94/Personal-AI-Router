@@ -109,6 +109,8 @@ export function spawnUpdateHelper(dataDir: string, command: 'run' | 'resume'): C
     })
 }
 export const macUpdateEnabled = (): boolean => process.platform === 'darwin' && app.isPackaged
+/** Only the packaged Apple Silicon app can ask other computers to update. */
+export const canStartRemoteUpdates = (): boolean => macUpdateEnabled() && process.arch === 'arm64'
 /** Only the installed Apple Silicon app can take a paired node's update request. */
 export const canAcceptRemoteUpdates = (): boolean =>
     macUpdateEnabled() &&

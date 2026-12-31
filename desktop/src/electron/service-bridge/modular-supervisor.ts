@@ -23,7 +23,8 @@ import {
     parseServiceErrors,
     parseWorkloadsInitial,
     PROXY_ENGINES,
-    type ProxyEngine
+    type ProxyEngine,
+    parseUpdateRun
 } from './modular-state'
 import { emitBridgePush } from './broadcaster'
 import { parseEngineSettings } from './engine-settings'
@@ -59,7 +60,8 @@ import {
     onAppInfoChanged,
     setRemoteUpdatesAllowed
 } from '@/electron/updater/app-info'
-import { canAcceptRemoteUpdates } from '@/electron/updater/mac-update-files'
+import { canAcceptRemoteUpdates, canStartRemoteUpdates } from '@/electron/updater/mac-update-files'
+import type { UpdateRun, UpdateRunView } from '@/shared/types/update-run'
 import type { RemoteUpdateRequest } from '@/electron/updater/remote-update'
 import type { NodeAppInfo } from '@/shared/types/app-info'
 import { isAppVersion, isRequestId, sameAppInfo } from '@/shared/utils/app-version-state'
@@ -420,6 +422,8 @@ class ModularSupervisor {
     /** The remote-app-updates permission; null until read, which counts as off. */
     private remoteUpdatesValue: boolean | null = null
     private remoteUpdatesRevision = 0
+    private updateRunValue: UpdateRun | null = null
+    private updateRunRevision = 0
     private updateRequestHandler: ((request: RemoteUpdateRequest) => void) | null = null
     private warnedInvalidAppVersion = false
     private isReady = false
@@ -513,6 +517,7 @@ class ModularSupervisor {
             this.epochObservation++
             this.inspection.reset(this.hasProcess('broker') && !this.shuttingDown)
             this.releaseWorkloadSnapshot(this.activeResync)
+            this.applyUpdateRun(null)
         }
         this.serviceEpochRecovery()
         return changed
@@ -533,6 +538,7 @@ class ModularSupervisor {
         this.currentEpoch = ''
         this.epochObservation++
         this.hydratedObservation = -1
+        this.applyUpdateRun(null)
     }
 
     private ownsEpochRecovery(pass: EpochResyncPass): boolean {
@@ -1300,6 +1306,49 @@ class ModularSupervisor {
         setRemoteUpdatesAllowed(value === true && canAcceptRemoteUpdates())
     }
 
+    updateRunView(): UpdateRunView {
+        return { supported: canStartRemoteUpdates(), run: this.updateRunValue }
+    }
+
+    private applyUpdateRun(run: UpdateRun | null): void {
+        this.updateRunRevision++
+        if (!run && !this.updateRunValue) return
+        this.updateRunValue = run
+        emitBridgePush('app:update-run', this.updateRunView())
+    }
+
+    private async readUpdateRun(): Promise<void> {
+        const revision = this.updateRunRevision
+        try {
+            const result = await this.callProcess('broker', 'app:get-update-run')
+            const value = objectValue(result)?.run
+            // A notification that arrived meanwhile is newer than this answer.
+            if (revision !== this.updateRunRevision || value === undefined) return
+            const run = parseUpdateRun(value)
+            if (run || value === null) this.applyUpdateRun(run)
+        } catch {
+            log.warn({ sublevel: 'broker', message: 'Could not read the update run' })
+        }
+    }
+
+    async startUpdateRun(nodes: string[], version: string): Promise<boolean> {
+        if (!canStartRemoteUpdates() || !isAppVersion(version) || nodes.length === 0) return false
+        const ids = new Set(nodes)
+        if (ids.size !== nodes.length) return false
+        if (nodes.some(id => typeof id !== 'string' || id === '' || id.length > 128)) return false
+        const revision = this.updateRunRevision
+        try {
+            const result = await this.callProcess('broker', 'app:update-nodes', { nodes, version })
+            const run = parseUpdateRun(result)
+            if (run && revision === this.updateRunRevision) this.applyUpdateRun(run)
+            return true
+        } catch {
+            log.warn({ sublevel: 'broker', message: 'Could not start the update run' })
+            void this.readUpdateRun()
+            return false
+        }
+    }
+
     private handleUpdateRequest(params: JsonValue | undefined): void {
         const obj = objectValue(params)
         if (!obj) return
@@ -1372,6 +1421,7 @@ class ModularSupervisor {
     private async onBrokerReady(): Promise<void> {
         // The first app record must already say whether this Mac takes requests.
         const broker = this.processes.get('broker')
+        void this.readUpdateRun()
         void this.readRemoteUpdatesSetting().then(() => {
             if (this.processes.get('broker') === broker && this.brokerReady)
                 this.startAppInfoPublisher()
@@ -1752,6 +1802,8 @@ class ModularSupervisor {
             if (!this.ownsEpochRecovery(pass)) return
             await this.readWorkersSnapshot()
             if (!this.ownsEpochRecovery(pass)) return
+            await this.readUpdateRun()
+            if (!this.ownsEpochRecovery(pass)) return
 
             const snapshot = state.beginWorkloadRecovery()
             pass.workloadSnapshot = snapshot
@@ -1868,6 +1920,14 @@ class ModularSupervisor {
 
         if (notification.method === 'app:update-requested') {
             if (notification.source === 'broker') this.handleUpdateRequest(notification.params)
+            return
+        }
+
+        if (notification.method === 'app:update-run') {
+            if (notification.source === 'broker' && notification.epoch) {
+                const run = parseUpdateRun(notification.params)
+                if (run) this.applyUpdateRun(run)
+            }
             return
         }
 

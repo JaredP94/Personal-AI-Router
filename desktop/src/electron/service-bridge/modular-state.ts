@@ -36,6 +36,7 @@ import type {
 import type { GpuMemoryKind } from '@/shared/types/hardware'
 import type { NodeItem } from '@/shared/types/nodes'
 import type { NodeAppInfo } from '@/shared/types/app-info'
+import type { UpdateRun, UpdateRunNode } from '@/shared/types/update-run'
 import { isAppVersion, isRequestId, sameAppInfo } from '@/shared/utils/app-version-state'
 import { currentAppInfo } from '@/electron/updater/app-info'
 import { isPairPeer, nodeRecordKey, type NodeRecordIdentity } from '@/shared/utils/node-record-key'
@@ -1490,6 +1491,40 @@ function parseAppInfo(value: JsonValue | undefined): NodeAppInfo | undefined {
         ...(requestId ? { requestId } : {}),
         ...(stepReason ? { stepReason } : {})
     }
+}
+
+function parseUpdateRunNode(value: JsonValue): UpdateRunNode | null {
+    const obj = objectValue(value)
+    if (!obj) return null
+    const { nodeId, name, state, reason } = obj
+    if (typeof nodeId !== 'string' || nodeId === '' || nodeId.length > 128) return null
+    if (typeof name !== 'string' || typeof reason !== 'string') return null
+    if (
+        state !== 'pending' &&
+        state !== 'asking' &&
+        state !== 'updating' &&
+        state !== 'updated' &&
+        state !== 'failed' &&
+        state !== 'not-started'
+    )
+        return null
+    return { nodeId, name, state, reason }
+}
+
+export function parseUpdateRun(value: JsonValue | undefined): UpdateRun | null {
+    const obj = objectValue(value)
+    if (!obj) return null
+    const { id, version, nodes, finished } = obj
+    if (typeof id !== 'string' || !isRequestId(id)) return null
+    if (typeof version !== 'string' || !isAppVersion(version)) return null
+    if (!Array.isArray(nodes) || nodes.length === 0 || typeof finished !== 'boolean') return null
+    const parsed: UpdateRunNode[] = []
+    for (const entry of nodes) {
+        const node = parseUpdateRunNode(entry)
+        if (!node) return null
+        parsed.push(node)
+    }
+    return { id, version, nodes: parsed, finished }
 }
 
 function parseBrokerNode(

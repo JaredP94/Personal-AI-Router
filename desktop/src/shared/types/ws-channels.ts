@@ -23,6 +23,7 @@
  *   - `export` is reserved for the handful of symbols consumed by the
  *     service bridge generics — nothing else.
  */
+import type { UpdateRunView } from '@/shared/types/update-run'
 import type {
     EngineCommandPayload,
     EngineHubLookupResponse,
@@ -97,6 +98,9 @@ interface NodesInitialResponse {
 export interface WsInvokeChannelMap {
     // App bootstrap
     'app:get-initial': { request: void; response: AppInitialSnapshot }
+    'app:get-update-run': { request: void; response: UpdateRunView }
+    /** Starts one run over paired computers; false when it was not accepted. */
+    'app:update-nodes': { request: { nodes: string[]; version: string }; response: boolean }
 
     'metrics:get-routing': { request: void; response: RoutingMetrics[] }
     // Per-node prefill/decode inference metrics, as the broker accumulated
@@ -198,6 +202,8 @@ export type WsInvokeResponse<C extends WsInvokeChannel> = WsInvokeChannelMap[C][
 // -----------------------------------------------------------------------------
 
 export interface WsPushChannelMap {
+    'app:update-run': UpdateRunView
+
     // Nodes / cluster state
     'nodes:upsert': NodeItem
     'nodes:remove': string
