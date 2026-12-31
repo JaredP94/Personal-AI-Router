@@ -612,7 +612,8 @@ Takes `{nodes, version}` and starts an update run over those node IDs. It is
 answered with the run, before any node is asked. It is refused with `-32602` when
 the list is empty, repeats an ID, or names a node that is neither this computer
 nor a verified paired node, and with `-32000` while another run is unfinished.
-Peers can't call it.
+Only the broker's own client can call it, over stdio or the local `--ipc`
+endpoint. Peers can't.
 
 ```json
 {"id":"0123456789abcdef0123456789abcdef","version":"1.5.0","nodes":[{"nodeId":"6f1c0d2e-1111-4222-8333-944455556666","name":"studio","state":"updating","reason":""},{"nodeId":"7a2d1e3f-1111-4222-8333-944455556666","name":"mini","state":"pending","reason":""}],"finished":false}
@@ -621,8 +622,9 @@ Peers can't call it.
 Nodes are updated one at a time, sorted by name, with this computer last. A
 node's `state` is `pending`, `asking`, `updating`, `updated`, `failed` or
 `not-started`. It is `updated` once its verified `app` record shows the target
-version or newer with no install in progress, or it answers `already-current`.
-Any other end is `failed`; the run finishes there and the later nodes are
+version or newer with a step other than `installing` or `failed`, or it answers
+`already-current`. A record the broker already held when it first asked the node
+is ignored until that source reports a different one. Any other end is `failed`; the run finishes there and the later nodes are
 `not-started`.
 
 A `failed` node's `reason` is one of:
@@ -630,13 +632,20 @@ A `failed` node's `reason` is one of:
 - the answer's reason, such as `disabled`, `not-latest` or `unavailable`;
 - `busy` or `stopped`, as the node's own failed update reports it, or empty;
 - `offline`: unreachable when its turn came, or after three unanswered requests;
-- `undone`: it reached the target version and then went back;
+- `unpaired`: it is no longer paired;
+- `undone`: it reached the target version and then went back, or reported this
+  request as failed there;
 - `timed-out`: 10 minutes after its install began, 10 minutes unreachable before
   that, or 75 minutes in all.
 
 An unanswered request is sent again with the same request ID, three times in
 all, 5 seconds apart. A record that carries that request ID shows it was
 accepted.
+
+Nodes are updated one at a time within a run only. A `failed` or `timed-out`
+turn does not cancel an update the node has already accepted. If the client can
+no longer be written to, no further node is asked, and a run whose start can't
+be answered is not started.
 
 The run is held in memory only. It is not resumed after the broker stops, so the
 run that updates this computer ends when this computer restarts.

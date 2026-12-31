@@ -32,6 +32,7 @@ const (
 	runOffline  = "offline"
 	runTimedOut = "timed-out"
 	runUndone   = "undone"
+	runUnpaired = "unpaired"
 
 	// updateInstallLimit runs from the first sight of the install.
 	updateInstallLimit = 10 * time.Minute
@@ -67,6 +68,9 @@ type updateNode struct {
 	name      string
 	reachable bool
 	app       *noderec.AppInfo
+	// source is the one app came from; held is what each source has.
+	source nodeSource
+	held   [2]*noderec.AppInfo
 }
 
 type updateRuns struct {
@@ -81,6 +85,7 @@ type updateRuns struct {
 
 	// Replaced by tests.
 	lookup func(nodeID string) updateNode
+	paired func(nodeID string) bool
 	ask    func(ctx context.Context, nodeID, requestID, version string) (noderec.AppUpdateAnswer, error)
 }
 
@@ -115,31 +120,49 @@ func (b *Broker) updateLookup(nodeID string) updateNode {
 	if b.updateRuns.lookup != nil {
 		return b.updateRuns.lookup(nodeID)
 	}
-	self := nodeID == b.nodeID
-	verified := map[string]bool{}
-	rows := b.store.snapshotAvailable(func(n *EnrichedNode) bool {
-		ok := b.verifiedPeer(n)
-		verified[n.ID] = verified[n.ID] || ok
-		return ok
-	})
-	node := updateNode{reachable: self}
-	for _, row := range rows {
-		if row.HostUUID != nodeID || (!self && !verified[row.ID]) {
-			continue
+	b.store.mu.RLock()
+	sn := b.store.nodes[nodeID]
+	b.store.mu.RUnlock()
+	// Name, record and verification all come from the one row that is shown.
+	chosen := sn.chosen()
+	var node updateNode
+	if nodeID == b.nodeID {
+		node.reachable = true
+		if chosen != nil && chosen.IdentityVerification == "local" && chosen.HostUUID == nodeID {
+			node.name = chosen.ID
 		}
-		node.name, node.reachable, node.app = row.Name, true, row.App
-		break
-	}
-	if self {
 		b.appInfoMu.Lock()
 		defer b.appInfoMu.Unlock()
-		node.app = nil
 		if b.appInfo != nil {
 			app := *b.appInfo
-			node.app = &app
+			node.app, node.held[node.source] = &app, &app
 		}
+		return node
+	}
+	if chosen == nil || chosen.HostUUID != nodeID || !b.verifiedPeer(chosen) {
+		return node
+	}
+	node.name, node.reachable, node.app = chosen.ID, true, chosen.App
+	if sn.scanner != nil {
+		node.held[sourceScanner] = sn.scanner.App
+	} else {
+		node.source = sourceManual
+	}
+	if sn.manual != nil {
+		node.held[sourceManual] = sn.manual.App
 	}
 	return node
+}
+
+// updatePaired reports whether this Mac still has the node's pin and admission.
+func (b *Broker) updatePaired(nodeID string) bool {
+	if nodeID == b.nodeID {
+		return true
+	}
+	if b.updateRuns.paired != nil {
+		return b.updateRuns.paired(nodeID)
+	}
+	return b.stillPaired(nodeID)
 }
 
 func (b *Broker) updateAsk(ctx context.Context, nodeID, requestID, version string) (noderec.AppUpdateAnswer, error) {
@@ -249,19 +272,27 @@ func (b *Broker) handleUpdateNodes(msg *Message) {
 	}
 	done := make(chan struct{})
 	r.mu.Lock()
-	previous := r.last
+	previousRun, previous := r.run, r.last
+	r.mu.Unlock()
+	// The finished run's last notification goes out before this run is answered.
+	if previous != nil {
+		<-previous
+	}
+	r.mu.Lock()
 	r.run, r.last = run, done
 	answered := r.snapshot()
 	r.mu.Unlock()
-	_ = b.codec.Respond(msg.ID, answered)
+	if b.codec.Respond(msg.ID, answered) != nil {
+		r.mu.Lock()
+		r.run, r.last = previousRun, previous
+		r.mu.Unlock()
+		return
+	}
 
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		defer close(done)
-		if previous != nil {
-			<-previous
-		}
 		b.runUpdates(ctx, answered)
 	}()
 }
@@ -270,27 +301,34 @@ func (b *Broker) handleUpdateNodes(msg *Message) {
 func (b *Broker) runUpdates(ctx context.Context, run *UpdateRun) {
 	for i, node := range run.Nodes {
 		requestID := newUpdateRunID()
-		report := func(state, reason string) { b.reportUpdate(i, requestID, state, reason) }
+		report := func(state, reason string) bool { return b.reportUpdate(i, requestID, state, reason) }
 		state, reason := b.updateOne(ctx, node.NodeID, requestID, run.Version, report)
-		if ctx.Err() != nil {
-			return
-		}
-		report(state, reason)
-		if state != runUpdated {
+		if state == "" || b.updateStopped(ctx) || !report(state, reason) || state != runUpdated {
 			return
 		}
 	}
 }
 
+// updateStopped reports whether nothing more may be asked: the broker is
+// stopping or its client can't be written to.
+func (b *Broker) updateStopped(ctx context.Context) bool {
+	select {
+	case <-b.codec.Done():
+		return true
+	default:
+		return ctx.Err() != nil
+	}
+}
+
 // reportUpdate records a node's state and notifies the client if it changed.
-// Any end but updated ends the run.
-func (b *Broker) reportUpdate(i int, requestID, state, reason string) {
+// Any end but updated ends the run. It returns false if the client can't be told.
+func (b *Broker) reportUpdate(i int, requestID, state, reason string) bool {
 	r := &b.updateRuns
 	r.mu.Lock()
 	node := &r.run.Nodes[i]
 	if node.State == state && node.Reason == reason {
 		r.mu.Unlock()
-		return
+		return true
 	}
 	node.State, node.Reason = state, reason
 	if state == runFailed {
@@ -303,16 +341,21 @@ func (b *Broker) reportUpdate(i int, requestID, state, reason string) {
 	r.mu.Unlock()
 
 	slog.Info("app update run", "runId", run.ID, "requestId", requestID, "state", state, "reason", reason)
-	_ = b.codec.Notify("app:update-run", run)
+	return b.codec.Notify("app:update-run", run) == nil
 }
 
 // updateOne asks one node to update and follows its record to an end. It
-// returns runUpdated or runFailed with a reason; nothing once ctx is done.
-func (b *Broker) updateOne(ctx context.Context, nodeID, requestID, version string, report func(state, reason string)) (string, string) {
+// returns runUpdated or runFailed with a reason; nothing once the run must stop.
+func (b *Broker) updateOne(ctx context.Context, nodeID, requestID, version string, report func(state, reason string) bool) (string, string) {
+	if !b.updatePaired(nodeID) {
+		return runFailed, runUnpaired
+	}
 	if !b.updateLookup(nodeID).reachable {
 		return runFailed, runOffline
 	}
-	report(runAsking, "")
+	if !report(runAsking, "") {
+		return "", ""
+	}
 
 	type result struct {
 		answer noderec.AppUpdateAnswer
@@ -320,21 +363,33 @@ func (b *Broker) updateOne(ctx context.Context, nodeID, requestID, version strin
 	}
 	var (
 		replies                    chan result // nil when no question is waiting
+		got                        *result
 		cancel                     context.CancelFunc
+		asked                      chan struct{}
 		attempts                   int
 		unanswered, accepted       bool
 		sawTarget                  bool
 		away, installing, askAgain time.Time
+		// Records held before the first question. One is no evidence until its
+		// source holds a different one.
+		before [2]*noderec.AppInfo
 	)
 	send := func() {
+		if b.updateStopped(ctx) {
+			return
+		}
+		if attempts == 0 {
+			before = b.updateLookup(nodeID).held
+		}
 		attempts++
 		unanswered, askAgain = false, time.Time{}
 		askCtx, stop := context.WithTimeout(ctx, updateAskBudget)
-		ch := make(chan result, 1)
-		replies, cancel = ch, stop
+		ch, done := make(chan result, 1), make(chan struct{})
+		replies, cancel, asked = ch, stop, done
 		b.updateRuns.wg.Add(1)
 		go func() {
 			defer b.updateRuns.wg.Done()
+			defer close(done)
 			defer stop()
 			answer, err := b.updateAsk(askCtx, nodeID, requestID, version)
 			ch <- result{answer, err}
@@ -343,19 +398,67 @@ func (b *Broker) updateOne(ctx context.Context, nodeID, requestID, version strin
 	wake := b.updateRuns.wakeups()
 	start := time.Now()
 	send()
-	defer func() { cancel() }()
+	// No turn ends with its question still open.
+	defer func() {
+		if cancel != nil {
+			cancel()
+			<-asked
+		}
+	}()
+	limit := func() time.Time {
+		end := start.Add(updateNodeLimit)
+		var clock time.Time
+		if !installing.IsZero() {
+			clock = installing.Add(updateInstallLimit)
+		} else if !away.IsZero() {
+			clock = away.Add(updateAwayLimit)
+		}
+		if !clock.IsZero() && clock.Before(end) {
+			return clock
+		}
+		return end
+	}
 
 	for {
-		// The record first: it may show what a lost reply did not.
+		if b.updateStopped(ctx) {
+			return "", ""
+		}
 		node := b.updateLookup(nodeID)
 		now := time.Now()
+		// A limit already running wins over what is only seen now.
+		if !now.Before(limit()) {
+			return runFailed, runTimedOut
+		}
+		if !b.updatePaired(nodeID) {
+			return runFailed, runUnpaired
+		}
+		if got != nil {
+			switch {
+			case got.err != nil:
+				unanswered = true
+			case got.answer.Accepted:
+				accepted = true
+			case got.answer.Reason == noderec.AppUpdateAlreadyCurrent:
+				return runUpdated, ""
+			default:
+				return runFailed, got.answer.Reason
+			}
+			got = nil
+		}
+
+		// The record before any retry: it may show what a lost reply did not.
 		if !node.reachable {
 			if away.IsZero() {
 				away = now
 			}
 		} else {
 			away = time.Time{}
-			if app := node.app; app != nil {
+			for source, app := range node.held {
+				if app != nil && before[source] != nil && *app != *before[source] {
+					before[source] = nil
+				}
+			}
+			if app := node.app; app != nil && before[node.source] == nil {
 				ours := app.RequestID == requestID
 				accepted = accepted || (ours && app.UpdateStep != "")
 				if ours && app.UpdateStep == "installing" && installing.IsZero() {
@@ -364,12 +467,14 @@ func (b *Broker) updateOne(ctx context.Context, nodeID, requestID, version strin
 				atTarget := noderec.CompareAppVersions(app.Version, version) >= 0
 				sawTarget = sawTarget || atTarget
 				if accepted {
-					failed := ours && app.UpdateStep == "failed"
+					failed := app.UpdateStep == "failed"
 					switch {
-					case sawTarget && (failed || !atTarget):
+					case sawTarget && ((ours && failed) || !atTarget):
 						return runFailed, runUndone
-					case failed:
+					case ours && failed:
 						return runFailed, app.StepReason
+					case atTarget && failed:
+						return runFailed, ""
 					case atTarget && app.UpdateStep != "installing":
 						return runUpdated, ""
 					}
@@ -380,21 +485,9 @@ func (b *Broker) updateOne(ctx context.Context, nodeID, requestID, version strin
 		if accepted {
 			cancel()
 			replies, askAgain = nil, time.Time{}
-			report(runUpdating, "")
-		}
-
-		deadline := start.Add(updateNodeLimit)
-		var limit time.Time
-		if !installing.IsZero() {
-			limit = installing.Add(updateInstallLimit)
-		} else if !away.IsZero() {
-			limit = away.Add(updateAwayLimit)
-		}
-		if !limit.IsZero() && limit.Before(deadline) {
-			deadline = limit
-		}
-		if !now.Before(deadline) {
-			return runFailed, runTimedOut
+			if !report(runUpdating, "") {
+				return "", ""
+			}
 		}
 
 		if !accepted && unanswered {
@@ -410,6 +503,7 @@ func (b *Broker) updateOne(ctx context.Context, nodeID, requestID, version strin
 				send()
 			}
 		}
+		deadline := limit()
 		if !askAgain.IsZero() && askAgain.Before(deadline) {
 			deadline = askAgain
 		}
@@ -417,26 +511,12 @@ func (b *Broker) updateOne(ctx context.Context, nodeID, requestID, version strin
 		timer := time.NewTimer(time.Until(deadline))
 		select {
 		case <-ctx.Done():
+		case <-b.codec.Done():
 		case <-wake:
 		case <-timer.C:
-		case got := <-replies:
-			replies = nil
-			switch {
-			case got.err != nil:
-				unanswered = true
-			case got.answer.Accepted:
-				accepted = true
-			case got.answer.Reason == noderec.AppUpdateAlreadyCurrent:
-				timer.Stop()
-				return runUpdated, ""
-			default:
-				timer.Stop()
-				return runFailed, got.answer.Reason
-			}
+		case reply := <-replies:
+			replies, got = nil, &reply
 		}
 		timer.Stop()
-		if ctx.Err() != nil {
-			return "", ""
-		}
 	}
 }

@@ -31,9 +31,10 @@ type runHarness struct {
 	out   *syncBuffer
 	start time.Time
 
-	mu    sync.Mutex
-	nodes map[string]updateNode
-	asks  []runAsk
+	mu       sync.Mutex
+	nodes    map[string]updateNode
+	unpaired map[string]bool
+	asks     []runAsk
 	// answer is the reply to the n-th question (from 1) to node.
 	answer func(ctx context.Context, node string, n int) (noderec.AppUpdateAnswer, error)
 }
@@ -54,6 +55,7 @@ func runInBubble(t *testing.T, test func(*testing.T, *runHarness)) {
 		h.b.updateRuns.ctx = ctx
 		h.b.updateRuns.lookup = h.lookup
 		h.b.updateRuns.ask = h.ask
+		h.b.updateRuns.paired = h.paired
 		t.Cleanup(func() {
 			cancel()
 			h.b.updateRuns.wg.Wait()
@@ -70,7 +72,28 @@ func record(version, step, requestID, reason string) *noderec.AppInfo {
 func (h *runHarness) lookup(nodeID string) updateNode {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.nodes[nodeID]
+	node := h.nodes[nodeID]
+	if node.held == [2]*noderec.AppInfo{} {
+		node.held[node.source] = node.app
+	}
+	return node
+}
+
+func (h *runHarness) paired(nodeID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !h.unpaired[nodeID]
+}
+
+func (h *runHarness) unpair(nodeID string) {
+	h.mu.Lock()
+	if h.unpaired == nil {
+		h.unpaired = map[string]bool{}
+	}
+	h.unpaired[nodeID] = true
+	h.mu.Unlock()
+	h.b.updateRuns.signal()
+	synctest.Wait()
 }
 
 func (h *runHarness) ask(ctx context.Context, nodeID, requestID, version string) (noderec.AppUpdateAnswer, error) {
@@ -146,11 +169,11 @@ func (h *runHarness) after(d time.Duration) {
 	synctest.Wait()
 }
 
-func (h *runHarness) call(method, params string) Message {
+func (h *runHarness) call(rpc, params string) Message {
 	h.t.Helper()
 	id := json.RawMessage(`9`)
 	before := len(h.out.Frames())
-	h.b.handleMessage(&Message{JSONRPC: "2.0", ID: &id, Method: method, Params: json.RawMessage(params)})
+	h.b.handleMessage(&Message{JSONRPC: "2.0", ID: &id, Method: rpc, Params: json.RawMessage(params)})
 	synctest.Wait()
 	for _, frame := range h.out.Frames()[before:] {
 		var msg Message
@@ -158,7 +181,7 @@ func (h *runHarness) call(method, params string) Message {
 			return msg
 		}
 	}
-	h.t.Fatalf("no reply to %s", method)
+	h.t.Fatalf("no reply to %s", rpc)
 	return Message{}
 }
 
@@ -466,9 +489,9 @@ func TestUpdateRunOffline(t *testing.T) {
 			h.expect("peer-a=failed/timed-out finished")
 		})
 	})
-	for name, back := range map[string]struct{ version, step, want string }{
-		"updated":        {"1.5.0", "", "peer-a=updated finished"},
-		"old and failed": {"1.4.0", "failed", "peer-a=failed/stopped finished"},
+	for name, back := range map[string]struct{ version, step, reason, want string }{
+		"updated":        {"1.5.0", "", "", "peer-a=updated finished"},
+		"old and failed": {"1.4.0", "failed", "stopped", "peer-a=failed/stopped finished"},
 	} {
 		t.Run("away for the install, back "+name, func(t *testing.T) {
 			runInBubble(t, func(t *testing.T, h *runHarness) {
@@ -476,7 +499,7 @@ func TestUpdateRunOffline(t *testing.T) {
 				h.report("peer-a", "1.4.0", "downloading", h.id("peer-a"), "")
 				h.offline("peer-a")
 				h.after(9 * time.Minute)
-				h.report("peer-a", back.version, back.step, h.id("peer-a"), "stopped")
+				h.report("peer-a", back.version, back.step, h.id("peer-a"), back.reason)
 				h.expect(back.want)
 			})
 		})
@@ -492,7 +515,7 @@ func TestUpdateRunOffline(t *testing.T) {
 			}
 		})
 	})
-	t.Run("unpaired during its turn", func(t *testing.T) {
+	t.Run("row missing during its turn", func(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a")
 			h.edit("peer-a", func(n *updateNode) { *n = updateNode{} })
@@ -811,19 +834,49 @@ func TestUpdateRunWakesOnChanges(t *testing.T) {
 }
 
 func TestUpdateRunIsNotForPeers(t *testing.T) {
-	f := newUpdateFixture(t)
-	f.b.upsertManualNode(manualStatus(t, f.b, "Studio", "127.0.0.2", "peer"))
-	for _, method := range []string{"app:update-nodes", "app:get-update-run"} {
-		f.b.handleEngineSettingsReadFrom(f.b.engineMgr, json.RawMessage(
-			`{"id":"r1","method":"`+method+`","caller":"peer","request":{"nodes":["peer"],"version":"1.5.0"}}`))
-	}
-	var result struct {
-		Run *UpdateRun `json:"run"`
-	}
-	if err := json.Unmarshal(f.call("app:get-update-run", `{}`).Result, &result); err != nil {
-		t.Fatal(err)
-	}
-	if result.Run != nil {
-		t.Errorf("a peer started a run: %+v", result.Run)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f := newUpdateFixture(t)
+		peer := manualStatus(t, f.b, "Studio", "127.0.0.2", "peer")
+		peer.PeerMetadata.App = &noderec.AppInfo{Version: "1.4.0"}
+		f.b.upsertManualNode(peer)
+		replies := make(chan string, 8)
+		var mu sync.Mutex
+		questions := 0
+		worker := &rpcWorker{peer: newTelemetryProxyPeer(t, func(c *Codec, msg *Message) {
+			if msg.Method == "engine:settings-reply" {
+				replies <- string(msg.Params)
+				return
+			}
+			mu.Lock()
+			questions++
+			mu.Unlock()
+			_ = c.Respond(msg.ID, noderec.NewAppUpdateAnswer(false, noderec.AppUpdateDisabled))
+		}).peer}
+		f.b.engineMgr = worker
+		ctx, cancel := context.WithCancel(context.Background())
+		f.b.updateRuns.ctx = ctx
+		t.Cleanup(func() {
+			cancel()
+			f.b.updateRuns.wg.Wait()
+		})
+		if reply := f.call("app:update-nodes", `{"nodes":["peer"],"version":"1.5.0"}`); reply.Error != nil {
+			t.Fatal(reply.Error.Message)
+		}
+		synctest.Wait()
+		kept := string(f.call("app:get-update-run", `{}`).Result)
+		for id, rpc := range map[string]string{"r1": "app:update-nodes", "r2": "app:get-update-run"} {
+			f.b.handleEngineSettingsReadFrom(worker, json.RawMessage(
+				`{"id":"`+id+`","method":"`+rpc+`","caller":"peer","request":{"nodes":["peer"],"version":"1.5.0"}}`))
+		}
+		for range 2 {
+			reply := <-replies
+			if !strings.Contains(reply, `"error":"unsupported`) || !strings.Contains(reply, `"result":null`) {
+				t.Errorf("relay reply = %s", reply)
+			}
+		}
+		synctest.Wait()
+		if after := string(f.call("app:get-update-run", `{}`).Result); after != kept || questions != 1 {
+			t.Errorf("a peer changed the run: %s, %d questions", after, questions)
+		}
+	})
 }
