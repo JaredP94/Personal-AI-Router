@@ -33,8 +33,15 @@ func TestAppUpdateBetweenPairedNodes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("alternate listeners use POSIX exec wrappers")
 	}
-	// The target keeps the standard ports. The asker's listeners move so two
-	// real brokers can pair and talk on one host.
+	// Inventory and engine routes still advertise fixed ports. Never start
+	// either broker if one of those ports belongs to another process.
+	for _, port := range []int{14318, 14322, 14323} {
+		if portBusy(port) {
+			t.Skipf("app update test needs default port %d, already in use", port)
+		}
+	}
+	// Both pairing listeners use private ports. The asker's engine listeners
+	// also move so the target can use the advertised defaults.
 	shimDir := t.TempDir()
 	writeShim := func(name, script string) string {
 		path := filepath.Join(shimDir, name)
@@ -62,10 +69,13 @@ func TestAppUpdateBetweenPairedNodes(t *testing.T) {
 		"PAIR_AU_ENGINE_MANAGER=" + engineMgrBin, "PAIR_AU_CONTROL_PORT=" + strconv.Itoa(freePort(t)),
 		"PAIR_AU_HTTP_PORT=" + strconv.Itoa(freePort(t)),
 	}, "--cluster-manager-path", clusterShim, "--manual-nodes-path", manualNodesBin, "--engine-manager-path", engineShim)
-	target := start(t.TempDir(), nil, "--cluster-manager-path", clusterMgrBin, "--node-info-path", nodeInfoBin,
+	targetPort := freePort(t)
+	target := start(t.TempDir(), []string{
+		"PAIR_AU_CLUSTER_MANAGER=" + clusterMgrBin, "PAIR_AU_CLUSTER_PORT=" + strconv.Itoa(targetPort),
+	}, "--cluster-manager-path", clusterShim, "--node-info-path", nodeInfoBin,
 		"--engine-manager-path", engineMgrBin, "--settings-path", nodeSettingsBin)
 	targetID := decodeResult[cmNodeID](t, target.call("cluster:get-node-id", nil)).NodeUUID
-	pairNodes(t, asker, target, 14321, targetID)
+	pairNodes(t, asker, target, targetPort, targetID)
 	asker.call("discovery:subscribe", nil)
 	asker.call("node/add", map[string]any{"name": "update-target", "address": "127.0.0.1", "kind": "pair"})
 	target.call("app:set-info", noderec.AppInfo{Version: "1.4.0"})

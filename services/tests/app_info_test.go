@@ -27,9 +27,15 @@ func TestAppInfoBetweenPairedNodes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("alternate pairing listener uses a POSIX exec wrapper")
 	}
-	// The broker normally gives each machine the same cluster-manager port.
-	// Change just the receiver's listener so two real managers can pair on
-	// one host; keep the sender's standard node-info and workload ports.
+	// The sender advertises fixed node-info and workload ports. The
+	// receiver's proxy uses the standard managed or fallback Ollama port.
+	for _, port := range []int{14318, 14320, 11434, 11435} {
+		if portBusy(port) {
+			t.Skipf("app info test needs default port %d, already in use", port)
+		}
+	}
+	// Give each cluster manager a private listener so neither side of this
+	// pairing can reach the system's default pairing port.
 	shim := filepath.Join(t.TempDir(), "cluster-manager")
 	if err := os.WriteFile(shim, []byte("#!/bin/sh\nexec \"$PAIR_APP_CLUSTER_MANAGER\" --port \"$PAIR_APP_CLUSTER_PORT\" \"$@\"\n"), 0o700); err != nil {
 		t.Fatal(err)
@@ -57,10 +63,13 @@ func TestAppInfoBetweenPairedNodes(t *testing.T) {
 		"PAIR_APP_WORKLOAD_MANAGER=" + workloadMgrBin, "PAIR_APP_WORKLOAD_PORT=" + strconv.Itoa(receiverWorkloadPort), "OLLAMA_HOST=",
 	}, "--cluster-manager-path", shim, "--manual-nodes-path", manualNodesBin,
 		"--workload-manager-path", workloadShim, "--proxy-path", proxyBin)
-	sender := start(t.TempDir(), nil, "--cluster-manager-path", clusterMgrBin, "--node-info-path", nodeInfoBin, "--workload-manager-path", workloadMgrBin)
+	senderPort := freePort(t)
+	sender := start(t.TempDir(), []string{
+		"PAIR_APP_CLUSTER_MANAGER=" + clusterMgrBin, "PAIR_APP_CLUSTER_PORT=" + strconv.Itoa(senderPort),
+	}, "--cluster-manager-path", shim, "--node-info-path", nodeInfoBin, "--workload-manager-path", workloadMgrBin)
 	receiverID := decodeResult[cmNodeID](t, receiver.call("cluster:get-node-id", nil)).NodeUUID
 	peer := decodeResult[cmNodeID](t, sender.call("cluster:get-node-id", nil)).NodeUUID
-	pairNodes(t, receiver, sender, 14321, peer)
+	pairNodes(t, receiver, sender, senderPort, peer)
 	receiver.call("discovery:subscribe", nil)
 	// Use the real manual address path over loopback, independent of multicast
 	// delivery on the test host. No key, proof or node status is injected.
