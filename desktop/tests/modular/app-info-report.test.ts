@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// @vitest-environment jsdom
 
+import { act, createElement } from 'react'
+import { createRoot } from 'react-dom/client'
+import RemoteUpdatesSetting from '@/ui/components/ServiceSettings/RemoteUpdatesSetting'
 import { EventEmitter } from 'events'
 import fs from 'fs'
 import os from 'os'
@@ -1130,6 +1134,123 @@ it('reads what is saved when the save call fails', async () => {
     await drain()
     await expect(supervisor.setRemoteUpdatesSetting(true)).resolves.toBe(true)
     expect(appInfo.currentAppInfo().remoteUpdates).toBe(true)
+})
+
+it.each(['succeeds', 'fails', 'times out'])(
+    'waits on a remount when enabling %s',
+    async outcome => {
+        setInstalledMac()
+        const saving = deferred()
+        let saved = false
+        brokerSettings(rpc =>
+            rpc === 'settings/get-remote-app-updates'
+                ? Promise.resolve({ value: saved })
+                : saving.promise
+        )
+        initializeRemoteUpdates()
+        const broker = ready()
+        await drain()
+        vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+        vi.stubGlobal('windowApi', {
+            update: {
+                getRemoteAllowed: async () => ({
+                    allowed: await supervisor.remoteUpdatesSetting()
+                }),
+                setRemoteAllowed: (value: boolean) => supervisor.setRemoteUpdatesSetting(value)
+            }
+        })
+        const container = document.createElement('div')
+        const root = createRoot(container)
+        const toggle = () => container.querySelector<HTMLInputElement>('[role="switch"]')
+        try {
+            await act(async () => root.render(createElement(RemoteUpdatesSetting)))
+            expect(toggle()?.checked).toBe(false)
+            await act(async () => toggle()?.click())
+            await act(async () => root.render(null))
+            saved = outcome !== 'fails'
+            await act(async () => root.render(createElement(RemoteUpdatesSetting)))
+            expect.soft(toggle()).toBeNull()
+            broker.emit('notification', {
+                source: 'broker',
+                method: 'app:update-requested',
+                params: { requestId: REQUEST, version: NEXT, requestedBy: 'studio', local: false }
+            })
+            await drain()
+            expect
+                .soft(JsonRpcSubprocess.prototype.call)
+                .toHaveBeenCalledWith(
+                    'app:update-reply',
+                    { requestId: REQUEST, accepted: false, reason: 'disabled' },
+                    expect.any(Number)
+                )
+            await act(async () => {
+                if (outcome === 'succeeds') saving.resolve({ ok: true })
+                else saving.reject(new Error(outcome))
+            })
+            expect(toggle()?.checked).toBe(saved)
+            expect(toggle()?.disabled).toBe(false)
+        } finally {
+            act(() => root.unmount())
+        }
+    }
+)
+
+it('refuses a remote request immediately when a previously enabled setting is being saved', async () => {
+    setInstalledMac()
+    const saving = deferred()
+    brokerSettings(rpc =>
+        rpc === 'settings/get-remote-app-updates'
+            ? Promise.resolve({ value: true })
+            : saving.promise
+    )
+    initializeRemoteUpdates()
+    const broker = ready()
+    await drain()
+    const save = supervisor.setRemoteUpdatesSetting(false)
+    broker.emit('notification', {
+        source: 'broker',
+        method: 'app:update-requested',
+        params: { requestId: REQUEST, version: NEXT, requestedBy: 'studio', local: false }
+    })
+    await drain()
+    expect
+        .soft(JsonRpcSubprocess.prototype.call)
+        .toHaveBeenCalledWith(
+            'app:update-reply',
+            { requestId: REQUEST, accepted: false, reason: 'disabled' },
+            expect.any(Number)
+        )
+    saving.resolve({ ok: true })
+    await save
+})
+
+it('does not apply an old read after a save or a broker change', async () => {
+    setInstalledMac()
+    const oldRead = deferred()
+    const retiredRead = deferred()
+    let reads = 0
+    brokerSettings(async rpc => {
+        if (rpc !== 'settings/get-remote-app-updates') return { ok: true }
+        reads++
+        if (reads === 1) return oldRead.promise
+        if (reads === 2) return retiredRead.promise
+        return { value: true }
+    })
+    const first = ready()
+    await drain()
+    await supervisor.setRemoteUpdatesSetting(true)
+    oldRead.resolve({ value: false })
+    await drain()
+    await expect(supervisor.remoteUpdatesSetting()).resolves.toBe(true)
+    first.emit('exit', { source: 'broker', code: 1 })
+    const second = ready()
+    await drain()
+    second.emit('exit', { source: 'broker', code: 1 })
+    ready()
+    await drain()
+    retiredRead.resolve({ value: false })
+    await drain()
+    await expect(supervisor.remoteUpdatesSetting()).resolves.toBe(true)
 })
 
 it('has no value, and takes no requests, while the setting cannot be read', async () => {

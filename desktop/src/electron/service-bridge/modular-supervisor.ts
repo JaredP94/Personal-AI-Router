@@ -422,6 +422,7 @@ class ModularSupervisor {
     /** The remote-app-updates permission; null until read, which counts as off. */
     private remoteUpdatesValue: boolean | null = null
     private remoteUpdatesRevision = 0
+    private remoteUpdatesSave: Promise<void> | null = null
     private updateRunValue: UpdateRun | null = null
     private updateRunRevision = 0
     private updateRequestHandler: ((request: RemoteUpdateRequest) => void) | null = null
@@ -1253,18 +1254,37 @@ class ModularSupervisor {
     }
 
     async remoteUpdatesAllowed(): Promise<boolean> {
-        return (await this.remoteUpdatesSetting()) === true
+        if (this.remoteUpdatesSave) return false
+        if (this.remoteUpdatesValue === null) await this.readRemoteUpdatesSetting()
+        return !this.remoteUpdatesSave && this.remoteUpdatesValue === true
     }
 
     /** null while the saved value can't be read. */
     async remoteUpdatesSetting(): Promise<boolean | null> {
-        if (this.remoteUpdatesValue === null) await this.readRemoteUpdatesSetting()
-        return this.remoteUpdatesValue
+        for (;;) {
+            const save = this.remoteUpdatesSave
+            if (save) {
+                await save
+                continue
+            }
+            const revision = this.remoteUpdatesRevision
+            if (this.remoteUpdatesValue === null) await this.readRemoteUpdatesSetting()
+            if (revision === this.remoteUpdatesRevision) return this.remoteUpdatesValue
+        }
     }
 
     /** Returns what is saved afterwards: a save can succeed after its call timed out. */
     async setRemoteUpdatesSetting(value: boolean): Promise<boolean | null> {
         const revision = ++this.remoteUpdatesRevision
+        const save = this.saveRemoteUpdatesSetting(value, revision).finally(() => {
+            if (this.remoteUpdatesSave === save) this.remoteUpdatesSave = null
+        })
+        this.remoteUpdatesSave = save
+        await save
+        return this.remoteUpdatesSetting()
+    }
+
+    private async saveRemoteUpdatesSetting(value: boolean, revision: number): Promise<void> {
         try {
             await this.callProcess(
                 'broker',
@@ -1281,7 +1301,6 @@ class ModularSupervisor {
                 await this.readRemoteUpdatesSetting()
             }
         }
-        return this.remoteUpdatesValue
     }
 
     private async readRemoteUpdatesSetting(): Promise<void> {
@@ -1366,6 +1385,7 @@ class ModularSupervisor {
 
     private retireBrokerAppInfo(): void {
         this.remoteUpdatesRevision++
+        this.remoteUpdatesSave = null
         this.applyRemoteUpdates(null)
         this.appInfoPublisher?.unsubscribe()
         this.appInfoPublisher = null
@@ -1422,7 +1442,7 @@ class ModularSupervisor {
         // The first app record must already say whether this Mac takes requests.
         const broker = this.processes.get('broker')
         void this.readUpdateRun()
-        void this.readRemoteUpdatesSetting().then(() => {
+        void this.remoteUpdatesSetting().then(() => {
             if (this.processes.get('broker') === broker && this.brokerReady)
                 this.startAppInfoPublisher()
         })
