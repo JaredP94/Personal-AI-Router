@@ -12,7 +12,8 @@ import (
 	"strings"
 )
 
-// AppInfo is the desktop app's report about itself. Display only.
+// AppInfo is the desktop app's report about itself. It is for display and
+// update progress, never routing or trust.
 type AppInfo struct {
 	Version       string `json:"version"`
 	LatestVersion string `json:"latestVersion,omitempty"`

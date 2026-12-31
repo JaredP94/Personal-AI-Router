@@ -548,7 +548,8 @@ leading zeros and are at most 32 characters. An omitted, null, or empty
 empty; nonempty steps are `downloading`, `waiting`, `installing`, or `failed`.
 `remoteUpdates` is true when remote updates are supported here and turned on.
 `requestId`, the remote request the step belongs to, is 32 lowercase hex
-characters; without a step it means that request's update was confirmed.
+characters; without a step it means that request's update was confirmed. The
+record is for display and update progress, never for routing or trust.
 `stepReason` is `busy` or `stopped` and needs the `failed` step. Params that
 cannot decode into the record or fail value validation return `-32602` without
 replacing the last accepted value.
@@ -624,7 +625,8 @@ Nodes are updated one at a time, sorted by name, with this computer last. A
 node's `state` is `pending`, `asking`, `updating`, `updated`, `failed` or
 `not-started`. It is `updated` once its verified `app` record carries this
 request's ID with no step at the target version or newer, which says the update
-was confirmed, or it answers `already-current`. A record without this request's
+was confirmed, or it answers `already-current`. The run reads the record only
+for progress, never for routing or trust. A record without this request's
 ID, whatever its version or step, changes nothing. Any other end is `failed`; the
 run finishes there and the later nodes are `not-started`.
 
@@ -714,7 +716,7 @@ Field-by-field:
 | `models` | string[] | the node's available model names, enriched by the daemon from the node's engine-manager `em` endpoint (`GET /v1/models`). Omitted when the node advertises no engine-manager or no engine is running. |
 | `modelsByEngine` | object | the same models attributed to the engine that serves each (keyed by engine name, e.g. `ollama` / `lmstudio`). Additive alongside the flat `models` union. A present engine key with `[]` means its inventory was successfully queried and is empty; a missing key means it was not running/queryable. Omitted when no engine inventory was successfully reported. |
 | `loadedByEngine` | object | the models currently **loaded in memory** for each engine (normally a subset of `modelsByEngine`), keyed by engine name. Enriched from the peer's `loadedByEngine`. An engine key with an empty list means "running, nothing loaded"; a missing key means loaded state wasn't reported. Omitted when no engine reports loaded state. |
-| `app` | object (optional) | Display-only `{ version, latestVersion?, updateStep?, remoteUpdates?, requestId?, stepReason? }` from the current verified source for this row (scanner or manual probe). An invalid, missing, or withdrawn record is omitted. The broker rechecks the selected source's proof for every get and notification; it never substitutes the other source's record. Preview rows and this broker's own UUID omit it. App-only changes reach subscribed clients without updating worker routes, scheduler inventory or telemetry. The usual proof recovery checks still run. |
+| `app` | object (optional) | For display and update progress, never routing or trust; a `requestId` without `updateStep` means that request's update was confirmed. `{ version, latestVersion?, updateStep?, remoteUpdates?, requestId?, stepReason? }` from the current verified source for this row (scanner or manual probe). An invalid, missing, or withdrawn record is omitted. The broker rechecks the selected source's proof for every get and notification; it never substitutes the other source's record. Preview rows and this broker's own UUID omit it. App-only changes reach subscribed clients without updating worker routes, scheduler inventory or telemetry. The usual proof recovery checks still run. |
 | `appUnreported` | boolean (optional) | Display-only; `true` when the selected source is a currently authorized, verified remote peer with no usable `app` record. Omitted on all other rows, including when proof is no longer current and while a manual source whose entry has moved to another row is being retired. Only the desktop-facing get and notification project it; it is never sent to the relay, scheduler, or proxies. |
 | `engineNative` | object | the engine's **own** report of itself, enriched by the daemon from the node's engine-manager (`GET /v1/engine-stats`): `{ engine, supported, totals, rates, models, error?, observedAt? }`. `totals` holds the engine's cumulative counters and `rates` its **speeds** (average prefill and generation throughput) — there are no phase durations, because the engine's stats endpoint reports none. These are the engine's counters, which include traffic PAIR did not route, so a client must show them separately from PAIR's own numbers and never add the two together. `observedAt` is when the reading was taken (milliseconds since the epoch), and it advances on every sweep: a client computes staleness as `now - observedAt`, which is what tells a live but idle engine apart from one that stopped answering. Omitted when the node never produced a view: its engine publishes no admin API, or it could not be reached. A node whose fetch fails keeps the view it had. |
 
