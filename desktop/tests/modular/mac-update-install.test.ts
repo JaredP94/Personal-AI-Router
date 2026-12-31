@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installMacUpdate, MacInstallDeclined } from '@/electron/updater/mac-install'
 import { macReleaseFrom, MacUpdateError } from '@/electron/updater/mac-download'
 import type { StageHost } from '@/electron/updater/mac-stage'
+import { handleRemoteUpdateRequest } from '@/electron/updater/remote-update'
+import pkg from '@/../package.json'
 
 const mocks = vi.hoisted(() => ({
     data: '',
@@ -21,6 +23,7 @@ const mocks = vi.hoisted(() => ({
     run: vi.fn(),
     workers: vi.fn(),
     spawn: vi.fn(),
+    reply: vi.fn(),
     quit: vi.fn(),
     exit: vi.fn()
 }))
@@ -47,8 +50,21 @@ vi.mock('@/electron/updater/mac-stage', () => ({
     macStageHost: mocks.host
 }))
 vi.mock('@/electron/service-bridge/modular-supervisor', () => ({
-    getModularSupervisor: () => ({ readWorkersSnapshot: mocks.workers })
+    getModularSupervisor: () => ({
+        readWorkersSnapshot: mocks.workers,
+        replyToUpdateRequest: mocks.reply
+    })
 }))
+vi.mock('@/electron/updater', () => ({
+    updaterBusy: () => false,
+    currentRelease: vi.fn(),
+    downloadLost: vi.fn(),
+    downloadRemoteRelease: vi.fn(),
+    freshLatestVersion: vi.fn(),
+    holdRemoteRequest: vi.fn(),
+    installRemoteRelease: vi.fn()
+}))
+vi.mock('@/electron/window', () => ({ showOverviewMessage: vi.fn() }))
 
 const image = Buffer.from('a valid image')
 const imageName = 'NVPAIR-Setup-1.4.1-arm64.dmg'
@@ -70,7 +86,7 @@ const helper = () => path.join(journal(), 'helper')
 const record = () => path.join(journal(), 'record.json')
 const read = () => JSON.parse(fs.readFileSync(record(), 'utf8'))
 const stage = (id: string) => `/Applications/.PAIR-update-${id}.app`
-function seed(step: string) {
+function seed(step: string, toVersion = '1.4.0') {
     fs.mkdirSync(journal(), { mode: 0o700, recursive: true })
     fs.writeFileSync(
         record(),
@@ -80,7 +96,7 @@ function seed(step: string) {
             step,
             reason: '',
             fromVersion: '1.3.9',
-            toVersion: '1.4.0',
+            toVersion,
             installedApp: '/Applications/PAIR.app',
             stagedApp: stage(oldId),
             requiredWorkers: ['scanner', 'proxy', 'node-info', 'settings']
@@ -102,6 +118,7 @@ class FakeChild extends EventEmitter {
 let child: FakeChild
 const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')
 const archDescriptor = Object.getOwnPropertyDescriptor(process, 'arch')
+const execPathDescriptor = Object.getOwnPropertyDescriptor(process, 'execPath')
 
 beforeEach(() => {
     vi.resetAllMocks()
@@ -152,6 +169,7 @@ afterEach(() => {
     vi.restoreAllMocks()
     if (platformDescriptor) Object.defineProperty(process, 'platform', platformDescriptor)
     if (archDescriptor) Object.defineProperty(process, 'arch', archDescriptor)
+    if (execPathDescriptor) Object.defineProperty(process, 'execPath', execPathDescriptor)
     fs.rmSync(mocks.data, { recursive: true, force: true })
 })
 
@@ -163,6 +181,68 @@ async function started() {
 describe.skipIf(platformDescriptor?.value === 'win32')('install handoff', () => {
     const request = () => path.join(journal(), 'request.json')
     const remote = { requestId: 'f'.repeat(32), requestedBy: 'studio' }
+
+    const earlier = { id: oldId, requestId: 'a'.repeat(32), requestedBy: 'studio' }
+    const seedRequest = () => fs.writeFileSync(request(), JSON.stringify(earlier), { mode: 0o600 })
+    const readRequest = () => JSON.parse(fs.readFileSync(request(), 'utf8'))
+    const failSpawn = () =>
+        mocks.spawn.mockImplementation(() => {
+            throw new Error('spawn failed')
+        })
+
+    it('puts back the record it replaced, so an undone version stays refused', async () => {
+        seed('needs-attention', pkg.version)
+        const before = read()
+        failSpawn()
+        await expect(installMacUpdate(release)).rejects.toMatchObject({ reason: 'helper-failed' })
+        expect(read()).toEqual(before)
+        // Only the installed app takes update requests.
+        Object.defineProperty(process, 'execPath', {
+            value: '/Applications/PAIR.app/Contents/MacOS/PAIR'
+        })
+        await handleRemoteUpdateRequest({
+            requestId: 'b'.repeat(32),
+            version: pkg.version,
+            requestedBy: '',
+            local: true
+        })
+        expect(mocks.reply).toHaveBeenCalledExactlyOnceWith({
+            requestId: 'b'.repeat(32),
+            accepted: false,
+            reason: 'undone-before'
+        })
+    })
+
+    it('keeps the earlier record and request when the last answer is no', async () => {
+        seed('confirmed')
+        seedRequest()
+        const before = read()
+        const install = installMacUpdate(release, { ...remote, mayContinue: async () => false })
+        await expect(install).rejects.toBeInstanceOf(MacInstallDeclined)
+        expect(read()).toEqual(before)
+        expect(readRequest()).toEqual(earlier)
+    })
+
+    it('puts back the earlier record and request when the handoff fails', async () => {
+        seed('confirmed')
+        seedRequest()
+        const before = read()
+        failSpawn()
+        const install = installMacUpdate(release, { ...remote, mayContinue: async () => true })
+        await expect(install).rejects.toMatchObject({ reason: 'helper-failed' })
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+        expect(read()).toEqual(before)
+        expect(readRequest()).toEqual(earlier)
+    })
+
+    it('leaves no record or request when a failed handoff had none before it', async () => {
+        failSpawn()
+        const install = installMacUpdate(release, { ...remote, mayContinue: async () => true })
+        await expect(install).rejects.toMatchObject({ reason: 'helper-failed' })
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+        expect(fs.existsSync(record())).toBe(false)
+        expect(fs.existsSync(request())).toBe(false)
+    })
 
     it('writes who asked, under the record id, before the last question', async () => {
         let asked: { id: string; recorded: boolean } | undefined

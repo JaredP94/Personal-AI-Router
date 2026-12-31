@@ -1015,6 +1015,45 @@ describe.skipIf(platformDescriptor?.value === 'win32')('a record read late or in
         expect(mocks.spawn).toHaveBeenCalledOnce()
     })
 
+    it('keeps the first read for the confirmation when the record stops reading', async () => {
+        const updateId = 'c123456789abcdef'
+        save('confirming', '', updateId)
+        reportUpdateOutcome()
+        corrupt()
+        await vi.advanceTimersByTimeAsync(5_000)
+        const confirming = confirmUpdateWhenHealthy(async () => healthy())
+        await vi.advanceTimersByTimeAsync(296_000)
+        save('confirming', '', updateId)
+        await vi.advanceTimersByTimeAsync(5_000)
+        await confirming
+        expect(fs.existsSync(journal('confirmed.json'))).toBe(false)
+    })
+
+    it('keeps who asked when a later read of the request fails', async () => {
+        const updateId = 'd123456789abcdef'
+        asked(updateId)
+        save('confirming', '', updateId)
+        reportUpdateOutcome()
+        expect(currentAppInfo()).toMatchObject({ requestId })
+        const openFile = fs.openSync
+        let failed = false
+        vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+            if (file === journal('request.json') && !failed) {
+                failed = true
+                throw Object.assign(new Error('cannot read request'), { code: 'EACCES' })
+            }
+            return openFile(file, flags, mode)
+        })
+        fs.writeFileSync(
+            journal('record.json'),
+            JSON.stringify({ ...record('confirmed', '', updateId), toVersion: version })
+        )
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+        expect(currentAppInfo().requestId).toBe(requestId)
+        expect(mocks.overview.mock.calls[0]?.[0].body).toMatch(/studio asked for this update\.$/)
+    })
+
     it('never hands a late record to the helper', async () => {
         const updateId = 'b123456789abcdef'
         corrupt()

@@ -37,11 +37,8 @@ import {
     reportUpdaterStatus,
     type UpdaterStatusCause
 } from '@/electron/updater/app-info'
-import {
-    macUpdateEnabled,
-    readUpdateRecord,
-    readUpdateRequest
-} from '@/electron/updater/mac-update-files'
+import { macUpdateEnabled } from '@/electron/updater/mac-update-files'
+import { keptRequest, startupRead } from '@/electron/updater/mac-recovery'
 import {
     type MacRelease,
     MacUpdateError,
@@ -436,10 +433,12 @@ export function initializeUpdater(): void {
     if (macUpdateEnabled()) {
         try {
             const dataDir = app.getPath('userData')
-            const record = readUpdateRecord(dataDir)
-            if (record) reportMacUpdateEnd(record, readUpdateRequest(dataDir, record.id)?.requestId)
+            const first = startupRead(dataDir)
+            // Recovery rereads it, and startup carries on.
+            if (first instanceof Promise) reportMacUpdateUnreadable(true)
+            else if (first) reportMacUpdateEnd(first, keptRequest(dataDir, first.id)?.requestId)
         } catch {
-            // Display only: recovery rereads it, and startup carries on.
+            // Display only.
             reportMacUpdateUnreadable(true)
         }
     }

@@ -26,7 +26,7 @@ import {
 } from '@/electron/updater'
 import * as appInfo from '@/electron/updater/app-info'
 import { MacInstallDeclined, type RemoteInstall } from '@/electron/updater/mac-install'
-import { reportUpdateOutcome } from '@/electron/updater/mac-recovery'
+import { handleUnfinishedUpdate, reportUpdateOutcome } from '@/electron/updater/mac-recovery'
 import { initializeRemoteUpdates } from '@/electron/updater/remote-update'
 import type { MacUpdateRecord } from '@/electron/updater/mac-update-files'
 import {
@@ -53,6 +53,7 @@ const mocks = vi.hoisted(() => ({
     warn: vi.fn(),
     updaterWarn: vi.fn(),
     showOverviewMessage: vi.fn(),
+    spawnHelper: vi.fn(),
     verified: vi.fn<() => Promise<string | null>>()
 }))
 const updaterEvents = mocks.createEmitter()
@@ -120,6 +121,7 @@ vi.mock('@/electron/updater/mac-update-files', async importOriginal => ({
     ...(await importOriginal<typeof import('@/electron/updater/mac-update-files')>()),
     readUpdateRecord: mocks.readRecord,
     markerMatches: mocks.markerMatches,
+    spawnUpdateHelper: mocks.spawnHelper,
     writeUpdateMarker: vi.fn()
 }))
 vi.mock('@/electron/service-bridge/broadcaster', () => ({ emitBridgePush: vi.fn() }))
@@ -1364,3 +1366,54 @@ it('starts no second installation, and is busy while one runs', async () => {
     installing.reject(new MacInstallDeclined())
     await expect(first).resolves.toBe('declined')
 })
+
+it('resumes the helper once when the record stops reading after startup read it', async () => {
+    setPlatform('darwin')
+    const record = usableRecord('confirming', VERSION)
+    const unreadable = (): MacUpdateRecord => {
+        throw new Error('unreadable')
+    }
+    mocks.readRecord
+        .mockImplementationOnce(unreadable)
+        .mockReturnValueOnce(record)
+        .mockImplementation(unreadable)
+    mocks.spawnHelper.mockReset().mockReturnValue({ pid: 42, on: vi.fn(), unref: vi.fn() })
+    expect(handleUnfinishedUpdate(mocks.directory, VERSION)).toBe('continue')
+    initializeUpdater()
+    reportUpdateOutcome()
+    await drain()
+    expect(mocks.spawnHelper).toHaveBeenCalledExactlyOnceWith(mocks.directory, 'resume')
+    mocks.readRecord.mockReset().mockReturnValue({ ...record, step: 'confirmed' })
+    await vi.advanceTimersByTimeAsync(1000)
+})
+
+it.each(['download', 'install'])(
+    'drops a local %s failure once the running version is confirmed',
+    async kind => {
+        setPlatform('darwin')
+        available(LATER)
+        if (kind === 'install') await downloadUpdate()
+        const record = usableRecord('confirming', VERSION)
+        appInfo.reportMacUpdateEnd(record, REQUEST)
+        if (kind === 'download') {
+            mocks.download.mockRejectedValueOnce(new Error('download failure'))
+            await downloadUpdate()
+        } else {
+            mocks.install.mockRejectedValueOnce(new Error('install failure'))
+            await quitAndInstallUpdate()
+        }
+        const confirmed = { ...record, step: 'confirmed' }
+        appInfo.reportMacUpdateEnd(confirmed, REQUEST)
+        expect(appInfo.currentAppInfo()).toEqual({
+            version: VERSION,
+            latestVersion: LATER,
+            requestId: REQUEST
+        })
+        mocks.download.mockRejectedValueOnce(new Error('download failure'))
+        mocks.install.mockRejectedValueOnce(new Error('install failure'))
+        if (kind === 'download') await downloadUpdate()
+        else await quitAndInstallUpdate()
+        appInfo.reportMacUpdateEnd(confirmed, REQUEST)
+        expect(appInfo.currentAppInfo().updateStep).toBe('failed')
+    }
+)

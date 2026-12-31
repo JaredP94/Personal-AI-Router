@@ -25,6 +25,7 @@ let unconfirmed: { id: string; requestId?: string } | undefined
 let confirmedRequest: string | undefined
 /** An update this run stopped following without seeing it end. */
 let gaveUp: { id: string; requestId?: string; showing: boolean } | undefined
+let confirmedId: string | undefined
 /** The latest remote request's step; `failed` stays until another step starts. */
 let remote: RemoteAttemptReport | null = null
 const listeners = new Set<(info: NodeAppInfo) => void>()
@@ -157,10 +158,14 @@ export function reportInstallAttempt(): void {
  * have restored the previous application.
  */
 export function reportMacUpdateEnd(record: MacUpdateRecord, requestId?: string): void {
-    confirmedRequest =
+    const running =
         process.arch === 'arm64' && record.step === 'confirmed' && record.toVersion === pkg.version
-            ? requestId
-            : undefined
+    confirmedRequest = running ? requestId : undefined
+    // Once per update: a local failure before this is moot, a later one is not.
+    if (running && record.id !== confirmedId) {
+        confirmedId = record.id
+        failed = false
+    }
     if (!updateEnded(record)) {
         if (process.arch !== 'arm64' || record.id === gaveUp?.id) return
         unconfirmed = { id: record.id, requestId }

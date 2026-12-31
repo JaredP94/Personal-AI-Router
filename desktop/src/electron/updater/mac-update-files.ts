@@ -341,7 +341,7 @@ export function copyUpdateHelper(dataDir: string, installedApp: string): void {
 }
 
 /** Who asked for the update record with the same `id`. */
-interface UpdateRequest {
+export interface UpdateRequest {
     id: string
     requestId: string
     /** Empty for this computer's own request. */
