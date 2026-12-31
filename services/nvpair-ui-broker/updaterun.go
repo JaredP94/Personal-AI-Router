@@ -68,9 +68,6 @@ type updateNode struct {
 	name      string
 	reachable bool
 	app       *noderec.AppInfo
-	// source is the one app came from; held is what each source has.
-	source nodeSource
-	held   [2]*noderec.AppInfo
 }
 
 type updateRuns struct {
@@ -135,7 +132,7 @@ func (b *Broker) updateLookup(nodeID string) updateNode {
 		defer b.appInfoMu.Unlock()
 		if b.appInfo != nil {
 			app := *b.appInfo
-			node.app, node.held[node.source] = &app, &app
+			node.app = &app
 		}
 		return node
 	}
@@ -143,14 +140,6 @@ func (b *Broker) updateLookup(nodeID string) updateNode {
 		return node
 	}
 	node.name, node.reachable, node.app = chosen.ID, true, chosen.App
-	if sn.scanner != nil {
-		node.held[sourceScanner] = sn.scanner.App
-	} else {
-		node.source = sourceManual
-	}
-	if sn.manual != nil {
-		node.held[sourceManual] = sn.manual.App
-	}
 	return node
 }
 
@@ -370,16 +359,10 @@ func (b *Broker) updateOne(ctx context.Context, nodeID, requestID, version strin
 		unanswered, accepted       bool
 		sawTarget                  bool
 		away, installing, askAgain time.Time
-		// Records held before the first question. One is no evidence until its
-		// source holds a different one.
-		before [2]*noderec.AppInfo
 	)
 	send := func() {
 		if b.updateStopped(ctx) {
 			return
-		}
-		if attempts == 0 {
-			before = b.updateLookup(nodeID).held
 		}
 		attempts++
 		unanswered, askAgain = false, time.Time{}
@@ -453,31 +436,22 @@ func (b *Broker) updateOne(ctx context.Context, nodeID, requestID, version strin
 			}
 		} else {
 			away = time.Time{}
-			for source, app := range node.held {
-				if app != nil && before[source] != nil && *app != *before[source] {
-					before[source] = nil
-				}
-			}
-			if app := node.app; app != nil && before[node.source] == nil {
-				ours := app.RequestID == requestID
-				accepted = accepted || (ours && app.UpdateStep != "")
-				if ours && app.UpdateStep == "installing" && installing.IsZero() {
+			// Only a record naming this request says anything about it. One
+			// without a step says its update was confirmed.
+			if app := node.app; app != nil && app.RequestID == requestID {
+				accepted = true
+				if app.UpdateStep == "installing" && installing.IsZero() {
 					installing = now
 				}
 				atTarget := noderec.CompareAppVersions(app.Version, version) >= 0
 				sawTarget = sawTarget || atTarget
-				if accepted {
-					failed := app.UpdateStep == "failed"
-					switch {
-					case sawTarget && ((ours && failed) || !atTarget):
-						return runFailed, runUndone
-					case ours && failed:
-						return runFailed, app.StepReason
-					case atTarget && failed:
-						return runFailed, ""
-					case atTarget && app.UpdateStep != "installing":
-						return runUpdated, ""
-					}
+				switch {
+				case app.UpdateStep == "failed" && sawTarget:
+					return runFailed, runUndone
+				case app.UpdateStep == "failed":
+					return runFailed, app.StepReason
+				case app.UpdateStep == "" && atTarget:
+					return runUpdated, ""
 				}
 			}
 		}

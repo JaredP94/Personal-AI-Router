@@ -226,7 +226,7 @@ func TestAppUpdateBetweenPairedNodes(t *testing.T) {
 	}
 	target.call("app:update-reply", map[string]any{"requestId": question.RequestID, "accepted": true})
 	target.call("app:set-info", noderec.AppInfo{Version: "1.4.0", UpdateStep: "installing", RequestID: question.RequestID})
-	target.call("app:set-info", noderec.AppInfo{Version: "1.5.0"})
+	target.call("app:set-info", noderec.AppInfo{Version: "1.5.0", RequestID: question.RequestID})
 	var ended run
 	asker.pump(func(m jsonrpc.Message) bool {
 		if m.Method != "app:update-run" {

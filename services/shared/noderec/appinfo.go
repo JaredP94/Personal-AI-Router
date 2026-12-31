@@ -18,7 +18,7 @@ type AppInfo struct {
 	LatestVersion string `json:"latestVersion,omitempty"`
 	UpdateStep    string `json:"updateStep,omitempty"`    // "", downloading, waiting, installing, failed
 	RemoteUpdates bool   `json:"remoteUpdates,omitempty"` // supported here and turned on
-	RequestID     string `json:"requestId,omitempty"`     // the remote request this step belongs to
+	RequestID     string `json:"requestId,omitempty"`     // the request of this step; with no step, its update was confirmed
 	StepReason    string `json:"stepReason,omitempty"`    // with failed: busy, stopped
 }
 

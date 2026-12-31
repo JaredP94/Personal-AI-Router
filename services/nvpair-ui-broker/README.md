@@ -548,7 +548,8 @@ leading zeros and are at most 32 characters. An omitted, null, or empty
 empty; nonempty steps are `downloading`, `waiting`, `installing`, or `failed`.
 `remoteUpdates` is true when remote updates are supported here and turned on.
 `requestId`, the remote request the step belongs to, is 32 lowercase hex
-characters. `stepReason` is `busy` or `stopped` and needs the `failed` step. Params that
+characters; without a step it means that request's update was confirmed.
+`stepReason` is `busy` or `stopped` and needs the `failed` step. Params that
 cannot decode into the record or fail value validation return `-32602` without
 replacing the last accepted value.
 
@@ -621,11 +622,11 @@ endpoint. Peers can't.
 
 Nodes are updated one at a time, sorted by name, with this computer last. A
 node's `state` is `pending`, `asking`, `updating`, `updated`, `failed` or
-`not-started`. It is `updated` once its verified `app` record shows the target
-version or newer with a step other than `installing` or `failed`, or it answers
-`already-current`. A record the broker already held when it first asked the node
-is ignored until that source reports a different one. Any other end is `failed`; the run finishes there and the later nodes are
-`not-started`.
+`not-started`. It is `updated` once its verified `app` record carries this
+request's ID with no step at the target version or newer, which says the update
+was confirmed, or it answers `already-current`. A record without this request's
+ID, whatever its version or step, changes nothing. Any other end is `failed`; the
+run finishes there and the later nodes are `not-started`.
 
 A `failed` node's `reason` is one of:
 
@@ -633,8 +634,8 @@ A `failed` node's `reason` is one of:
 - `busy` or `stopped`, as the node's own failed update reports it, or empty;
 - `offline`: unreachable when its turn came, or after three unanswered requests;
 - `unpaired`: it is no longer paired;
-- `undone`: it reached the target version and then went back, or reported this
-  request as failed there;
+- `undone`: this request was reported as failed at the target version, or after
+  its record had shown that version;
 - `timed-out`: 10 minutes after its install began, 10 minutes unreachable before
   that, or 75 minutes in all.
 

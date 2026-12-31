@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,11 +21,6 @@ import (
 
 var otherRequest = strings.Repeat("0f", 16)
 
-// cached seeds a record the broker already holds before anyone is asked.
-func (h *runHarness) cached(nodeID string, app *noderec.AppInfo) {
-	h.edit(nodeID, func(n *updateNode) { n.app = app })
-}
-
 // held answers the first question only once released.
 func (h *runHarness) held(accepted bool, reason string) chan struct{} {
 	release := make(chan struct{})
@@ -35,91 +31,198 @@ func (h *runHarness) held(accepted bool, reason string) chan struct{} {
 	return release
 }
 
-func TestUpdateRunIgnoresRecordsFromBeforeTheQuestion(t *testing.T) {
-	for name, stale := range map[string]*noderec.AppInfo{
-		"at the target":            record("1.5.0", "", "", ""),
+// done reports that node confirmed the update this run asked it for.
+func (h *runHarness) done(node string) {
+	h.t.Helper()
+	h.report(node, "1.5.0", "", h.id(node), "")
+}
+
+func TestUpdateRunCountsOnlyItsOwnRequest(t *testing.T) {
+	for name, other := range map[string]*noderec.AppInfo{
+		"clean":                    record("1.5.0", "", "", ""),
+		"another request's clean":  record("1.5.0", "", otherRequest, ""),
+		"failed with no ID":        record("1.5.0", "failed", "", ""),
 		"failed for someone else":  record("1.5.0", "failed", otherRequest, "busy"),
 		"installing someone's own": record("1.5.0", "installing", otherRequest, ""),
+		"waiting for someone else": record("1.5.0", "waiting", otherRequest, ""),
+		"downloading with no ID":   record("1.5.0", "downloading", "", ""),
+		"an older version, failed": record("1.3.0", "failed", otherRequest, ""),
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(name+", held before", func(t *testing.T) {
 			runInBubble(t, func(t *testing.T, h *runHarness) {
-				h.cached("peer-a", stale)
+				h.edit("peer-a", func(n *updateNode) { n.app = other })
 				h.run("peer-a", "peer-b")
 				h.after(time.Minute)
 				h.expect("peer-a=updating peer-b=pending")
-				h.report("peer-a", "1.4.0", "downloading", h.id("peer-a"), "")
+				h.done("peer-a")
+				h.expect("peer-a=updated peer-b=updating")
+			})
+		})
+		t.Run(name+", seen later", func(t *testing.T) {
+			runInBubble(t, func(t *testing.T, h *runHarness) {
+				h.run("peer-a", "peer-b")
+				h.offline("peer-a")
+				h.after(time.Minute)
+				h.report("peer-a", other.Version, other.UpdateStep, other.RequestID, other.StepReason)
 				h.expect("peer-a=updating peer-b=pending")
-				h.report("peer-a", "1.5.0", "", "", "")
+				h.done("peer-a")
 				h.expect("peer-a=updated peer-b=updating")
 			})
 		})
 	}
-	t.Run("a retry keeps the first memory", func(t *testing.T) {
-		runInBubble(t, func(t *testing.T, h *runHarness) {
-			h.answer = func(_ context.Context, _ string, n int) (noderec.AppUpdateAnswer, error) {
-				if n < 3 {
-					return noderec.AppUpdateAnswer{}, errors.New("no answer")
-				}
-				return noderec.NewAppUpdateAnswer(true, ""), nil
-			}
-			h.cached("peer-a", record("1.5.0", "", "", ""))
-			h.run("peer-a")
-			h.after(time.Minute)
-			h.expect("peer-a=updating")
-		})
-	})
-	t.Run("another source's cached record", func(t *testing.T) {
-		runInBubble(t, func(t *testing.T, h *runHarness) {
-			stale := record("1.5.0", "", "", "")
-			h.edit("peer-a", func(n *updateNode) { n.held = [2]*noderec.AppInfo{n.app, stale} })
-			h.run("peer-a")
-			h.edit("peer-a", func(n *updateNode) { n.source, n.app = sourceManual, stale })
-			h.expect("peer-a=updating")
-		})
-	})
-	t.Run("a clean return after an install nobody saw", func(t *testing.T) {
+	t.Run("first seen after confirmation", func(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a")
 			h.offline("peer-a")
 			h.after(time.Minute)
-			h.report("peer-a", "1.5.0", "", "", "")
+			h.done("peer-a")
 			h.expect("peer-a=updated finished")
+		})
+	})
+	t.Run("a confirmed record is the only evidence", func(t *testing.T) {
+		runInBubble(t, func(t *testing.T, h *runHarness) {
+			h.answer = func(context.Context, string, int) (noderec.AppUpdateAnswer, error) {
+				return noderec.AppUpdateAnswer{}, errors.New("no answer")
+			}
+			h.run("peer-a")
+			h.done("peer-a")
+			h.expect("peer-a=updated finished")
+			h.after(time.Minute)
+			if got := h.askedNodes(); got != "peer-a" {
+				t.Errorf("asked %q", got)
+			}
 		})
 	})
 }
 
-func TestUpdateRunTargetRecords(t *testing.T) {
-	for _, step := range []string{"waiting", "downloading"} {
-		t.Run("another request's "+step, func(t *testing.T) {
-			runInBubble(t, func(t *testing.T, h *runHarness) {
-				h.run("peer-a")
-				h.report("peer-a", "1.5.0", step, otherRequest, "")
-				h.expect("peer-a=updated finished")
-			})
-		})
-	}
-	t.Run("another request's failure", func(t *testing.T) {
-		runInBubble(t, func(t *testing.T, h *runHarness) {
-			h.run("peer-a", "peer-b")
-			h.report("peer-a", "1.5.0", "failed", otherRequest, "")
-			h.expect("peer-a=failed peer-b=not-started finished")
-		})
-	})
-	t.Run("installing then a failure with no ID", func(t *testing.T) {
+func TestUpdateRunFailuresAroundTheTarget(t *testing.T) {
+	t.Run("back below it after our record reached it", func(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a")
-			h.report("peer-a", "1.5.0", "installing", "", "")
-			h.expect("peer-a=updating")
-			h.report("peer-a", "1.5.0", "failed", "", "")
-			h.expect("peer-a=failed finished")
+			h.report("peer-a", "1.5.0", "installing", h.id("peer-a"), "")
+			h.report("peer-a", "1.4.0", "failed", h.id("peer-a"), "busy")
+			h.expect("peer-a=failed/undone finished")
 		})
 	})
-	t.Run("failed below the target without a reason", func(t *testing.T) {
+	t.Run("after another request's record reached it", func(t *testing.T) {
+		runInBubble(t, func(t *testing.T, h *runHarness) {
+			h.run("peer-a")
+			h.report("peer-a", "1.5.0", "", otherRequest, "")
+			h.report("peer-a", "1.4.0", "failed", h.id("peer-a"), "busy")
+			h.expect("peer-a=failed/busy finished")
+		})
+	})
+	t.Run("below it without a reason", func(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a")
 			h.report("peer-a", "1.4.0", "failed", h.id("peer-a"), "")
 			h.expect("peer-a=failed finished")
 		})
+	})
+}
+
+// A second row for the node, holding an app record nobody has refreshed.
+func TestUpdateRunThroughTheBrokerIgnoresACachedRecord(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newUpdateFixture(t)
+		shown := manualStatus(t, f.b, "a", "127.0.0.2", "peer")
+		shown.PeerMetadata.App = &noderec.AppInfo{Version: "1.4.0"}
+		f.b.upsertManualNode(shown)
+		cached := manualStatus(t, f.b, "b", "127.0.0.3", "peer")
+		cached.PeerMetadata.App = &noderec.AppInfo{Version: "1.5.0"}
+		f.b.upsertManualNode(cached)
+		f.b.engineMgr = &rpcWorker{peer: newTelemetryProxyPeer(t, func(c *Codec, msg *Message) {
+			_ = c.Respond(msg.ID, noderec.NewAppUpdateAnswer(true, ""))
+		}).peer}
+		ctx, cancel := context.WithCancel(context.Background())
+		f.b.updateRuns.ctx = ctx
+		t.Cleanup(func() {
+			cancel()
+			f.b.updateRuns.wg.Wait()
+		})
+		if reply := f.call("app:update-nodes", `{"nodes":["peer","local-node"],"version":"1.5.0"}`); reply.Error != nil {
+			t.Fatal(reply.Error.Message)
+		}
+		synctest.Wait()
+		f.b.upsertManualNode(manualNodeStatus{ID: shown.ID, Address: shown.Address, Kind: "pair", IdentityVerification: "unverified"})
+		f.b.emitNodesChanged()
+		synctest.Wait()
+		if app := f.b.updateLookup("peer").app; app == nil || app.Version != "1.5.0" {
+			t.Fatalf("the cached record is not shown: %+v", app)
+		}
+		var result struct {
+			Run UpdateRun `json:"run"`
+		}
+		if err := json.Unmarshal(f.call("app:get-update-run", `{}`).Result, &result); err != nil {
+			t.Fatal(err)
+		}
+		if got := summary(result.Run); got != "peer=updating local-node=pending" {
+			t.Errorf("run = %q", got)
+		}
+	})
+}
+
+// A malformed record never reaches the run, whatever its request ID.
+func TestUpdateRunThroughTheBrokerDropsABadRecord(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+	synctest.Test(t, func(t *testing.T) {
+		f := newUpdateFixture(t)
+		peer := manualStatus(t, f.b, "Studio", "127.0.0.2", "peer")
+		peer.PeerMetadata.App = &noderec.AppInfo{Version: "1.4.0"}
+		f.b.upsertManualNode(peer)
+		asked := make(chan string, 8)
+		f.b.engineMgr = &rpcWorker{peer: newTelemetryProxyPeer(t, func(c *Codec, msg *Message) {
+			var params struct {
+				RequestID string `json:"requestId"`
+			}
+			_ = json.Unmarshal(msg.Params, &params)
+			asked <- params.RequestID
+			_ = c.Respond(msg.ID, noderec.NewAppUpdateAnswer(true, ""))
+		}).peer}
+		ctx, cancel := context.WithCancel(context.Background())
+		f.b.updateRuns.ctx = ctx
+		t.Cleanup(func() {
+			cancel()
+			f.b.updateRuns.wg.Wait()
+		})
+		if reply := f.call("app:update-nodes", `{"nodes":["peer"],"version":"1.5.0"}`); reply.Error != nil {
+			t.Fatal(reply.Error.Message)
+		}
+		synctest.Wait()
+		requestID := <-asked
+		run := func() string {
+			var result struct {
+				Run UpdateRun `json:"run"`
+			}
+			if err := json.Unmarshal(f.call("app:get-update-run", `{}`).Result, &result); err != nil {
+				t.Fatal(err)
+			}
+			return summary(result.Run)
+		}
+		report := func(app *noderec.AppInfo) {
+			peer.PeerMetadata.App = app
+			f.b.upsertManualNode(peer)
+			f.b.emitNodesChanged()
+			synctest.Wait()
+		}
+
+		report(&noderec.AppInfo{Version: "1.5.0", UpdateStep: "failed", RequestID: requestID, StepReason: "private text"})
+		if app := f.b.updateLookup("peer").app; app != nil {
+			t.Errorf("the bad record was kept: %+v", app)
+		}
+		if got := run(); got != "peer=updating" {
+			t.Errorf("run = %q", got)
+		}
+		if strings.Contains(strings.Join(f.out.Frames(), ""), "private text") || strings.Contains(logs.String(), "private text") {
+			t.Error("the bad record's text was passed on")
+		}
+		report(&noderec.AppInfo{Version: "1.5.0", RequestID: requestID})
+		if got := run(); got != "peer=updated finished" {
+			t.Errorf("run = %q", got)
+		}
 	})
 }
 
@@ -148,7 +251,7 @@ func TestUpdateRunDeadlineBeatsALateObservation(t *testing.T) {
 			h.offline("peer-a")
 			h.after(10*time.Minute - time.Second)
 			h.delayLookup(2 * time.Second)
-			h.report("peer-a", "1.5.0", "", "", "")
+			h.done("peer-a")
 			h.after(time.Minute)
 			h.expect("peer-a=failed/timed-out finished")
 		})
@@ -164,7 +267,7 @@ func TestUpdateRunDeadlineBeatsALateObservation(t *testing.T) {
 				h.report("peer-a", "1.4.0", step, h.id("peer-a"), "")
 				h.after(limit - time.Second)
 				h.delayLookup(2 * time.Second)
-				h.report("peer-a", "1.5.0", "", "", "")
+				h.done("peer-a")
 				h.after(time.Minute)
 				h.expect("peer-a=failed/timed-out finished")
 			})
@@ -193,7 +296,7 @@ func TestUpdateRunStopsForAnUnpairedNode(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a", "peer-b")
 			h.unpair("peer-b")
-			h.report("peer-a", "1.5.0", "", "", "")
+			h.done("peer-a")
 			h.expect("peer-a=updated peer-b=failed/unpaired finished")
 			if got := h.askedNodes(); got != "peer-a" {
 				t.Errorf("asked %q", got)
@@ -239,7 +342,7 @@ func TestUpdateRunStopsForAnUnpairedNode(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.unpair("local-node")
 			h.run("local-node")
-			h.report("local-node", "1.5.0", "", "", "")
+			h.done("local-node")
 			h.expect("local-node=updated finished")
 		})
 	})
@@ -280,7 +383,7 @@ func TestUpdateRunStopsWhenTheClientIsGone(t *testing.T) {
 			runInBubble(t, func(t *testing.T, h *runHarness) {
 				start(h, func(frame string) bool { return strings.Contains(frame, test.fail) })
 				if test.asked != "" {
-					h.report("peer-a", "1.5.0", "", "", "")
+					h.done("peer-a")
 				}
 				h.after(time.Hour)
 				if got := h.askedNodes(); got != test.asked {
@@ -317,7 +420,7 @@ func TestUpdateRunJoinsItsQuestion(t *testing.T) {
 		h.run("peer-a", "peer-b")
 		h.report("peer-a", "1.5.0", "", h.id("peer-a"), "")
 		h.report("peer-a", "1.5.0", "installing", h.id("peer-a"), "")
-		h.report("peer-a", "1.5.0", "", "", "")
+		h.done("peer-a")
 		if got := h.askedNodes(); got != "peer-a" {
 			t.Errorf("asked %q while the first question is open", got)
 		}
@@ -350,7 +453,7 @@ func TestUpdateRunNotifiesBeforeTheNextStartAnswers(t *testing.T) {
 		release := make(chan struct{})
 		slog.SetDefault(slog.New(holdFinished{slog.NewTextHandler(io.Discard, nil), release}))
 		h.run("peer-a")
-		h.report("peer-a", "1.5.0", "", "", "")
+		h.done("peer-a")
 		before := len(h.out.Frames())
 		go func() {
 			id := json.RawMessage(`10`)

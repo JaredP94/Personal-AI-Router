@@ -72,11 +72,7 @@ func record(version, step, requestID, reason string) *noderec.AppInfo {
 func (h *runHarness) lookup(nodeID string) updateNode {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	node := h.nodes[nodeID]
-	if node.held == [2]*noderec.AppInfo{} {
-		node.held[node.source] = node.app
-	}
-	return node
+	return h.nodes[nodeID]
 }
 
 func (h *runHarness) paired(nodeID string) bool {
@@ -340,14 +336,14 @@ func TestUpdateRunSuccess(t *testing.T) {
 			h.run("peer-a")
 			h.report("peer-a", "1.5.0", "installing", h.id("peer-a"), "")
 			h.expect("peer-a=updating")
-			h.report("peer-a", "1.5.0", "", "", "")
+			h.done("peer-a")
 			h.expect("peer-a=updated finished")
 		})
 	})
 	t.Run("a newer version", func(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a")
-			h.report("peer-a", "1.6.0", "", "", "")
+			h.report("peer-a", "1.6.0", "", h.id("peer-a"), "")
 			h.expect("peer-a=updated finished")
 		})
 	})
@@ -364,7 +360,8 @@ func TestUpdateRunSuccess(t *testing.T) {
 	t.Run("only a reachable record counts", func(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a")
-			h.edit("peer-a", func(n *updateNode) { n.reachable, n.app = false, record("1.5.0", "", "", "") })
+			done := record("1.5.0", "", h.id("peer-a"), "")
+			h.edit("peer-a", func(n *updateNode) { n.reachable, n.app = false, done })
 			h.expect("peer-a=updating")
 		})
 	})
@@ -373,7 +370,6 @@ func TestUpdateRunSuccess(t *testing.T) {
 func TestUpdateRunUndone(t *testing.T) {
 	for name, last := range map[string]struct{ version, step string }{
 		"failed with this request": {"1.4.0", "failed"},
-		"an older version":         {"1.4.0", ""},
 		"failed at the target":     {"1.5.0", "failed"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -464,7 +460,7 @@ func TestUpdateRunFailures(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a", "peer-b")
 			h.after(70 * time.Minute)
-			h.report("peer-a", "1.5.0", "", "", "")
+			h.done("peer-a")
 			h.after(70 * time.Minute)
 			h.expect("peer-a=updated peer-b=updating")
 		})
@@ -499,6 +495,9 @@ func TestUpdateRunOffline(t *testing.T) {
 				h.report("peer-a", "1.4.0", "downloading", h.id("peer-a"), "")
 				h.offline("peer-a")
 				h.after(9 * time.Minute)
+				// A clean record without this request's ID says nothing about it.
+				h.report("peer-a", "1.5.0", "", "", "")
+				h.expect("peer-a=updating")
 				h.report("peer-a", back.version, back.step, h.id("peer-a"), back.reason)
 				h.expect(back.want)
 			})
@@ -508,7 +507,7 @@ func TestUpdateRunOffline(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a", "peer-b", "local-node")
 			h.offline("peer-b")
-			h.report("peer-a", "1.5.0", "", "", "")
+			h.done("peer-a")
 			h.expect("peer-a=updated peer-b=failed/offline local-node=not-started finished")
 			if got := h.askedNodes(); got != "peer-a" {
 				t.Errorf("asked %q", got)
@@ -593,7 +592,6 @@ func TestUpdateRunLostReply(t *testing.T) {
 				return noderec.AppUpdateAnswer{}, ctx.Err()
 			}
 			h.run("peer-a")
-			h.report("peer-a", "1.5.0", "", h.id("peer-a"), "")
 			h.expect("peer-a=asking")
 			h.report("peer-a", "1.5.0", "installing", h.id("peer-a"), "")
 			h.expect("peer-a=updating")
@@ -602,7 +600,7 @@ func TestUpdateRunLostReply(t *testing.T) {
 			default:
 				t.Error("the question is still waiting")
 			}
-			h.report("peer-a", "1.5.0", "", "", "")
+			h.done("peer-a")
 			h.expect("peer-a=updated finished")
 		})
 	})
@@ -781,7 +779,7 @@ func TestUpdateRunThroughTheBroker(t *testing.T) {
 			t.Fatalf("questions = %v", questions)
 		}
 
-		peer.PeerMetadata.App = &noderec.AppInfo{Version: "1.5.0"}
+		peer.PeerMetadata.App = &noderec.AppInfo{Version: "1.5.0", RequestID: questions[0]["requestId"]}
 		f.b.upsertManualNode(peer)
 		f.b.emitNodesChanged()
 		synctest.Wait()
@@ -800,7 +798,7 @@ func TestUpdateRunThroughTheBroker(t *testing.T) {
 		if reply := f.call("app:update-reply", `{"requestId":"`+local.RequestID+`","accepted":true}`); reply.Error != nil {
 			t.Fatal(reply.Error.Message)
 		}
-		if reply := f.call("app:set-info", `{"version":"1.5.0"}`); reply.Error != nil {
+		if reply := f.call("app:set-info", `{"version":"1.5.0","requestId":"`+local.RequestID+`"}`); reply.Error != nil {
 			t.Fatal(reply.Error.Message)
 		}
 		synctest.Wait()
