@@ -270,7 +270,13 @@ function createWindowHarness(options?: {
             onUpdate: () => noopUnsub
         },
         updates: {
-            getRun: vi.fn(async (): Promise<UpdateRunView> => ({ supported: false, run: null })),
+            getRun: vi.fn(
+                async (): Promise<UpdateRunView> => ({
+                    supported: false,
+                    canInstallHere: false,
+                    run: null
+                })
+            ),
             onRun: (cb: (view: UpdateRunView) => void) => register(updateListeners, cb)
         },
         metrics: {
@@ -499,12 +505,16 @@ describe('hidden/minimized renderer store convergence and bootstrap invite order
             finished: false,
             nodes: [{ nodeId: 'studio', name: 'Studio Mac', state: 'updating', reason: '' }]
         }
-        harness.pairApi.updates.getRun.mockResolvedValue({ supported: true, run })
+        harness.pairApi.updates.getRun.mockResolvedValue({
+            supported: true,
+            canInstallHere: true,
+            run
+        })
         await connectAndInitialize('overview')
         expect(harness.pairApi.updates.getRun).toHaveBeenCalledOnce()
         expect(useUpdateRunStore.getState().run).toEqual(run)
 
-        emitBridgePush('app:update-run', { supported: true, run: null })
+        emitBridgePush('app:update-run', { supported: true, canInstallHere: true, run: null })
         expect(useUpdateRunStore.getState().run).toBeNull()
         emitBridgePush('state:request-refresh', undefined)
         await vi.waitFor(() => expect(useUpdateRunStore.getState().run).toEqual(run))
@@ -512,7 +522,7 @@ describe('hidden/minimized renderer store convergence and bootstrap invite order
 
         // Switching to the tray lifecycle in this fixture runs cleanup without resubscribing.
         await connectAndInitialize('tray')
-        emitBridgePush('app:update-run', { supported: true, run: null })
+        emitBridgePush('app:update-run', { supported: true, canInstallHere: true, run: null })
         expect(useUpdateRunStore.getState().run).toEqual(run)
         expect(harness.pairApi.updates.getRun).toHaveBeenCalledTimes(2)
     })
