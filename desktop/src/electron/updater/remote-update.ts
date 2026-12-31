@@ -143,7 +143,10 @@ async function decide(request: RemoteUpdateRequest, mine: Attempt): Promise<Refu
     // Claimed before the next await, so that a second request sees it.
     attempt = mine
     if (!isAppVersion(request.version)) return 'not-latest'
-    if (compareAppVersions(request.version, pkg.version) <= 0) return 'already-current'
+    if (compareAppVersions(request.version, pkg.version) <= 0)
+        return record?.step === 'needs-attention' && record.toVersion === pkg.version
+            ? 'undone-before'
+            : 'already-current'
     if (
         record &&
         (record.step === 'undone' || record.step === 'needs-attention') &&

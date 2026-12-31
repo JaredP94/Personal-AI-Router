@@ -8,7 +8,11 @@ import { app } from 'electron'
 import log from 'electron-log'
 import { overviewHasMounted, showOverviewMessage } from '@/electron/window'
 import { workersReady } from '@/electron/updater/mac-install'
-import { reportMacUpdateEnd, reportMacUpdateGaveUp } from '@/electron/updater/app-info'
+import {
+    reportMacUpdateEnd,
+    reportMacUpdateGaveUp,
+    reportMacUpdateUnreadable
+} from '@/electron/updater/app-info'
 import {
     type MacUpdateRecord,
     INSTALLED_APP,
@@ -146,6 +150,28 @@ export function handleUnfinishedUpdate(dataDir: string, _runningVersion: string)
 
 const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
+/**
+ * Rereads an unreadable record once a second. Undefined means it never read.
+ * A record that reads late gets the helper resume that startup would have given it.
+ */
+async function rereadRecord(
+    dataDir: string,
+    deadline: number
+): Promise<MacUpdateRecord | null | undefined> {
+    for (;;) {
+        const remaining = deadline - performance.now()
+        if (remaining <= 0) return undefined
+        await pause(Math.min(1_000, remaining))
+        try {
+            const record = readUpdateRecord(dataDir)
+            if (record && updateConfirmable(record)) handleUnfinishedUpdate(dataDir, '')
+            return record
+        } catch {
+            // Still unreadable.
+        }
+    }
+}
+
 /** Start once initial connector startup settles. The reader supplies only connected snapshots. */
 export async function confirmUpdateWhenHealthy(
     readWorkers: () => Promise<WorkerStatus[]>
@@ -157,7 +183,12 @@ export async function confirmUpdateWhenHealthy(
         return
     const dataDir = app.getPath('userData')
     const version = app.getVersion()
-    const initial = readRecord(dataDir)
+    let initial: MacUpdateRecord | null | undefined
+    try {
+        initial = readUpdateRecord(dataDir)
+    } catch {
+        initial = await rereadRecord(dataDir, performance.now() + OUTCOME_WAIT_MS)
+    }
     if (!initial || !updateConfirmable(initial) || initial.toVersion !== version) return
     const { id } = initial
     if (markerMatches(dataDir, 'confirmed.json', id, version)) return
@@ -214,13 +245,29 @@ function outcome(record: MacUpdateRecord): string {
 export function reportUpdateOutcome(): void {
     if (!recoveryEnabled()) return
     const dir = app.getPath('userData')
-    const initial = readRecord(dir)
-    if (!initial) return
+    const deadline = performance.now() + OUTCOME_WAIT_MS
+    let initial: MacUpdateRecord | null
+    try {
+        initial = readUpdateRecord(dir)
+    } catch {
+        // Publish before the connector sends this computer's first record.
+        reportMacUpdateUnreadable(true)
+        void rereadRecord(dir, deadline).then(record => {
+            if (record === undefined) return reportMacUpdateGaveUp('')
+            if (record) followUpdate(dir, record, deadline)
+            else reportMacUpdateUnreadable(false)
+        })
+        return
+    }
+    if (initial) followUpdate(dir, initial, deadline)
+    else reportMacUpdateUnreadable(false)
+}
+
+function followUpdate(dir: string, initial: MacUpdateRecord, deadline: number): void {
     const { id } = initial
     const key = keyFor(dir, id)
     if (following.has(key)) return
     following.add(key)
-    const deadline = performance.now() + OUTCOME_WAIT_MS
     const acknowledged = (unfinished: boolean): boolean =>
         markerMatches(dir, 'acknowledged.json', id, undefined, unfinished)
     const notify = (body: string, unfinished: boolean): void => {

@@ -52,6 +52,14 @@ export function reportMacUpdateGaveUp(id: string, requestId?: string): void {
     publish()
 }
 
+/** A record that exists but can't be read may still be an update under way. */
+export function reportMacUpdateUnreadable(unreadable: boolean): void {
+    if (process.arch !== 'arm64') return
+    if (unreadable) unconfirmed = { id: '' }
+    else if (unconfirmed?.id === '') unconfirmed = undefined
+    publish()
+}
+
 function currentStep(): Pick<NodeAppInfo, 'updateStep' | 'requestId' | 'stepReason'> {
     if (unconfirmed) {
         const { requestId } = unconfirmed
@@ -160,7 +168,9 @@ export function reportMacUpdateEnd(record: MacUpdateRecord, requestId?: string):
     if (
         record.step !== 'confirmed' &&
         record.id !== observedFailureId &&
-        (newer || (requestId !== undefined && order !== undefined && order >= 0))
+        (newer ||
+            (order === 0 && record.step === 'needs-attention') ||
+            (requestId !== undefined && order !== undefined && order >= 0))
     ) {
         observedFailureId = record.id
         if (newer) recoveredTarget = record.toVersion

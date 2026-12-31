@@ -162,6 +162,32 @@ describe('refusals', () => {
             'undone-before',
             () => mocks.record.mockReturnValue(record('needs-attention'))
         ],
+        [
+            'needs attention at the running version',
+            'undone-before',
+            () => mocks.record.mockReturnValue(record('needs-attention', pkg.version)),
+            { version: pkg.version }
+        ],
+        [
+            'needs attention below the running version',
+            'undone-before',
+            () => mocks.record.mockReturnValue(record('needs-attention', pkg.version)),
+            { version: '0.0.1' }
+        ],
+        [
+            'confirmed at the running version',
+            'already-current',
+            () => mocks.record.mockReturnValue(record('confirmed', pkg.version)),
+            { version: pkg.version }
+        ],
+        [
+            'newer than a needs-attention record',
+            'not-latest',
+            () => {
+                mocks.record.mockReturnValue(record('needs-attention', pkg.version))
+                mocks.latest.mockResolvedValue('999.0.1')
+            }
+        ],
         ['feed differs', 'not-latest', () => mocks.latest.mockResolvedValue('999.0.1')],
         ['feed silent', 'check-failed', () => mocks.latest.mockResolvedValue(null)],
         ['no release', 'check-failed', () => mocks.release.mockReturnValue(null)],

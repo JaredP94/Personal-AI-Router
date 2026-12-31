@@ -33,6 +33,7 @@ import {
 import {
     reportInstallAttempt,
     reportMacUpdateEnd,
+    reportMacUpdateUnreadable,
     reportUpdaterStatus,
     type UpdaterStatusCause
 } from '@/electron/updater/app-info'
@@ -438,7 +439,8 @@ export function initializeUpdater(): void {
             const record = readUpdateRecord(dataDir)
             if (record) reportMacUpdateEnd(record, readUpdateRequest(dataDir, record.id)?.requestId)
         } catch {
-            // Display only: an unreadable record must not affect recovery or startup.
+            // Display only: recovery rereads it, and startup carries on.
+            reportMacUpdateUnreadable(true)
         }
     }
     if (devMockUpdaterEnabled()) {

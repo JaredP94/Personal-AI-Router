@@ -871,6 +871,81 @@ describe.skipIf(platformDescriptor?.value === 'win32')('update outcome', () => {
     })
 })
 
+describe.skipIf(platformDescriptor?.value === 'win32')('an unreadable record', () => {
+    const requestId = 'f'.repeat(32)
+    const corrupt = (): void => fs.writeFileSync(journal('record.json'), '{')
+
+    beforeEach(() => {
+        reportRemoteAttempt(null)
+        reportInstallAttempt()
+    })
+
+    it('is installing until it reads, then is followed to its ending and notice', async () => {
+        const updateId = '6123456789abcdef'
+        corrupt()
+        fs.writeFileSync(
+            journal('request.json'),
+            JSON.stringify({ id: updateId, requestId, requestedBy: 'studio' }),
+            { mode: 0o600 }
+        )
+        reportUpdateOutcome()
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing' })
+        expect(currentAppInfo().requestId).toBeUndefined()
+        await vi.advanceTimersByTimeAsync(5_000)
+        save('swapping', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing', requestId })
+        save('confirmed', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+        expect(mocks.overview).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+                body: 'PAIR was updated to 1.4.1. studio asked for this update.'
+            }),
+            expect.any(Function)
+        )
+    })
+
+    it('is confirmed once it reads, resuming the helper', async () => {
+        const updateId = '7123456789abcdef'
+        corrupt()
+        const check = vi.fn(async () => healthy())
+        const confirming = confirmUpdateWhenHealthy(check)
+        await vi.advanceTimersByTimeAsync(150_000)
+        expect(check).not.toHaveBeenCalled()
+        save('confirming', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        await confirming
+        expect(read('confirmed.json')).toEqual({ id: updateId, version: '1.4.1' })
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+    })
+
+    it('clears the step when the record turns out to be missing', async () => {
+        corrupt()
+        reportUpdateOutcome()
+        expect(currentAppInfo().updateStep).toBe('installing')
+        fs.rmSync(journal('record.json'))
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+        expect(mocks.overview).not.toHaveBeenCalled()
+    })
+
+    it('stays clean when the record is missing', () => {
+        reportUpdateOutcome()
+        expect(currentAppInfo().updateStep).toBeUndefined()
+    })
+
+    it('is failed after the five-minute limit', async () => {
+        corrupt()
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(299_999)
+        expect(currentAppInfo().updateStep).toBe('installing')
+        await vi.advanceTimersByTimeAsync(1)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'failed' })
+        expect(currentAppInfo().requestId).toBeUndefined()
+    })
+})
+
 describe.skipIf(platformDescriptor?.value === 'win32')('an update given up on', () => {
     const requestId = 'f'.repeat(32)
     const later = 'e'.repeat(32)

@@ -419,7 +419,53 @@ it.each(['undone', 'aborted', 'needs-attention'])(
     }
 )
 
-it.each(['already running', 'older target', 'unreadable', 'confirmed', 'unpackaged', 'not macOS'])(
+it('publishes installing without a request ID before the first send when the record is unreadable', async () => {
+    setPlatform('darwin')
+    mocks.readRecord.mockImplementation(() => {
+        throw new Error('unreadable')
+    })
+    initializeUpdater()
+    ready()
+    await drain()
+    expect(appCalls[0]?.params).toMatchObject({ version: VERSION, updateStep: 'installing' })
+    expect(appCalls[0]?.params).not.toHaveProperty('requestId')
+})
+
+it('leaves an Intel Mac with an unreadable record unchanged', () => {
+    vi.stubGlobal(
+        'process',
+        Object.create(process, {
+            platform: { value: 'darwin' },
+            arch: { value: 'x64' },
+            resourcesPath: { get: () => mocks.directory }
+        })
+    )
+    mocks.readRecord.mockImplementation(() => {
+        throw new Error('unreadable')
+    })
+    initializeUpdater()
+    expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+})
+
+it('publishes failed for a needs-attention record of the running version without a request', () => {
+    setPlatform('darwin')
+    mocks.readRecord.mockReturnValue(usableRecord('needs-attention', VERSION))
+    initializeUpdater()
+    expect(appInfo.currentAppInfo()).toMatchObject({ version: VERSION, updateStep: 'failed' })
+    expect(appInfo.currentAppInfo()).not.toHaveProperty('requestId')
+})
+
+it.each(['undone', 'aborted'])(
+    'keeps a %s record without a request for the running version clean',
+    step => {
+        setPlatform('darwin')
+        mocks.readRecord.mockReturnValue(usableRecord(step, VERSION))
+        initializeUpdater()
+        expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
+    }
+)
+
+it.each(['already running', 'older target', 'confirmed', 'unpackaged', 'not macOS'])(
     'does not report failure for %s history',
     scenario => {
         if (scenario !== 'not macOS') setPlatform('darwin')
@@ -428,10 +474,6 @@ it.each(['already running', 'older target', 'unreadable', 'confirmed', 'unpackag
         const target =
             scenario === 'already running' ? VERSION : scenario === 'older target' ? '0.0.0' : NEXT
         mocks.readRecord.mockReturnValue(usableRecord(step, target))
-        if (scenario === 'unreadable')
-            mocks.readRecord.mockImplementation(() => {
-                throw new Error('unreadable')
-            })
         initializeUpdater()
         expect(appInfo.currentAppInfo().updateStep).toBeUndefined()
         if (scenario === 'unpackaged' || scenario === 'not macOS')
