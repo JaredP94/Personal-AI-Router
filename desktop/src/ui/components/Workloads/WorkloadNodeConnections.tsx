@@ -339,6 +339,9 @@ function WorkloadNodeConnections({
         const ro = new ResizeObserver(onInteraction)
         const wrapper = wrapperRef.current
         if (wrapper) ro.observe(wrapper)
+        // This bar is outside the scroller but pushes the node cards down.
+        const updateBar = document.querySelector('[data-node-update-bar]')
+        if (updateBar) ro.observe(updateBar)
 
         const mutationObservers: MutationObserver[] = []
         for (const selector of ['[data-node-list-content]', '[data-workload-list-content]']) {

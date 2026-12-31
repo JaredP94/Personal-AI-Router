@@ -54,6 +54,7 @@ let focused: boolean
 let frames: FrameRequestCallback[]
 let animations: FakeAnimation[]
 let rects: { job: DOMRect; node: DOMRect }
+let resizeUpdateBar: (() => void) | undefined
 
 async function setFocused(next: boolean) {
     focused = next
@@ -81,6 +82,7 @@ async function renderConnector() {
                 null,
                 createElement('div', { 'data-workload-key': workloadKey(JOB) }),
                 createElement(WorkloadNodeConnections),
+                createElement('div', { 'data-node-update-bar': '' }),
                 createElement('div', { 'data-node-id': 'node-1' })
             )
         )
@@ -97,13 +99,20 @@ beforeEach(() => {
     focused = true
     frames = []
     animations = []
+    resizeUpdateBar = undefined
     rects = { job: LEFT_CARD, node: RIGHT_CARD }
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     vi.stubGlobal('KeyframeEffect', FakeKeyframeEffect)
     vi.stubGlobal(
         'ResizeObserver',
-        class {
-            observe = vi.fn()
+        class implements ResizeObserver {
+            constructor(private readonly callback: ResizeObserverCallback) {}
+            observe(element: Element) {
+                if (element.hasAttribute('data-node-update-bar')) {
+                    resizeUpdateBar = () => this.callback([], this)
+                }
+            }
+            unobserve = vi.fn()
             disconnect = vi.fn()
         }
     )
@@ -195,6 +204,25 @@ describe('connector bead', () => {
         expect(lastKeyframes(animations[0])[0]).toEqual({
             transform: 'translate(0.00px, 400.00px)'
         })
+    })
+
+    it('remeasures a settled connector when the update bar appears, grows or disappears', async () => {
+        let now = 0
+        const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 500))
+        try {
+            await renderConnector()
+            for (const offset of [30, 100, 0]) {
+                expect(frames).toHaveLength(0)
+                rects.node = new DOMRect(560, 300 + offset, 400, 200)
+                resizeUpdateBar?.()
+                await settle()
+                expect(lastKeyframes(animations[0])[32]).toEqual({
+                    transform: `translate(60.00px, ${(400 + offset).toFixed(2)}px)`
+                })
+            }
+        } finally {
+            clock.mockRestore()
+        }
     })
 
     it('pauses while the window is unfocused and resumes when it is focused again', async () => {
