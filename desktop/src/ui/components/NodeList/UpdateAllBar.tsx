@@ -23,6 +23,7 @@ const SKIP_WORDS: Record<SkipReason, string> = {
     'unknown-version': 'its version is unknown',
     updating: 'it is already updating',
     'not-allowed': "it doesn't allow updates from paired computers",
+    'outside-applications': 'move PAIR to the Applications folder to update it here',
     unpaired: 'it is no longer paired',
     dropped: 'its status changed. Close this and try again to include it.'
 }
@@ -80,15 +81,21 @@ const FAILURE_WORDS = new Map([
     ['undone', "the new version didn't start properly and was undone"]
 ])
 
-function isOnVersion(node: NodeItem, run: UpdateRun): boolean {
-    if (run.nodes.some(n => n.nodeId === node.id && n.state === 'updated')) return true
-    if (node.status === 'offline') return false
+function contradictsUpdate(node: NodeItem, version: string): boolean {
     const app = node.app
     return (
+        node.status !== 'offline' &&
         app !== undefined &&
-        app.updateStep !== 'installing' &&
-        compareAppVersions(app.version, run.version) >= 0
+        (app.updateStep === 'installing' ||
+            app.updateStep === 'failed' ||
+            compareAppVersions(app.version, version) < 0)
     )
+}
+
+function isOnVersion(node: NodeItem, run: UpdateRun): boolean {
+    if (contradictsUpdate(node, run.version)) return false
+    if (run.nodes.some(n => n.nodeId === node.id && n.state === 'updated')) return true
+    return node.status !== 'offline' && node.app !== undefined
 }
 
 function runSentence(run: UpdateRun, nodes: NodeItem[]): string {
@@ -111,7 +118,11 @@ function runSentence(run: UpdateRun, nodes: NodeItem[]): string {
     }
 
     if (run.nodes.length === 1) {
-        return `${shortNodeName(run.nodes[0].name)} is on PAIR ${run.version}.`
+        const updated = run.nodes[0]
+        const name = shortNodeName(updated.name)
+        if (nodes.some(n => n.id === updated.nodeId && contradictsUpdate(n, run.version)))
+            return `Updated ${name} to PAIR ${run.version}.`
+        return `${name} is on PAIR ${run.version}.`
     }
     if (nodes.filter(isPairPeer).every(n => isOnVersion(n, run))) {
         return `All computers are on PAIR ${run.version}.`
@@ -132,7 +143,9 @@ export default function UpdateAllBar() {
     const [selection, setSelection] = useState<Selection | null>(null)
     const barRef = useRef<HTMLDivElement>(null)
     const focusAfterConfirm = useRef(false)
-    const plan = target ? updatePlan(nodes, target.selfId, target.version) : null
+    const plan = target
+        ? updatePlan(nodes, target.selfId, target.version, target.canInstallHere)
+        : null
     const others = plan?.update.some(n => n.id !== target?.selfId) ?? false
     const proposed =
         selection &&

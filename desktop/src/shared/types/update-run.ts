@@ -27,5 +27,7 @@ export interface UpdateRun {
 export interface UpdateRunView {
     /** Whether this computer can start an update on others. */
     supported: boolean
+    /** Whether an update run can install on this Mac too. */
+    canInstallHere: boolean
     run: UpdateRun | null
 }

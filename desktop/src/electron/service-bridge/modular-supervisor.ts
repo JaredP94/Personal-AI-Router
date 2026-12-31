@@ -1326,7 +1326,11 @@ class ModularSupervisor {
     }
 
     updateRunView(): UpdateRunView {
-        return { supported: canStartRemoteUpdates(), run: this.updateRunValue }
+        return {
+            supported: canStartRemoteUpdates(),
+            canInstallHere: canAcceptRemoteUpdates(),
+            run: this.updateRunValue
+        }
     }
 
     private applyUpdateRun(run: UpdateRun | null): void {
@@ -1354,6 +1358,10 @@ class ModularSupervisor {
         if (!canStartRemoteUpdates() || !isAppVersion(version) || nodes.length === 0) return false
         const ids = new Set(nodes)
         if (ids.size !== nodes.length) return false
+        if (!canAcceptRemoteUpdates()) {
+            const selfId = getModularBridgeState().getSelfId()
+            if (!selfId || ids.has(selfId)) return false
+        }
         if (nodes.some(id => typeof id !== 'string' || id === '' || id.length > 128)) return false
         const revision = this.updateRunRevision
         try {

@@ -8,7 +8,7 @@ import {
     type JsonRpcNotification
 } from '@/electron/service-bridge/json-rpc-subprocess'
 
-const host = vi.hoisted(() => ({ supported: true }))
+const host = vi.hoisted(() => ({ supported: true, canInstallHere: true }))
 
 vi.mock('electron', () => ({
     app: { isPackaged: false, getAppPath: () => process.cwd() },
@@ -31,12 +31,14 @@ vi.mock('@/electron/service-bridge/node-info-poller', () => ({
 }))
 vi.mock('@/electron/updater/mac-update-files', async importOriginal => ({
     ...(await importOriginal<typeof import('@/electron/updater/mac-update-files')>()),
-    canStartRemoteUpdates: () => host.supported
+    canStartRemoteUpdates: () => host.supported,
+    canAcceptRemoteUpdates: () => host.canInstallHere
 }))
 
 import { emitBridgePush } from '@/electron/service-bridge/broadcaster'
 import { handleServiceBridgeInvoke } from '@/electron/service-bridge/empty-handlers'
 import { getModularSupervisor } from '@/electron/service-bridge/modular-supervisor'
+import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
 
 const ID = '0123456789abcdef0123456789abcdef'
 const node = { nodeId: 'studio', name: 'Studio Mac', state: 'updating', reason: '' }
@@ -66,6 +68,7 @@ beforeEach(async () => {
     getModularSupervisor()['brokerReady'] = true
     getModularSupervisor()['brokerHydrationDone'] = true
     host.supported = true
+    host.canInstallHere = true
     calls = []
     responses = {}
     getModularSupervisor()['callProcess'] = (_name, method, params?) => {
@@ -89,9 +92,10 @@ afterEach(async () => {
 describe('update run in the main process', () => {
     it('pushes each notification and answers with it', async () => {
         notify('app:update-run', good)
-        expect(await view()).toEqual({ supported: true, run: good })
+        expect(await view()).toEqual({ supported: true, canInstallHere: true, run: good })
         expect(emitBridgePush).toHaveBeenCalledExactlyOnceWith('app:update-run', {
             supported: true,
+            canInstallHere: true,
             run: good
         })
     })
@@ -158,6 +162,7 @@ describe('update run in the main process', () => {
         expect(await current()).toBeNull()
         expect(emitBridgePush).toHaveBeenCalledWith('app:update-run', {
             supported: true,
+            canInstallHere: true,
             run: null
         })
         await flush()
@@ -245,6 +250,15 @@ describe('update run in the main process', () => {
             expect(calls).toEqual([])
         }
     )
+
+    it('refuses self outside Applications without refusing a peer', async () => {
+        host.canInstallHere = false
+        vi.spyOn(getModularBridgeState(), 'getSelfId').mockReturnValue('self')
+        expect.soft(await view()).toMatchObject({ supported: true, canInstallHere: false })
+        expect.soft(await start(['studio', 'self'], '1.5.0')).toBe(false)
+        expect.soft(calls).toEqual([])
+        expect(await start(['studio'], '1.5.0')).toBe(true)
+    })
 
     it('refuses a start where unsupported and says so to the window', async () => {
         host.supported = false

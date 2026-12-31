@@ -12,6 +12,7 @@ export type UpdateSkipReason =
     | 'unknown-version'
     | 'updating'
     | 'not-allowed'
+    | 'outside-applications'
 
 interface UpdatePlan {
     update: NodeItem[]
@@ -29,12 +30,14 @@ export function updateTarget(app?: NodeAppInfo): string | null {
 function classify(
     node: NodeItem,
     selfId: string,
-    version: string
+    version: string,
+    canInstallHere: boolean
 ): UpdateSkipReason | 'current' | null {
     if (node.status === 'offline') return 'offline'
     if (!isPairPeer(node)) return 'unverified'
     if (!node.app) return 'unknown-version'
     if (compareAppVersions(node.app.version, version) >= 0) return 'current'
+    if (node.id === selfId && !canInstallHere) return 'outside-applications'
     const step = node.app.updateStep
     if (step === 'downloading' || step === 'waiting' || step === 'installing') return 'updating'
     if (node.id !== selfId && !node.app.remoteUpdates) return 'not-allowed'
@@ -46,10 +49,15 @@ function compareStrings(a: string, b: string): number {
 }
 
 /** Who a run to `version` would update, in order, and who it would leave out. */
-export function updatePlan(nodes: NodeItem[], selfId: string, version: string): UpdatePlan {
+export function updatePlan(
+    nodes: NodeItem[],
+    selfId: string,
+    version: string,
+    canInstallHere: boolean
+): UpdatePlan {
     const plan: UpdatePlan = { update: [], skip: [] }
     for (const node of nodes) {
-        const reason = classify(node, selfId, version)
+        const reason = classify(node, selfId, version, canInstallHere)
         if (reason === 'current') continue
         if (reason) plan.skip.push({ node, reason })
         else plan.update.push(node)

@@ -19,7 +19,7 @@ export default function NodeUpdateButton({ node }: { node: NodeItem }) {
     const eligible =
         target !== null &&
         node.id !== target.selfId &&
-        updatePlan([node], target.selfId, target.version).update.length === 1
+        updatePlan([node], target.selfId, target.version, target.canInstallHere).update.length === 1
 
     const open =
         selection !== null &&

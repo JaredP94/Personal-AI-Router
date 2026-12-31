@@ -37,6 +37,8 @@ const mini = node('mini', 'Mac mini', old)
 const STOPS = 'PAIR and its engines stop'
 const START_ERROR = "PAIR couldn't start the update."
 const currentSelf = node('self', 'This Mac', { version: '1.5.0' })
+const currentStudio = { ...studio, app: { version: '1.5.0' } }
+const currentMini = { ...mini, app: { version: '1.5.0' } }
 const newerSelf = node('self', 'This Mac', {
     ...self.app,
     version: '1.4.0',
@@ -90,12 +92,13 @@ async function open(view?: UpdateRunView) {
     if (view) await act(async () => answer(view))
 }
 
-async function mount(view: UpdateRunView = { supported: true, run: null }) {
+async function mount(view: UpdateRunView = { supported: true, canInstallHere: true, run: null }) {
     await open(view)
     await act(async () => root.render(createElement(NodeList)))
 }
 
-const send = (value: UpdateRun | null) => act(async () => push({ supported: true, run: value }))
+const send = (value: UpdateRun | null) =>
+    act(async () => push({ supported: true, canInstallHere: true, run: value }))
 
 function buttons(label: string) {
     return Array.from(document.querySelectorAll('button')).filter(
@@ -211,7 +214,7 @@ describe('row button', () => {
     })
 
     it('is missing where the main process says updates are unsupported', async () => {
-        await mount({ supported: false, run: run([[studio, 'updating']]) })
+        await mount({ supported: false, canInstallHere: false, run: run([[studio, 'updating']]) })
         expect(buttons('Update Studio Mac')).toHaveLength(0)
         expect(buttons('Update all')).toHaveLength(0)
         expect(container.querySelector('[aria-live]')).toBeNull()
@@ -362,6 +365,18 @@ describe('both update controls', () => {
 })
 
 describe('Update all', () => {
+    it('skips this Mac outside Applications but keeps the other update buttons', async () => {
+        const view = { supported: true, canInstallHere: false, run: null }
+        await mount(view)
+        expect(button('Update Studio Mac').disabled).toBe(false)
+        await click('Update all')
+        expect(dialog()?.textContent).toContain(
+            'move PAIR to the Applications folder to update it here'
+        )
+        expect(dialog()?.textContent).not.toContain('PAIR will restart here')
+        await click('Update')
+        expect(start).toHaveBeenCalledExactlyOnceWith(['mini', 'studio'], '1.5.0')
+    })
     it('does not add a newly eligible peer or this Mac, and still skips an original peer that drops out', async () => {
         const den = node('den', 'Den Mac', old)
         setNodes(currentSelf, studio, mini, { ...den, status: 'offline' })
@@ -575,6 +590,7 @@ describe('progress and end', () => {
             } satisfies NodeItem
         ],
         ['installing', node('extra', 'Den Mac', { version: '1.5.0', updateStep: 'installing' })],
+        ['failed', node('extra', 'Den Mac', { version: '1.5.0', updateStep: 'failed' })],
         ['unknown', node('extra', 'Den Mac')]
     ])(
         'does not count an extra paired computer that is %s, but ignores previews and engine-only rows',
@@ -586,7 +602,7 @@ describe('progress and end', () => {
             })
             const preview = other('preview:1', false)
             const manual = other('manual:1', true)
-            setNodes(currentSelf, studio, mini, preview, manual, extra)
+            setNodes(currentSelf, currentStudio, currentMini, preview, manual, extra)
             await mount()
             await send(
                 run(
@@ -598,13 +614,15 @@ describe('progress and end', () => {
                 )
             )
             expect(status()).toBe('Updated 2 computers to PAIR 1.5.0.')
-            await act(async () => setNodes(currentSelf, studio, mini, preview, manual))
+            await act(async () =>
+                setNodes(currentSelf, currentStudio, currentMini, preview, manual)
+            )
             expect(status()).toBe('All computers are on PAIR 1.5.0.')
         }
     )
 
     it('still counts a computer this run updated if it later goes offline', async () => {
-        setNodes(currentSelf, studio, mini)
+        setNodes(currentSelf, currentStudio, currentMini)
         await mount()
         await send(
             run(
@@ -616,20 +634,19 @@ describe('progress and end', () => {
             )
         )
         expect(status()).toBe('All computers are on PAIR 1.5.0.')
-        await act(async () =>
-            setNodes(currentSelf, studio, { ...mini, app: undefined, status: 'offline' })
-        )
+        await act(async () => setNodes(currentSelf, currentStudio, { ...mini, status: 'offline' }))
         expect(status()).toBe('All computers are on PAIR 1.5.0.')
     })
 
     it('restores a dismissal on reopen, but only for that run ID', async () => {
+        setNodes(currentSelf, currentStudio)
         const done = run([[studio, 'updated']], true)
-        await mount({ supported: true, run: done })
+        await mount({ supported: true, canInstallHere: true, run: done })
         await click('Dismiss')
         await act(async () => root.unmount())
         useUpdateRunStore.getState().reset()
         root = createRoot(container)
-        await mount({ supported: true, run: done })
+        await mount({ supported: true, canInstallHere: true, run: done })
         expect(status()).toBe('')
         await send({ ...done, id: 'f'.repeat(32) })
         expect(status()).toBe('Studio Mac is on PAIR 1.5.0.')
@@ -645,7 +662,11 @@ describe('progress and end', () => {
         } else {
             vi.stubGlobal('localStorage', undefined)
         }
-        await mount({ supported: true, run: run([[studio, 'updated']], true) })
+        await mount({
+            supported: true,
+            canInstallHere: true,
+            run: run([[studio, 'updated']], true)
+        })
         await click('Dismiss')
         expect(status()).toBe('')
         if (throws) {
@@ -711,6 +732,7 @@ describe('progress and end', () => {
     })
 
     it('names the one computer of a run of one', async () => {
+        setNodes(currentSelf, { ...studio, app: undefined })
         await mount()
         await send(run([[studio, 'updated']], true))
         expect(status()).toBe('Studio Mac is on PAIR 1.5.0.')
@@ -727,15 +749,41 @@ describe('progress and end', () => {
         )
         await send(done)
         expect(status()).toBe('Updated 2 computers to PAIR 1.5.0.')
-        await act(async () =>
-            setNodes(node('self', 'This Mac', { version: '1.5.0' }), studio, mini)
+        await act(async () => setNodes(currentSelf, currentStudio, currentMini))
+        expect(status()).toBe('All computers are on PAIR 1.5.0.')
+    })
+
+    it.each<NodeAppInfo>([
+        old,
+        { version: '1.5.0', updateStep: 'installing' },
+        { version: '1.5.0', updateStep: 'failed' }
+    ])('uses past tense if an updated online computer reports %o', async app => {
+        setNodes(currentSelf, currentStudio, currentMini)
+        await mount()
+        await send(
+            run(
+                [
+                    [studio, 'updated'],
+                    [mini, 'updated']
+                ],
+                true
+            )
         )
         expect(status()).toBe('All computers are on PAIR 1.5.0.')
+        await act(async () => setNodes(currentSelf, { ...studio, app }, currentMini))
+        expect.soft(status()).toBe('Updated 2 computers to PAIR 1.5.0.')
+        if (app === old) expect(button('Update Studio Mac').disabled).toBe(false)
+        await send(run([[studio, 'updated']], true))
+        expect(status()).toBe('Updated Studio Mac to PAIR 1.5.0.')
     })
 
     it('keeps focus in the bar after Dismiss even without an Update all button', async () => {
         setNodes(currentSelf, node('studio', 'Studio Mac', { version: '1.5.0' }))
-        await mount({ supported: true, run: run([[studio, 'updated']], true) })
+        await mount({
+            supported: true,
+            canInstallHere: true,
+            run: run([[studio, 'updated']], true)
+        })
         expect(buttons('Update all')).toHaveLength(0)
         const dismiss = button('Dismiss')
         dismiss.focus()
@@ -749,6 +797,7 @@ describe('progress and end', () => {
     })
 
     it('can be dismissed, and shows again for a new run', async () => {
+        setNodes(currentSelf, currentStudio)
         await mount()
         const done = run([[studio, 'updated']], true)
         await send(done)
@@ -771,14 +820,17 @@ describe('progress and end', () => {
     })
 
     it('shows the run again in a reopened window', async () => {
-        await mount({ supported: true, run: run([[studio, 'updating']]) })
+        await mount({ supported: true, canInstallHere: true, run: run([[studio, 'updating']]) })
         expect(status()).toBe('Updating 1 of 1: Studio Mac')
     })
 
     it('keeps a newer notification over a late first answer', async () => {
+        setNodes(currentSelf, currentStudio)
         await open()
         await send(run([[studio, 'updated']], true))
-        await act(async () => answer({ supported: true, run: run([[studio, 'updating']]) }))
+        await act(async () =>
+            answer({ supported: true, canInstallHere: true, run: run([[studio, 'updating']]) })
+        )
         await act(async () => root.render(createElement(NodeList)))
         expect(status()).toBe('Studio Mac is on PAIR 1.5.0.')
     })

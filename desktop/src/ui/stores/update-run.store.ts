@@ -4,9 +4,7 @@
 import { create } from 'zustand'
 import type { UpdateRun, UpdateRunView } from '@/shared/types/update-run'
 
-interface UpdateRunStore {
-    supported: boolean
-    run: UpdateRun | null
+interface UpdateRunStore extends UpdateRunView {
     /** A start is waiting for its answer. */
     sending: boolean
     startFailed: boolean
@@ -24,6 +22,7 @@ const DISMISSED_RUN_KEY = 'pair.dismissedUpdateRunId'
 
 const EMPTY = {
     supported: false,
+    canInstallHere: false,
     run: null,
     sending: false,
     startFailed: false,
@@ -35,10 +34,10 @@ let revision = 0
 
 /** The broker's update run as the main process reports it; no run logic lives here. */
 export const useUpdateRunStore = create<UpdateRunStore>((set, get) => {
-    const apply = ({ supported, run }: UpdateRunView) => {
+    const apply = (view: UpdateRunView) => {
         revision++
-        const isNew = run !== null && run.id !== get().run?.id
-        set({ supported, run, ...(isNew ? { startFailed: false } : {}) })
+        const isNew = view.run !== null && view.run.id !== get().run?.id
+        set({ ...view, ...(isNew ? { startFailed: false } : {}) })
     }
 
     return {

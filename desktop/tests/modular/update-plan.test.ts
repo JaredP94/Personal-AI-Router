@@ -24,7 +24,7 @@ function node(id: string, app?: NodeAppInfo, extra: Partial<NodeItem> = {}): Nod
 }
 
 const old: NodeAppInfo = { version: '1.4.0', remoteUpdates: true }
-const plan = (...nodes: NodeItem[]) => updatePlan(nodes, 'self', '1.5.0')
+const plan = (...nodes: NodeItem[]) => updatePlan(nodes, 'self', '1.5.0', true)
 const reasons = (...nodes: NodeItem[]) => plan(...nodes).skip.map(s => [s.node.id, s.reason])
 
 describe('updatePlan', () => {
