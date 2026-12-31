@@ -57,7 +57,7 @@ interface Attempt {
     ended: boolean
     /** The installation is handed over; no more questions. */
     committed: boolean
-    installing: boolean
+    staging: boolean
     readyAt: number | null
     idleSince: number | null
     timer: ReturnType<typeof setTimeout> | undefined
@@ -94,7 +94,7 @@ export async function handleRemoteUpdateRequest(request: RemoteUpdateRequest): P
         release: null,
         ended: false,
         committed: false,
-        installing: false,
+        staging: false,
         readyAt: null,
         idleSince: null,
         timer: undefined,
@@ -205,7 +205,7 @@ async function poll(mine: Attempt): Promise<void> {
         return
     }
     if (gate.busy) mine.idleSince = null
-    else mine.idleSince ??= askedAt
+    else mine.idleSince ??= performance.now()
     evaluate(mine)
     if (mine.ended || mine.committed) return
     const elapsed = performance.now() - askedAt
@@ -213,8 +213,12 @@ async function poll(mine: Attempt): Promise<void> {
 }
 
 function evaluate(mine: Attempt): void {
-    const { release, readyAt, idleSince, installing } = mine
-    if (!release || installing) return
+    const { release, readyAt, staging } = mine
+    if (!release) return
+    if (staging) {
+        idleQualified(mine)
+        return
+    }
     const offered = currentRelease()
     if (
         offered?.version !== release.version ||
@@ -229,14 +233,22 @@ function evaluate(mine: Attempt): void {
         fail(mine)
         return
     }
+    if (idleQualified(mine)) void install(mine, release)
+}
+
+/** Qualify by the deadline, even if staging finishes later. Any sampled job resets this. */
+function idleQualified(mine: Attempt): boolean {
+    const { readyAt, idleSince } = mine
+    if (readyAt === null) return false
     const now = performance.now()
-    if (idleSince !== null && now - idleSince >= IDLE_MS) void install(mine, release)
-    else if (now - readyAt >= WAIT_MS) fail(mine, 'busy')
+    const deadline = readyAt + WAIT_MS
+    if (idleSince !== null && idleSince + IDLE_MS <= Math.min(now, deadline)) return true
+    if (now >= deadline) fail(mine, 'busy')
+    return false
 }
 
 async function install(mine: Attempt, release: MacRelease): Promise<void> {
-    mine.installing = true
-    report(mine, 'installing')
+    mine.staging = true
     let result: InstallResult
     try {
         result = await installRemoteRelease(release, {
@@ -247,12 +259,8 @@ async function install(mine: Attempt, release: MacRelease): Promise<void> {
     } catch {
         result = 'failed'
     }
-    mine.installing = false
-    if (mine.ended) return
+    mine.staging = false
     if (result === 'failed') fail(mine)
-    else if (result === 'declined' && !mine.committed) {
-        report(mine, 'waiting')
-    }
 }
 
 async function mayContinue(mine: Attempt): Promise<boolean> {
@@ -263,13 +271,11 @@ async function mayContinue(mine: Attempt): Promise<boolean> {
         fail(mine, 'stopped')
         return false
     }
-    if (gate.busy) {
-        mine.idleSince = null
-        return false
-    }
-    // Staging takes a while: a job since then restarted the idle period.
-    if (mine.idleSince === null || performance.now() - mine.idleSince < IDLE_MS) return false
+    if (gate.busy) mine.idleSince = null
+    else mine.idleSince ??= performance.now()
+    if (!idleQualified(mine)) return false
     commit(mine)
+    report(mine, 'installing')
     return true
 }
 

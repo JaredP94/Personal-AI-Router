@@ -446,6 +446,20 @@ func TestUpdateRunFailures(t *testing.T) {
 			h.expect("peer-a=failed/timed-out finished")
 		})
 	})
+	t.Run("waiting through staging does not start the install clock", func(t *testing.T) {
+		runInBubble(t, func(t *testing.T, h *runHarness) {
+			h.run("peer-a", "peer-b")
+			id := h.id("peer-a")
+			h.report("peer-a", "1.4.0", "waiting", id, "")
+			h.after(12 * time.Minute)
+			h.expect("peer-a=updating peer-b=pending")
+			h.report("peer-a", "1.4.0", "installing", id, "")
+			h.after(9 * time.Minute)
+			h.expect("peer-a=updating peer-b=pending")
+			h.done("peer-a")
+			h.expect("peer-a=updated peer-b=updating")
+		})
+	})
 	t.Run("75 minutes in all", func(t *testing.T) {
 		runInBubble(t, func(t *testing.T, h *runHarness) {
 			h.run("peer-a", "peer-b")

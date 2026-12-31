@@ -953,6 +953,25 @@ it('gives only a version from a check answered after the question', async () => 
     await expect(joined).resolves.toBe(LATER)
 })
 
+it('reports a terminal busy result while remote staging is still cleaning up', async () => {
+    const release = macReleaseOnOffer(NEXT)
+    await downloadRemoteRelease(release, anySignal())
+    appInfo.reportRemoteAttempt({ requestId: REQUEST, step: 'waiting' })
+    const staged = deferred<void>()
+    mocks.install.mockReturnValueOnce(staged.promise)
+    const install = installRemoteRelease(release, remoteInstall)
+    expect(getUpdateStatus().phase).toBe('installing')
+    expect(appInfo.currentAppInfo().updateStep).toBe('waiting')
+    appInfo.reportRemoteAttempt({ requestId: REQUEST, step: 'failed', reason: 'busy' })
+    expect.soft(appInfo.currentAppInfo()).toMatchObject({
+        requestId: REQUEST,
+        updateStep: 'failed',
+        stepReason: 'busy'
+    })
+    staged.reject(new MacInstallDeclined())
+    await expect(install).resolves.toBe('declined')
+})
+
 it('returns to downloaded, without a failure, when the last question says no', async () => {
     setPlatform('darwin')
     available(NEXT)

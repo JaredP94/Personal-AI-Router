@@ -399,22 +399,74 @@ describe('an accepted request', () => {
         expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', stepReason: 'stopped' })
     })
 
-    it('goes back to waiting when a job starts before the handoff', async () => {
+    it('shows only waiting through staging, a decline, and 12 more busy minutes', async () => {
         const results: InstallResult[] = []
+        const beforeGate: (string | undefined)[] = []
+        const afterGate: (string | undefined)[] = []
         mocks.install.mockImplementation(async (r, remote) => {
+            beforeGate.push(currentAppInfo().updateStep)
             if (!results.length) gate.busy = true
             const result = await handOver(r, remote)
+            afterGate.push(currentAppInfo().updateStep)
             results.push(result)
             return result
         })
         await handleRemoteUpdateRequest(request())
+        await advance(0)
+        expect(currentAppInfo().updateStep).toBe('waiting')
         await advance(12_000)
+        expect(results).toEqual(['declined'])
+        expect(currentAppInfo().updateStep).toBe('waiting')
+        await advance(12 * 60_000)
         expect(results).toEqual(['declined'])
         expect(currentAppInfo().updateStep).toBe('waiting')
         gate.busy = false
         await advance(14_000)
         expect(results).toEqual(['declined', 'handed-off'])
+        expect(beforeGate).toEqual(['waiting', 'waiting'])
+        expect(afterGate).toEqual(['waiting', 'installing'])
     })
+
+    it.each([
+        { idleAt: 29 * 60_000 + 39_000, interrupted: true, result: 'declined' },
+        { idleAt: 29 * 60_000 + 39_000, interrupted: false, result: 'handed-off' },
+        { idleAt: 29 * 60_000 + 49_000, interrupted: false, result: 'handed-off' }
+    ])(
+        'finishes staging at 30:14 after idle started at $idleAt ms (interrupted: $interrupted)',
+        async ({ idleAt, interrupted, result }) => {
+            const staged = deferred<void>()
+            const results: InstallResult[] = []
+            mocks.install.mockImplementation(async (r, remote) => {
+                await staged.promise
+                const outcome = await handOver(r, remote)
+                results.push(outcome)
+                return outcome
+            })
+            gate.busy = true
+            await handleRemoteUpdateRequest(request())
+            await advance(idleAt)
+            gate.busy = false
+            const qualifiedAt = idleAt + 11_000 // first idle sample is one second after idleAt
+            await advance(qualifiedAt - idleAt)
+            expect(mocks.install).toHaveBeenCalledTimes(1)
+            if (interrupted) {
+                gate.busy = true
+                await advance(30 * 60_000 + 2_000 - qualifiedAt)
+                gate.busy = false
+                await advance(12_000)
+            } else {
+                await advance(30 * 60_000 + 14_000 - qualifiedAt)
+            }
+            staged.resolve()
+            await advance(0)
+            expect(results).toEqual([result])
+            expect(currentAppInfo()).toMatchObject(
+                interrupted
+                    ? { updateStep: 'failed', stepReason: 'busy' }
+                    : { updateStep: 'installing' }
+            )
+        }
+    )
 
     it('keeps the 30 minutes after a declined handoff', async () => {
         mocks.install.mockImplementation(async (r, remote) => {

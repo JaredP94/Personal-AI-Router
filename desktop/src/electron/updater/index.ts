@@ -230,7 +230,8 @@ async function runInstall(release: MacRelease, remote?: RemoteInstall): Promise<
     macGeneration++
     activeUpdateOperation = 'install'
     try {
-        setStatus({ phase: 'installing', error: null })
+        // The local controls lock during staging. Peers only see installing at commitment.
+        setStatus({ phase: 'installing', error: null }, undefined, !remote)
         await installMacUpdate(release, remote)
         activeUpdateOperation = null
         return 'handed-off'
@@ -361,10 +362,14 @@ function failUpdate<T>(
     )
 }
 
-function setStatus(patch: Partial<UpdateStatus>, cause?: UpdaterStatusCause): void {
+function setStatus(
+    patch: Partial<UpdateStatus>,
+    cause?: UpdaterStatusCause,
+    reportToPeers = true
+): void {
     const prev = status
     status = { ...status, ...patch }
-    reportUpdaterStatus(status, cause)
+    if (reportToPeers) reportUpdaterStatus(status, cause)
     if (
         (!cause || cause === 'feed-result') &&
         status.phase === 'available' &&
