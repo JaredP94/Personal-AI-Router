@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { create } from 'zustand'
-import type { UpdateRun, UpdateRunView } from '@/shared/types/update-run'
+import type { UpdateRunView } from '@/shared/types/update-run'
 
 interface UpdateRunStore extends UpdateRunView {
     /** A start is waiting for its answer. */
