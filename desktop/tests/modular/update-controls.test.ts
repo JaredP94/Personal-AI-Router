@@ -241,6 +241,18 @@ describe('row button', () => {
         expect(button('Update Studio Mac').disabled).toBe(false)
     })
 
+    it('closes the dialog when the computer withdraws permission but stays listed', async () => {
+        await mount()
+        await click('Update Studio Mac')
+        expect(dialog()).not.toBeNull()
+        await act(async () =>
+            setNodes(self, { ...studio, app: { ...old, remoteUpdates: false } }, mini)
+        )
+        expect(container.textContent).toContain('STUDIO MAC')
+        expect(dialog()).toBeNull()
+        expect(start).not.toHaveBeenCalled()
+    })
+
     it('asks first, then sends one request for that computer', async () => {
         await mount()
         await click('Update Studio Mac')
@@ -315,6 +327,27 @@ describe('both update controls', () => {
         }
     )
 
+    it.each(['Update all', 'Update Studio Mac'])(
+        'keeps focus near %s after confirming while the trigger is disabled',
+        async label => {
+            const response = Promise.withResolvers<boolean>()
+            start.mockReturnValue(response.promise)
+            await mount()
+            const trigger = button(label)
+            trigger.focus()
+            await click(label)
+            const confirm = button('Update')
+            confirm.focus()
+            expect(document.activeElement).toBe(confirm)
+            await click('Update')
+            expect(dialog()).toBeNull()
+            expect(trigger.disabled).toBe(true)
+            expect(document.activeElement).not.toBe(document.body)
+            expect(document.activeElement?.contains(trigger)).toBe(true)
+            await act(async () => response.resolve(true))
+        }
+    )
+
     it.each(['Update all', 'Update Studio Mac'])('closes %s when a run starts', async label => {
         await mount()
         await click(label)
@@ -338,6 +371,9 @@ describe('Update all', () => {
         await act(async () => setNodes(self, studio, { ...mini, status: 'offline' }, den, newcomer))
         expect(dialog()?.querySelector('ul')?.textContent).toBe('Studio Mac')
         expect(dialog()?.textContent).toContain('Mac mini: it is offline')
+        expect(dialog()?.querySelectorAll('ul')[1]?.textContent).toContain(
+            'Den Mac: its status changed. Close this and try again to include it.'
+        )
         expect(dialog()?.textContent).not.toContain('PAIR will restart here')
         await click('Update')
         expect(start).toHaveBeenCalledExactlyOnceWith(['studio'], '1.5.0')
@@ -351,10 +387,20 @@ describe('Update all', () => {
         await act(async () => setNodes(self, studio, mini))
         expect(dialog()?.querySelector('ul')?.textContent).toBe('Studio MacThis Mac (this Mac)')
         expect(dialog()?.textContent).toContain(
-            'Mac mini: it became ineligible after this confirmation opened'
+            'Mac mini: its status changed. Close this and try again to include it.'
         )
         await click('Update')
         expect(start).toHaveBeenCalledExactlyOnceWith(['studio', 'self'], '1.5.0')
+    })
+
+    it('closes when only this Mac is left to update', async () => {
+        setNodes(self, studio)
+        await mount()
+        await click('Update all')
+        expect(dialog()?.textContent).toContain('This Mac (this Mac)')
+        await act(async () => setNodes(self, { ...studio, status: 'offline' }))
+        expect(dialog()).toBeNull()
+        expect(start).not.toHaveBeenCalled()
     })
 
     it('closes when its only original remote target drops out, even if other targets are now eligible', async () => {
@@ -685,6 +731,21 @@ describe('progress and end', () => {
             setNodes(node('self', 'This Mac', { version: '1.5.0' }), studio, mini)
         )
         expect(status()).toBe('All computers are on PAIR 1.5.0.')
+    })
+
+    it('keeps focus in the bar after Dismiss even without an Update all button', async () => {
+        setNodes(currentSelf, node('studio', 'Studio Mac', { version: '1.5.0' }))
+        await mount({ supported: true, run: run([[studio, 'updated']], true) })
+        expect(buttons('Update all')).toHaveLength(0)
+        const dismiss = button('Dismiss')
+        dismiss.focus()
+        expect(document.activeElement).toBe(dismiss)
+        await click('Dismiss')
+        expect(buttons('Dismiss')).toHaveLength(0)
+        expect(document.activeElement).not.toBe(document.body)
+        expect(
+            document.activeElement?.contains(container.querySelector('[aria-live="polite"]'))
+        ).toBe(true)
     })
 
     it('can be dismissed, and shows again for a new run', async () => {

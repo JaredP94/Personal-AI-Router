@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Button, Flex, Stack, Text } from '@nvidia/foundations-react-core'
 import type { NodeItem } from '@/shared/types/nodes'
 import type { UpdateRun } from '@/shared/types/update-run'
@@ -24,7 +24,7 @@ const SKIP_WORDS: Record<SkipReason, string> = {
     updating: 'it is already updating',
     'not-allowed': "it doesn't allow updates from paired computers",
     unpaired: 'it is no longer paired',
-    dropped: 'it became ineligible after this confirmation opened'
+    dropped: 'its status changed. Close this and try again to include it.'
 }
 
 type Plan = ReturnType<typeof updatePlan>
@@ -43,6 +43,9 @@ function selectionPlan(selection: Selection, live: Plan, nodes: NodeItem[]) {
     const skip: { node: NodeItem; reason: SkipReason }[] = live.skip.filter(
         ({ node }) => original.has(node.id) || originallySkipped.has(node.id)
     )
+    for (const { node } of selection.plan.skip) {
+        if (eligible.has(node.id)) skip.push({ node, reason: 'dropped' })
+    }
     // A node absent from both live lists is current if still listed, unpaired if gone.
     const visible = new Set(nodes.map(node => node.id))
     const droppedNow: string[] = []
@@ -127,6 +130,8 @@ export default function UpdateAllBar() {
     const target = useUpdateTarget()
     const busy = useUpdateBusy()
     const [selection, setSelection] = useState<Selection | null>(null)
+    const barRef = useRef<HTMLDivElement>(null)
+    const focusAfterConfirm = useRef(false)
     const plan = target ? updatePlan(nodes, target.selfId, target.version) : null
     const others = plan?.update.some(n => n.id !== target?.selfId) ?? false
     const proposed =
@@ -149,6 +154,13 @@ export default function UpdateAllBar() {
         }
     }, [open, proposed, selection])
 
+    // The dialog closes before this effect, but its trigger is now disabled.
+    useLayoutEffect(() => {
+        if (open || !focusAfterConfirm.current) return
+        focusAfterConfirm.current = false
+        barRef.current?.focus()
+    }, [open])
+
     if (!supported) return null
     const sentence = run && !dismissed ? runSentence(run, nodes) : ''
     const includesSelf = proposed?.update.some(n => n.id === selection?.selfId) ?? false
@@ -156,7 +168,12 @@ export default function UpdateAllBar() {
     // The scroll column ends at 100% + 45px - 30px margin - 30px padding.
 
     return (
-        <Stack gap="2" className={hasContent ? 'min-w-0 pt-2 pb-2 pr-[15px]' : 'min-w-0'}>
+        <Stack
+            ref={barRef}
+            tabIndex={-1}
+            gap="2"
+            className={hasContent ? 'min-w-0 pt-2 pb-2 pr-[15px]' : 'min-w-0'}
+        >
             {others && (
                 <Flex justify="end">
                     <Button
@@ -190,7 +207,10 @@ export default function UpdateAllBar() {
                     <Button
                         size="tiny"
                         kind="tertiary"
-                        onClick={() => useUpdateRunStore.getState().dismiss()}
+                        onClick={() => {
+                            barRef.current?.focus()
+                            useUpdateRunStore.getState().dismiss()
+                        }}
                     >
                         Dismiss
                     </Button>
@@ -205,6 +225,7 @@ export default function UpdateAllBar() {
                 confirmLabel="Update"
                 onConfirm={() => {
                     if (open && proposed && selection) {
+                        focusAfterConfirm.current = true
                         void useUpdateRunStore.getState().start(
                             proposed.update.map(n => n.id),
                             selection.version

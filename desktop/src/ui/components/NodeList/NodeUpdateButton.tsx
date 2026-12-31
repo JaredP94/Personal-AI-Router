@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@nvidia/foundations-react-core'
 import type { NodeItem } from '@/shared/types/nodes'
 import { updatePlan } from '@/shared/utils/update-plan'
@@ -14,6 +14,8 @@ export default function NodeUpdateButton({ node }: { node: NodeItem }) {
     const target = useUpdateTarget()
     const busy = useUpdateBusy()
     const [selection, setSelection] = useState<{ id: string; version: string } | null>(null)
+    const controlRef = useRef<HTMLDivElement>(null)
+    const focusAfterConfirm = useRef(false)
     const eligible =
         target !== null &&
         node.id !== target.selfId &&
@@ -29,12 +31,18 @@ export default function NodeUpdateButton({ node }: { node: NodeItem }) {
     useEffect(() => {
         if (!open) setSelection(null)
     }, [open])
+    // The dialog closes before this effect, but its trigger is now disabled.
+    useLayoutEffect(() => {
+        if (open || !focusAfterConfirm.current) return
+        focusAfterConfirm.current = false
+        controlRef.current?.focus()
+    }, [open])
     const name = shortNodeName(node.name)
 
     return (
         <>
-            {eligible && target && (
-                <div className="mt-1">
+            <div ref={controlRef} tabIndex={-1} className={eligible ? 'mt-1' : undefined}>
+                {eligible && target && (
                     <Button
                         size="tiny"
                         kind="secondary"
@@ -44,8 +52,8 @@ export default function NodeUpdateButton({ node }: { node: NodeItem }) {
                     >
                         Update
                     </Button>
-                </div>
-            )}
+                )}
+            </div>
             <ConfirmModal
                 open={open}
                 onOpenChange={next => {
@@ -56,6 +64,7 @@ export default function NodeUpdateButton({ node }: { node: NodeItem }) {
                 confirmLabel="Update"
                 onConfirm={() => {
                     if (open && selection) {
+                        focusAfterConfirm.current = true
                         void useUpdateRunStore.getState().start([selection.id], selection.version)
                     }
                 }}
