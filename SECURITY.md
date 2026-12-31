@@ -139,6 +139,31 @@ not conventional CA, hostname, or certificate-expiry validation. The nominal
 certificate lifetime does not automatically expire trust. Protect the PAIR data
 directory and revoke/remove compromised peers.
 
+### Paired App Updates
+
+The unreleased paired update feature is a separate, local opt-in. Its peer
+request contains only a request ID and a target version, never a file, link or
+command. The receiver authenticates the caller on the pinned cluster mTLS
+connection and requires a current pin and active cluster admission. The remote
+API cannot change the permission. The receiving app checks GitHub itself and
+accepts an install only for the latest release it sees, newer than its running
+version. It does not install an arbitrary build specified by a peer.
+
+A paired computer can choose when to ask an opted-in Mac to restart into that
+release once the Mac is idle. Turning the permission off or unpairing the
+caller stops the update when detected, up to handover to the installer. PAIR
+samples permission, so a brief off/on change between checks may be missed.
+After handover the installer no longer consults the peer; it can finish,
+undo the update, or leave it for recovery. An undo restores the pre-update
+settings, including the permission, and the receiver refuses requests for the
+undone version.
+
+The disk image and its size and SHA-512 checksum come from the same GitHub
+release. The checksum detects a changed download, not a tampered release with
+a matching checksum. Public Apple Silicon builds are ad hoc signed and not
+notarized; this is not an independent publisher signature for the release.
+Names from other computers are untrusted display text, not an identity check.
+
 ### Cluster mTLS Does Not Cover Every Channel
 
 mTLS protects participating channels only when the relevant worker is configured

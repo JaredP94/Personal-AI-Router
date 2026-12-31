@@ -54,9 +54,8 @@ These limits apply to the new installer in the next release, not to 1.3.1.
   restores the previous version.
 - Undo restores settings from before the exchange. It also reverses pairing
   changes made since then. Check your paired nodes afterward.
-- The disk image and its size and SHA-512 checksum come from the same GitHub
-  release. The check detects a damaged or changed download, not a tampered
-  release that also supplies a matching checksum.
+- See [Paired App Updates](../SECURITY.md#paired-app-updates) for what the release
+  checksum does and does not protect.
 - The image downloader refuses redirects to unencrypted addresses in release
   builds. The third-party `electron-updater` library fetches `latest-mac.yml`
   separately and does not enforce the same redirect rules. It can follow an
@@ -146,6 +145,43 @@ Do not attach the backup or other private files.
    if you moved them. Don't reopen PAIR until you get help. If anything would
    need to be overwritten or you are unsure what goes back where, stop and keep
    every copy.
+
+## Paired Mac Update Limits
+
+These limits apply to the [unreleased paired update feature](getting-started.mdx#update-paired-macs-from-overview).
+
+- There's no button to stop a run. See [what happens if you quit PAIR](architecture.mdx#paired-app-updates).
+- PAIR checks for work about every two seconds and doesn't hold new jobs back.
+  A short job can run between checks without PAIR noticing, and a job that
+  starts just before the restart can be interrupted. Starting **Update all**
+  doesn't itself count as work. If another Mac asks to update the Mac running
+  that list, its restart can end the list. Avoid starting overlapping runs.
+- If a Mac is unpaired while it's that Mac's turn, the run stops there as soon
+  as it detects the removal. This doesn't cancel an install already handed to
+  the installer. A Mac that just disappears can take up to 10 minutes offline
+  before the run stops. If the starting Mac misses the brief installing status,
+  it may wait up to 75 minutes for that turn. A Mac that finishes just after a
+  time limit can still be reported as timed out; check it before retrying.
+- If PAIR can only read the details of an interrupted install after startup,
+  it can report a problem without repairing it. Opening PAIR again might not
+  put all the settings back. Follow [Restoring PAIR by hand](#restoring-pair-by-hand)
+  if PAIR asks you to check the app and settings.
+- In a rare case, a Mac runs an earlier version that never passed its startup
+  check, then tries a newer update that is interrupted or undone. If another
+  Mac still asks for that earlier version, it can be counted as already on the
+  requested version even though it never passed the check. Check the notice on
+  the Mac that was updated.
+- If a Mac can't read which request it installed for, the starting Mac may
+  report a timeout even after a successful install. The request may show up
+  again when PAIR next starts on the updated Mac. Check the app on that Mac
+  before asking it to update again.
+- Run only one PAIR with the same settings on a Mac. Running the terminal
+  dashboard and the desktop app together can overwrite each other's changes,
+  including the update permission. Quit the terminal dashboard before changing
+  the switch or updating the desktop app.
+- If PAIR doesn't know the asking Mac's name, the notice calls it **Another
+  computer**. Keep a user logged in on each Mac and be prepared to answer macOS
+  prompts after a restart.
 
 ## Engine Change Limits
 

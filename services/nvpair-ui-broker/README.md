@@ -355,10 +355,11 @@ Emitted once on startup, after the scanner (and, when available, node-info and o
 
 #### `app:update-requested`
 
-Asks the desktop app whether it can update itself now. It follows a request from
-a paired node (engine-manager's `/v1/app-update`), and only when the
-remote-app-updates permission is on and the desktop has sent `app:set-info`.
-Answer with `app:update-reply`.
+Asks the desktop app whether it can update itself. It follows a request from
+a paired node (engine-manager's `/v1/app-update`) or the local update run's
+turn for this Mac. The desktop must have sent `app:set-info`. Only a request
+from a peer needs the remote-app-updates permission. Answer with
+`app:update-reply`.
 
 ```json
 {"jsonrpc":"2.0","method":"app:update-requested","params":{"requestId":"0123456789abcdef0123456789abcdef","version":"1.5.0","requestedBy":"studio","local":false}}
@@ -591,8 +592,9 @@ engine-manager still gets an error, and the question stays open.
 
 #### `app:get-update-gate`
 
-Takes `{requestId}` and returns `{allowed, busy}`. The desktop calls it before
-it hands over to the installer.
+Takes `{requestId}` and returns `{allowed, busy}`. The desktop polls the gate
+from acceptance (including during the download) and calls it again before
+handing over to the installer.
 
 - `allowed` is true only for the most recently accepted request. For a paired
   node's request, that node must still be paired and the permission on; a setting
@@ -615,7 +617,8 @@ answered with the run, before any node is asked. It is refused with `-32602` whe
 the list is empty, repeats an ID, or names a node that is neither this computer
 nor a verified paired node, and with `-32000` while another run is unfinished.
 Only the broker's own client can call it, over stdio or the local `--ipc`
-endpoint. Peers can't.
+endpoint. Peers can't. For ordering, lifetime and how a verified record
+completes a turn, see [Paired App Updates](../../docs/architecture.mdx#paired-app-updates).
 
 ```json
 {"id":"0123456789abcdef0123456789abcdef","version":"1.5.0","nodes":[{"nodeId":"6f1c0d2e-1111-4222-8333-944455556666","name":"studio","state":"updating","reason":""},{"nodeId":"7a2d1e3f-1111-4222-8333-944455556666","name":"mini","state":"pending","reason":""}],"finished":false}

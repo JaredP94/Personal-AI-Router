@@ -10,7 +10,7 @@ SPDX-License-Identifier: Apache-2.0
 > peer with no record. Without a record and without the signal, the line is
 > blank. See [Paired Node Versions](../../architecture.mdx#paired-node-versions).
 
-**Status:** approved by the owner on 2026-12-28. Parts 1 and 2 are built and merged, but not yet released. Part 3 is not built yet.
+**Status:** approved by the owner on 2026-12-28. All three parts are implemented in source and unreleased; see [release readiness](../../release-readiness.mdx#unreleased-paired-app-updates) for validation limits.
 
 ## What it does
 

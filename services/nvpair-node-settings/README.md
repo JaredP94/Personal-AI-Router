@@ -235,7 +235,11 @@ endpoint forwards them.
 
 A missing or corrupt settings file reads as `false`. A file that exists but
 cannot be read stops the service from starting, so the get fails. Callers must
-treat that failure as off.
+treat that failure as off. The value is part of the settings restored by the
+[macOS update installer](../../docs/architecture.mdx#safe-app-install-on-macos).
+Each worker saves its own in-memory settings snapshot, so two instances using
+the same file can overwrite changes; see the
+[paired update limits](../../docs/known-issues.mdx#paired-mac-update-limits).
 
 ### Removed methods
 

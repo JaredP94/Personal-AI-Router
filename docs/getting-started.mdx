@@ -681,9 +681,9 @@ published build and its signing limitations. Always upgrade the desktop/TUI
 and service bundle together for relay protocol v2.
 
 An installed PAIR looks for a newer release shortly after it starts, and every
-six hours while it keeps running. Checking is all it does on its own: PAIR never
-downloads or installs an update without you asking it to. What it offers is a
-shorter path than fetching an installer yourself, not an automatic upgrade.
+six hours while it keeps running. A check alone doesn't download or install an
+update. You can install it on that computer, or have a paired Mac ask it to
+install if you've allowed that below.
 
 When a release is available, **Overview** shows an **Update available** message,
 and **Settings → Service → Application updates** offers **Download update**
@@ -704,19 +704,15 @@ release.
 On macOS, PAIR keeps a download only if its size and SHA-512 checksum match the
 ones the release publishes. In a release build the image downloader refuses
 redirects to unencrypted addresses. It checks a remembered download again before
-offering **Restart & install**, and once more when you click it. If the file no longer matches, PAIR
-deletes it and you can download it again. The checksum comes from the same
-GitHub release as the download, so it detects damage and changes on your Mac,
-not a release that was itself tampered with.
+offering **Restart & install**, and once more when you click it. If the file no
+longer matches, PAIR deletes it and you can download it again. See the
+[update trust boundary](../SECURITY.md#paired-app-updates).
 
 Updating keeps your settings, logs, cluster identity, and cluster membership, so
 a node stays paired across an update. Model weights are untouched as well,
 because they belong to the engine rather than to PAIR. Updating PAIR does not
 update Ollama or LM Studio — engines are updated separately from **Engine
 settings**, described in [Managing engines](engine-lifecycle.mdx).
-
-You update each machine from that machine. PAIR never updates a peer for you,
-and it cannot be driven remotely, so a cluster is updated one node at a time.
 
 **Update every node in a cluster to the same version.** A cluster whose nodes run
 different PAIR versions is untested and can misbehave, so treat one as
@@ -729,8 +725,9 @@ runs:
 | Row text | Meaning |
 | --- | --- |
 | `1.4.0 · Up to date` | No newer version is known. |
-| `1.4.0 · Update available` | A newer version is known. Update that computer from that computer. |
+| `1.4.0 · Update available` | A newer version is known. |
 | `1.4.0 · Updating` | That computer is downloading or installing an update. |
+| `1.4.0 · Waiting for jobs to finish` | The download is ready, and that computer is waiting for time to restart without interrupting work. |
 | `1.4.0 · Update failed` | Its last update attempt failed and a newer version is known. |
 | `1.4.0` | Neither computer has checked for updates, and this computer does not run a newer version. |
 | `Unknown version, update manually` | The computer reported no version, as PAIR 1.3.1 and older do. Update it by hand. |
@@ -746,6 +743,48 @@ image into **Applications** again. Your data is kept in each case.
 PAIR does not check for published updates when run unpackaged from source.
 Packaged builds use the feed they were built with. Update a source checkout
 with `git pull` and rebuild.
+
+### Update paired Macs from Overview
+
+This feature is unreleased. It requires the packaged desktop app on Apple
+Silicon. First update **every Mac by hand** to a version that supports paired
+updates: PAIR 1.3.1 and older cannot receive update requests. Each Mac that will
+receive requests must run PAIR from **Applications** (`/Applications/PAIR.app`).
+The Mac asking for an update can run the packaged app from elsewhere.
+
+1. On each Mac you want to update remotely, open **Settings → Service →
+   Application updates** and turn on **Allow paired nodes to update PAIR**.
+   It's off by default and can be changed only on that Mac. If PAIR can't read
+   or save the setting, check what it shows before trying again.
+2. On the Mac you're using, go to **Overview**. Click **Update** beside an
+   eligible computer, or click **Update all** when there is at least one other
+   Mac you can update. Review the list before confirming. **Skipped** explains
+   why a computer won't be asked; Macs already on the version don't need an
+   update. If a skipped Mac becomes available while the dialog is open, close
+   it and try again to include that Mac. Your own Mac, if listed, goes last
+   and does not need the switch on. It does need to run from **Applications**
+   to install its own update.
+3. The Mac being updated shows who asked. It downloads the update, then waits
+   up to 30 minutes for running jobs and needs 10 seconds idle. Model downloads,
+   engine installs and engine setting changes also count as work. PAIR and its
+   engines stop during the restart. Check the [known limits](known-issues.mdx#paired-mac-update-limits)
+   before leaving the Macs unattended.
+
+**Updating 2 of 3: Studio Mac** means the run has reached that Mac, not that
+its install has passed. When the run finishes, PAIR names the Mac that updated
+or reports how many updated. **All computers are on PAIR …** is shown only
+when PAIR can account for every listed paired computer at the target version
+or newer. **Dismiss** hides the result, not the update.
+
+**Stopped at …** tells you which Mac stopped the run and why. **Not updated**
+lists Macs the run did not get to. A start error means PAIR couldn't start the
+run. Check the named Mac's Overview and update settings; reconnect it if it is
+offline, let jobs finish if it is busy, or check for updates on both Macs if
+they see different versions. Start a new run for the Macs still on the old
+version. If the new app was undone, check the restored settings (including the
+switch) on that Mac. PAIR refuses another paired request for the undone version;
+use a later release or work at that Mac. For an interrupted install that needs
+attention, see [Restoring PAIR by hand](known-issues.mdx#restoring-pair-by-hand).
 
 ## If Setup Does Not Work
 

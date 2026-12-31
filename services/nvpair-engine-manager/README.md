@@ -390,6 +390,17 @@ Requests (caller → service):
 | `shutdown` | — | `null` |
 | `log/set-level` | `{ level }` | `{ level }` |
 
+### App update requests
+
+`engine:remote-update-app` resolves a verified peer and sends
+`POST /v1/app-update` on its paired control connection. The HTTP body accepts exactly
+`requestId` and `version`. The receiving engine-manager derives the caller from
+its certificate, relays the question to its broker, and rechecks the pin and
+active admission before releasing the answer. No endpoint installs an app in
+engine-manager. An unanswered question is a relay error; a refusal by the
+receiver is a normal response with `accepted: false`. See the
+[broker update protocol](../nvpair-ui-broker/README.md#appupdate-requested).
+
 ### Per-model LM Studio load options
 
 The [load-profile protocol](../nvpair-ui-broker/ENGINE_SETTINGS.md#per-model-lm-studio-load-options)

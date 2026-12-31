@@ -196,6 +196,7 @@ Under the PAIR data folder, `app-update/` contains:
 | `helper` | PAIR copies the bundled executable here so it can run outside the app being exchanged. |
 | `<id>/backup/` | The helper writes the settings snapshot, `manifest.json`, and the `complete` marker. It does not copy model weights, engine binaries, logs, or telemetry. |
 | `confirmed.json` | The new PAIR writes the update ID and version when the broker and required workers are ready and Overview has loaded. |
+| `request.json` | PAIR associates an installer record with its paired-update request ID and the display name of the asking Mac. |
 | `handoff.json` | PAIR records the one startup handoff that asks recovery to take over before PAIR exits. |
 | `acknowledged.json` | PAIR records that the corresponding update notice was shown. |
 
@@ -458,7 +459,10 @@ on renderer metrics.
 Each node's row shows which PAIR version that computer runs. The desktop app
 reports itself to its own broker with `app:set-info`: its `version`, the newest
 version it has seen (`latestVersion`, if any), and an update step (`updateStep`:
-`downloading`, `installing` or `failed`, if any). On Windows and Linux no
+`downloading`, `waiting`, `installing` or `failed`, if any). `remoteUpdates`
+advertises whether the receiving Mac can take requests and has opted in.
+`requestId` correlates a step or confirmed update with the request; a failed
+step may also carry `stepReason` (`busy` or `stopped`). On Windows and Linux no
 `installing` step is reported, because the broker is being stopped at that point.
 A node without the desktop app has no record.
 
@@ -470,8 +474,9 @@ never carry it. The relay directory and the scheduler inventory drop it.
 
 The record is checked when it arrives: versions must be three plain numbers of at
 most 32 characters in all, and the step must be one of those above. An invalid
-record is dropped, and the rest of the node's inventory is kept. It is for
-display only. PAIR never uses it for routing, scheduling or trust.
+record is dropped, and the rest of the node's inventory is kept. PAIR uses the
+record for display and paired-update progress, never for routing, scheduling
+or trust.
 
 The broker also sets `appUnreported` on a row for a currently verified remote
 peer that sent no usable record. PAIR 1.3.1 and older send none. The signal is
@@ -480,8 +485,33 @@ its proof was withdrawn, or the broker is restarting. In those cases the row has
 no version line.
 
 The relay protocol stays v2. The new fields are additive, and nodes without them
-keep working in both directions. There is no request that updates another
-computer.
+keep working in both directions for existing features.
+
+### Paired App Updates
+
+The starting Mac's broker owns the run. It asks one computer at a time through
+engine-manager's paired control connection, puts the starting Mac last, and
+stops at the first failure. The run lives only in memory and is not resumed if
+PAIR quits. Quitting on the starting Mac does not recall a request the other
+Mac has already accepted. See [Paired App Updates](../SECURITY.md#paired-app-updates)
+for the authorization and release checks.
+
+The receiving desktop uses the [same macOS installer](#safe-app-install-on-macos)
+as a local update. Before handover it checks whether the request may still
+continue and whether the Mac is busy. The broker checks local and outgoing jobs,
+engine operations, engine settings changes and proxy activity. The desktop
+samples this gate while downloading and waiting, and checks it again after
+staging. If someone at the receiving Mac clicks **Restart & install** while a
+paired request is waiting, the local action can take over without that gate;
+it keeps the request ID so the run can still see the result.
+
+The starting broker allows 10 minutes per Mac from when it first sees that Mac
+installing. It follows the verified app record for that request ID. A new
+version alone is not success: the updated Mac must report at least the target
+version with that ID and no step, which it publishes after confirmation. A
+direct `already-current` reply can also complete a turn without an install.
+See [paired Mac update limits](known-issues.mdx#paired-mac-update-limits) for
+cases where the starting Mac may not see the result.
 
 ## Inference Data Flow
 
