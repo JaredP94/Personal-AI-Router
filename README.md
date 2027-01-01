@@ -30,32 +30,34 @@ across both, with each node reporting live GPU and memory use.](assets/pair-demo
 one, and both report live GPU and memory use throughout.
 [Watch the full clip](assets/pair-demo.mp4).*
 
-## About This Fork & Upstream Alignment
+## About This Fork & Its Relationship to Upstream
 
-This repository ([JaredP94/Personal-AI-Router](https://github.com/JaredP94/Personal-AI-Router)) is an actively maintained fork of [NVIDIA/Personal-AI-Router](https://github.com/NVIDIA/Personal-AI-Router). It is maintained in direct alignment with the upstream project, continually incorporating upstream changes, fixes, and architectural updates as new releases are published.
+This repository ([JaredP94/Personal-AI-Router](https://github.com/JaredP94/Personal-AI-Router)) is an actively maintained fork of [NVIDIA/Personal-AI-Router](https://github.com/NVIDIA/Personal-AI-Router). The two codebases last shared a commit at upstream `0.1.1` and have developed separately since. This fork reviews upstream releases and selectively ports fixes and features that fit its design, so it does not include everything in upstream.
 
 This project exists as a forward-looking extension that introduces practical feature enhancements, network topology flexibility, and engine integrations that are valuable to have today:
 
 ### Summary of Enhancements vs. Upstream
+
+This list compares fork `1.4.0` with upstream `1.2.0`. The two projects number their releases separately, and version numbers in the headings below are fork releases. Where upstream now has a similar feature, the entry says what differs.
 
 1. **oMLX Engine Integration (Apple Silicon Native MLX)**
    - First-class support for [oMLX](https://github.com/jundot/omlx) as a supervised local inference engine alongside Ollama and LM Studio.
    - Includes a dedicated `omlx-proxy` service, broker supervision, mDNS discovery (`om`), OpenAI-compatible ingress, dynamic fallback port negotiation, and full desktop UI integration.
 
 2. **Prefix Cache-Aware Routing (KV-Cache Affinity)**
-   - Dynamic prompt and conversation prefix hashing across Ollama, LM Studio, and oMLX proxies.
+   - Dynamic prompt and conversation prefix hashing across the Ollama, LM Studio, oMLX, and llama.cpp proxies.
    - Prefers nodes with observed conversation/prefix affinity when they remain eligible. This is a routing heuristic, not proof of an engine cache hit or a guaranteed TTFT improvement.
-   - Adds live telemetry and diagnostics in **Settings → Service → Routing Diagnostics**.
+   - Shows how often affinity chose the node, per engine, under **Cache affinity selections** in **Settings → Service**.
 
 3. **Overlay Addresses & Multi-Network Clustering**
    - Advertises and ranks physical and overlay addresses, including Tailscale CGNAT (`100.64.0.0/10`), and retries known peer addresses as connectivity changes. This is not automatic enumeration of every tailnet device.
    - Cluster trust is still required for authenticated inference/control traffic over an overlay; reachability alone does not authorize a peer.
 
-4. **Remote Node Engine & Model Discovery**
-   - Directly probes `nvpair-engine-manager` over cluster mTLS on remote nodes.
-   - Automatically discovers running engines, `modelsByEngine`, and `loadedByEngine` across the cluster, seamlessly bridging remote models into local Ollama, LM Studio, and oMLX proxies.
+4. **Engine & Model Discovery for Peers Added by Address**
+   - Upstream reads a peer's full engine and model inventory only when it finds the peer through mDNS; for a peer added by address it checks the default Ollama and LM Studio ports.
+   - This fork also asks `nvpair-engine-manager` on those peers over cluster mTLS, so their running engines, `modelsByEngine`, and `loadedByEngine` reach the local proxies over Tailscale or a static address too.
 
-5. **macOS Installation & Updates**
+5. **macOS Installation & Updates (in-app installer: 1.4.0)**
    - Provides an installer/updater script (`scripts/install-mac.sh`) for published macOS disk images. Downloading with `curl` normally avoids browser-added quarantine, but does not provide Developer ID signing, notarization, or privileged-helper approval.
    - On Apple Silicon, the in-app installer uses a checked download, staged install, and recovery of the old app and settings if the new app does not confirm. The updates card still offers **Copy update command** and **View release**. See [Keeping PAIR Up to Date](docs/getting-started.mdx#keeping-pair-up-to-date).
 
@@ -65,10 +67,12 @@ This project exists as a forward-looking extension that introduces practical fea
 
 7. **Relay Protocol v2, Session Recovery & Live Menu Bar Activity**
    - Relay v2 JSON-RPC 2.0 notification envelopes (`epoch`, `seq`; `protocol: 2` in broker epoch/resync payloads) with automatic per-domain state resynchronization (`broker:epoch`, `broker:resync`), 15-second heartbeat liveness monitoring with 45-second frontend-owned silence reconnects, and service-authoritative routing metrics (`metrics:get-routing`, `metrics:routing-update`).
+   - The broker also probes each worker's health, so it can report a worker that hangs without exiting and restart those that are safe to restart. Upstream restarts workers only when they exit.
    - Dynamic monochrome template menu bar / system tray icon displaying live active job counts and 30-second failure alerts (`!`).
 
-8. **Idle Energy & Wakeup Optimizations (0.7.0-rc.2)**
+8. **Idle Energy & Wakeup Optimizations (0.7.0-rc.2, 1.1.2)**
    - Lease-driven GPU sampling (`X-NVPAIR-Poll: foreground/scheduling/background`) and broker demand signaling (`stats/set-demand`) restore unattended idle backoff (10 s) while strictly preserving the scheduler's 10-second freshness budget (proven <= 8.5 s at decision point); manual nodes deliver scheduling telemetry every ~2 s separately from 10 s topology probes, and discovery requests the scheduling rate only while a workload is queued or running. Filtered macOS network events, unchanged trust-pin caching, reduced notification churn, and debug-only verbose file logging reduce background work. These changes are in `0.7.0-rc.2`; its [release-candidate profile](docs/performance-release-summary.mdx#release-candidate-profile-2026-10-20) shows CPU and memory in line with `0.7.0-rc.1` on an unclustered node, with no percentage improvement claimed.
+   - Since `1.1.2`, PAIR renders and polls less when its window is unfocused or hidden, pauses `macmon` outside interactive sampling, and avoids rewriting unchanged state. Periodic discovery and safety checks still run.
 
 9. **Prefill & Decode Metrics (0.7.0-rc.3)**
    - Each job card shows what the request actually cost: prefill and decode token counts, the duration of each phase, time to first token, and the decode rate. Each node card shows its phase rates over a rolling minute, its mean time to first token and the tokens it served, with a per-model breakdown behind a disclosure.
@@ -93,18 +97,33 @@ This project exists as a forward-looking extension that introduces practical fea
 13. **Verified Peers and Saved Machines (0.9.0)**
    - **Breaking:** a PAIR peer counts for routing, models, telemetry and workloads only after proving itself over its pinned cluster connection. A machine that is not in your cluster shows "Not in your cluster" with a **Pair** action. Upgrade every machine; older peers appear unverified until upgraded.
    - Add a machine by IP address or hostname (for example over Tailscale) as a **PAIR machine**, which is saved and paired, or as **Engine only**, which uses that engine directly without trusting any PAIR claims. Saved entries keep their kind across restarts.
+   - Upstream now also authenticates peer inventory and keeps manually added nodes across restarts. The **PAIR machine** / **Engine only** choice is specific to this fork.
 
 14. **Engine Settings, Load Options and Download Control (0.9.0)**
    - Each engine has a Settings panel for its ports, launch arguments and environment variables (for example `OLLAMA_*`), on this device and on verified peers. Changes that would override PAIR's bind address are rejected, and a failed apply restores the previous settings. oMLX shows only its proxy port.
    - LM Studio models can keep per-model load options (context length, GPU offload, parallelism and other allowlisted tuning options), applied every time PAIR loads them.
    - Ollama and LM Studio downloads show live progress and can be cancelled; cancelling keeps partial data so the download can resume, and an interrupted download can be retried.
+   - Upstream now also has engine settings and download cancellation. This fork adds the saved LM Studio load options, and keeps partial Ollama and LM Studio downloads where upstream deletes them.
 
 15. **Anthropic Messages API (0.9.0)**
-   - `/v1/messages` routes through every proxy to engines that serve it natively (Ollama 0.14.0+, LM Studio 0.4.1+, oMLX 0.1.0+), so clients such as Claude Code can use PAIR.
+   - `/v1/messages` routes through every proxy to engines that serve it natively (Ollama 0.14.0+, LM Studio 0.4.1+, oMLX 0.1.0+, and llama.cpp since fork `0.10.0`), so clients such as Claude Code can use PAIR. Upstream supports it for Ollama and LM Studio.
 
-16. **llama.cpp and verified-peer model management (0.10.0)**
+16. **llama.cpp and Verified-Peer Model Management (0.10.0)**
+   - Upstream also supports llama.cpp, on more platforms and with ModelScope as a second download source. This fork's version is separate and limited to macOS arm64.
    - On Apple Silicon, browse the curated catalog, download checked single-file Q4_K_M models, and select a local startup model. Desktop and TUI can list and delete PAIR-owned downloads on a verified peer once its engine is stopped. The llama.cpp proxy defaults to port 1237.
    - Engine settings distinguish the saved port from the port in use without overwriting the saved choice.
+
+17. **Engine Change Safety and Recovery (1.3.0)**
+   - PAIR processes that share a data folder lock changes per engine. An interrupted install or uninstall blocks further changes to that engine instead of retrying on its own, and port moves are recorded before they start so they can be recovered.
+   - **Repair** clears a blocked engine and leaves it off. **Reset on/off choices** is offered only when the saved choices file is damaged. Both need confirmation on the machine that owns the engine, and neither deletes models or settings.
+   - Engine changes are refused on systems that don't meet the [Engine Change Limits](docs/known-issues.mdx#engine-change-limits).
+
+18. **Versions and Updates for Paired Macs (1.4.0)**
+   - **Overview** shows the PAIR version and update status of each online paired computer.
+   - In the packaged Apple Silicon app, **Update** and **Update all** ask paired Macs to update PAIR itself. Each Mac must first be updated by hand to `1.4.0` or newer and have **Allow paired nodes to update PAIR** turned on; it is off by default. A Mac waits for running work to finish before it restarts.
+   - This was tested with test builds, not yet from a published release. See [Update paired Macs from Overview](docs/getting-started.mdx#update-paired-macs-from-overview) and the [known limits](docs/known-issues.mdx#paired-mac-update-limits).
+
+**Upstream features not in this fork:** vLLM, ModelScope downloads, in-app engine updates (this fork only compares installed engines with its bundled versions), launch at login, hiding the macOS Dock icon, and model-aware routing for Ollama's `/v1/systemone`.
 
 ## What is supported
 
