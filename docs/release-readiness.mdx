@@ -28,7 +28,7 @@ The test suites ran at [`e95c07ab`](https://github.com/JaredP94/Personal-AI-Rout
 - **Desktop:** 1,910 unit tests, typecheck, lint, dead-code, service-contracts and build-script checks passed.
 - **Go, Linux arm64 guest:** engine-manager, broker and the `TestCutover*` cross-process tests passed, plain and race. The full cross-process module and the shared module passed, plain only.
 - **Go, macOS 27.3.1 arm64 VM:** the same suites passed, including the tests that depend on mDNS discovery. The shared module also passed with race checks, and the other service modules passed, plain only. The cutover tests passed in 30 more repeats there and 10 more on Linux.
-- **Skips:** engine-manager skipped 8 tests on Linux and 5 on macOS. The full cross-process module skipped 2 on Linux and 1 on macOS. `omlx-proxy` skipped 1 on macOS. Skipped tests are untested, not passed.
+- **Skips:** engine-manager skipped 8 tests on Linux and 5 on macOS. The full cross-process module skipped 2 on Linux and 1 on macOS. One of the two Linux skips, `TestCutoverAppliesToDifferentEnginesAreBothSaved`, was also skipped in every Linux cutover run because its second engine needs Apple Silicon macOS. `omlx-proxy` skipped 1 on macOS. Skipped tests are untested, not passed.
 - **Attribution and headers:** `licenses:check` passed at the build commit (296 dependencies, 54 Go modules), and no SPDX header was missing.
 - **Packaging and profiling scripts:** 138 tests passed.
 
