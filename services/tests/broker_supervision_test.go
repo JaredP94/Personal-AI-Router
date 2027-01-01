@@ -711,7 +711,18 @@ func TestBrokerProxySurvivesRejectedSettings(t *testing.T) {
 	selectSyntheticTarget(stdin, msgs, 100)
 	assertProxyServesModel("before rejection")
 
-	snap := getSettings(stdin, msgs, 110)
+	// A serving proxy can precede the broker's startup port check.
+	id := 110
+	deadline := time.Now().Add(15 * time.Second)
+	snap := getSettings(stdin, msgs, id)
+	for !snap.Editable && snap.Reason == brokerPortSetupInProgress {
+		time.Sleep(min(100*time.Millisecond, time.Until(deadline)))
+		if !time.Now().Before(deadline) {
+			t.Fatalf("ollama settings not editable: %s", snap.Reason)
+		}
+		id++
+		snap = getSettings(stdin, msgs, id)
+	}
 	if snap.Settings.ProxyPort != origProxyPort || snap.EffectiveProxyPort != origProxyPort {
 		t.Fatalf("initial proxy ports configured=%d effective=%d, want %d", snap.Settings.ProxyPort, snap.EffectiveProxyPort, origProxyPort)
 	}
@@ -722,9 +733,10 @@ func TestBrokerProxySurvivesRejectedSettings(t *testing.T) {
 	const rejectedRequestID = "reject-occupied-listener"
 	candidate := snap.Settings
 	candidate.ProxyPort = foreignPort
+	id++
 	sendLine(t, stdin, map[string]any{
 		"jsonrpc": "2.0",
-		"id":      111,
+		"id":      id,
 		"method":  "engine:preview-settings",
 		"params": map[string]any{
 			"engine":           "ollama",
@@ -732,7 +744,7 @@ func TestBrokerProxySurvivesRejectedSettings(t *testing.T) {
 			"settings":         candidate,
 		},
 	})
-	previewResp := waitForResponseID(t, msgs, 111, 10*time.Second)
+	previewResp := waitForResponseID(t, msgs, id, 10*time.Second)
 	if previewResp.Error != nil {
 		t.Fatalf("engine:preview-settings errored: code %d", previewResp.Error.Code)
 	}
@@ -746,9 +758,10 @@ func TestBrokerProxySurvivesRejectedSettings(t *testing.T) {
 		t.Fatalf("expected a ports error for occupied listener %d", foreignPort)
 	}
 
+	id++
 	sendLine(t, stdin, map[string]any{
 		"jsonrpc": "2.0",
-		"id":      112,
+		"id":      id,
 		"method":  "engine:apply-settings",
 		"params": map[string]any{
 			"engine":           "ollama",
@@ -757,12 +770,12 @@ func TestBrokerProxySurvivesRejectedSettings(t *testing.T) {
 			"settings":         candidate,
 		},
 	})
-	applyResp := waitForResponseID(t, msgs, 112, 10*time.Second)
+	applyResp := waitForResponseID(t, msgs, id, 10*time.Second)
 	if applyResp.Error == nil || !strings.Contains(applyResp.Error.Message, "already in use") {
 		t.Fatalf("expected apply rejection for occupied port %d (rpc error present=%v)", foreignPort, applyResp.Error != nil)
 	}
 
-	if ready, port := proxyStatus(t, stdin, msgs, 113); !ready || port != origProxyPort {
+	if ready, port := proxyStatus(t, stdin, msgs, id+1); !ready || port != origProxyPort {
 		t.Fatalf("proxy binding changed after rejection: ready=%v port=%d want=%d", ready, port, origProxyPort)
 	}
 	assertProxyServesModel("after rejection")
