@@ -446,6 +446,8 @@ func proxyStatus(t *testing.T, stdin io.Writer, msgs <-chan jsonrpc.Message, id 
 	return s.Ready, s.Port
 }
 
+const brokerPortSetupInProgress = "Engine port setup is still running; try again shortly."
+
 // TestBrokerProxySetPortRebinds drives proxy:set-port through the broker and
 // asserts the proxy live-rebinds onto the new port (reflected by
 // proxy:get-status). The broker is given a private config dir so the proxy's
@@ -503,18 +505,27 @@ func TestBrokerProxySetPortRebinds(t *testing.T) {
 	}
 
 	var resp jsonrpc.Message
-	requestID := 860
+	setupDeadline := time.Now().Add(15 * time.Second)
 	target, err := retryPortBind(t, func() int { return freePort(t) }, func(port int) error {
-		requestID++
-		req := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"proxy:set-port","params":{"port":%d}}`, requestID, port) + "\n"
-		if _, err := stdin.Write([]byte(req)); err != nil {
-			return err
+		for {
+			id++
+			req := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"proxy:set-port","params":{"port":%d}}`, id, port) + "\n"
+			if _, err := stdin.Write([]byte(req)); err != nil {
+				return err
+			}
+			resp = waitForResponseID(t, msgs, id, 10*time.Second)
+			if resp.Error == nil {
+				return nil
+			}
+			if resp.Error.Code != -32000 || resp.Error.Message != brokerPortSetupInProgress {
+				return resp.Error
+			}
+			// Startup refused before binding, so retry with the same port.
+			time.Sleep(min(100*time.Millisecond, time.Until(setupDeadline)))
+			if !time.Now().Before(setupDeadline) {
+				return resp.Error
+			}
 		}
-		resp = waitForResponseID(t, msgs, requestID, 10*time.Second)
-		if resp.Error != nil {
-			return resp.Error
-		}
-		return nil
 	})
 	if err != nil {
 		t.Fatalf("proxy:set-port: %v", err)
@@ -530,7 +541,7 @@ func TestBrokerProxySetPortRebinds(t *testing.T) {
 	}
 
 	// proxy:get-status must now reflect the rebound port.
-	id = 870
+	id++
 	deadline = time.Now().Add(10 * time.Second)
 	for {
 		if ready, port := proxyStatus(t, stdin, msgs, id); ready && port == target {
