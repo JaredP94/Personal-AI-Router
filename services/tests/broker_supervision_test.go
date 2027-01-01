@@ -193,13 +193,17 @@ const methodErrorsUpdate = "errors:update"
 
 var proxyPidRe = regexp.MustCompile(`proxy started.*\bpid=(\d+)`)
 
-// portBusy probes the same wildcard address the workers bind, not just IPv4
-// loopback (which can coexist with an IPv6 listener on macOS). It is used
-// to skip tests whose supervised workers need a fatal-on-conflict listener
-// (nvpair-errors --peer-sync on 14319, ollama-proxy on 11435) when something
-// else on the host already holds it.
+// portBusy checks wildcard and loopback binds before tests start workers or
+// probe engine ports. The generic wildcard and loopback probes can miss an
+// IPv4-only wildcard listener on macOS, so probe that bind explicitly too.
 func portBusy(port int) bool {
-	for _, host := range []string{"", "127.0.0.1", "::1"} {
+	for _, addr := range []struct{ network, host string }{
+		{"tcp", ""},
+		{"tcp4", "0.0.0.0"},
+		{"tcp", "127.0.0.1"},
+		{"tcp", "::1"},
+	} {
+		host := addr.host
 		if host == "::1" {
 			// An unavailable IPv6 loopback is not an occupied port. Probe
 			// support independently before interpreting a bind failure.
@@ -209,7 +213,7 @@ func portBusy(port int) bool {
 			}
 			probe.Close()
 		}
-		ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		ln, err := net.Listen(addr.network, net.JoinHostPort(host, strconv.Itoa(port)))
 		if err != nil {
 			return true
 		}
@@ -226,6 +230,17 @@ func TestPortBusyDetectsIPv6Listener(t *testing.T) {
 	defer ln.Close()
 	if !portBusy(ln.Addr().(*net.TCPAddr).Port) {
 		t.Fatal("IPv6 listener was missed by the worker-port preflight")
+	}
+}
+
+func TestPortBusyDetectsIPv4WildcardListener(t *testing.T) {
+	ln, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen on an ephemeral IPv4 wildcard port: %v", err)
+	}
+	defer ln.Close()
+	if !portBusy(ln.Addr().(*net.TCPAddr).Port) {
+		t.Fatal("IPv4 wildcard listener was missed by the worker-port preflight")
 	}
 }
 
