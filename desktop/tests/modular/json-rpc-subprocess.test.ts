@@ -123,17 +123,17 @@ describe('JsonRpcSubprocess.stop', () => {
     // grace and reports the delay as a blocked main process, blaming the wrong
     // side for a child that simply left early.
     it('returns promptly when the child exits while the shutdown call is in flight', async () => {
-        const rpc = new JsonRpcSubprocess('fake', process.execPath)
+        const rpc = new JsonRpcSubprocess('fake', process.execPath, 15_000)
         rpc.start(['-e', FAKE_EARLY_EXIT])
 
         const startedAt = Date.now()
-        await rpc.stop(15_000)
+        await rpc.stop()
 
         expect(Date.now() - startedAt).toBeLessThan(4_000)
     })
 
     it('returns promptly when the child is already gone', async () => {
-        const rpc = new JsonRpcSubprocess('fake', process.execPath)
+        const rpc = new JsonRpcSubprocess('fake', process.execPath, 15_000)
         rpc.start(['-e', FAKE_EARLY_EXIT])
 
         const exited = new Promise<void>(resolve => rpc.once('exit', () => resolve()))
@@ -141,7 +141,7 @@ describe('JsonRpcSubprocess.stop', () => {
         await exited
 
         const startedAt = Date.now()
-        await rpc.stop(15_000)
+        await rpc.stop()
 
         expect(Date.now() - startedAt).toBeLessThan(2_000)
         expect(rpc.running).toBe(false)

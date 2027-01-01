@@ -661,6 +661,7 @@ class ModularSupervisor {
         this.invalidateEpochRecovery()
         if (this.isReady) return
 
+        this.resetRemoteUpdatesSetting()
         this.shuttingDown = false
         this.brokerReady = false
         this.lastAcceptedAppInfo = undefined
@@ -715,7 +716,13 @@ class ModularSupervisor {
                     data: { binaryPath }
                 })
 
-                const child = new JsonRpcSubprocess(definition.processName, binaryPath)
+                // The broker drains inference and joins its workers even after
+                // losing stdin. Set its full grace for every stop path.
+                const child = new JsonRpcSubprocess(
+                    definition.processName,
+                    binaryPath,
+                    definition.processName === 'broker' ? 15_000 : undefined
+                )
                 this.processes.set(definition.processName, child)
                 spawned.push({ name: definition.processName, child })
                 this.attachChildHandlers(child)
@@ -857,18 +864,12 @@ class ModularSupervisor {
     /**
      * The one teardown policy for spawned subprocesses, shared by an owned stop and
      * by the cleanup of a start that failed halfway: stop in reverse spawn order so
-     * the broker goes last.
-     *
-     * The broker is the parent of the whole worker tree and runs each worker's
-     * graceful shutdown on its own exit — notably engine-manager's StopAll() (stops
-     * engines it launched). Give it a longer grace so a slow engine shutdown isn't
-     * cut short by SIGKILL (which would orphan the engine); every other process
-     * takes the default grace.
+     * the broker goes last. Each subprocess uses the grace set at construction.
      */
     private async stopChildrenForTeardown(children: JsonRpcSubprocess[]): Promise<void> {
         for (const child of [...children].reverse()) {
             try {
-                await child.stop(child.name === 'broker' ? 15_000 : undefined)
+                await child.stop()
             } catch (err) {
                 log.warn({
                     sublevel: child.name,
@@ -1254,14 +1255,14 @@ class ModularSupervisor {
     }
 
     async remoteUpdatesAllowed(): Promise<boolean> {
-        if (this.remoteUpdatesSave) return false
+        if (this.shuttingDown || this.remoteUpdatesSave) return false
         if (this.remoteUpdatesValue === null) await this.readRemoteUpdatesSetting()
-        return !this.remoteUpdatesSave && this.remoteUpdatesValue === true
+        return !this.shuttingDown && !this.remoteUpdatesSave && this.remoteUpdatesValue === true
     }
 
     /** null while the saved value can't be read. */
     async remoteUpdatesSetting(): Promise<boolean | null> {
-        for (;;) {
+        while (!this.shuttingDown) {
             const save = this.remoteUpdatesSave
             if (save) {
                 await save
@@ -1271,10 +1272,12 @@ class ModularSupervisor {
             if (this.remoteUpdatesValue === null) await this.readRemoteUpdatesSetting()
             if (revision === this.remoteUpdatesRevision) return this.remoteUpdatesValue
         }
+        return null
     }
 
     /** Returns what is saved afterwards: a save can succeed after its call timed out. */
     async setRemoteUpdatesSetting(value: boolean): Promise<boolean | null> {
+        if (this.shuttingDown) return null
         const revision = ++this.remoteUpdatesRevision
         const save = this.saveRemoteUpdatesSetting(value, revision).finally(() => {
             if (this.remoteUpdatesSave === save) this.remoteUpdatesSave = null
@@ -1391,10 +1394,14 @@ class ModularSupervisor {
         this.updateRequestHandler?.({ requestId, version, requestedBy, local })
     }
 
-    private retireBrokerAppInfo(): void {
+    private resetRemoteUpdatesSetting(): void {
         this.remoteUpdatesRevision++
         this.remoteUpdatesSave = null
         this.applyRemoteUpdates(null)
+    }
+
+    private retireBrokerAppInfo(): void {
+        this.resetRemoteUpdatesSetting()
         this.appInfoPublisher?.unsubscribe()
         this.appInfoPublisher = null
         for (const row of getModularBridgeState().clearBrokerAppInfo()) {

@@ -59,6 +59,36 @@ it('rejects every pending call on a write failure and emits exit only once', asy
     expect(child.kill).not.toHaveBeenCalled()
 })
 
+it('rejects an earlier call when only a later write callback fails', async () => {
+    vi.useFakeTimers()
+    const { child, rpc, exited } = start()
+    const write = vi.spyOn(child.stdin, 'write')
+    const first = rpc.call('app:get-update-run', undefined, null)
+    const settled = vi.fn()
+    try {
+        await vi.advanceTimersByTimeAsync(0)
+        expect(write).toHaveBeenCalledExactlyOnceWith(
+            expect.stringContaining('"method":"app:get-update-run"'),
+            expect.any(Function)
+        )
+        const error = pipeError()
+        write.mockImplementationOnce((_chunk, ...args) => {
+            const callback = args.at(-1)
+            if (typeof callback === 'function') callback(error)
+            return false
+        })
+        void Promise.allSettled([first, rpc.call('nodes:get', undefined, null)]).then(settled)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(exited).not.toHaveBeenCalled()
+        expect(settled).toHaveBeenCalledExactlyOnceWith([
+            { status: 'rejected', reason: error },
+            { status: 'rejected', reason: error }
+        ])
+    } finally {
+        child.exit(1)
+    }
+})
+
 it('consumes stdin errors even after exit', () => {
     const { child, exited } = start()
     child.exit(1)
@@ -85,7 +115,9 @@ it('cleans up a child that never exits after stdin breaks before the first write
     const { child, rpc, exited } = start()
     try {
         expect.soft(() => child.stdin.emit('error', pipeError())).not.toThrow()
-        await vi.advanceTimersByTimeAsync(5_010)
+        await vi.advanceTimersByTimeAsync(4_999)
+        expect.soft(child.kill).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(2) // grace timer, then its deferred kill
         expect.soft(child.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
         expect.soft(exited).toHaveBeenCalledExactlyOnceWith({ source: 'fixture', code: null })
         expect.soft(rpc.running).toBe(false)

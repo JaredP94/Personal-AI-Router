@@ -9,6 +9,7 @@ import { EventEmitter } from 'events'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
+import { PassThrough } from 'node:stream'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { emitBridgePush } from '@/electron/service-bridge/broadcaster'
 import { JsonRpcSubprocess, type JsonValue } from '@/electron/service-bridge/json-rpc-subprocess'
@@ -58,6 +59,7 @@ const mocks = vi.hoisted(() => ({
     updaterWarn: vi.fn(),
     showOverviewMessage: vi.fn(),
     spawnHelper: vi.fn(),
+    spawnBroker: vi.fn(),
     verified: vi.fn<() => Promise<string | null>>()
 }))
 const updaterEvents = mocks.createEmitter()
@@ -72,6 +74,11 @@ vi.mock('electron', () => ({
     },
     BrowserWindow: { getAllWindows: () => [] }
 }))
+vi.mock('child_process', async importOriginal => {
+    const actual = await importOriginal<typeof import('child_process')>()
+    const mocked = { ...actual, spawn: mocks.spawnBroker }
+    return { ...mocked, default: mocked }
+})
 vi.mock('electron-log', () => ({
     default: { info: vi.fn(), warn: mocks.updaterWarn, error: vi.fn() }
 }))
@@ -139,6 +146,8 @@ const NEXT = '90071992547409931.0.0'
 const LATER = '90071992547409932.0.0'
 const supervisor = getModularSupervisor()
 const state = getModularBridgeState()
+const subprocess = JsonRpcSubprocess.prototype
+const { start: startSubprocess, stop: stopSubprocess, call: callSubprocess } = subprocess
 const brokers: JsonRpcSubprocess[] = []
 const appCalls: Array<{ broker: JsonRpcSubprocess; params: JsonValue | undefined }> = []
 const calls: string[] = []
@@ -1117,6 +1126,7 @@ function brokerSettings(handle: (rpc: string) => Promise<JsonValue>): void {
         rpc: string
     ) {
         calls.push(rpc)
+        if (rpc === 'engine:prepare-shutdown') return prepareShutdown()
         return rpc.startsWith('settings/') ? handle(rpc) : Promise.resolve({ ok: true })
     })
 }
@@ -1242,6 +1252,104 @@ it('refuses a remote request immediately when a previously enabled setting is be
     saving.resolve({ ok: true })
     await save
 })
+
+it.each([false, true])(
+    'ignores the retiring broker setting (%s) during an orderly stop and reads the replacement',
+    async saved => {
+        setInstalledMac()
+        initializeRemoteUpdates()
+        let value = saved
+        brokerSettings(async () => ({ value }))
+        const retiring = ready()
+        await drain()
+        await expect(supervisor.remoteUpdatesSetting()).resolves.toBe(saved)
+        const shutdown = deferred()
+        prepareShutdown = () => shutdown.promise
+        const stopping = supervisor.stop()
+        try {
+            expect(calls.at(-1)).toBe('engine:prepare-shutdown')
+            calls.length = 0
+            await expect.soft(supervisor.remoteUpdatesSetting()).resolves.toBeNull()
+            await expect.soft(supervisor.setRemoteUpdatesSetting(saved)).resolves.toBeNull()
+            retiring.emit('notification', {
+                source: 'broker',
+                method: 'app:update-requested',
+                params: {
+                    requestId: REQUEST,
+                    version: VERSION,
+                    requestedBy: 'studio',
+                    local: false
+                }
+            })
+            await drain()
+            expect.soft(calls).toEqual(['app:update-reply'])
+            expect
+                .soft(JsonRpcSubprocess.prototype.call)
+                .toHaveBeenCalledWith(
+                    'app:update-reply',
+                    { requestId: REQUEST, accepted: false, reason: 'disabled' },
+                    expect.any(Number)
+                )
+        } finally {
+            shutdown.resolve(null)
+            await stopping
+        }
+
+        value = !saved
+        const call = vi.mocked(JsonRpcSubprocess.prototype.call)
+        call.mockClear()
+        ready()
+        await drain()
+        expect
+            .soft(call.mock.calls.filter(([rpc]) => rpc === 'settings/get-remote-app-updates'))
+            .toHaveLength(1)
+        await expect.soft(supervisor.remoteUpdatesSetting()).resolves.toBe(value)
+        const reports = call.mock.calls.filter(([rpc]) => rpc === 'app:set-info')
+        expect(reports).toHaveLength(1)
+        if (value) expect(reports[0]?.[1]).toMatchObject({ remoteUpdates: true })
+        else expect(reports[0]?.[1]).not.toHaveProperty('remoteUpdates')
+    }
+)
+
+it.each([true, false])(
+    'keeps the broker grace when stdin breaks during engine shutdown (exits at 8 s: %s)',
+    async exits => {
+        vi.mocked(subprocess.start).mockImplementation(startSubprocess)
+        vi.mocked(subprocess.call).mockImplementation(callSubprocess)
+        vi.mocked(subprocess.stop).mockImplementation(stopSubprocess)
+        const child = Object.assign(new EventEmitter(), {
+            exitCode: null,
+            signalCode: null,
+            stdin: new PassThrough(),
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: vi.fn()
+        })
+        mocks.spawnBroker.mockReturnValueOnce(child)
+        const write = vi.spyOn(child.stdin, 'write')
+        supervisor.start()
+        const stopping = supervisor.stop()
+        try {
+            await drain()
+            expect(mocks.spawnBroker).toHaveBeenCalledOnce()
+            expect(write).toHaveBeenCalledExactlyOnceWith(
+                expect.stringContaining('"method":"engine:prepare-shutdown"'),
+                expect.any(Function)
+            )
+            child.stdin.emit('error', new Error('EPIPE'))
+            await vi.advanceTimersByTimeAsync(exits ? 8_000 : 14_999)
+            expect.soft(child.kill).not.toHaveBeenCalled()
+            if (exits) child.emit('exit', 0)
+            else await vi.advanceTimersByTimeAsync(2) // grace timer, then its deferred kill
+            expect(child.kill.mock.calls).toEqual(exits ? [] : [['SIGKILL']])
+        } finally {
+            child.emit('exit', 0)
+            child.stdout.end()
+            child.stderr.end()
+            await stopping
+        }
+    }
+)
 
 it('does not apply an old read after a save or a broker change', async () => {
     setInstalledMac()

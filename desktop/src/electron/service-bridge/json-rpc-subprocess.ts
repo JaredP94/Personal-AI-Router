@@ -115,7 +115,11 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
     private silencePaused = false
     private silenceExpired = false
 
-    constructor(name: string, binaryPath: string) {
+    constructor(
+        name: string,
+        binaryPath: string,
+        private readonly stopGraceMs = 5_000
+    ) {
         super()
         this.name = name
         this.binaryPath = binaryPath
@@ -299,15 +303,16 @@ export class JsonRpcSubprocess extends EventEmitter<JsonRpcSubprocessEvents> {
      * as the full grace elapsing. Logging the measured wait, and whether the child
      * was actually signalled, is what tells those two apart in a field log.
      */
-    async stop(graceMs = 5_000): Promise<void> {
+    async stop(): Promise<void> {
         this.cancelSilenceDeadline()
         const child = this.child
         if (!child) return
-        this.stopping ??= this.stopChild(child, graceMs)
+        this.stopping ??= this.stopChild(child)
         return this.stopping
     }
 
-    private async stopChild(child: ChildProcessWithoutNullStreams, graceMs: number): Promise<void> {
+    private async stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
+        const graceMs = this.stopGraceMs
         if (!this.stdinError) {
             try {
                 await this.call('shutdown', null, 2_000)
