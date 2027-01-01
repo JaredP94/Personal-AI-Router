@@ -197,8 +197,13 @@ describe('partial start cleanup', () => {
         await expect(initializeConnector()).rejects.toThrow('spawn failed for scanner')
         await flush()
 
-        // The attempt really got past the broker before it failed.
-        expect(spawned.map(record => record.child.name)).toEqual(['broker', 'scanner'])
+        // The attempt got past the broker, and only the broker gets the longer drain grace.
+        expect(
+            spawned.map(({ child }) => ({ name: child.name, graceMs: child['stopGraceMs'] }))
+        ).toEqual([
+            { name: 'broker', graceMs: 15_000 },
+            { name: 'scanner', graceMs: 5_000 }
+        ])
         // Every instance the failed attempt created is asked to stop.
         expect(spawned.map(record => record.stops)).toEqual([1, 1])
         expect(supervisor['processes'].size).toBe(0)
@@ -257,8 +262,13 @@ describe('partial start cleanup', () => {
         await expect(initializeConnector()).rejects.toThrow('spawn failed for scanner')
         const firstAttempt = spawned.slice()
 
-        // A new attempt starts while the first one's teardown is still parked on
-        // the broker's shutdown grace.
+        // With both stops held, teardown must have reached only the scanner.
+        expect(firstAttempt.map(({ child, stops }) => ({ name: child.name, stops }))).toEqual([
+            { name: 'broker', stops: 0 },
+            { name: 'scanner', stops: 1 }
+        ])
+
+        // A new attempt starts while the first one's teardown is still parked on the scanner.
         failSpawnName = null
         const starting = initializeConnector()
         const newBroker = supervisor['processes'].get('broker')
