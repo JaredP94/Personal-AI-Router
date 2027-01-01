@@ -41,8 +41,9 @@ func (h *cutoverHome) recoveryRecord(engine, boot, phase string) {
 
 func TestCutoverRecoveryStatusAndRepair(t *testing.T) {
 	h := newCutoverHome(t)
-	b := h.start("recovery")
+	b := h.start("recovery", cutoverRestoreMethod)
 	b.configured()
+	b.reached(cutoverRestoreMethod)
 	boot, err := enginecoord.BootID()
 	if err != nil || boot == cutoverPriorBoot {
 		t.Fatal("missing independent boot identity")
@@ -64,7 +65,7 @@ func TestCutoverRecoveryStatusAndRepair(t *testing.T) {
 		}
 		b.ok("engine:repair", map[string]string{"engine": engine}, &reply)
 		if reply.Engine != engine || reply.Outcome != outcome || reply.RestartFirst != restartFirst || reply.Message == "" {
-			t.Fatal("wrong repair result")
+			t.Fatalf("wrong repair result: engine=%q outcome=%q restart_first=%t", reply.Engine, reply.Outcome, reply.RestartFirst)
 		}
 		return reply.Status
 	}
