@@ -427,6 +427,30 @@ describe('an accepted request', () => {
         expect(afterGate).toEqual(['waiting', 'installing'])
     })
 
+    it('fails at 30:00 when the first idle question at 29:50 was answered 1 ms later', async () => {
+        const firstIdleQuestion = 29 * 60_000 + 50_000
+        const firstIdle = deferred<JsonValue>()
+        const asked = vi.fn()
+        const startedAt = performance.now()
+        mocks.call.mockImplementation(method => {
+            if (method !== 'app:get-update-gate') return Promise.resolve({ ok: true })
+            const elapsed = performance.now() - startedAt
+            if (elapsed === firstIdleQuestion) {
+                asked()
+                return firstIdle.promise
+            }
+            return Promise.resolve({ allowed: true, busy: elapsed < firstIdleQuestion })
+        })
+        await handleRemoteUpdateRequest(request())
+        await advance(firstIdleQuestion)
+        expect(asked).toHaveBeenCalledOnce()
+        await advance(1)
+        firstIdle.resolve({ allowed: true, busy: false })
+        await advance(9_999)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', stepReason: 'busy' })
+        expect(mocks.install).not.toHaveBeenCalled()
+    })
+
     it.each([
         { idleAt: 29 * 60_000 + 39_000, interrupted: true, result: 'declined' },
         { idleAt: 29 * 60_000 + 39_000, interrupted: false, result: 'handed-off' },
@@ -451,7 +475,10 @@ describe('an accepted request', () => {
             expect(mocks.install).toHaveBeenCalledTimes(1)
             if (interrupted) {
                 gate.busy = true
-                await advance(30 * 60_000 + 2_000 - qualifiedAt)
+                await advance(30 * 60_000 - qualifiedAt)
+                expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', stepReason: 'busy' })
+                expect(results).toEqual([]) // The stage is still blocked.
+                await advance(2_000)
                 gate.busy = false
                 await advance(12_000)
             } else {
