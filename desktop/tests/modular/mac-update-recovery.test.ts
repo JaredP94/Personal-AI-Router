@@ -995,7 +995,11 @@ describe.skipIf(platformDescriptor?.value === 'win32')('a record read late or in
         expect(currentAppInfo()).toMatchObject({ updateStep: 'installing', requestId })
         fs.writeFileSync(
             journal('record.json'),
-            JSON.stringify({ ...record('confirmed', '', updateId), toVersion: version })
+            JSON.stringify({
+                ...record('confirmed', '', updateId),
+                fromVersion: '0.0.1',
+                toVersion: version
+            })
         )
         await vi.advanceTimersByTimeAsync(1_000)
         expect(currentAppInfo().updateStep).toBeUndefined()
@@ -1046,7 +1050,11 @@ describe.skipIf(platformDescriptor?.value === 'win32')('a record read late or in
         })
         fs.writeFileSync(
             journal('record.json'),
-            JSON.stringify({ ...record('confirmed', '', updateId), toVersion: version })
+            JSON.stringify({
+                ...record('confirmed', '', updateId),
+                fromVersion: '0.0.1',
+                toVersion: version
+            })
         )
         await vi.advanceTimersByTimeAsync(1_000)
         expect(currentAppInfo().updateStep).toBeUndefined()

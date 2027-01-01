@@ -13,24 +13,65 @@ firewall setup, updates and rollback are in scope; Developer ID signing,
 notarization and new platforms are not. Evidence below applies only to the
 stated build and scenario.
 
-## Unreleased: Paired app updates
+## PAIR 1.4.0 qualification
+
+The Apple Silicon package was built from [`5b58c0e2`](https://github.com/JaredP94/Personal-AI-Router/commit/5b58c0e2da63431231b181a160eefdc9d802b84b) with Go 1.27.5 and Node 25.5.0. The Go programs were compiled in a disposable macOS 27.3.1 arm64 VM and packaged into the app on the host, which checked that they were unchanged. Service product and installer are 4.1.0; relay remains v2. Changed service component versions are listed in `services/versions.json`. The staged app, ZIP and DMG passed ad hoc resource seal and executable parity checks (`verify-arm64.py`). All 16 service binaries matched `arm64`, `services/versions.json` and byte-identical parity with `service-binaries-mac-arm64.zip`. The app is ad hoc signed (no Team ID or Developer ID signature). The DMG is unsigned. Neither is notarized or stapled. SHA-256:
+
+- DMG: `451725a431078f7bac93ea00bb8830e4976e4f590466bfc11db628bfa1950787`
+- App ZIP: `485a6ca7e490fc52d8bf852d67c5bbb02fde8288621175b222ce0e8ca7534a26`
+- Service ZIP: `49db7ad717c7b33d6ee29d9c022875789fd5e871abab53cd98a3e7a9bf8a9fa7`
+
+In a disposable macOS 27.3.1 arm64 VM with no IPv4 gateway and temporary profiles, the packaged `nvpair-ui-broker` started all 13 supervised workers over JSON-RPC v2 (`broker:resync` reported `protocol: 2`, 0 restarts), handled `engine:get-installed`, `engine:intent-status` (`ok`) and `engine:repair` (`not_needed`), and shut down cleanly with zero stray processes. The packaged `nvpair-engine-manager` reported a damaged choices file as `damaged` with `can_reset: true`, reset it and returned `ok` afterward. With a symlinked `HOME`, the engine inventory returned four `fix_folder` recovery actions without showing a path. All 16 packaged binaries reported their expected versions, and `nvpair-tui --help` exited `0`. The app from the DMG was also copied to **Applications** in the VM and opened: the first-run screen appeared, its seal was valid, the broker and 13 workers were running, and quitting left no PAIR process.
+
+The test suites ran at [`e95c07ab`](https://github.com/JaredP94/Personal-AI-Router/commit/e95c07ab), which differs from the build commit only in a test file. At the build commit, two desktop unit tests failed because they used 1.4.0 as a fixed earlier version; `e95c07ab` corrects those tests.
+
+- **Desktop:** 1,910 unit tests, typecheck, lint, dead-code, service-contracts and build-script checks passed.
+- **Go, Linux arm64 guest:** engine-manager, broker and the `TestCutover*` cross-process tests passed, plain and race. The full cross-process module and the shared module passed, plain only.
+- **Go, macOS 27.3.1 arm64 VM:** the same suites passed, including the tests that depend on mDNS discovery. The shared module also passed with race checks, and the other service modules passed, plain only. The cutover tests passed in 30 more repeats there and 10 more on Linux.
+- **Skips:** engine-manager skipped 8 tests on Linux and 5 on macOS. The full cross-process module skipped 2 on Linux and 1 on macOS. One of the two Linux skips, `TestCutoverAppliesToDifferentEnginesAreBothSaved`, was also skipped in every Linux cutover run because its second engine needs Apple Silicon macOS. `omlx-proxy` skipped 1 on macOS. Skipped tests are untested, not passed.
+- **Attribution and headers:** `licenses:check` passed at the build commit (296 dependencies, 54 Go modules), and no SPDX header was missing.
+- **Packaging and profiling scripts:** 138 tests passed.
+
+The guests tested with Go 1.26, not the 1.27.5 used for the package. Only the packaged checks above ran the 1.27.5 programs.
+
+In-app and paired updates were tested with separate builds using a loopback feed, not with this package or GitHub. The paired-update builds at `188bdeef` used the same product source as `5b58c0e2` apart from version numbers, with a different feed configured at build time. The standalone installer tests below used earlier revisions. See [Paired app updates](#paired-app-updates) and [Safe App Install on macOS](#safe-app-install-on-macos).
+
+No new energy or idle profile was run for `1.4.0`. These checks do **not** qualify updating to or from a published release, live inference engines, updating while a real engine job runs, clean-machine installation, quarantined Gatekeeper first open of this DMG, or Windows, Linux desktop and Intel Mac runtime locking or artifacts.
+
+## Paired app updates
 
 See [Update paired Macs from Overview](getting-started.mdx#update-paired-macs-from-overview)
 and [paired Mac update limits](known-issues.mdx#paired-mac-update-limits).
 
+Tested with ad hoc signed test builds 1.4.0 and 1.4.1 from `188bdeef` and a
+loopback update feed on each Mac:
+
+- **Two real Macs** on macOS 27.3.1, paired and connected over Tailscale. The
+  update controls appeared on the first Mac only after the second allowed remote
+  updates. **Update** moved the second Mac from 1.4.0 to 1.4.1. After that Mac
+  was put back on 1.4.0, **Update all** updated the second Mac, then the first. Both
+  confirmed the update, kept their pairing and had the broker and 13 workers running.
+  Afterwards each Mac's earlier app and data were restored from a backup made
+  before the test, with no differences found.
+- **Two virtual Macs** with simulated running jobs: an update waited for a 45-second
+  job, and a job held past 30 minutes stopped the run without installing. A Mac
+  running PAIR outside **Applications** was listed under **Skipped** while the other
+  Mac updated.
+
 Not tested for this feature:
 
-- Two real Macs.
 - A real GitHub release as the update source.
+- Two real Macs on the same local network.
+- Updating while a real engine job runs.
 - Intel Macs, including checking that the controls are unavailable there.
-- A published build containing the feature.
+- The published 1.4.0 build.
 
-## Unreleased: Paired node versions
+## Paired node versions
 
 Each online paired computer's row shows its PAIR version and, where known,
 whether that version is current. See
-[Paired Node Versions](architecture.mdx#paired-node-versions). This is not in any
-published release.
+[Paired Node Versions](architecture.mdx#paired-node-versions). This is in
+PAIR 1.4.0 and newer.
 
 Tested:
 
@@ -48,12 +89,13 @@ Tested:
 
 Not tested:
 
-- Two real Macs, or two computers with separate network addresses.
-- Both directions between two app copies. Only one copy could use the standard
-  port, so only that copy's version was read.
-- A completed update as seen from a paired computer.
+- Both directions between two app copies in that VM. Only one copy could use the
+  standard port, so only that copy's version was read.
 
-## Unreleased: Safe App Install on macOS
+The later [paired update tests](#paired-app-updates) on two real Macs covered
+separate network addresses and a completed update as seen from a paired computer.
+
+## Safe App Install on macOS
 
 The installer was tested in an Apple Silicon VM running macOS 27.3.1, with ad
 hoc signed test builds 1.4.0, 1.4.1, and 1.4.2 and a loopback update feed. None

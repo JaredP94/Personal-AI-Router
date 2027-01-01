@@ -247,7 +247,7 @@ NVPAIR_LOG_LEVEL=debug ./nvpair-ui-broker
 Accepted values: `debug`, `info`, `warn`, `error`. The level can also be changed live over the broker's `log/set-level` JSON-RPC method (not persisted across restarts), so for launch-time issues use the env var or the flag.
 
 Those are standalone defaults. Desktop persists `modularLogLevel`, defaults to
-`warn`, and passes an explicit level to the broker. Current unreleased desktop
+`warn`, and passes an explicit level to the broker. Desktop
 logging preserves structured service severity and writes verbose protocol/debug
 entries to its log file only at `debug`; stderr alone does not mean warning.
 

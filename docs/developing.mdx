@@ -192,8 +192,8 @@ variables; see [Observability](architecture.mdx#observability-and-distributed-tr
 and [SECURITY.md](../SECURITY.md).
 
 Desktop persists `modularLogLevel`, defaulting to `warn`, and passes it to the
-broker and workers. Current unreleased logging changes preserve structured
-service severity and write verbose protocol/debug entries to the desktop log
+broker and workers. Desktop logging preserves structured
+service severity and writes verbose protocol/debug entries to the desktop log
 file only at `debug`. Standalone Go services still default to `info`.
 Do not infer severity solely from stderr or promise that idle operation has no
 I/O.
