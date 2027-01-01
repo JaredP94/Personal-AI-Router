@@ -33,9 +33,10 @@ func TestAppUpdateBetweenPairedNodes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("alternate listeners use POSIX exec wrappers")
 	}
-	// Inventory and engine routes still advertise fixed ports. Never start
-	// either broker if one of those ports belongs to another process.
-	for _, port := range []int{14318, 14322, 14323} {
+	// The target uses the default inventory and engine route ports. Both
+	// engine managers can also probe default engine ports. Skip before
+	// starting either broker if any of these ports is already in use.
+	for _, port := range []int{14318, 14322, 14323, 11434, 1235, 8082} {
 		if portBusy(port) {
 			t.Skipf("app update test needs default port %d, already in use", port)
 		}
