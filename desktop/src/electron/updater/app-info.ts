@@ -3,7 +3,7 @@
 
 import log from 'electron-log'
 import pkg from '@/../package.json'
-import type { AppUpdateStep, NodeAppInfo } from '@/shared/types/app-info'
+import type { AppUpdateStep, AppUpdateStepReason, NodeAppInfo } from '@/shared/types/app-info'
 import type { UpdateStatus } from '@/shared/types/update'
 import { compareAppVersions, isAppVersion, sameAppInfo } from '@/shared/utils/app-version-state'
 import { type MacUpdateRecord, updateEnded } from './mac-update-files'
@@ -18,7 +18,74 @@ let activeStep: 'downloading' | 'installing' | undefined
 let failed = false
 let recoveredTarget: string | undefined
 let observedFailureId: string | undefined
+let remoteUpdates = false
+/** After a restart, the update whose record is not confirmed yet. */
+let unconfirmed: { id: string; requestId?: string } | undefined
+/** The request whose update is confirmed for this version. It stays for later records. */
+let confirmedRequest: string | undefined
+/** An update this run stopped following without seeing it end. */
+let gaveUp: { id: string; requestId?: string; showing: boolean } | undefined
+let confirmedId: string | undefined
+/** The latest remote request's step; `failed` stays until another step starts. */
+let remote: RemoteAttemptReport | null = null
 const listeners = new Set<(info: NodeAppInfo) => void>()
+
+interface RemoteAttemptReport {
+    requestId: string
+    step: AppUpdateStep
+    reason?: AppUpdateStepReason
+}
+
+export function setRemoteUpdatesAllowed(allowed: boolean): void {
+    remoteUpdates = allowed
+    publish()
+}
+
+export function reportRemoteAttempt(report: RemoteAttemptReport | null): void {
+    if (report && report.step !== 'failed') clearFailure()
+    remote = report
+    publish()
+}
+
+export function reportMacUpdateGaveUp(id: string, requestId?: string): void {
+    // Recovery repeats this every second; a cleared failure stays cleared.
+    if (gaveUp?.id === id) return
+    unconfirmed = undefined
+    gaveUp = { id, requestId, showing: true }
+    publish()
+}
+
+/** A record that exists but can't be read may still be an update under way. */
+export function reportMacUpdateUnreadable(unreadable: boolean): void {
+    if (process.arch !== 'arm64') return
+    if (unreadable) {
+        confirmedRequest = undefined
+        unconfirmed = { id: '' }
+    } else if (unconfirmed?.id === '') unconfirmed = undefined
+    publish()
+}
+
+function currentStep(): Pick<NodeAppInfo, 'updateStep' | 'requestId' | 'stepReason'> {
+    if (unconfirmed) {
+        const { requestId } = unconfirmed
+        return { updateStep: 'installing', ...(requestId ? { requestId } : {}) }
+    }
+    if (remote && remote.step !== 'failed')
+        return { updateStep: remote.step, requestId: remote.requestId }
+    if (activeStep) return { updateStep: activeStep }
+    if (remote)
+        return {
+            updateStep: 'failed',
+            requestId: remote.requestId,
+            ...(remote.reason ? { stepReason: remote.reason } : {})
+        }
+    if (gaveUp?.showing) {
+        const { requestId } = gaveUp
+        return { updateStep: 'failed', ...(requestId ? { requestId } : {}) }
+    }
+    if (failed) return { updateStep: 'failed' }
+    return confirmedRequest ? { requestId: confirmedRequest } : {}
+}
 
 export function currentAppInfo(): NodeAppInfo {
     return info
@@ -38,11 +105,11 @@ function publish(): void {
         (!statusLatest || compareAppVersions(recoveredTarget, statusLatest) > 0)
             ? recoveredTarget
             : statusLatest
-    const updateStep: AppUpdateStep | undefined = activeStep ?? (failed ? 'failed' : undefined)
-    const next = {
+    const next: NodeAppInfo = {
         version: pkg.version,
         ...(latestVersion ? { latestVersion } : {}),
-        ...(updateStep ? { updateStep } : {})
+        ...currentStep(),
+        ...(remoteUpdates ? { remoteUpdates } : {})
     }
     if (sameAppInfo(info, next)) return
     info = next
@@ -76,6 +143,8 @@ export function reportUpdaterStatus(status: UpdateStatus, cause?: UpdaterStatusC
 function clearFailure(): void {
     failed = false
     recoveredTarget = undefined
+    if (gaveUp) gaveUp.showing = false
+    if (remote?.step === 'failed') remote = null
 }
 
 /** Windows and Linux retry without an installing phase. */
@@ -84,20 +153,43 @@ export function reportInstallAttempt(): void {
     publish()
 }
 
-/** A failed helper may already have restored the previous application. */
-export function reportMacUpdateEnd(record: MacUpdateRecord): void {
-    if (
-        !updateEnded(record) ||
-        record.step === 'confirmed' ||
-        record.id === observedFailureId ||
-        !isAppVersion(pkg.version) ||
-        !isAppVersion(record.toVersion) ||
-        compareAppVersions(record.toVersion, pkg.version) <= 0
-    )
+/**
+ * Called after a restart with the helper's record. A failed helper may already
+ * have restored the previous application.
+ */
+export function reportMacUpdateEnd(record: MacUpdateRecord, requestId?: string): void {
+    const running =
+        process.arch === 'arm64' && record.step === 'confirmed' && record.toVersion === pkg.version
+    confirmedRequest = running ? requestId : undefined
+    // Once per update: a local failure before this is moot, a later one is not.
+    if (running && record.id !== confirmedId) {
+        confirmedId = record.id
+        failed = false
+    }
+    if (!updateEnded(record)) {
+        if (process.arch !== 'arm64' || record.id === gaveUp?.id) return
+        unconfirmed = { id: record.id, requestId }
+        publish()
         return
-
-    observedFailureId = record.id
-    recoveredTarget = record.toVersion
-    failed = true
+    }
+    unconfirmed = undefined
+    if (record.step === 'confirmed' && record.id === gaveUp?.id) gaveUp.showing = false
+    const order =
+        isAppVersion(pkg.version) && isAppVersion(record.toVersion)
+            ? compareAppVersions(record.toVersion, pkg.version)
+            : undefined
+    const newer = order !== undefined && order > 0
+    if (
+        record.step !== 'confirmed' &&
+        record.id !== observedFailureId &&
+        (newer ||
+            (process.arch === 'arm64' && order === 0 && record.step === 'needs-attention') ||
+            (requestId !== undefined && order !== undefined && order >= 0))
+    ) {
+        observedFailureId = record.id
+        if (newer) recoveredTarget = record.toVersion
+        failed = true
+        if (requestId) remote = { requestId, step: 'failed' }
+    }
     publish()
 }

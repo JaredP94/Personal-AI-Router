@@ -535,6 +535,8 @@ func (b *Broker) handleSettingsRelayOp(ctx context.Context, cancel context.Cance
 
 // applyEngineSettings is the journal-arbitrated apply entry point (E12).
 func (b *Broker) applyEngineSettings(ctx context.Context, p settings.Request, caller string) (settingsReceipt, error) {
+	b.settingsChanges.Add(1)
+	defer b.settingsChanges.Add(-1)
 	return b.applyEngineSettingsWithinBudget(ctx, p, caller, settingsApplyTiming{
 		total: settings.ApplyBudget, execution: settings.ArbitratedOperationBudget,
 		cleanup: 2 * (proxyCallTimeout + portFenceTimeout),

@@ -33,6 +33,7 @@ type settingsReply struct {
 type settingsRelay struct {
 	mu      sync.Mutex
 	pending map[string]chan settingsReply
+	updates int // entries of pending that are app update waits
 	send    func(string, any) error
 }
 
@@ -47,8 +48,10 @@ func (r *settingsRelay) roundTrip(ctx context.Context, message settings.Relay) (
 	id := newOpID()
 	message.ID = id
 	ch := make(chan settingsReply, 1)
+	// Update waits are bounded where they arrive and don't use up ordinary requests.
+	update := message.Method == settings.UpdateAppMethod
 	r.mu.Lock()
-	if len(r.pending) >= 64 {
+	if !update && len(r.pending)-r.updates >= 64 {
 		r.mu.Unlock()
 		return nil, fmt.Errorf("too many settings requests")
 	}
@@ -56,8 +59,18 @@ func (r *settingsRelay) roundTrip(ctx context.Context, message settings.Relay) (
 		r.pending = make(map[string]chan settingsReply)
 	}
 	r.pending[id] = ch
+	if update {
+		r.updates++
+	}
 	r.mu.Unlock()
-	defer func() { r.mu.Lock(); delete(r.pending, id); r.mu.Unlock() }()
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.pending, id)
+		if update {
+			r.updates--
+		}
+	}()
 	if err := r.send("engine:settings-request", message); err != nil {
 		return nil, err
 	}
@@ -85,7 +98,7 @@ func (m *Manager) lanBindAllowed(parent context.Context) bool {
 	id := newOpID()
 	ch := make(chan settingsReply, 1)
 	r.mu.Lock()
-	if len(r.pending) >= 64 {
+	if len(r.pending)-r.updates >= 64 {
 		r.mu.Unlock()
 		return false
 	}

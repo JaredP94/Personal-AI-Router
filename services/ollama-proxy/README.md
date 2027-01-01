@@ -474,6 +474,17 @@ Remove a previously added manual node.
 
 The proxy emits a `node/removed` notification and clears the active selection if it pointed to this node.
 
+#### `proxy/get-activity`
+
+`proxy/get-activity` takes no parameters and returns `{ "busy": true }` while
+any interruptible HTTP request is in flight on either the plaintext or cluster
+listener. It counts every method except GET, HEAD and OPTIONS, plus requests
+of any method with a nonempty `Upgrade` header and the `upgrade` token in
+`Connection` (case-insensitive, across all values). Requests count until the
+handler returns, including streamed responses, rejected upgrade attempts and,
+for successful cluster-ingress upgrades, until the hijacked connection closes.
+Ordinary GET, HEAD and OPTIONS requests do not count.
+
 #### `node/set-local-backend`
 
 For `node/set-local-backend`, supply a numeric loopback host, `localhost`, or the empty default. Invalid hosts return `-32602` without changing the last accepted target. Clearing a target still requires a valid host and `healthy: false` or port zero. This restriction does not apply to separately configured **Engine only** addresses.

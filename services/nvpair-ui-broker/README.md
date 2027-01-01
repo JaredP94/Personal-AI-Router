@@ -350,8 +350,29 @@ and the usual epoch/seq envelope. It does not carry a state snapshot.
 Emitted once on startup, after the scanner (and, when available, node-info and ollama-proxy) have been spawned and the transport is connected. Seeing `app:ready` means the broker is accepting requests **and** discovery events are flowing into its store (even if no nodes are known yet — mDNS browsing takes a moment). It does not imply node-info came up — that worker is optional and a failure to spawn it is logged but does not block `app:ready`. Nor does it imply the proxy is serving yet: the proxy reports its bound port asynchronously, so `proxy:get-status` may briefly show `ready:false` right after `app:ready`.
 
 ```json
-{"jsonrpc":"2.0","method":"app:ready","params":{"version":"0.5.0"}}
+{"jsonrpc":"2.0","method":"app:ready","params":{"version":"0.5.0"},"epoch":"27b5b4b2-15c3-4ccc-8938-51c985159020","seq":1}
 ```
+
+#### `app:update-requested`
+
+Asks the desktop app whether it can update itself. It follows a request from
+a paired node (engine-manager's `/v1/app-update`) or the local update run's
+turn for this Mac. The desktop must have sent `app:set-info`. Only a request
+from a peer needs the remote-app-updates permission. Answer with
+`app:update-reply`.
+
+```json
+{"jsonrpc":"2.0","method":"app:update-requested","params":{"requestId":"0123456789abcdef0123456789abcdef","version":"1.5.0","requestedBy":"studio","local":false},"epoch":"27b5b4b2-15c3-4ccc-8938-51c985159020","seq":2}
+```
+
+`requestedBy` is the name from this node's verified discovery record for the
+asking node, or `""` if it has none. `local` is true when this computer asked itself, which needs no
+permission.
+
+#### `app:update-run`
+
+The whole update run, sent each time a node's state changes and when the run
+finishes. The shape is under [`app:update-nodes`](#appupdate-nodes).
 
 #### `discovery:nodes-changed`
 
@@ -520,11 +541,17 @@ The change-only cluster signals `nvpair-node-settings` pushes when `cluster_id` 
 
 #### `app:set-info`
 
-Takes the local desktop's `{version, latestVersion?, updateStep?}` and returns
+Takes the local desktop's `{version, latestVersion?, updateStep?, remoteUpdates?,
+requestId?, stepReason?}` and returns
 `{"ok": true}`. Versions contain three dot-separated ASCII decimal parts without
 leading zeros and are at most 32 characters. An omitted, null, or empty
 `latestVersion` is treated as not known. An omitted or null `updateStep` is
-empty; nonempty steps are `downloading`, `installing`, or `failed`. Params that
+empty; nonempty steps are `downloading`, `waiting`, `installing`, or `failed`.
+`remoteUpdates` is true when remote updates are supported here and turned on.
+`requestId`, the remote request the step belongs to, is 32 lowercase hex
+characters; without a step it means that request's update was confirmed. The
+record is for display and update progress, never for routing or trust.
+`stepReason` is `busy` or `stopped` and needs the `failed` step. Params that
 cannot decode into the record or fail value validation return `-32602` without
 replacing the last accepted value.
 
@@ -533,6 +560,107 @@ changes to a running node-info as `peerMetadata.app` and replays the current
 record when node-info starts. Repeating the same record sends nothing. Only
 requests with a matching client pin and an unchanged active peer admission
 binding receive it; the record does not affect trust or routing.
+
+#### `app:update-reply`
+
+Takes `{requestId, accepted, reason?}`. `accepted` must be `true` or `false`,
+each key must be spelled as shown and appear once, and no other key is allowed;
+anything else returns `-32602` and leaves the question open. `reason` explains a
+refusal: `disabled`, `already-current`, `not-latest`, `undone-before`,
+`updating`, `unsupported`, `check-failed` or `unavailable`. Any other string
+becomes `unavailable`.
+
+The result is `{"ok": true}`. It arrives after the broker has recorded its
+decision, so the desktop may call `app:get-update-gate` as soon as it has it. A
+reply to no open question is ignored, as is one that arrives after the deadline.
+
+The broker waits 20 s for the reply, then records `unavailable`; a relayed
+question is bounded at 25 s, and at most 4 relayed questions wait at once,
+apart from the limit on ordinary settings requests. Only one question is open
+at a time, and another request ID meanwhile is refused with `updating`. A
+repeat of the same request ID gets the same answer without asking again, for
+the last 8 decided requests and for the latest accepted one, however old. A
+repeat with a different version or caller is refused with `unavailable`. Any
+answer for a paired node is `disabled` if the node has stopped being paired,
+and an acceptance also if the permission has been turned off.
+
+If the asking connection ends before the question is sent to the desktop, or
+sending it fails (also when the desktop connection closes while the queued
+notification waits for a reply), the desktop is not asked, engine-manager gets an error and the
+same request ID can be asked again. If the connection ends after that,
+engine-manager still gets an error, and the question stays open.
+
+#### `app:get-update-gate`
+
+Takes `{requestId}` and returns `{allowed, busy}`. The desktop polls the gate
+from acceptance (including during the download) and calls it again before
+handing over to the installer.
+
+- `allowed` is true only for the most recently accepted request. For a paired
+  node's request, that node must still be paired and the permission on; a setting
+  that can't be read counts as off. This computer's own request needs neither.
+  A broker restart forgets the request, so it is no longer allowed.
+- `busy` reports work a restart would interrupt: jobs this node runs or sent
+  elsewhere; engine setting changes; load option changes; engine and tool
+  installs, engine uninstalls, model downloads and model deletes on this node;
+  engine and tool installs, model downloads and model deletes sent to a paired
+  node; and interruptible HTTP requests (including streams and upgrades) on
+  the plaintext and cluster entrances of all four proxies. The broker asks the
+  workers concurrently before checking permission. A stopped or missing proxy
+  counts as idle; a running proxy or engine-manager that cannot confirm it is
+  idle counts as busy. A missing engine-manager also counts as busy.
+
+#### `app:update-nodes`
+
+Takes `{nodes, version}` and starts an update run over those node IDs. It is
+answered with the run, before any node is asked. It is refused with `-32602` when
+the list is empty, repeats an ID, or names a node that is neither this computer
+nor a verified paired node, and with `-32000` while another run is unfinished.
+Only the broker's own client can call it, over stdio or the local `--ipc`
+endpoint. Peers can't. For ordering, lifetime and how a verified record
+completes a turn, see [Paired App Updates](../../docs/architecture.mdx#paired-app-updates).
+
+```json
+{"id":"0123456789abcdef0123456789abcdef","version":"1.5.0","nodes":[{"nodeId":"6f1c0d2e-1111-4222-8333-944455556666","name":"studio","state":"updating","reason":""},{"nodeId":"7a2d1e3f-1111-4222-8333-944455556666","name":"mini","state":"pending","reason":""}],"finished":false}
+```
+
+Nodes are updated one at a time, sorted by name, with this computer last. A
+node's `state` is `pending`, `asking`, `updating`, `updated`, `failed` or
+`not-started`. It is `updated` once its verified `app` record carries this
+request's ID with no step at the target version or newer, which says the update
+was confirmed, or it answers `already-current`. The run reads the record only
+for progress, never for routing or trust. A record without this request's
+ID, whatever its version or step, changes nothing. Any other end is `failed`; the
+run finishes there and the later nodes are `not-started`.
+
+A `failed` node's `reason` is one of:
+
+- the answer's reason, such as `disabled`, `not-latest` or `unavailable`;
+- `busy` or `stopped`, as the node's own failed update reports it, or empty;
+- `offline`: unreachable when its turn came, or after three unanswered requests;
+- `unpaired`: it is no longer paired;
+- `undone`: this request was reported as failed at the target version, or after
+  its record had shown that version;
+- `timed-out`: 10 minutes after the first observed `installing` step, 10 minutes
+  unreachable before that, or 75 minutes in all. The desktop reports `waiting`
+  through staging, so staging does not start the install clock.
+
+An unanswered request is sent again with the same request ID, three times in
+all, 5 seconds apart. A record that carries that request ID shows it was
+accepted.
+
+Nodes are updated one at a time within a run only. A `failed` or `timed-out`
+turn does not cancel an update the node has already accepted. If the client can
+no longer be written to, no further node is asked, and a run whose start can't
+be answered is not started.
+
+The run is held in memory only. It is not resumed after the broker stops, so the
+run that updates this computer ends when this computer restarts.
+
+#### `app:get-update-run`
+
+Returns `{"run": <run>}`: the current or last finished run, or `null` if this
+broker has not started one.
 
 #### `broker:resync`
 
@@ -592,7 +720,7 @@ Field-by-field:
 | `models` | string[] | the node's available model names, enriched by the daemon from the node's engine-manager `em` endpoint (`GET /v1/models`). Omitted when the node advertises no engine-manager or no engine is running. |
 | `modelsByEngine` | object | the same models attributed to the engine that serves each (keyed by engine name, e.g. `ollama` / `lmstudio`). Additive alongside the flat `models` union. A present engine key with `[]` means its inventory was successfully queried and is empty; a missing key means it was not running/queryable. Omitted when no engine inventory was successfully reported. |
 | `loadedByEngine` | object | the models currently **loaded in memory** for each engine (normally a subset of `modelsByEngine`), keyed by engine name. Enriched from the peer's `loadedByEngine`. An engine key with an empty list means "running, nothing loaded"; a missing key means loaded state wasn't reported. Omitted when no engine reports loaded state. |
-| `app` | object (optional) | Display-only `{ version, latestVersion?, updateStep? }` from the current verified source for this row (scanner or manual probe). An invalid, missing, or withdrawn record is omitted. The broker rechecks the selected source's proof for every get and notification; it never substitutes the other source's record. Preview rows and this broker's own UUID omit it. App-only changes reach subscribed clients without updating worker routes, scheduler inventory or telemetry. The usual proof recovery checks still run. |
+| `app` | object (optional) | For display and update progress, never routing or trust; a `requestId` without `updateStep` means that request's update was confirmed. `{ version, latestVersion?, updateStep?, remoteUpdates?, requestId?, stepReason? }` from the current verified source for this row (scanner or manual probe). An invalid, missing, or withdrawn record is omitted. The broker rechecks the selected source's proof for every get and notification; it never substitutes the other source's record. Preview rows and this broker's own UUID omit it. App-only changes reach subscribed clients without updating worker routes, scheduler inventory or telemetry. The usual proof recovery checks still run. |
 | `appUnreported` | boolean (optional) | Display-only; `true` when the selected source is a currently authorized, verified remote peer with no usable `app` record. Omitted on all other rows, including when proof is no longer current and while a manual source whose entry has moved to another row is being retired. Only the desktop-facing get and notification project it; it is never sent to the relay, scheduler, or proxies. |
 | `engineNative` | object | the engine's **own** report of itself, enriched by the daemon from the node's engine-manager (`GET /v1/engine-stats`): `{ engine, supported, totals, rates, models, error?, observedAt? }`. `totals` holds the engine's cumulative counters and `rates` its **speeds** (average prefill and generation throughput) — there are no phase durations, because the engine's stats endpoint reports none. These are the engine's counters, which include traffic PAIR did not route, so a client must show them separately from PAIR's own numbers and never add the two together. `observedAt` is when the reading was taken (milliseconds since the epoch), and it advances on every sweep: a client computes staleness as `now - observedAt`, which is what tells a live but idle engine apart from one that stopped answering. Omitted when the node never produced a view: its engine publishes no admin API, or it could not be reached. A node whose fetch fails keeps the view it had. |
 
@@ -900,7 +1028,9 @@ and failed reads deny the non-loopback override.
 
 #### `settings/<method>` (generic relay)
 
-Any `settings/*` request is forwarded to `nvpair-node-settings` and its response relayed back: `settings/get-force-ports`, `settings/set-force-ports`, `settings/get-cluster-id`, `settings/set-cluster-id`, `settings/get-cluster-auto-sync`, `settings/set-cluster-auto-sync`, `settings/get-cluster-friendly-name`, `settings/set-cluster-friendly-name`, `settings/get-telemetry-config`, `settings/set-telemetry-config`. Error `-32000 "node-settings not available"` when no settings worker is supervised.
+Any `settings/*` request is forwarded to `nvpair-node-settings` and its response relayed back: `settings/get-force-ports`, `settings/set-force-ports`, `settings/get-cluster-id`, `settings/set-cluster-id`, `settings/get-cluster-auto-sync`, `settings/set-cluster-auto-sync`, `settings/get-cluster-friendly-name`, `settings/set-cluster-friendly-name`, `settings/get-telemetry-config`, `settings/set-telemetry-config`, `settings/get-remote-app-updates`, `settings/set-remote-app-updates`. Error `-32000 "node-settings not available"` when no settings worker is supervised.
+
+The remote-app-updates pair takes and returns `{"value": bool}` (the setter answers `{"ok": true}`). It is the permission for paired nodes to update PAIR on this computer, off by default. Only this computer's broker client can change it; no network endpoint forwards it. A setting that can't be read, including this request failing, counts as off. When the set fails, only `-32603` means the old value was kept; after any other failure (the relay gives up after 5 s with `-32000`, but the save may still finish) read the value again.
 
 #### `telemetry/get-status`
 

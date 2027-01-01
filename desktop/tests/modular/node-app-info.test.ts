@@ -61,6 +61,18 @@ it('projects a verified report to NodeItem and preserves it through a proxy over
     expect(state.getNodesInitial().nodes.peer).toMatchObject({ port: 11434, app })
 })
 
+it('keeps the remote update fields of a verified report', () => {
+    const report = {
+        version: '1.4.0',
+        updateStep: 'failed',
+        remoteUpdates: true,
+        requestId: '0123456789abcdef'.repeat(2),
+        stepReason: 'busy'
+    }
+    snapshot({ ...peer, app: report })
+    expect(state.getNodesInitial().nodes.peer.app).toEqual(report)
+})
+
 it.each<JsonValue>([
     null,
     [],
@@ -73,7 +85,11 @@ it.each<JsonValue>([
     { version: '1.4.0', latestVersion: '2.0.0-preview' },
     { version: '1.4.0', latestVersion: false },
     { version: '1.4.0', updateStep: null },
-    { version: '1.4.0', updateStep: 'checking' }
+    { version: '1.4.0', updateStep: 'checking' },
+    { version: '1.4.0', remoteUpdates: 'yes' },
+    { version: '1.4.0', requestId: 'short' },
+    { version: '1.4.0', updateStep: 'failed', stepReason: 'bored' },
+    { version: '1.4.0', updateStep: 'installing', stepReason: 'busy' }
 ])('drops malformed report %j without dropping the node', invalid => {
     snapshot({ ...peer, app: invalid })
     expect(state.getNodesInitial().nodes.peer).toMatchObject({ name: 'peer-computer' })

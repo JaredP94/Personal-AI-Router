@@ -276,6 +276,100 @@ func TestEngineAllowLANBindRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRemoteAppUpdatesDefaultsOff(t *testing.T) {
+	const get, set = "settings/get-remote-app-updates", "settings/set-remote-app-updates"
+	read := func(t *testing.T, m *Manager, rw *captureRW, want bool) {
+		t.Helper()
+		got := callAndDecode[map[string]bool](t, m, rw, 1, get, nil)
+		if value, ok := got["value"]; !ok || value != want {
+			t.Fatalf("%s = %v, want value %v", get, got, want)
+		}
+	}
+	reload := func(t *testing.T, path string) (*Manager, *captureRW) {
+		t.Helper()
+		rw := newCaptureRW()
+		m, err := NewManager(NewCodec(rw), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m, rw
+	}
+
+	m, rw, path := newTestManager(t)
+	read(t, m, rw, false)
+
+	older := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(older, []byte(`{"schema_version":2,"force_ports":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	olderManager, olderRW := reload(t, older)
+	read(t, olderManager, olderRW, false)
+
+	_ = callAndDecode[map[string]bool](t, m, rw, 2, set, map[string]bool{"value": true})
+	read(t, m, rw, true)
+	reloaded, reloadedRW := reload(t, path)
+	read(t, reloaded, reloadedRW, true)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"remote_app_updates": true`) {
+		t.Fatalf("saved file lacks remote_app_updates: %s", data)
+	}
+
+	for _, content := range []string{
+		`{"schema_version":2,"remote_app_updates":null}`,
+		`{"schema_version":2,"remote_app_updates":"true"}`,
+		`{"schema_version":2,"remote_app_updates":true`,
+	} {
+		file := filepath.Join(t.TempDir(), "settings.json")
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		damaged, damagedRW := reload(t, file)
+		read(t, damaged, damagedRW, false)
+	}
+
+	// Saving another setting must keep the permission. Each value has to change:
+	// an equal telemetry config is not written at all.
+	_ = callAndDecode[map[string]bool](t, m, rw, 2, "settings/set-force-ports", map[string]bool{"value": false})
+	reloaded, reloadedRW = reload(t, path)
+	read(t, reloaded, reloadedRW, true)
+	if got := callAndDecode[map[string]bool](t, reloaded, reloadedRW, 2, "settings/get-force-ports", nil); got["value"] {
+		t.Fatal("force-ports was not saved")
+	}
+	config := callAndDecode[TelemetryConfig](t, m, rw, 2, "settings/get-telemetry-config", nil)
+	config.CollectorPort = config.CollectorPort%65535 + 1
+	saved := callAndDecode[TelemetryConfig](t, m, rw, 2, "settings/set-telemetry-config", config)
+	reloaded, reloadedRW = reload(t, path)
+	read(t, reloaded, reloadedRW, true)
+	if got := callAndDecode[TelemetryConfig](t, reloaded, reloadedRW, 2, "settings/get-telemetry-config", nil); got != saved ||
+		got.CollectorPort != config.CollectorPort || got.Revision <= config.Revision {
+		t.Fatalf("telemetry after reload %+v, saved %+v", got, saved)
+	}
+
+	for _, raw := range []string{`{}`, `{"value":null}`, `{"value":"false"}`, `{"value":0}`, `false`} {
+		callExpectError(t, m, rw, 3, set, json.RawMessage(raw), -32602)
+	}
+	callExpectError(t, m, rw, 3, set, nil, -32602)
+	read(t, m, rw, true)
+
+	if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	callExpectError(t, m, rw, 4, set, json.RawMessage(`{"value":false}`), -32603)
+	read(t, m, rw, true)
+	reloaded, reloadedRW = reload(t, path)
+	read(t, reloaded, reloadedRW, true)
+	if err := os.Remove(path + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	_ = callAndDecode[map[string]bool](t, m, rw, 5, set, map[string]bool{"value": false})
+	read(t, m, rw, false)
+	reloaded, reloadedRW = reload(t, path)
+	read(t, reloaded, reloadedRW, false)
+}
+
 // TestClusterIDRoundTrip locks down the basic get/set contract for
 // the cluster identifier. Empty is the default; the round-trip is
 // byte-for-byte (no normalization, no trimming) so a future

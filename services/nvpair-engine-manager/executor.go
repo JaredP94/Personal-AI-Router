@@ -162,12 +162,15 @@ type Executor struct {
 	loadProfilesMu sync.Mutex // disk state only; never held across engine calls or notifications
 	settingsHub    settings.Hub
 	settingsParent func(context.Context, string, settings.Request, string) (json.RawMessage, error)
-	reg            *Registry
-	tools          toolEnv
-	toolInstallMu  sync.Mutex // serialize tool installs and recheck detection after waiting
-	reporter       *Reporter
-	emit           func(method string, params any)
-	client         *http.Client
+	// appUpdateParent asks the broker whether to accept a peer's app update request.
+	appUpdateParent func(ctx context.Context, requestID, version, caller string) (json.RawMessage, error)
+	activity        atomic.Int32 // installs, uninstalls, downloads and deletes in progress
+	reg             *Registry
+	tools           toolEnv
+	toolInstallMu   sync.Mutex // serialize tool installs and recheck detection after waiting
+	reporter        *Reporter
+	emit            func(method string, params any)
+	client          *http.Client
 	// actionClients caches one client per non-default response-header
 	// timeout an action declares in timeout_s, so a manifest value is
 	// honored without building a client per call.
@@ -452,4 +455,11 @@ func (e *Executor) actionClient(timeoutS int) *http.Client {
 	c := newEngineHTTPClient(d)
 	e.actionClients[d] = c
 	return c
+}
+
+// working counts one piece of work toward engine:get-activity until the
+// returned function is called.
+func (e *Executor) working() func() {
+	e.activity.Add(1)
+	return func() { e.activity.Add(-1) }
 }

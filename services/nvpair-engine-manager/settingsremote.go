@@ -43,24 +43,8 @@ func (s *controlServer) settingsRoutes(mux *http.ServeMux) {
 			}
 			// A peer can only address this target node, never forward another hop.
 			p.NodeID = ""
-			ctx, cancel := context.WithCancel(r.Context())
+			ctx, cancel := s.whilePinned(r)
 			defer cancel()
-			go func() {
-				ticker := time.NewTicker(time.Second)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-ticker.C:
-						s.mesh.Refresh()
-						if _, ok := s.mesh.VerifyClientPin(r); !ok {
-							cancel()
-							return
-						}
-					}
-				}
-			}()
 			var result json.RawMessage
 			var err error
 			if strings.HasSuffix(method, "-load-profile") {
@@ -81,6 +65,28 @@ func (s *controlServer) settingsRoutes(mux *http.ServeMux) {
 		}))
 	}
 	mux.HandleFunc(settingsPath+"events", s.requirePin(s.streamSettings))
+}
+
+// whilePinned is the request's context, cancelled once the caller is unpaired.
+func (s *controlServer) whilePinned(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(r.Context())
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.mesh.Refresh()
+				if _, ok := s.mesh.VerifyClientPin(r); !ok {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, cancel
 }
 
 func (s *controlServer) streamSettings(w http.ResponseWriter, r *http.Request) {
@@ -196,6 +202,10 @@ func (m *Manager) remoteSettings(ctx context.Context, msg *Message) {
 	if !m.parse(msg, &p) {
 		return
 	}
+	method := strings.TrimSuffix(strings.TrimPrefix(msg.Method, "engine:remote-"), "-settings")
+	if method == "apply" || method == "apply-load-profile" {
+		defer m.exec.working()()
+	}
 	peer, ok := m.peers.lookup(p.NodeID)
 	if !ok || !peer.verified || m.mesh == nil {
 		m.respondOrErr(msg, nil, fmt.Errorf("settings unavailable: device is offline or does not support settings"))
@@ -206,7 +216,6 @@ func (m *Manager) remoteSettings(ctx context.Context, msg *Message) {
 		m.respondOrErr(msg, nil, err)
 		return
 	}
-	method := strings.TrimSuffix(strings.TrimPrefix(msg.Method, "engine:remote-"), "-settings")
 	p.NodeID = ""
 	// Bound the whole call by the peer's relay budget, which its own broker
 	// and relay already stay within.

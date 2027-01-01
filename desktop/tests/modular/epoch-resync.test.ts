@@ -50,6 +50,7 @@ const EXPECTED_RESYNC_CALLS = [
     'engine:get-installed',
     'errors:get-initial',
     'workers:get-status',
+    'app:get-update-run',
     'workloads:get-initial',
     'proxy:get-status',
     'lmstudio-proxy:get-status',

@@ -268,6 +268,7 @@ func (e *Executor) saveLoadProfiles(ctx context.Context, state loadProfileFile) 
 	return nil
 }
 func (e *Executor) ApplyLoadProfile(ctx context.Context, p settings.Request) (settings.LoadProfileSnapshot, error) {
+	defer e.working()()
 	if err := checkLoadProfileRequest(p); err != nil {
 		return settings.LoadProfileSnapshot{}, err
 	}

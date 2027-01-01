@@ -1348,6 +1348,11 @@ const EMPTY_SERVICE_BRIDGE_HANDLERS: BridgeHandlerMap = {
         connected: getModularSupervisor().ready,
         selfId: await handleGetSelfId()
     }),
+    'app:get-update-run': () => getModularSupervisor().updateRunView(),
+    'app:update-nodes': payload =>
+        payload && Array.isArray(payload.nodes) && typeof payload.version === 'string'
+            ? getModularSupervisor().startUpdateRun(payload.nodes, payload.version)
+            : false,
 
     'metrics:get-routing': () => getModularBridgeState().getRoutingMetrics(),
     'metrics:get-node-metrics': () => handleNodeMetricsGet(),

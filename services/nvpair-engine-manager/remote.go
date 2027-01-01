@@ -65,6 +65,11 @@ func (m *Manager) runRemote(ctx context.Context, msg *Message) {
 	if !m.parse(msg, &p) {
 		return
 	}
+	switch msg.Method {
+	case "engine:remote-install", "engine:remote-install-tool", "engine:remote-pull-model", "engine:remote-delete-model":
+		defer m.exec.working()()
+	}
+
 	if p.Engine == "lmstudio" && (msg.Method == "engine:remote-load-model" || msg.Method == "engine:remote-unload-model" || msg.Method == "engine:remote-delete-model") {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, settings.LMStudioModelRemoteBudget)

@@ -5,17 +5,19 @@ SPDX-License-Identifier: Apache-2.0
 
 # nvpair-node-settings
 
-> **Status: cluster/port scaffolding.** This subprocess persists four
+> **Status: cluster/port scaffolding.** This subprocess persists six
 > non-telemetry settings (`force_ports`, `cluster_auto_sync`, `cluster_id`,
-> `cluster_friendly_name`) plus revisioned telemetry configuration. It pushes
-> cluster identity / auto-sync and telemetry change notifications to its peer. The **names** of the settings
-> reflect a later reshape of the design (auto-join-invites and the
+> `cluster_friendly_name`, `engine_allow_lan_bind`, `remote_app_updates`) plus
+> revisioned telemetry configuration. It pushes cluster identity / auto-sync and
+> telemetry change notifications to its peer. The **names** of the first four
+> settings reflect a later reshape of the design (auto-join-invites and the
 > opaque cluster-secret were dropped; a stable cluster identifier and
 > a display label took their place). How — and whether — each
-> remaining setting gets used end-to-end depends on a node-joining +
-> clustering model that is still being defined. Some of these settings
-> may not survive that review. The shape below is in place so consumers
-> can be wired up now; semantics will follow.
+> of those four gets used end-to-end depends on a node-joining +
+> clustering model that is still being defined. Some of them
+> may not survive that review. The two permissions, `engine_allow_lan_bind` and
+> `remote_app_updates`, have a defined use; see their sections below. The shape
+> below is in place so consumers can be wired up now; semantics will follow.
 >
 > Concrete uncertainties as of writing:
 >
@@ -83,6 +85,7 @@ Bidirectional newline-delimited JSON-RPC 2.0. Stdio by default; `--ipc <path>` s
   "cluster_auto_sync":                 false,
   "cluster_id":                        "",
   "cluster_friendly_name":             "",
+  "remote_app_updates":                false,
   "telemetry_revision":                1,
   "telemetry_enabled":                 false,
   "telemetry_collector_port":          4317,
@@ -97,6 +100,7 @@ The stored fields:
 - `cluster_auto_sync` (bool) — when true, this node accepts automatic syncs of cluster-managed state from peers.
 - `cluster_id` (string) — opaque, stable identifier for the cluster this node belongs to. Empty means "not in a cluster". The wire format is byte-for-byte (no normalization, no trimming) so a future migration of the id format doesn't have to coordinate with the datastore.
 - `cluster_friendly_name` (string) — human-presentable label for the cluster (e.g. "Lab 3 desks"). Display only — anything operational keys off `cluster_id`.
+- `remote_app_updates` (bool) — lets paired nodes update PAIR on this computer. Defaults to false, including for files without the field. See [Remote PAIR updates](#remote-pair-updates).
 - `schema_version` (int) — current on-disk schema version, 2.
 - `telemetry_revision` (uint64) — starts at 1 and increases once per changed telemetry configuration.
 - `telemetry_enabled` (bool) — enables local OpenTelemetry tracing when applied by the broker. Defaults to false.
@@ -219,6 +223,23 @@ string — the same shape the other non-telemetry getters use
 non-empty is the verbatim id. Live cluster-membership changes
 come from `connection/cluster-identity` push notifications, not
 from polling this getter.
+
+### Remote PAIR updates
+
+`settings/get-remote-app-updates` returns `{"value": false}` by default.
+`settings/set-remote-app-updates {"value": true|false}` persists
+`remote_app_updates` and returns `{"ok": true}` only after a successful save; a
+failed save returns `-32603` and keeps the previous value. It emits no
+notification. Only the local broker client can reach these methods; no network
+endpoint forwards them.
+
+A missing or corrupt settings file reads as `false`. A file that exists but
+cannot be read stops the service from starting, so the get fails. Callers must
+treat that failure as off. The value is part of the settings restored by the
+[macOS update installer](../../docs/architecture.mdx#safe-app-install-on-macos).
+Each worker saves its own in-memory settings snapshot, so two instances using
+the same file can overwrite changes; see the
+[paired update limits](../../docs/known-issues.mdx#paired-mac-update-limits).
 
 ### Removed methods
 

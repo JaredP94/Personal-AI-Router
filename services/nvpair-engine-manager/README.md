@@ -385,6 +385,8 @@ Requests (caller → service):
 | `engine:remote-pull-model` | `{ node, engine, model?, params?, opId? }` | `{ opId, result }` after a successful remote pull (live progress via `engine:remote-progress`); engine-level failures, including HTTP 200 streams containing `error`, return a JSON-RPC error |
 | `engine:remote-start` | `{ node, engine, port? }` | `EngineStatus` from the remote node (always loopback `127.0.0.1`; no per-call bind override on the remote path) |
 | `engine:remote-stop` | `{ node, engine }` | `EngineStatus` from the remote node |
+| `engine:get-activity` | — | `{ busy }`: an install, uninstall, tool install, model download or model delete is running here, whether this app or a paired node asked for it |
+| `engine:remote-update-app` | `{ node, requestId, version }` | `{ accepted, reason? }` from the node; see [App update requests](#app-update-requests) |
 | `shutdown` | — | `null` |
 | `log/set-level` | `{ level }` | `{ level }` |
 
@@ -919,6 +921,7 @@ Endpoints (all under `/v1`):
 | `POST /v1/models/cancel-pull` | JSON | `{ engine, model, opId }` → `{ accepted: bool }`, without waiting for transfer stop |
 | `POST /v1/engines/start` | JSON | remote start → `EngineStatus` |
 | `POST /v1/engines/stop` | JSON | remote stop → `EngineStatus` |
+| `POST /v1/app-update` | JSON | `{ requestId, version }` → `{ accepted, reason? }` |
 
 The streaming routes emit zero or more `{"type":"progress",...}` frames followed
 by exactly one terminal `{"type":"result",...}` or `{"type":"error",...}` frame.
@@ -942,6 +945,44 @@ relays engine-manager's `discovery:subscribe{services:[ec]}` into the relay
 directory so the peer directory stays current. It does **not** restart
 engine-manager on `cluster:identity-changed` — the surface follows membership on
 its own.
+
+### App update requests
+
+`POST /v1/app-update` asks a paired node to update the app there. It takes
+exactly `requestId` (32 lowercase hex characters) and `version` (`X.Y.Z`), at
+most 4 KiB, each key once, and nothing that says where to download from. The
+caller is named only by its pinned certificate. A bad body is `400` and another
+method `405`. A caller that is no longer pinned when the node has decided gets
+`403`.
+
+engine-manager puts the question to its broker (`engine:settings-request` with
+method `update-app`) and waits at most 25 s; the broker waits 20 s for the app.
+No endpoint installs an app in engine-manager. See the
+[broker update protocol](../nvpair-ui-broker/README.md#appupdate-requested).
+The answer is `{ "accepted": true }` or `{ "accepted": false, "reason" }`, where
+`reason` is `disabled`, `already-current`, `not-latest`, `undone-before`,
+`updating`, `unsupported`, `check-failed` or `unavailable`. A node that has no
+current membership for the caller, though it still pins it, answers `disabled`
+whatever was decided. `503` means there is no answer yet: the broker was lost or
+too slow, or 4 update requests are already waiting. Ask again with the same
+`requestId`. Waiting update requests don't count against the limit on ordinary
+settings requests.
+
+`engine:remote-update-app` sends that request to a verified pinned peer and opens
+no connection to any other. It follows no redirect, takes at most 35 s including
+finding the peer (30 s without response headers) and accepts responses of at
+most 4 KiB, reading one extra byte to detect overflow. A peer
+without the route (`404`) is `unsupported`. Other failures are JSON-RPC errors,
+not answers, with one of these messages: `update unavailable: device is offline
+or not paired`, or `update request failed:` followed by `no answer from the
+device`, `the device is busy, try again` or `unexpected response`.
+
+`engine:get-activity` reports `busy` while engine-manager installs or uninstalls
+an engine, installs a tool, downloads or deletes a model, or saves load options,
+for itself or for a peer, and while an engine or tool install, model download or
+delete, or engine settings or load options change that it sent to a peer is
+outstanding. It does not count engine settings changes applied on this node; the
+broker counts those in `app:get-update-gate`.
 
 ## Model download cancellation
 

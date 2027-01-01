@@ -8,6 +8,8 @@ import path from 'path'
 import { app } from 'electron'
 import type { JsonValue } from '@/electron/service-bridge/json-rpc-subprocess'
 import { systemErrorCode } from '@/electron/updater/system-error-code'
+import { APP_EXECUTABLE_NAME } from '@/shared/constants/app'
+import { isRequestId } from '@/shared/utils/app-version-state'
 
 export const INSTALLED_APP = '/Applications/PAIR.app'
 const STEPS = [
@@ -107,6 +109,13 @@ export function spawnUpdateHelper(dataDir: string, command: 'run' | 'resume'): C
     })
 }
 export const macUpdateEnabled = (): boolean => process.platform === 'darwin' && app.isPackaged
+/** Only the packaged Apple Silicon app can ask other computers to update. */
+export const canStartRemoteUpdates = (): boolean => macUpdateEnabled() && process.arch === 'arm64'
+/** Only the installed Apple Silicon app can take a paired node's update request. */
+export const canAcceptRemoteUpdates = (): boolean =>
+    macUpdateEnabled() &&
+    process.arch === 'arm64' &&
+    process.execPath === `${INSTALLED_APP}/Contents/MacOS/${APP_EXECUTABLE_NAME}`
 export const updateEnded = (record: MacUpdateRecord): boolean => ENDINGS.includes(record.step)
 export const updateConfirmable = (record: MacUpdateRecord): boolean =>
     record.step === 'opening' || record.step === 'confirming'
@@ -331,4 +340,57 @@ export function copyUpdateHelper(dataDir: string, installedApp: string): void {
     const source = path.join(installedApp, 'Contents/Resources/cli-bin/nvpair-app-updater')
     // Write new bytes: don't inherit quarantine attributes or truncate an executing inode.
     putFile(dataDir, 'helper', fs.readFileSync(source), 0o700)
+}
+
+/** Who asked for the update record with the same `id`. */
+export interface UpdateRequest {
+    id: string
+    requestId: string
+    /** Empty for this computer's own request. */
+    requestedBy: string
+}
+
+/** A paired node chose this text: strip control characters and cap its length. */
+export function cleanRequesterName(name: string): string {
+    return Array.from(name.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, ''))
+        .slice(0, 64)
+        .join('')
+        .trim()
+}
+
+export function writeUpdateRequest(dataDir: string, request: UpdateRequest): void {
+    putFile(dataDir, 'request.json', JSON.stringify(request), 0o600)
+}
+/** The request behind update record `id`; missing, malformed and unreadable are ignored in recovery. */
+export function readUpdateRequest(dataDir: string, id: string): UpdateRequest | null {
+    try {
+        return snapshotUpdateRequest(dataDir, id)
+    } catch {
+        return null
+    }
+}
+
+/** Before overwriting the request, distinguish an unreadable file from absent provenance. */
+export function snapshotUpdateRequest(dataDir: string, id?: string): UpdateRequest | null {
+    const value = readJson(dataDir, 'request.json')?.value
+    if (!id || !value || typeof value !== 'object' || Array.isArray(value)) return null
+    const { requestId, requestedBy } = value
+    if (
+        Object.keys(value).length !== 3 ||
+        value.id !== id ||
+        typeof requestId !== 'string' ||
+        !isRequestId(requestId) ||
+        typeof requestedBy !== 'string' ||
+        cleanRequesterName(requestedBy) !== requestedBy
+    )
+        return null
+    return { id, requestId, requestedBy }
+}
+
+export function removeUpdateRequest(dataDir: string): void {
+    try {
+        fs.rmSync(path.join(updateDir(dataDir), 'request.json'), { force: true })
+    } catch {
+        // A leftover is ignored: its id matches no later record.
+    }
 }

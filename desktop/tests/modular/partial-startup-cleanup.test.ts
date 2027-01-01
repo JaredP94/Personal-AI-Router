@@ -73,12 +73,11 @@ const originalElectronOwnedDefinitions = supervisor['electronOwnedDefinitions']
 
 /**
  * One Electron-owned child as start() sees it: the instance the supervisor
- * constructed, plus the shutdown graces it was asked for. An empty `graces` means
- * nothing ever asked that instance to stop.
+ * constructed, plus the number of times it was asked to stop.
  */
 interface SpawnRecord {
     child: JsonRpcSubprocess
-    graces: (number | undefined)[]
+    stops: number
     pending: Promise<void>
     release: () => void
 }
@@ -114,9 +113,9 @@ function mockProcessLaunch(): void {
         const pending = new Promise<void>(resolve => {
             release = resolve
         })
-        const record: SpawnRecord = { child: this, graces: [], pending, release }
-        this.stop = async (graceMs?: number): Promise<void> => {
-            record.graces.push(graceMs)
+        const record: SpawnRecord = { child: this, stops: 0, pending, release }
+        this.stop = async (): Promise<void> => {
+            record.stops++
             if (holdTeardown) await pending
         }
         spawned.push(record)
@@ -198,11 +197,15 @@ describe('partial start cleanup', () => {
         await expect(initializeConnector()).rejects.toThrow('spawn failed for scanner')
         await flush()
 
-        // The attempt really got past the broker before it failed.
-        expect(spawned.map(record => record.child.name)).toEqual(['broker', 'scanner'])
-        // Reverse spawn order, broker on its long engine-shutdown grace, every
-        // instance the failed attempt created.
-        expect(spawned.map(record => record.graces)).toEqual([[15_000], [undefined]])
+        // The attempt got past the broker, and only the broker gets the longer drain grace.
+        expect(
+            spawned.map(({ child }) => ({ name: child.name, graceMs: child['stopGraceMs'] }))
+        ).toEqual([
+            { name: 'broker', graceMs: 15_000 },
+            { name: 'scanner', graceMs: 5_000 }
+        ])
+        // Every instance the failed attempt created is asked to stop.
+        expect(spawned.map(record => record.stops)).toEqual([1, 1])
         expect(supervisor['processes'].size).toBe(0)
         expect(supervisor.hasProcess('broker')).toBe(false)
         expect(supervisor.hasProcess('scanner')).toBe(false)
@@ -259,8 +262,13 @@ describe('partial start cleanup', () => {
         await expect(initializeConnector()).rejects.toThrow('spawn failed for scanner')
         const firstAttempt = spawned.slice()
 
-        // A new attempt starts while the first one's teardown is still parked on
-        // the broker's shutdown grace.
+        // With both stops held, teardown must have reached only the scanner.
+        expect(firstAttempt.map(({ child, stops }) => ({ name: child.name, stops }))).toEqual([
+            { name: 'broker', stops: 0 },
+            { name: 'scanner', stops: 1 }
+        ])
+
+        // A new attempt starts while the first one's teardown is still parked on the scanner.
         failSpawnName = null
         const starting = initializeConnector()
         const newBroker = supervisor['processes'].get('broker')
@@ -278,9 +286,9 @@ describe('partial start cleanup', () => {
         releaseTeardowns()
         await flush()
 
-        expect(firstAttempt.map(record => record.graces)).toEqual([[15_000], [undefined]])
-        expect(spawned[2]?.graces).toEqual([])
-        expect(spawned[3]?.graces).toEqual([])
+        expect(firstAttempt.map(record => record.stops)).toEqual([1, 1])
+        expect(spawned[2]?.stops).toBe(0)
+        expect(spawned[3]?.stops).toBe(0)
         expect(supervisor['processes'].get('broker')).toBe(newBroker)
         expect(supervisor['processes'].get('scanner')).toBe(newWorker)
         expect(mocks.notifyBrokerStartupFailure).toHaveBeenCalledTimes(1)
@@ -300,7 +308,7 @@ describe('partial start cleanup', () => {
         await expect(initializeConnector()).rejects.toThrow('node info poller refused to start')
         await flush()
 
-        expect(spawned.map(record => record.graces)).toEqual([[15_000], [undefined]])
+        expect(spawned.map(record => record.stops)).toEqual([1, 1])
         expect(supervisor['processes'].size).toBe(0)
         expect(supervisor.ready).toBe(false)
         expect(mocks.notifyBrokerStartupFailure).toHaveBeenCalledTimes(1)
@@ -315,7 +323,7 @@ describe('partial start cleanup', () => {
 
         expect(getConnectorStatus()).toBe('connected')
         expect(didWeSpawnCli()).toBe(true)
-        expect(spawned.map(record => record.graces)).toEqual([[], []])
+        expect(spawned.map(record => record.stops)).toEqual([0, 0])
         expect(supervisor.hasProcess('broker')).toBe(true)
         expect(supervisor.ready).toBe(true)
         expect(mocks.notifyBrokerStartupFailure).not.toHaveBeenCalled()

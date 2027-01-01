@@ -123,6 +123,7 @@ func NewManager(codec *Codec, exec *Executor, mesh *clustertrust.Mesh) *Manager 
 	}
 	if exec != nil {
 		exec.settingsParent = m.settingsRelay.call
+		exec.appUpdateParent = m.settingsRelay.updateApp
 	}
 	return m
 }
@@ -389,6 +390,12 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 
 	case "engine:action":
 		go m.runAction(ctx, msg)
+
+	case "engine:get-activity":
+		m.codec.Respond(msg.ID, map[string]bool{"busy": m.exec.activity.Load() > 0})
+
+	case "engine:remote-update-app":
+		go m.remoteUpdateApp(ctx, msg)
 
 	case "engine:remote-get-installed", "engine:remote-install", "engine:remote-install-tool", "engine:remote-pull-model",
 		"engine:remote-load-model", "engine:remote-unload-model", "engine:remote-delete-model",

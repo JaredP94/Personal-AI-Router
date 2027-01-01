@@ -26,6 +26,9 @@ func (e *Executor) Action(ctx context.Context, engine, action string, params jso
 	if !residencyNeutralActions[action] {
 		defer e.inventory.invalidate()
 	}
+	if action == "delete_model" {
+		defer e.working()()
+	}
 	st, err := e.state(engine)
 	if err != nil {
 		return nil, err

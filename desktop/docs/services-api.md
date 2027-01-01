@@ -18,16 +18,19 @@
 ### Requests the backend handles but the bridge never calls (unused capability)
 - ⚠️ llamacpp-proxy → node/selected
 - ⚠️ llamacpp-proxy → node/set-local-backend
+- ⚠️ llamacpp-proxy → proxy/get-activity
 - ⚠️ llamacpp-proxy → telemetry/configure
 - ⚠️ llamacpp-proxy → telemetry/status
 - ⚠️ lmstudio-proxy → node/selected
 - ⚠️ lmstudio-proxy → node/set-local-backend
+- ⚠️ lmstudio-proxy → proxy/get-activity
 - ⚠️ lmstudio-proxy → telemetry/configure
 - ⚠️ lmstudio-proxy → telemetry/status
 - ⚠️ nvpair-engine-manager → engine:configure-launch
 - ⚠️ nvpair-engine-manager → engine:configured-ports
 - ⚠️ nvpair-engine-manager → engine:describe
 - ⚠️ nvpair-engine-manager → engine:errors
+- ⚠️ nvpair-engine-manager → engine:get-activity
 - ⚠️ nvpair-engine-manager → engine:get-launch
 - ⚠️ nvpair-engine-manager → engine:logs
 - ⚠️ nvpair-engine-manager → engine:preview-launch
@@ -37,6 +40,7 @@
 - ⚠️ nvpair-engine-manager → engine:remote-get-settings
 - ⚠️ nvpair-engine-manager → engine:remote-preview-load-profile
 - ⚠️ nvpair-engine-manager → engine:remote-preview-settings
+- ⚠️ nvpair-engine-manager → engine:remote-update-app
 - ⚠️ nvpair-engine-manager → engine:restart
 - ⚠️ nvpair-engine-manager → engine:saved-port
 - ⚠️ nvpair-engine-manager → internal:cancel-set-port
@@ -63,10 +67,12 @@
 - ⚠️ nvpair-ui-broker → workloads:unsubscribe
 - ⚠️ ollama-proxy → node/selected
 - ⚠️ ollama-proxy → node/set-local-backend
+- ⚠️ ollama-proxy → proxy/get-activity
 - ⚠️ ollama-proxy → telemetry/configure
 - ⚠️ ollama-proxy → telemetry/status
 - ⚠️ omlx-proxy → node/selected
 - ⚠️ omlx-proxy → node/set-local-backend
+- ⚠️ omlx-proxy → proxy/get-activity
 - ⚠️ omlx-proxy → telemetry/configure
 - ⚠️ omlx-proxy → telemetry/status
 
@@ -95,6 +101,7 @@
 | `node/set-local-backend` | request (we call) | ⚠️ not called |
 | `node/set-priority` | request (we call) | ✅ yes |
 | `nodes/list` | request (we call) | ✅ yes |
+| `proxy/get-activity` | request (we call) | ⚠️ not called |
 | `telemetry/configure` | request (we call) | ⚠️ not called |
 | `telemetry/status` | request (we call) | ⚠️ not called |
 
@@ -123,6 +130,7 @@
 | `node/set-local-backend` | request (we call) | ⚠️ not called |
 | `node/set-priority` | request (we call) | ✅ yes |
 | `nodes/list` | request (we call) | ✅ yes |
+| `proxy/get-activity` | request (we call) | ⚠️ not called |
 | `telemetry/configure` | request (we call) | ⚠️ not called |
 | `telemetry/status` | request (we call) | ⚠️ not called |
 
@@ -180,6 +188,7 @@ _No JSON-RPC methods detected (HTTP-only binary, or source not present)._
 | `engine:configured-ports` | request (we call) | ⚠️ not called |
 | `engine:describe` | request (we call) | ⚠️ not called |
 | `engine:errors` | request (we call) | ⚠️ not called |
+| `engine:get-activity` | request (we call) | ⚠️ not called |
 | `engine:get-installed` | request (we call) | ✅ yes |
 | `engine:get-launch` | request (we call) | ⚠️ not called |
 | `engine:get-load-profile` | request (we call) | ✅ yes |
@@ -209,6 +218,7 @@ _No JSON-RPC methods detected (HTTP-only binary, or source not present)._
 | `engine:remote-start` | request (we call) | ✅ yes |
 | `engine:remote-stop` | request (we call) | ✅ yes |
 | `engine:remote-unload-model` | request (we call) | ✅ yes |
+| `engine:remote-update-app` | request (we call) | ⚠️ not called |
 | `engine:repair` | request (we call) | ✅ yes |
 | `engine:reset-intent` | request (we call) | ✅ yes |
 | `engine:restart` | request (we call) | ⚠️ not called |
@@ -294,12 +304,14 @@ _No JSON-RPC methods detected (HTTP-only binary, or source not present)._
 | `settings/get-cluster-id` | request (we call) | ✅ yes |
 | `settings/get-engine-allow-lan-bind` | request (we call) | ⚠️ not called |
 | `settings/get-force-ports` | request (we call) | ⚠️ not called |
+| `settings/get-remote-app-updates` | request (we call) | ✅ yes |
 | `settings/get-telemetry-config` | request (we call) | ⚠️ not called |
 | `settings/set-cluster-auto-sync` | request (we call) | ⚠️ not called |
 | `settings/set-cluster-friendly-name` | request (we call) | ✅ yes |
 | `settings/set-cluster-id` | request (we call) | ✅ yes |
 | `settings/set-engine-allow-lan-bind` | request (we call) | ⚠️ not called |
 | `settings/set-force-ports` | request (we call) | ⚠️ not called |
+| `settings/set-remote-app-updates` | request (we call) | ✅ yes |
 | `settings/set-telemetry-config` | request (we call) | ✅ yes |
 
 ## nvpair-tui
@@ -393,6 +405,8 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | Method | Direction | In bridge? |
 |---|---|---|
 | `app:ready` | notification (we consume) | ✅ yes |
+| `app:update-requested` | notification (we consume) | ✅ yes |
+| `app:update-run` | notification (we consume) | ✅ yes |
 | `broker:engine-updates-changed` | notification (we consume) | ✅ yes |
 | `broker:engine-updates-source` | notification (we consume) | ✅ yes |
 | `broker:epoch` | notification (we consume) | ✅ yes |
@@ -411,7 +425,11 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `workers:update` | notification (we consume) | ✅ yes |
 | `workloads:progress` | notification (we consume) | ✅ yes |
 | `workloads:upsert` | notification (we consume) | ✅ yes |
+| `app:get-update-gate` | request (we call) | ✅ yes |
+| `app:get-update-run` | request (we call) | ✅ yes |
 | `app:set-info` | request (we call) | ✅ yes |
+| `app:update-nodes` | request (we call) | ✅ yes |
+| `app:update-reply` | request (we call) | ✅ yes |
 | `broker:inspect-engine-updates` | request (we call) | ✅ yes |
 | `broker:resync` | request (we call) | ✅ yes |
 | `connection/cluster-auto-sync` | request (we call) | ➖ ignored |
@@ -505,6 +523,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `node/set-local-backend` | request (we call) | ⚠️ not called |
 | `node/set-priority` | request (we call) | ✅ yes |
 | `nodes/list` | request (we call) | ✅ yes |
+| `proxy/get-activity` | request (we call) | ⚠️ not called |
 | `telemetry/configure` | request (we call) | ⚠️ not called |
 | `telemetry/status` | request (we call) | ⚠️ not called |
 
@@ -533,6 +552,7 @@ Client surface: requests are sent to the broker; notifications are consumed from
 | `node/set-local-backend` | request (we call) | ⚠️ not called |
 | `node/set-priority` | request (we call) | ✅ yes |
 | `nodes/list` | request (we call) | ✅ yes |
+| `proxy/get-activity` | request (we call) | ⚠️ not called |
 | `telemetry/configure` | request (we call) | ⚠️ not called |
 | `telemetry/status` | request (we call) | ⚠️ not called |
 

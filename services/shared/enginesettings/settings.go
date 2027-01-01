@@ -4,7 +4,22 @@
 // Package enginesettings is the node-owned engine settings wire contract.
 package enginesettings
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
+
+// UpdateAppMethod is the relay method by which engine-manager asks the broker
+// whether this node accepts a paired node's app update request.
+const UpdateAppMethod = "update-app"
+
+const (
+	// AppUpdateReplyBudget is how long the broker waits for the desktop.
+	AppUpdateReplyBudget = 20 * time.Second
+	// AppUpdateRelayBudget bounds the whole question, past the reply budget so
+	// the broker's own answer still arrives.
+	AppUpdateRelayBudget = AppUpdateReplyBudget + 5*time.Second
+)
 
 // RestoreEnabled is the broker-internal startup gate. Exclusions apply only to
 // this restoration attempt and never overwrite the user's saved ON/OFF intent.
@@ -159,6 +174,7 @@ type Relay struct {
 	ID      string  `json:"id"`
 	Method  string  `json:"method"`
 	Caller  string  `json:"caller,omitempty"`
+	Version string  `json:"version,omitempty"` // UpdateAppMethod only
 	Request Request `json:"request"`
 	Failure string  `json:"failure,omitempty"`
 }

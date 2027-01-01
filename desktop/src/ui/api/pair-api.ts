@@ -11,6 +11,7 @@ import type {
 } from '@/shared/types/cluster'
 import type { NodeItem } from '@/shared/types/nodes'
 import type { ServiceError } from '@/shared/types/errors'
+import type { UpdateRunView } from '@/shared/types/update-run'
 import type { RoutingMetrics } from '@/shared/types/routing-metrics'
 import type {
     MacmonInstallOutcome,
@@ -131,6 +132,14 @@ export interface IErrorsApi {
     onUpdate(callback: (errors: ServiceError[]) => void): () => void
 }
 
+export interface IUpdatesApi {
+    /** The current run, and whether this computer can start one. */
+    getRun(): Promise<UpdateRunView>
+    /** Update these computers one at a time; false when the run was not accepted. */
+    start(nodes: string[], version: string): Promise<boolean>
+    onRun(callback: (view: UpdateRunView) => void): () => void
+}
+
 export interface IWorkersApi {
     /** Fetch the broker-reported lifecycle snapshot of every supervised worker. */
     getStatus(): Promise<WorkerStatus[]>
@@ -184,6 +193,7 @@ export interface IPairApi {
     workloads: IWorkloadsApi
     errors: IErrorsApi
     workers: IWorkersApi
+    updates: IUpdatesApi
     metrics: IMetricsApi
     telemetry: ITelemetryApi
 }
@@ -196,6 +206,11 @@ export function createPairApi(transport: ServiceTransport): IPairApi {
     return {
         app: {
             getInitial: () => transport.invoke('app:get-initial')
+        },
+        updates: {
+            getRun: () => transport.invoke('app:get-update-run'),
+            start: (nodes, version) => transport.invoke('app:update-nodes', { nodes, version }),
+            onRun: cb => transport.subscribePush('app:update-run', cb)
         },
         connection: {
             onStateRequestRefresh: cb => transport.subscribePush('state:request-refresh', cb),

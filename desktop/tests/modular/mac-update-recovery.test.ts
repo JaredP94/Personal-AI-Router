@@ -11,6 +11,12 @@ import {
     confirmUpdateWhenHealthy,
     reportUpdateOutcome
 } from '@/electron/updater/mac-recovery'
+import {
+    currentAppInfo,
+    reportInstallAttempt,
+    reportMacUpdateGaveUp,
+    reportRemoteAttempt
+} from '@/electron/updater/app-info'
 import { readUpdateRecord } from '@/electron/updater/mac-update-files'
 import { requiredWorkers, workersReady } from '@/electron/updater/mac-install'
 import type { WorkerStatus } from '@/shared/types/workers'
@@ -136,6 +142,26 @@ afterEach(() => {
 })
 
 describe.skipIf(platformDescriptor?.value === 'win32')('recovery startup', () => {
+    it.each([
+        { updateId: id, requestedBy: 'studio', named: true },
+        { updateId: id, requestedBy: '', named: false },
+        { updateId: other, requestedBy: 'studio', named: false }
+    ])(
+        'names who asked ($requestedBy, record $updateId) in the outcome',
+        ({ updateId, requestedBy, named }) => {
+            save('undone', 'interrupted')
+            fs.writeFileSync(
+                journal('request.json'),
+                JSON.stringify({ id: updateId, requestId: 'f'.repeat(32), requestedBy }),
+                { mode: 0o600 }
+            )
+            reportUpdateOutcome()
+            const body = mocks.overview.mock.calls[0]?.[0].body
+            expect(body).toBeDefined()
+            expect(body?.endsWith(' studio asked for this update.')).toBe(named)
+        }
+    )
+
     it('continues without a record, with unreadable JSON, and with an ending', () => {
         expect(handle()).toBe('continue')
         fs.writeFileSync(journal('record.json'), '{')
@@ -843,5 +869,266 @@ describe.skipIf(platformDescriptor?.value === 'win32')('update outcome', () => {
             expect.any(Function)
         )
         expect(read('acknowledged.json')).toEqual({ id })
+    })
+})
+
+describe.skipIf(platformDescriptor?.value === 'win32')('an unreadable record', () => {
+    const requestId = 'f'.repeat(32)
+    const corrupt = (): void => fs.writeFileSync(journal('record.json'), '{')
+
+    beforeEach(() => {
+        reportRemoteAttempt(null)
+        reportInstallAttempt()
+    })
+
+    it('is installing until it reads, then is followed to its ending and notice', async () => {
+        const updateId = '6123456789abcdef'
+        corrupt()
+        fs.writeFileSync(
+            journal('request.json'),
+            JSON.stringify({ id: updateId, requestId, requestedBy: 'studio' }),
+            { mode: 0o600 }
+        )
+        reportUpdateOutcome()
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing' })
+        expect(currentAppInfo().requestId).toBeUndefined()
+        await vi.advanceTimersByTimeAsync(5_000)
+        save('swapping', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing', requestId })
+        save('confirmed', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+        expect(mocks.overview).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+                body: 'PAIR was updated to 1.4.1. studio asked for this update.'
+            }),
+            expect.any(Function)
+        )
+    })
+
+    it('is confirmed once it reads, resuming the helper', async () => {
+        const updateId = '7123456789abcdef'
+        corrupt()
+        const check = vi.fn(async () => healthy())
+        const confirming = confirmUpdateWhenHealthy(check)
+        await vi.advanceTimersByTimeAsync(150_000)
+        expect(check).not.toHaveBeenCalled()
+        save('confirming', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        await confirming
+        expect(read('confirmed.json')).toEqual({ id: updateId, version: '1.4.1' })
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+    })
+
+    it('clears the step when the record turns out to be missing', async () => {
+        corrupt()
+        reportUpdateOutcome()
+        expect(currentAppInfo().updateStep).toBe('installing')
+        fs.rmSync(journal('record.json'))
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+        expect(mocks.overview).not.toHaveBeenCalled()
+    })
+
+    it('stays clean when the record is missing', () => {
+        reportUpdateOutcome()
+        expect(currentAppInfo().updateStep).toBeUndefined()
+    })
+
+    it('is failed after the five-minute limit', async () => {
+        corrupt()
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(299_999)
+        expect(currentAppInfo().updateStep).toBe('installing')
+        await vi.advanceTimersByTimeAsync(1)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'failed' })
+        expect(currentAppInfo().requestId).toBeUndefined()
+    })
+})
+
+describe.skipIf(platformDescriptor?.value === 'win32')('a record read late or in part', () => {
+    const requestId = 'c'.repeat(32)
+    const corrupt = (): void => fs.writeFileSync(journal('record.json'), '{')
+    const asked = (updateId: string): void =>
+        fs.writeFileSync(
+            journal('request.json'),
+            JSON.stringify({ id: updateId, requestId, requestedBy: 'studio' }),
+            { mode: 0o600 }
+        )
+    const version = currentAppInfo().version
+
+    beforeEach(() => {
+        reportRemoteAttempt(null)
+        // A failure is reported once per id in a process, and tests here share one.
+        reportMacUpdateGaveUp('earlier-test')
+        reportInstallAttempt()
+    })
+
+    it('gives the outcome and the confirmation one limit', async () => {
+        const updateId = '8123456789abcdef'
+        corrupt()
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(5_000)
+        const check = vi.fn(async () => healthy())
+        let settled = false
+        void confirmUpdateWhenHealthy(check).then(() => (settled = true))
+        await vi.advanceTimersByTimeAsync(295_000)
+        expect(currentAppInfo().updateStep).toBe('failed')
+        expect(settled).toBe(true)
+        save('confirming', '', updateId)
+        await vi.advanceTimersByTimeAsync(5_000)
+        expect(check).not.toHaveBeenCalled()
+        expect(fs.existsSync(journal('confirmed.json'))).toBe(false)
+        expect(mocks.spawn).not.toHaveBeenCalled()
+    })
+
+    it('follows a record that reads late for the whole window', async () => {
+        const updateId = '9123456789abcdef'
+        asked(updateId)
+        corrupt()
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(298_000)
+        save('confirming', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        await vi.advanceTimersByTimeAsync(100_000)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing', requestId })
+        fs.writeFileSync(
+            journal('record.json'),
+            JSON.stringify({ ...record('confirmed', '', updateId), toVersion: version })
+        )
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+        expect(currentAppInfo().requestId).toBe(requestId)
+        expect(mocks.overview).toHaveBeenCalledOnce()
+    })
+
+    it('resumes the helper when only the first read at startup failed', async () => {
+        const updateId = 'a123456789abcdef'
+        corrupt()
+        expect(handle()).toBe('continue')
+        save('confirming', '', updateId)
+        const confirming = confirmUpdateWhenHealthy(async () => healthy())
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(1_000)
+        await confirming
+        expect(mocks.spawn).toHaveBeenCalledOnce()
+    })
+
+    it('keeps the first read for the confirmation when the record stops reading', async () => {
+        const updateId = 'c123456789abcdef'
+        save('confirming', '', updateId)
+        reportUpdateOutcome()
+        corrupt()
+        await vi.advanceTimersByTimeAsync(5_000)
+        const confirming = confirmUpdateWhenHealthy(async () => healthy())
+        await vi.advanceTimersByTimeAsync(296_000)
+        save('confirming', '', updateId)
+        await vi.advanceTimersByTimeAsync(5_000)
+        await confirming
+        expect(fs.existsSync(journal('confirmed.json'))).toBe(false)
+    })
+
+    it('keeps who asked when a later read of the request fails', async () => {
+        const updateId = 'd123456789abcdef'
+        asked(updateId)
+        save('confirming', '', updateId)
+        reportUpdateOutcome()
+        expect(currentAppInfo()).toMatchObject({ requestId })
+        const openFile = fs.openSync
+        let failed = false
+        vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+            if (file === journal('request.json') && !failed) {
+                failed = true
+                throw Object.assign(new Error('cannot read request'), { code: 'EACCES' })
+            }
+            return openFile(file, flags, mode)
+        })
+        fs.writeFileSync(
+            journal('record.json'),
+            JSON.stringify({ ...record('confirmed', '', updateId), toVersion: version })
+        )
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+        expect(currentAppInfo().requestId).toBe(requestId)
+        expect(mocks.overview.mock.calls[0]?.[0].body).toMatch(/studio asked for this update\.$/)
+    })
+
+    it('never hands a late record to the helper', async () => {
+        const updateId = 'b123456789abcdef'
+        corrupt()
+        reportUpdateOutcome()
+        save('undo-restoring', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(mocks.pgrep).not.toHaveBeenCalled()
+        expect(mocks.spawn).not.toHaveBeenCalled()
+        expect(fs.existsSync(journal('handoff.json'))).toBe(false)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing' })
+    })
+})
+
+describe.skipIf(platformDescriptor?.value === 'win32')('an update given up on', () => {
+    const requestId = 'f'.repeat(32)
+    const later = 'e'.repeat(32)
+    const asked = (updateId: string): void =>
+        fs.writeFileSync(
+            journal('request.json'),
+            JSON.stringify({ id: updateId, requestId, requestedBy: 'studio' }),
+            { mode: 0o600 }
+        )
+    const spentHandoff = (updateId: string): void => {
+        save('undo-restoring', '', updateId)
+        fs.writeFileSync(journal('handoff.json'), JSON.stringify({ id: updateId }))
+        expect(handle()).toBe('continue')
+    }
+
+    beforeEach(() => {
+        reportRemoteAttempt(null)
+        reportInstallAttempt()
+    })
+
+    it('reports a spent handoff as failed, until the record ends', async () => {
+        const updateId = '2123456789abcdef'
+        asked(updateId)
+        spentHandoff(updateId)
+        reportUpdateOutcome()
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', requestId })
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', requestId })
+        save('confirmed', '', updateId)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+    })
+
+    it('does not bring back a failure that a later action cleared', async () => {
+        const updateId = '5123456789abcdef'
+        asked(updateId)
+        spentHandoff(updateId)
+        reportUpdateOutcome()
+        reportInstallAttempt()
+        await vi.advanceTimersByTimeAsync(2_000)
+        expect(currentAppInfo().updateStep).toBeUndefined()
+    })
+
+    it('reports failed at the five-minute limit, and lets a later request show', async () => {
+        const updateId = '3123456789abcdef'
+        asked(updateId)
+        save('confirming', '', updateId)
+        mocks.spawn.mockReturnValueOnce(Object.assign(new EventEmitter(), { unref: vi.fn() }))
+        handle()
+        reportUpdateOutcome()
+        await vi.advanceTimersByTimeAsync(299_999)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'installing', requestId })
+        await vi.advanceTimersByTimeAsync(1)
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'failed', requestId })
+        reportRemoteAttempt({ requestId: later, step: 'waiting' })
+        expect(currentAppInfo()).toMatchObject({ updateStep: 'waiting', requestId: later })
+    })
+
+    it('names no request when none asked for it', () => {
+        spentHandoff('4123456789abcdef')
+        reportUpdateOutcome()
+        expect(currentAppInfo().updateStep).toBe('failed')
+        expect(currentAppInfo().requestId).toBeUndefined()
     })
 })

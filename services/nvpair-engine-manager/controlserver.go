@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"nvpair-shared/clustertrust"
@@ -42,6 +43,7 @@ type controlServer struct {
 	trustChanges *trustChangeHub
 	exec         *Executor
 	mesh         *clustertrust.Mesh
+	updates      atomic.Int32 // app update requests in flight
 }
 
 // requirePin gates a handler on cluster-peer mTLS, sharing the one gate the
@@ -62,6 +64,7 @@ func (s *controlServer) requirePinCaller(h pinnedPeerHandler) http.HandlerFunc {
 func (s *controlServer) mux() *http.ServeMux {
 	mux := http.NewServeMux()
 	s.settingsRoutes(mux)
+	mux.HandleFunc(appUpdatePath, s.requirePinCaller(s.handleAppUpdate))
 	mux.HandleFunc(controlEnginesPath, s.requirePin(s.handleEngines))
 	mux.HandleFunc(controlInstallPath, s.requirePin(s.handleInstall))
 	mux.HandleFunc(controlToolInstallPath, s.requirePin(s.handleToolInstall))

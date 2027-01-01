@@ -10,7 +10,17 @@ import (
 	"time"
 
 	settings "nvpair-shared/enginesettings"
+	"nvpair-shared/noderec"
 )
+
+func settingsRelayBudget(method string) time.Duration {
+	if method == "settings/get-engine-allow-lan-bind" {
+		return 2 * time.Second
+	} else if method == settings.UpdateAppMethod {
+		return settings.AppUpdateRelayBudget
+	}
+	return settings.RelayBudget
+}
 
 // handleEngineSettingsRead demultiplexes the live bind-permission read and
 // engine settings operations through one captured worker and reply path.
@@ -32,26 +42,38 @@ func (b *Broker) handleEngineSettingsReadFrom(worker *rpcWorker, raw json.RawMes
 	if worker == nil {
 		return
 	}
-	budget := settings.RelayBudget
-	if relay.Method == "settings/get-engine-allow-lan-bind" {
-		budget = 2 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	ctx, cancel := context.WithTimeout(context.Background(), settingsRelayBudget(relay.Method))
 	b.settingsRelayMu.Lock()
 	if b.settingsCancels == nil {
 		b.settingsCancels = make(map[string]context.CancelFunc)
 	}
-	if len(b.settingsCancels) >= 128 {
+	// Update waits are bounded apart, so they never use up ordinary requests.
+	update := relay.Method == settings.UpdateAppMethod
+	waiting, limit := len(b.settingsCancels)-b.settingsUpdates, 128
+	if update {
+		waiting, limit = b.settingsUpdates, maxPeerUpdateRequests
+	}
+	if waiting >= limit {
 		b.settingsRelayMu.Unlock()
 		cancel()
 		_ = worker.Notify("engine:settings-reply", map[string]string{"id": relay.ID, "error": "too many settings requests"})
 		return
 	}
 	b.settingsCancels[relay.ID] = cancel
+	if update {
+		b.settingsUpdates++
+	}
 	b.settingsRelayMu.Unlock()
 	go func() {
 		defer cancel()
-		defer func() { b.settingsRelayMu.Lock(); delete(b.settingsCancels, relay.ID); b.settingsRelayMu.Unlock() }()
+		defer func() {
+			b.settingsRelayMu.Lock()
+			defer b.settingsRelayMu.Unlock()
+			delete(b.settingsCancels, relay.ID)
+			if update {
+				b.settingsUpdates--
+			}
+		}()
 		var result any
 		var err error
 		if relay.Method == "settings/get-engine-allow-lan-bind" {
@@ -64,6 +86,18 @@ func (b *Broker) handleEngineSettingsReadFrom(worker *rpcWorker, raw json.RawMes
 				if rpcErr != nil {
 					err = fmt.Errorf("node-settings read rejected")
 				}
+			}
+		} else if relay.Method == settings.UpdateAppMethod {
+			// Only a peer asks this way; an empty caller would mean this Mac.
+			answer := noderec.NewAppUpdateAnswer(false, noderec.AppUpdateDisabled)
+			if relay.Caller != "" {
+				var accepted bool
+				var reason string
+				accepted, reason, err = b.requestAppUpdate(ctx, relay.Request.RequestID, relay.Version, relay.Caller)
+				answer = noderec.NewAppUpdateAnswer(accepted, reason)
+			}
+			if err == nil {
+				result = answer
 			}
 		} else if relay.Method == "prepare-start" {
 			result, err = b.prepareEngineStart(ctx, relay.Request.Engine, relay.Request.RequestID)

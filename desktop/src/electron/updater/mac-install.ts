@@ -19,12 +19,17 @@ import {
     copyUpdateHelper,
     macUpdateEnabled,
     maxWorkers,
+    type MacUpdateRecord,
+    type UpdateRequest,
     readUpdateRecord,
+    snapshotUpdateRequest,
+    removeUpdateRequest,
     spawnUpdateHelper,
     updateDir,
     updateEnded,
     validWorkerName,
-    writeUpdateRecord
+    writeUpdateRecord,
+    writeUpdateRequest
 } from '@/electron/updater/mac-update-files'
 import type { WorkerStatus } from '@/shared/types/workers'
 
@@ -143,12 +148,26 @@ async function awaitHandoff(dataDir: string, id: string): Promise<void> {
     }
 }
 
+/** A paired node's (or this computer's) request behind an installation. */
+export interface RemoteInstall {
+    requestId: string
+    requestedBy: string
+    /** Asked last, directly before the helper's record is written. */
+    mayContinue: () => Promise<boolean>
+}
+
+/** `mayContinue` said no; nothing was handed over. */
+export class MacInstallDeclined extends Error {}
+
 /** Stage and hand off while PAIR is running; only the helper can exchange bundles. */
-export async function installMacUpdate(release: MacRelease): Promise<void> {
+export async function installMacUpdate(release: MacRelease, remote?: RemoteInstall): Promise<void> {
     if (!macUpdateEnabled() || installing) return
     installing = true
     let discardStage: (() => Promise<void>) | undefined
-    let writtenAttempt: { dataDir: string; id: string } | undefined
+    let writtenAttempt:
+        | { dataDir: string; id: string; replaced: MacUpdateRecord | null }
+        | undefined
+    let writtenRequest: { dataDir: string; replaced: UpdateRequest | null } | undefined
     try {
         if (process.arch !== 'arm64')
             throw new MacUpdateError('location', 'Updates need Apple Silicon')
@@ -171,11 +190,20 @@ export async function installMacUpdate(release: MacRelease): Promise<void> {
         } catch {
             // The four baseline workers still need to be healthy after restart.
         }
+        if (remote) {
+            const { requestId, requestedBy } = remote
+            writtenRequest = {
+                dataDir,
+                replaced: snapshotUpdateRequest(dataDir, previous?.id)
+            }
+            writeUpdateRequest(dataDir, { id, requestId, requestedBy })
+            if (!(await remote.mayContinue())) throw new MacInstallDeclined()
+        }
         // Preparation has awaited several operations; refuse a newer unfinished journal too.
         const current = readUpdateRecord(dataDir)
         if (current && (!updateEnded(current) || current.id === id)) throw helperFailed()
         // Track the attempted write even if flushing the parent fails after rename.
-        writtenAttempt = { dataDir, id }
+        writtenAttempt = { dataDir, id, replaced: current }
         writeUpdateRecord(dataDir, {
             schema: 1,
             id,
@@ -190,17 +218,31 @@ export async function installMacUpdate(release: MacRelease): Promise<void> {
         await awaitHandoff(dataDir, id)
     } catch (err) {
         if (err instanceof HelperStillRunning) throw err
+        // Put back what this attempt replaced: it says which version was already undone.
         if (writtenAttempt) {
-            const { dataDir, id } = writtenAttempt
+            const { dataDir, id, replaced } = writtenAttempt
             try {
-                if (readUpdateRecord(dataDir)?.id === id)
-                    fs.unlinkSync(path.join(updateDir(dataDir), 'record.json'))
+                if (readUpdateRecord(dataDir)?.id === id) {
+                    if (replaced) writeUpdateRecord(dataDir, replaced)
+                    else fs.unlinkSync(path.join(updateDir(dataDir), 'record.json'))
+                }
             } catch {
-                log.warn('[updater] Could not remove the failed handoff record')
+                log.warn('[updater] Could not undo the failed handoff record')
+            }
+        }
+        if (writtenRequest) {
+            const { dataDir, replaced } = writtenRequest
+            try {
+                if (replaced) writeUpdateRequest(dataDir, replaced)
+                else removeUpdateRequest(dataDir)
+            } catch {
+                log.warn('[updater] Could not restore the earlier update request')
             }
         }
         await discardStage?.()
-        throw err instanceof MacUpdateError ? err : helperFailed()
+        throw err instanceof MacUpdateError || err instanceof MacInstallDeclined
+            ? err
+            : helperFailed()
     } finally {
         installing = false
     }
