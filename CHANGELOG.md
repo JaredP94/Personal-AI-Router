@@ -12,11 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2027-01-01
+
+Desktop 1.4.0 for Apple Silicon Macs; service product and installer 4.1.0. Relay protocol remains v2.
+
 - Each online paired computer's row now shows the PAIR version it runs, followed by **Up to date**, **Update available**, **Updating**, **Waiting for jobs to finish** or **Update failed**. When there is no active update or recovery status to show, the row shows only the version if neither computer has checked for updates and this computer does not run a newer version.
 
 - A paired computer on PAIR 1.3.1 or older shows **Unknown version, update manually** until you update it by hand. Offline and unverified computers show no version.
 
-- In the packaged Apple Silicon app, use **Update** or **Update all** in Overview to update paired Macs that have opted in. Every Mac needs one manual update before it can take part. Paired updates were tested between two virtual Macs, not between two real Macs. See [Update paired Macs from Overview](docs/getting-started.mdx#update-paired-macs-from-overview).
+- In the packaged Apple Silicon app, use **Update** or **Update all** in Overview to update paired Macs that have opted in. Every Mac needs one manual update before it can take part. Paired updates were tested with test builds between two virtual Macs and between two real Macs, not yet from a published release. See [Update paired Macs from Overview](docs/getting-started.mdx#update-paired-macs-from-overview).
 
 - On macOS, PAIR checks each in-app update image against the release's size and SHA-512. The image downloader refuses unencrypted redirects in release builds and checks a cached image again before offering or installing it.
 

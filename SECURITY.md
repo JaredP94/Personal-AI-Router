@@ -141,7 +141,7 @@ directory and revoke/remove compromised peers.
 
 ### Paired App Updates
 
-The unreleased paired update feature is a separate, local opt-in. Its peer
+The paired update feature is a separate, local opt-in. Its peer
 request contains only a request ID and a target version, never a file, link or
 command. The receiver authenticates the caller on the pinned cluster mTLS
 connection and requires a current pin and active cluster admission. The remote

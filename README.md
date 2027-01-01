@@ -57,7 +57,7 @@ This project exists as a forward-looking extension that introduces practical fea
 
 5. **macOS Installation & Updates**
    - Provides an installer/updater script (`scripts/install-mac.sh`) for published macOS disk images. Downloading with `curl` normally avoids browser-added quarantine, but does not provide Developer ID signing, notarization, or privileged-helper approval.
-   - The unreleased Apple Silicon in-app installer adds a checked download, staged install, and recovery of the old app and settings if the new app does not confirm. The updates card still offers **Copy update command** and **View release**. See [Keeping PAIR Up to Date](docs/getting-started.mdx#keeping-pair-up-to-date).
+   - On Apple Silicon, the in-app installer uses a checked download, staged install, and recovery of the old app and settings if the new app does not confirm. The updates card still offers **Copy update command** and **View release**. See [Keeping PAIR Up to Date](docs/getting-started.mdx#keeping-pair-up-to-date).
 
 6. **Arize Phoenix & OpenTelemetry Observability**
    - Built-in OpenTelemetry tracing with local Arize Phoenix Docker Compose lifecycle management (`http://127.0.0.1:6006`, OTLP gRPC `127.0.0.1:<collectorPort>`) from **Settings → Service**.
@@ -141,30 +141,32 @@ with no desktop — but neither is the ordinary way in. Those are covered in
 
 Download PAIR from this fork's
 [GitHub releases page](https://github.com/JaredP94/Personal-AI-Router/releases).
-The 1.3.1 build is an **ad hoc–sealed,
-unnotarized macOS Apple Silicon release** built from `9329f831`, not an
+The 1.4.0 build is an **ad hoc–sealed,
+unnotarized macOS Apple Silicon release** built from `5b58c0e2`, not an
 NVIDIA-certified distribution. Earlier releases and candidates remain available
 on the releases page. It includes an arm64 DMG, application ZIP, service-binary
 ZIP, updater metadata, and `SHA256SUMS`; it does not include Windows, Linux, or
 Intel Mac installers. Its DMG is unsigned, neither app nor DMG is notarized or
 stapled, and its privileged helper and automatic helper-based firewall setup
-are unavailable. The [1.3.1 validation record](docs/release-readiness.mdx#pair-131-qualification)
-covers packaged offline runtime smoke and engine recovery checks in a macOS
-arm64 VM. No new idle profile was run for 1.3.1. It does not qualify two-Mac
-pairing, live inference engines, automatic updates or quarantined Gatekeeper
-first open. Separate [unreleased updater checks](docs/release-readiness.mdx#unreleased-safe-app-install-on-macos)
-used test builds and a loopback feed, not 1.3.1 or any published release. See the
-[release notes and limitations](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.3.1).
+are unavailable. The [1.4.0 validation record](docs/release-readiness.mdx#pair-140-qualification)
+covers packaged offline runtime smoke, engine recovery checks and opening the
+app in a macOS arm64 VM. No new idle profile was run for 1.4.0. In-app and
+paired updates were tested with test builds and a loopback feed, not with a
+published release. It does not qualify live inference engines or a quarantined
+Gatekeeper first open of this DMG. See the
+[release notes and limitations](https://github.com/JaredP94/Personal-AI-Router/releases/tag/v1.4.0).
 
 Upstream official releases are separate and available at
 [NVIDIA/Personal-AI-Router](https://github.com/NVIDIA/Personal-AI-Router/releases).
 Windows `.exe`, Linux `.deb`, and macOS `.dmg` are supported build targets, not a
 promise that this fork publishes all of them for each release.
 
-**Upgrade clients and services together:** Desktop `1.3.1` ships service
-product and installer `4.0.1`. Relay protocol stays v2, introduced in `0.7.0-rc.1`. Do not mix
+**Upgrade clients and services together:** Desktop `1.4.0` ships service
+product and installer `4.1.0`. Relay protocol stays v2, introduced in `0.7.0-rc.1`. Do not mix
 pre-v2 desktop/TUI clients or individual workers from other bundles with this
-bundle. `1.3.1` fixes two engine issues in `1.3.0`: settings that stayed locked
+bundle. `1.4.0` adds app versions and updates for paired Macs in **Overview**, and
+an in-app installer that can restore the previous app and settings. `1.3.1` fixed
+two engine issues in `1.3.0`: settings that stayed locked
 after another PAIR process stopped a shared engine, and a cancelled llama.cpp
 download that reported a verification error. `1.3.0` replaced **Update** with
 bundled engine inspection, locked engine changes per engine on Apple Silicon
@@ -173,7 +175,7 @@ and added confirmed **Repair** and **Reset on/off choices** actions on the
 owning machine.
 
 Some [live and clean-install checks](https://github.com/JaredP94/Personal-AI-Router/issues/107)
-are still open. See the [1.3.1 validation record](docs/release-readiness.mdx#pair-131-qualification)
+are still open. See the [1.4.0 validation record](docs/release-readiness.mdx#pair-140-qualification)
 for what was tested.
 
 **On macOS,** review the installer script before running it. It replaces
@@ -184,7 +186,7 @@ establish publisher identity or provide privileged-helper signing:
 curl -fsSL https://raw.githubusercontent.com/JaredP94/Personal-AI-Router/main/scripts/install-mac.sh | bash
 ```
 
-To pin the release, pass `--version 1.3.1` using `bash -s --` after the pipe.
+To pin the release, pass `--version 1.4.0` using `bash -s --` after the pipe.
 The installer checks the downloaded DMG against that release's `SHA256SUMS` before
 installation. This detects corruption but is not a signature or independent
 publisher authentication. Local `--dmg` installs require your own verification.
@@ -192,10 +194,10 @@ publisher authentication. Local `--dmg` installs require your own verification.
 For a manual install, verify the DMG against the expected fork checksum before
 opening it, then drag `PAIR.app` to **Applications**. Leave Gatekeeper enabled.
 The [manual first-open
-guide](docs/v1-support.mdx#manual-first-open-of-the-unreleased-dmg) describes
+guide](docs/v1-support.mdx#manual-first-open-of-the-macos-dmg-100) describes
 the Gatekeeper prompt observed historically with the 1.0.0 candidate
 (`3eee45c5`) on macOS 27.2.1; no quarantined first-open qualification is
-claimed for `1.3.1`.
+claimed for the `1.4.0` DMG.
 
 **On Windows,** when an installer is available, double-click it and follow the prompts.
 
@@ -349,8 +351,7 @@ Each entry assumes the ones before it.
    together. Start here so the vocabulary in every other document makes sense.
 2. **[Getting started](docs/getting-started.mdx)** — install it, pair two
    machines, prepare a model, and send a first request. This is the only document
-   most users need. It also describes [updating paired Macs](docs/getting-started.mdx#update-paired-macs-from-overview),
-   an unreleased feature.
+   most users need. It also describes [updating paired Macs](docs/getting-started.mdx#update-paired-macs-from-overview).
 3. **[Managing engines](docs/engine-lifecycle.mdx)** — install, start, stop,
    update, and uninstall engines; configure ports and models; what PAIR restores
    after you quit or relaunch.

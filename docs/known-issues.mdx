@@ -12,17 +12,18 @@ Report vulnerabilities privately as described in [Security](../SECURITY.md).
 
 ## Current Fork Release Is an Unsigned macOS Build
 
-The 1.3.1 fork build (2026-12-28, `9329f831`, service
-product/installer `4.0.1`) targets macOS arm64 only and is not an
+The 1.4.0 fork build (2027-01-01, `5b58c0e2`, service
+product/installer `4.1.0`) targets macOS arm64 only and is not an
 NVIDIA-certified distribution. The app has an ad hoc integrity seal, no Team ID,
 and no Developer ID signature; the DMG is unsigned; and neither app nor DMG is
 notarized or stapled. Its privileged helper and helper-based firewall setup are
 unavailable. Downloading via `curl` or verifying `SHA256SUMS` does not change
 those trust restrictions. No Windows, Linux desktop or Intel Mac artifacts are
-included. The [1.3.1 checks](release-readiness.mdx#pair-131-qualification) used
-disposable offline VM profiles, with no new idle profile, live engine
-inference or two-Mac pairing. Automatic updates, clean-machine installation,
-quarantined Gatekeeper first open and user-profile rollback remain unqualified.
+included. The [1.4.0 checks](release-readiness.mdx#pair-140-qualification) used
+disposable offline VM profiles, with no new idle profile or live engine
+inference. Updates between two paired Macs were tested with test builds, not with
+this build. Updating from a published release, clean-machine installation and
+quarantined Gatekeeper first open of this DMG remain unqualified.
 For pairing on supported peers, PIN correction requires both peers to support
 it; when either Mac runs 1.1.3 or 1.1.4, ask for a new invitation after a
 mistake.
@@ -36,7 +37,8 @@ can reach this machine.
 
 ## macOS In-App Update Limits
 
-These limits apply to the new installer in the next release, not to 1.3.1.
+These limits apply to the installer in PAIR 1.4.0 and newer. PAIR 1.3.1 and older
+use their old method.
 
 - PAIR must be running from exactly `/Applications/PAIR.app` on Apple Silicon.
   The updating user must own the app and be able to write to `/Applications`.
@@ -49,9 +51,10 @@ These limits apply to the new installer in the next release, not to 1.3.1.
   replacing the app. In the macOS VM test, the old version reopened by itself
   after Force Quit. The helper can wait up to 10 minutes after it gives up on
   the update. If that time has passed and PAIR is closed, open it again yourself.
-- An update counts as working only if, within two minutes of opening, the new
-  app's services are healthy and its main page has loaded. Otherwise PAIR
-  restores the previous version.
+- The new app has two minutes to confirm that its main page has loaded and its
+  broker and required workers are ready. If it doesn't confirm, the installer
+  tries to restore the previous app and PAIR settings. If recovery can't finish,
+  see [Restoring PAIR by hand](#restoring-pair-by-hand).
 - Undo restores settings from before the exchange. It also reverses pairing
   changes made since then. Check your paired nodes afterward.
 - See [Paired App Updates](../SECURITY.md#paired-app-updates) for what the release
@@ -148,7 +151,7 @@ Do not attach the backup or other private files.
 
 ## Paired Mac Update Limits
 
-These limits apply to the [unreleased paired update feature](getting-started.mdx#update-paired-macs-from-overview).
+These limits apply to [updating paired Macs from Overview](getting-started.mdx#update-paired-macs-from-overview).
 
 - There's no button to stop a run. See [what happens if you quit PAIR](architecture.mdx#paired-app-updates).
 - PAIR checks for work about every two seconds and doesn't hold new jobs back.

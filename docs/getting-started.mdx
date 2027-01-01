@@ -45,10 +45,13 @@ Nothing else has to be in place first:
 
 ## 1. Install PAIR
 
-Download the appropriate asset from the
-[PAIR releases page](https://github.com/NVIDIA/Personal-AI-Router/releases).
+For this fork's Apple Silicon build and paired updates, follow
+[Download a release](../README.md#download-a-release). Install `PAIR.app` in
+**Applications**.
 
-Choose from:
+For separate upstream builds, see the
+[NVIDIA releases page](https://github.com/NVIDIA/Personal-AI-Router/releases).
+Depending on the assets available there, choose from:
 
 - **Windows installer:** Download and run the Windows installer, then launch
   NVIDIA Personal AI Router from the Start menu.
@@ -673,9 +676,9 @@ To manage the container and tracing:
 
 ## Keeping PAIR Up to Date
 
-**Fork release caveat:** The Apple Silicon installer described here is
-unreleased. PAIR 1.3.1 and older still use their old method to install the next
-release. Updates started from the next release use the new installer. See the
+**Fork release caveat:** The Apple Silicon installer described here is in PAIR
+1.4.0 and newer. PAIR 1.3.1 and older still use their old method to install
+1.4.0. Updates started from 1.4.0 use the new installer. See the
 [macOS installation instructions](../README.md#download-a-release) for the
 published build and its signing limitations. Always upgrade the desktop/TUI
 and service bundle together for relay protocol v2.
@@ -746,11 +749,11 @@ with `git pull` and rebuild.
 
 ### Update paired Macs from Overview
 
-This feature is unreleased. It requires the packaged desktop app on Apple
-Silicon. First update **every Mac by hand** to a version that supports paired
-updates: PAIR 1.3.1 and older cannot receive update requests. Each Mac that will
-receive requests must run PAIR from **Applications** (`/Applications/PAIR.app`).
-The Mac asking for an update can run the packaged app from elsewhere.
+This feature requires the packaged desktop app, version 1.4.0 or newer, on Apple
+Silicon. First update **every Mac by hand** to 1.4.0 or newer: PAIR 1.3.1 and
+older cannot receive update requests. Each Mac that will receive requests must
+run PAIR from **Applications** (`/Applications/PAIR.app`). The Mac asking for an
+update can run the packaged app from elsewhere.
 
 1. On each Mac you want to update remotely, open **Settings → Service →
    Application updates** and turn on **Allow paired nodes to update PAIR**.

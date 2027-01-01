@@ -230,8 +230,7 @@ through the existing authenticated remote method; running llama.cpp must be
 stopped first and its refusal reason remains visible. Catalog downloads and
 cancellation retain the existing remote methods. The startup picker remains local;
 no local inventory is substituted for a peer.
-The existing unreleased TUI 1.4.0 minor bump already covers these additive
-features relative to v0.9.0's TUI 1.3.0.
+These features are included in the bundled TUI.
 
 All destructive confirmations (including `u`, cluster remove/leave and manual
 remove) use the shared default-cancel prompt: only `y` dispatches; `n`, Esc and
