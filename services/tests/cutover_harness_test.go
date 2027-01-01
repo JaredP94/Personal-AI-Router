@@ -36,12 +36,13 @@ import (
 // Engines are always the engine-manager's fake engine.
 
 const (
-	cutoverRelayEnv = "PAIR_CUTOVER_RELAY_DIR"
-	cutoverWait     = 90 * time.Second
+	cutoverRelayEnv      = "PAIR_CUTOVER_RELAY_DIR"
+	cutoverWait          = 90 * time.Second
+	cutoverRestoreMethod = "engine:restore-enabled"
 )
 
 // cutoverRelay sits between one broker and its manager. A hold-<method> file
-// stops the manager's matching settings callback until the test releases it.
+// pauses a matching settings callback or drops matching restore notifications.
 func cutoverRelay(dir string) {
 	cmd := exec.Command(os.Getenv("PAIR_CUTOVER_MANAGER"), "--http-port=0", "--control-port=0",
 		"--loaded-poll-interval=0", "--cluster-dir", os.Getenv("PAIR_CUTOVER_CLUSTER"))
@@ -86,6 +87,13 @@ func cutoverRelay(dir string) {
 					}(line)
 					continue
 				}
+				if msg.Method == cutoverRestoreMethod && msg.IsNotification() {
+					// A later restore can run startup repair again, so keep the hold file.
+					if _, err := os.Stat(filepath.Join(dir, "hold-"+cutoverRestoreMethod)); err == nil {
+						_ = os.WriteFile(filepath.Join(dir, "reached-"+cutoverRestoreMethod), nil, 0o600)
+						continue
+					}
+				}
 				if msg.Method == "internal:set-port" {
 					moves++
 					_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("move-dispatched-%d", moves)), nil, 0o600)
@@ -94,7 +102,7 @@ func cutoverRelay(dir string) {
 					break
 				}
 				var restore settings.RestoreEnabled
-				if msg.Method == "engine:restore-enabled" &&
+				if msg.Method == cutoverRestoreMethod &&
 					json.Unmarshal(msg.Params, &restore) == nil {
 					phase := "restore-dispatched-ollama"
 					if slices.Contains(restore.ExcludedEngines, "ollama") {
